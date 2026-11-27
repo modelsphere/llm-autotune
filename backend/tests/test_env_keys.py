@@ -29,6 +29,13 @@ ENTRIES = [
     {"kind": "flag", "name": "enable_cache_report", "type": "bool", "default": False,
      "flag": "--enable-cache-report"},
 ]
+# Flags with declared choices, one of them open (a plugin registry).
+CHOICE_ENTRIES = [
+    {"kind": "flag", "name": "bf16_gemm_backend", "type": "str", "default": "auto",
+     "flag": "--bf16-gemm-backend", "choices": ["auto", "cutedsl", "torch", "gemv"]},
+    {"kind": "flag", "name": "moe_runner_backend", "type": "str", "default": "auto",
+     "flag": "--moe-runner-backend", "choices": ["auto", "triton"], "choices_open": True},
+]
 LABELS = (
     vocab_mod.Label(
         "env", "SGLANG_ENABLE_OVERLAP_PLAN_STREAM", "high", when="speculative decoding on"
@@ -39,11 +46,11 @@ LABELS = (
 )
 
 
-async def _store_vocabulary(http, image="sglang:test"):
+async def _store_vocabulary(http, image="sglang:test", entries=None):
     async with http.db() as session:
         session.add(EngineVocabulary(
             engine="sglang", image=image, image_digest="sha256:abc", engine_version="0.5.19",
-            status="ok", entries=ENTRIES, notes=[],
+            status="ok", entries=entries if entries is not None else ENTRIES, notes=[],
         ))
         await session.commit()
 
@@ -230,4 +237,27 @@ async def test_a_flag_the_images_parser_does_not_take_is_refused(night):  # noqa
     assert "did you mean --chunked-prefill-size?" in problem["message"]
     refused = await policy.post("/launches", json={"engine_args": {
         "tp_size": 2, "chunked_prefil_size": 4096}, "gpu_indices": [0, 1]})
+    assert refused.status_code == 422
+
+
+async def test_a_value_outside_the_flags_choices_is_refused(night):  # noqa: F811
+    # 2026-11-26: bf16_gemm_backend=triton passed the check and failed at
+    # launch (argparse: invalid choice).
+    supervisor, driver, http = night
+    await _store_vocabulary(http, entries=ENTRIES + CHOICE_ENTRIES)
+    policy = await _boot(supervisor, driver, http)
+    args = {"tp_size": 2, "bf16_gemm_backend": "triton"}
+    body = (await policy.post("/configs/check", json={"engine_args": args})).json()
+    [problem] = body["problems"]
+    assert problem["kind"] == "bad_choice"
+    assert "auto, cutedsl, torch, gemv" in problem["message"]
+    args = {"tp_size": 2, "bf16_gemm_backend": "torch"}
+    ok = (await policy.post("/configs/check", json={"engine_args": args})).json()
+    assert ok["ok"] is True, ok["problems"]
+    # A flag whose engine takes names beyond its choices is not checked.
+    args = {"tp_size": 2, "moe_runner_backend": "my_plugin"}
+    plugin = (await policy.post("/configs/check", json={"engine_args": args})).json()
+    assert plugin["ok"] is True, plugin["problems"]
+    args = {"tp_size": 2, "bf16_gemm_backend": "triton"}
+    refused = await policy.post("/launches", json={"engine_args": args, "gpu_indices": [0, 1]})
     assert refused.status_code == 422
