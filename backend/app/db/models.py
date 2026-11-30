@@ -305,6 +305,11 @@ class Cluster(Base):
     gpu_request_resource: Mapped[str] = mapped_column(
         String(253), default="", server_default=""
     )
+    # Labels and annotations every engine pod carries ("key=value" per line),
+    # for a scheduler that places pods by keys on the pod (a HAMi resource
+    # pool). LLMService runs only.
+    pod_labels: Mapped[str] = mapped_column(Text, default="", server_default="")
+    pod_annotations: Mapped[str] = mapped_column(Text, default="", server_default="")
     # The host LLMBench is given for a run's NodePort endpoint. Empty = derive
     # from a node InternalIP, which needs the cluster-scoped `nodes` read.
     node_host: Mapped[str] = mapped_column(String(255), default="")

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Pod labels and annotations per cluster.** Two optional settings under a
+  cluster's **Advanced**, for LLMService runs: keys every engine pod carries,
+  `key=value` one per line, for a scheduler that places pods by keys on the pod
+  (a HAMi resource pool reads `hami.io/resource-pool`). Checked as Kubernetes
+  checks them when the cluster is saved; a run's own labels are kept.
+  Annotations need an engine chart that takes `podAnnotations`. Migration
+  `036_cluster_pod_keys`.
 - **A replay at recorded output lengths.** A closed replay workload takes
   `fixed_output_lengths: true`: every response runs to the length production
   answered with (LLMBench's `fixed_output_lengths`), so every engine under

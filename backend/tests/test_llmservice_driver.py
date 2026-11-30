@@ -444,6 +444,28 @@ def test_a_cluster_names_its_scheduler_and_what_its_cards_are_requested_as():
     assert "schedulerName" not in _layers(api)["site"]
 
 
+def test_a_clusters_pod_keys_go_on_every_engine_pod_under_the_runs_own():
+    driver, api = _driver(
+        k8s_pod_labels="compute.rise.io/pool=system-whole-card",
+        k8s_pod_annotations="hami.io/resource-pool=system-whole-card\nhami.io/compute-mode=whole",
+        k8s_site_values='{"podLabels": {"compute.rise.io/pool": "from-site", "team": "x"}}',
+    )
+    driver.launch_nodes(_spec(recipe=_variant_recipe().model_dump()))
+    layers = _layers(api)
+    # The field goes over the site values' own key; the site values' others stay.
+    assert layers["site"]["podLabels"] == {"compute.rise.io/pool": "system-whole-card", "team": "x"}
+    assert layers["site"]["podAnnotations"] == {
+        "hami.io/resource-pool": "system-whole-card", "hami.io/compute-mode": "whole"}
+    # The run's labels are a later layer, so they are never replaced.
+    assert layers["autotune"]["podLabels"]["autotune.modelsphere.dev/run"]
+
+    # None set: neither key is written (a chart without podAnnotations refuses it).
+    driver, api = _driver()
+    driver.launch_nodes(_spec())
+    assert "podAnnotations" not in _layers(api)["site"]
+    assert "podLabels" not in _layers(api)["site"]
+
+
 def test_a_launchs_files_are_a_configmap_the_chart_mounts():
     """(1.9) Each file is mounted read-only at its path from one ConfigMap,
     made before the engine and then owned by its LLMService; the recipe's own

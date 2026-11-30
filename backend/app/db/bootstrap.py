@@ -428,6 +428,8 @@ def _register_local_cluster(engine) -> None:
                 site_values=settings.k8s_site_values,
                 scheduler_name=settings.k8s_scheduler_name,
                 gpu_request_resource=settings.k8s_gpu_request_resource,
+                pod_labels=settings.k8s_pod_labels,
+                pod_annotations=settings.k8s_pod_annotations,
                 gpu_resource=settings.k8s_gpu_resource,
                 gpu_product_label=settings.k8s_gpu_product_label,
                 runtime_class=settings.k8s_runtime_class,
