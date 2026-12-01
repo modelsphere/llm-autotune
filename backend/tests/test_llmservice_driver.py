@@ -446,16 +446,16 @@ def test_a_cluster_names_its_scheduler_and_what_its_cards_are_requested_as():
 
 def test_a_clusters_pod_keys_go_on_every_engine_pod_under_the_runs_own():
     driver, api = _driver(
-        k8s_pod_labels="compute.rise.io/pool=system-whole-card",
-        k8s_pod_annotations="hami.io/resource-pool=system-whole-card\nhami.io/compute-mode=whole",
-        k8s_site_values='{"podLabels": {"compute.rise.io/pool": "from-site", "team": "x"}}',
+        k8s_pod_labels="example.com/pool=whole-card-pool",
+        k8s_pod_annotations="hami.io/resource-pool=whole-card-pool\nhami.io/compute-mode=whole",
+        k8s_site_values='{"podLabels": {"example.com/pool": "from-site", "team": "x"}}',
     )
     driver.launch_nodes(_spec(recipe=_variant_recipe().model_dump()))
     layers = _layers(api)
     # The field goes over the site values' own key; the site values' others stay.
-    assert layers["site"]["podLabels"] == {"compute.rise.io/pool": "system-whole-card", "team": "x"}
+    assert layers["site"]["podLabels"] == {"example.com/pool": "whole-card-pool", "team": "x"}
     assert layers["site"]["podAnnotations"] == {
-        "hami.io/resource-pool": "system-whole-card", "hami.io/compute-mode": "whole"}
+        "hami.io/resource-pool": "whole-card-pool", "hami.io/compute-mode": "whole"}
     # The run's labels are a later layer, so they are never replaced.
     assert layers["autotune"]["podLabels"]["autotune.modelsphere.dev/run"]
 

@@ -357,13 +357,13 @@ async def test_pod_keys_round_trip_one_per_line_and_bad_ones_are_refused(client)
     body = {
         "name": "gpu-cluster-a", "kubeconfig": "", "namespace": "gpu-test",
         "workload_kind": "llmservice",
-        "pod_labels": " compute.rise.io/pool = system-whole-card ",
-        "pod_annotations": "hami.io/resource-pool=system-whole-card, hami.io/compute-mode=whole",
+        "pod_labels": " example.com/pool = whole-card-pool ",
+        "pod_annotations": "hami.io/resource-pool=whole-card-pool, hami.io/compute-mode=whole",
     }
     edited = (await client.put(f"/api/clusters/{created['id']}", json=body)).json()
-    assert edited["pod_labels"] == "compute.rise.io/pool=system-whole-card"
+    assert edited["pod_labels"] == "example.com/pool=whole-card-pool"
     assert edited["pod_annotations"] == (
-        "hami.io/resource-pool=system-whole-card\nhami.io/compute-mode=whole")
+        "hami.io/resource-pool=whole-card-pool\nhami.io/compute-mode=whole")
 
     for field, bad, why in (
         ("pod_labels", "pool", "key=value"),

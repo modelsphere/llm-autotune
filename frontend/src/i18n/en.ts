@@ -1043,7 +1043,7 @@ export default {
     schedulerNameHint: 'The scheduler engine pods name (schedulerName), e.g. volcano. A device plugin with its own scheduler only gives cards to pods that scheduler placed. Empty = the cluster\'s default scheduler.',
     schedulerDefault: 'cluster default',
     podLabels: 'Pod labels',
-    podLabelsHint: 'Labels every engine pod carries, key=value one per line: for a scheduler that places pods by keys on the pod, e.g. compute.rise.io/pool=<pool>. The run\'s own labels are kept. Empty = none.',
+    podLabelsHint: 'Labels every engine pod carries, key=value one per line: for a scheduler that places pods by keys on the pod, e.g. kueue.x-k8s.io/queue-name=<queue>. The run\'s own labels are kept. Empty = none.',
     podAnnotations: 'Pod annotations',
     podAnnotationsHint: 'Annotations every engine pod carries, key=value one per line, e.g. hami.io/resource-pool=<pool> for a HAMi resource pool. Needs an engine chart that takes podAnnotations: on one that does not, every run fails to render. Empty = none.',
     podKeysPlaceholder: 'none',

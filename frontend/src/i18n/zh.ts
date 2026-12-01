@@ -1023,7 +1023,7 @@ const zh: typeof en = {
     schedulerNameHint: '引擎 pod 指定的 scheduler（schedulerName），例如 volcano。自带 scheduler 的 device plugin 只给由该 scheduler 调度的 pod 分配卡。留空 = 集群默认 scheduler。',
     schedulerDefault: '集群默认',
     podLabels: 'Pod labels',
-    podLabelsHint: '每个引擎 pod 都带的 label，每行一个 key=value：用于按 pod 上的 key 选择位置的 scheduler，例如 compute.rise.io/pool=<pool>。run 自己的 label 不受影响。留空 = 不加。',
+    podLabelsHint: '每个引擎 pod 都带的 label，每行一个 key=value：用于按 pod 上的 key 选择位置的 scheduler，例如 kueue.x-k8s.io/queue-name=<queue>。run 自己的 label 不受影响。留空 = 不加。',
     podAnnotations: 'Pod annotations',
     podAnnotationsHint: '每个引擎 pod 都带的 annotation，每行一个 key=value，例如 HAMi resource pool 的 hami.io/resource-pool=<pool>。需要支持 podAnnotations 的引擎 chart：不支持的 chart 会让每个 run 渲染失败。留空 = 不加。',
     podKeysPlaceholder: '无',
