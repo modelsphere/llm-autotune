@@ -76,6 +76,10 @@
   border-radius: 0 6px 6px 0;
 }
 .ar .ar-table-wrap { overflow-x: auto; margin: 1em 0; border: 1px solid var(--ar-border); border-radius: 10px; }
+/* Chinese can break between any two characters, so a wide table would squeeze
+   its text columns to one character each; break only at spaces and punctuation
+   and let the wrapper scroll. */
+.ar .ar-table-wrap td { word-break: keep-all; }
 .ar table { border-collapse: collapse; width: 100%; font-size: 14px; }
 .ar th, .ar td { padding: 9px 14px; border-bottom: 1px solid var(--ar-border); text-align: left; vertical-align: top; }
 .ar thead th {
