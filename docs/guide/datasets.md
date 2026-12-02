@@ -33,11 +33,28 @@ Press **New dataset**.
 - **Nodes** (optional): only requests these backends served, as an IP (any
   port on it) or `IP:port`. The list shows the backends serving the chosen
   model. Empty takes the model's traffic from every node.
-- **Sample**: how many requests, taken from the most recent hours. The window
-  is split into hourly slices and each slice gets an equal share of the
-  sample.
-- **New sample**: how often a fresh sample replaces the current one: every 6,
-  12 or 24 hours, every week, or only when asked.
+- **Kind**:
+  - **Fixed sample size**: single requests spread over the most recent
+    hours, for a replay at a fixed concurrency. The window is split into
+    hourly sub-windows and each gets an equal share of the sample.
+  - **Timed slice**: every request of one continuous slice of traffic at
+    typical load, in time order with sessions and send times, for a replay
+    as production sent them (1× load).
+- **Sample size** (fixed sample size) or **Requests in the slice** (timed
+  slice): how many requests, taken from the most recent hours.
+- **Session field** (timed slice, optional): where the logs keep a session
+  id, as a dotted field such as a request header. Empty: sessions are rebuilt
+  from message prefixes.
+- **Include rejected requests (429)** (timed slice, on by default): also put
+  back the requests the gateway's concurrency limit rejected during the
+  slice, at the time they arrived, so the replay sees the traffic that
+  arrived and not only what was admitted. A client's retries count once. A
+  request that never ran gets its output length from its session's next
+  turn, or from the slice's served requests.
+- **Sample frequency**: how often a fresh sample replaces the current one:
+  every 6, 12 or 24 hours, every 7 days, or manual / auto-triggered only (on
+  **Collect now**, or when a campaign set to take a fresh sample at its start
+  asks for one).
 - **Name** (optional): the name shown in lists. Defaults to the model.
 
 Below the fields, the form shows how many requests in the last 24 hours match.
@@ -56,9 +73,10 @@ sample, which takes seconds to minutes.
 | **Extra LogsQL filter** | none | a filter the fields cannot express, such as `req_headers.x-app:="chat"` |
 | **Longest prompt, tokens** | 262144 | the context length of the engines that will replay it |
 | **Fewest requests** | 100 | a sample with fewer is not published; the previous one stays |
-| **Slice, minutes** and **Busy-slice cap** | 60 and 4 | traffic in bursts: a quiet slice's unused share carries forward up to the cap, so raise it or widen the slices |
+| **Longest idle gap (s)** (timed slice) | 5 | idle stretches of the slice (nothing in flight) are shortened to this, so a quiet hour replays in minutes |
+| **Sub-window, minutes** and **Busy sub-window cap** (fixed sample size) | 60 and 4 | traffic in bursts: a quiet sub-window's unused share carries forward up to the cap, so raise it or widen the sub-windows |
 | **Samples kept** | 7 | older samples are deleted from LLMBench's volume |
-| **Timezone** | UTC | the clock that slices longer than an hour align to |
+| **Timezone** | UTC | the clock that sub-windows longer than an hour align to |
 | **ID** | from the name | the dataset's name on LLMBench, which cannot be changed later |
 
 ## The page
@@ -78,6 +96,14 @@ Each dataset is a card:
   it covers, and how much of the prompt tokens the serving engine had cached.
 - **Prompt lengths**: the share of requests in each prompt-length band, with
   the median and p90 prompt and output lengths.
+- **Load over time** (timed slice): what the replay will send, on
+  production's clock. The top panel shows the requests in flight as
+  production served them and, with rejected requests included, the load with
+  them put back; the shaded gap is the load the gateway's limit kept off the
+  backend. The middle panel shows arrivals, admitted and put back. Hatched
+  areas are idle stretches the replay shortens. The bottom panel shows the
+  whole window the slice was taken from, with the slice marked: it is the
+  stretch whose load is closest to typical. Hover for the numbers.
 - **Next sample**: the interval and when the next sample is due, or the lock
   that holds it back while a campaign measures on the current one.
   **Recent collections** draws the last few attempts, green for a sample and
