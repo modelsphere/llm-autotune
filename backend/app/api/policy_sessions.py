@@ -342,9 +342,14 @@ def _config_problems(
     round_trip = round_trip_problems(flags, campaign.engine)
     problems += [ConfigProblem(**found) for found in round_trip]
     if vocab is not None and not round_trip:
+        unknown = vocab_mod.unknown_flag_problems(flags, vocab, campaign.engine)
+        problems += [ConfigProblem(**found) for found in unknown]
+        named = {p["param"] for p in unknown}
         problems += [
             ConfigProblem(**found)
-            for found in vocab_mod.unknown_flag_problems(flags, vocab, campaign.engine)
+            for found in vocab_mod.bad_choice_problems(
+                {k: v for k, v in flags.items() if k not in named}, vocab, campaign.engine
+            )
         ]
     for found in env_problems(flat):
         problems.append(ConfigProblem(**found))

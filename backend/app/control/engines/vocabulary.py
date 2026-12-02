@@ -206,6 +206,42 @@ def unknown_flag_problems(
     return problems
 
 
+def bad_choice_problems(
+    args: dict[str, Any], vocab: Vocabulary, engine: str
+) -> list[dict[str, Any]]:
+    """Values outside the choices the image's parser declares for a flag: a
+    launch argparse would refuse ("invalid choice") after minutes of
+    scheduling. On 2026-11-26 `bf16_gemm_backend=triton` passed the check and
+    failed at launch. A flag whose engine takes names beyond its choices (a
+    plugin registry, `choices_open`) is not checked."""
+    from app.control.engines.flags import render_flag
+
+    by_flag: dict[str, Entry] = {}
+    for e in vocab.entries:
+        if e.kind == "flag" and e.choices and not e.choices_open:
+            for spelling in (e.flag, *e.aliases, *e.deprecated_flags):
+                if spelling:
+                    by_flag[spelling] = e
+    problems: list[dict[str, Any]] = []
+    for key, value in args.items():
+        if isinstance(value, bool) or value is None:
+            continue
+        entry = by_flag.get(render_flag(engine, key))
+        if entry is None:
+            continue
+        allowed = [str(c) for c in entry.choices]
+        values = value if isinstance(value, (list, tuple)) else [value]
+        wrong = [v for v in values if str(v) not in allowed]
+        if wrong:
+            problems.append({
+                "param": key, "kind": "bad_choice",
+                "message": f"{key}={wrong[0]!r} is not one of the choices this "
+                f"{engine} image takes for {entry.flag}: {', '.join(allowed)} "
+                "(the launch would fail)",
+            })
+    return problems
+
+
 def unknown_env_problems(config: dict[str, Any], vocab: Vocabulary) -> list[dict[str, Any]]:
     """An env key the image does not read, with the nearest names it does.
     The engine would ignore it silently and the trial would measure nothing."""
