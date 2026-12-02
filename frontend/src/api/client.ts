@@ -802,6 +802,8 @@ export interface ReplayDatasetForm {
   layout?: 'sampled' | 'timed'
   session_field?: string
   max_idle_gap_s?: number
+  /** Timed only: put back the requests the gateway rejected (429). */
+  include_rejected?: boolean
 }
 
 export interface TokenSpread {
@@ -832,15 +834,51 @@ export interface DatasetSample {
   /** How loaded the backend was over the week before the sample, read by
    *  LLMBench from the gateway logs alone. Absent on older samples. */
   load?: LoadReading | null
-  /** Timed datasets only: the stretch kept whole and how it replays. */
-  timed?: {
-    requests: number
-    sessions: number
-    following_share: number
-    window_s: number
-    replay_s: number
-    c_req_median: number
-    missing_share: number
+  /** Timed datasets only: the slice kept whole and how it replays. */
+  timed?: TimedSummary | null
+}
+
+/** A timed dataset's slice, as LLMBench summarizes its build. */
+export interface TimedSummary {
+  requests: number
+  sessions: number
+  following_share: number
+  window_s: number
+  replay_s: number
+  c_req_median: number
+  missing_share: number
+  max_idle_gap_s?: number
+  /** The gateway's 429s put back (include_rejected); absent when off. */
+  rejected?: {
+    rows_429: number
+    turns: number
+    added: number
+    moved: number
+    added_share: number | null
+  } | null
+  /** The load over time, binned on production's clock; absent on older builds. */
+  series?: TimedSeries | null
+}
+
+export interface TimedSeries {
+  /** The first request's start, ISO. */
+  start: string
+  bin_s: number
+  /** Arrivals per bin: admitted, and rejected (429) put back. */
+  served: number[]
+  put_back: number[]
+  /** Mean requests in flight per bin: all of them, and the admitted alone. */
+  in_flight: number[]
+  in_flight_served: number[]
+  /** Idle stretches the replay shortens, [from, to] s from `start`. */
+  idle: [number, number][]
+  /** The profile's whole window, served requests, and where the slice sits. */
+  day?: {
+    start: string
+    bin_s: number
+    served: number[]
+    in_flight: number[]
+    slice: [number, number]
   } | null
 }
 

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /** One replay dataset as a card: what it collects (header), the sample in use
  *  (size, prompt lengths, cache hits), when the next one comes and what holds
- *  it back, the last few collections, and the campaigns that replay it. */
+ *  it back, the last few collections, and the campaigns that replay it; for a
+ *  timed slice, its load over time. */
 import {
   Clock, Coin, DataAnalysis, Loading, Lock, MoreFilled, Refresh,
 } from '@element-plus/icons-vue'
@@ -12,6 +13,7 @@ import { absoluteTime, exactTime, relativeTime } from '../utils/time'
 import CampaignChips from './CampaignChips.vue'
 import InfoHint from './InfoHint.vue'
 import LoadReadingPanel from './LoadReadingPanel.vue'
+import TimedLoadChart from './TimedLoadChart.vue'
 
 const props = defineProps<{
   dataset: ReplayDataset
@@ -237,6 +239,7 @@ function onCommand(command: string) {
       </section>
     </div>
 
+    <TimedLoadChart v-if="d.current?.timed?.series" :timed="d.current.timed" :window-hours="d.window_hours" />
     <LoadReadingPanel v-if="d.current?.load" :reading="d.current.load" />
 
     <footer class="foot">
