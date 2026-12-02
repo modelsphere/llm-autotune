@@ -349,3 +349,36 @@ async def test_the_scheduler_and_card_request_name_round_trip(client):
 
     assert _ROW_MAP["scheduler_name"] == "k8s_scheduler_name"
     assert _ROW_MAP["gpu_request_resource"] == "k8s_gpu_request_resource"
+
+
+async def test_pod_keys_round_trip_one_per_line_and_bad_ones_are_refused(client):
+    created = await _add(client)
+    assert created["pod_labels"] == "" and created["pod_annotations"] == ""
+    body = {
+        "name": "gpu-cluster-a", "kubeconfig": "", "namespace": "gpu-test",
+        "workload_kind": "llmservice",
+        "pod_labels": " example.com/pool = whole-card-pool ",
+        "pod_annotations": "hami.io/resource-pool=whole-card-pool, hami.io/compute-mode=whole",
+    }
+    edited = (await client.put(f"/api/clusters/{created['id']}", json=body)).json()
+    assert edited["pod_labels"] == "example.com/pool=whole-card-pool"
+    assert edited["pod_annotations"] == (
+        "hami.io/resource-pool=whole-card-pool\nhami.io/compute-mode=whole")
+
+    for field, bad, why in (
+        ("pod_labels", "pool", "key=value"),
+        ("pod_labels", "a/b=has space", "label value"),
+        ("pod_labels", "autotune.modelsphere.dev/run=1", "AutoTune sets"),
+        ("pod_annotations", "Bad_Prefix/x=1", "DNS subdomain"),
+    ):
+        resp = await client.put(f"/api/clusters/{created['id']}", json={**body, field: bad})
+        assert resp.status_code == 422 and why in resp.text, (field, bad, resp.text)
+    # An annotation's value is free text.
+    ok = await client.put(f"/api/clusters/{created['id']}",
+                          json={**body, "pod_annotations": "note=any text: a/b c"})
+    assert ok.status_code == 200
+
+    from app.control.launch.clusters import _ROW_MAP
+
+    assert _ROW_MAP["pod_labels"] == "k8s_pod_labels"
+    assert _ROW_MAP["pod_annotations"] == "k8s_pod_annotations"

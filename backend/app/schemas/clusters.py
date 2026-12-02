@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.control.launch.pod_keys import normalize_pod_keys
+
 ApiMode = Literal["client", "kubectl", "unavailable"]
 # "deployment" and "custom" are deprecated: kept running, no new features.
 WorkloadKind = Literal["llmservice", "deployment", "custom"]
@@ -37,6 +39,9 @@ class ClusterIn(BaseModel):
     site_values: str = ""
     scheduler_name: str = Field("", max_length=253)
     gpu_request_resource: str = Field("", max_length=253)
+    # "key=value" per line (or comma-separated): on every engine pod.
+    pod_labels: str = ""
+    pod_annotations: str = ""
     node_host: str = ""
     gpu_resource: str = "nvidia.com/gpu"
     gpu_product_label: str = Field(default="nvidia.com/gpu.product", min_length=1, max_length=253)
@@ -74,6 +79,16 @@ class ClusterIn(BaseModel):
     @classmethod
     def _strip(cls, v: str) -> str:
         return v.strip()
+
+    @field_validator("pod_labels")
+    @classmethod
+    def _pod_labels(cls, v: str) -> str:
+        return normalize_pod_keys(v, labels=True)
+
+    @field_validator("pod_annotations")
+    @classmethod
+    def _pod_annotations(cls, v: str) -> str:
+        return normalize_pod_keys(v, labels=False)
 
     @field_validator("chart_repo")
     @classmethod
@@ -133,6 +148,8 @@ class ClusterOut(BaseModel):
     site_values: str = ""
     scheduler_name: str = ""
     gpu_request_resource: str = ""
+    pod_labels: str = ""
+    pod_annotations: str = ""
     node_host: str
     gpu_resource: str
     gpu_product_label: str

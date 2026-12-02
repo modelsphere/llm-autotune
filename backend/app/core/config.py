@@ -320,6 +320,12 @@ class Settings(BaseSettings):
     # nodes are counted by). LLMService runs only.
     k8s_scheduler_name: str = ""
     k8s_gpu_request_resource: str = ""
+    # Labels and annotations every engine pod carries ("key=value" per line or
+    # comma-separated), for a scheduler that places pods by keys on the pod.
+    # LLMService runs only; annotations need an engine chart that takes
+    # podAnnotations.
+    k8s_pod_labels: str = ""
+    k8s_pod_annotations: str = ""
     # The custom resource the operator reconciles (only used when
     # k8s_workload_kind="custom"). Defaults address the autotune-operator's
     # TuningRun CRD; override only if its group/kind changes. apiVersion is
