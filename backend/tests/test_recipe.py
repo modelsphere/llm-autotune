@@ -373,3 +373,19 @@ def test_a_card_count_belongs_in_one_place():
     # Named as the recipe's own resource, it is the count written twice again.
     recipe.values["model"]["gpuResource"] = "huawei.com/Ascend910B4-1"
     assert any("model.gpus already requests" in p["message"] for p in recipe_problems(recipe))
+
+
+def test_a_flag_with_several_values_in_extra_args():
+    # "--cuda-graph-bs", "1", "2" is one flag with two values: read as a list,
+    # rewritten in place with every value its own item, the rest untouched.
+    from app.control.recipe import args as recipe_args
+
+    items = ["--tp-size=2", "--cuda-graph-bs", "1", "2", "--mem-fraction-static=0.85"]
+    assert recipe_args.flags("sglang", items) == {
+        "tp": 2, "cuda_graph_bs": [1, 2], "mem_fraction_static": 0.85}
+    assert recipe_args.set_flag("sglang", items, "cuda_graph_bs", [1, 2, 4]) == [
+        "--tp-size=2", "--cuda-graph-bs", "1", "2", "4", "--mem-fraction-static=0.85",
+    ]
+    assert recipe_args.set_flag("sglang", ["--tp-size=2"], "cuda_graph_bs_decode", [8, 16]) == [
+        "--tp-size=2", "--cuda-graph-bs-decode", "8", "16",
+    ]

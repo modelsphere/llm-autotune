@@ -331,6 +331,14 @@ async def test_a_service_key_registers_the_policy_and_asks_for_the_token(night):
     assert made.status_code == 201, made.text
     assert "from-a-service" in [p["name"] for p in (await http.get("/api/policies",
                                                                   headers=key)).json()]
+    # It may keep the registration current too (raise its ports, say; a
+    # browser login was required until 2026-11-27).
+    raised = await http.put(
+        f"/api/policies/{made.json()['id']}",
+        json={"name": "from-a-service", "external": True, "ports": 16}, headers=key,
+    )
+    assert raised.status_code == 200, raised.text
+    assert raised.json()["ports"] == 16
 
     await _make_external(http)
     supervisor.tick()
