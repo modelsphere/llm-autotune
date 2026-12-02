@@ -43,6 +43,7 @@ from app.control.launch.k8s import (
     _tolerations,
 )
 from app.control.launch.k8s_api import LLMSVC_RESOURCE, K8sError, port_taken
+from app.control.launch.pod_keys import parse_pod_keys
 from app.control.recipe import Recipe
 from app.control.recipe.check import card_resource_problems, recipe_problems
 from app.control.recipe.compose import (
@@ -159,6 +160,16 @@ class LLMServiceDriver(K8sDriver):
             if not isinstance(site_values, dict):
                 raise RuntimeError("cluster setup: the cluster's site values must be a JSON object")
             extra = merge(extra, site_values)
+        # The cluster's pod keys, over the site values' own (a form field is
+        # the more specific setting). The run's labels still go over these.
+        for field, key, labels in ((s.k8s_pod_labels, "podLabels", True),
+                                   (s.k8s_pod_annotations, "podAnnotations", False)):
+            try:
+                keys = parse_pod_keys(field, labels=labels)
+            except ValueError as exc:
+                raise RuntimeError(f"cluster setup: the cluster's {key}: {exc}") from exc
+            if keys:
+                extra = merge(extra, {key: keys})
         gpus = max(1, recipe.gpus)
         return Site(
             namespace=s.k8s_namespace,
