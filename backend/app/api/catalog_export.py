@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent import comparison as cmp
 from app.agent import export as report_export
 from app.agent.loader import load_run
-from app.agent.parts import benchmark_part, ranking_objective_of
+from app.agent.parts import benchmark_part, highest_slo_concurrency, ranking_objective_of
 from app.agent.publish import publishable
 from app.control.catalog_export import (
     CatalogExport,
@@ -207,6 +207,7 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
     group = bundle.overlay.group if bundle and bundle.overlay else None
     if group is not None and group.kind == "track" and group.slug:
         source.origin["track_slug"] = group.slug
+        source.highest_slo_concurrency = highest_slo_concurrency(bundle)
     source.made = await _made(session, campaign, candidate, bundle.overlay if bundle else None)
     return source, campaign.served_model_name
 
