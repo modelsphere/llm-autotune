@@ -883,6 +883,49 @@ async def test_preview_exports_a_baseline_run_and_a_tuned_run(stack):
     assert "+20% on the tuning benchmark vs the baseline variant" in tuned["description"]
 
 
+async def test_a_plugin_check_makes_the_export_invalid_and_adds_its_warnings(stack, monkeypatch):
+    from app import plugins
+
+    http, factory = stack
+    await _seed(factory)
+    seen: list[list[str]] = []
+
+    def check(session, variants):
+        seen.append([v["id"] for v in variants])
+        return plugins.ExportFindings(errors=["hostNetwork is not allowed"], warnings=["odd"])
+
+    monkeypatch.setattr(plugins, "enabled", lambda: (
+        plugins.Plugin(name="rules", api_version=plugins.PLUGIN_API_VERSION,
+                       catalog_export_check=check),
+    ))
+    body = {"variants": PAIR, "hf": HF, "use_catalog": False}
+    out = (await http.post("/api/catalog-export/preview", json=body)).json()
+    assert seen == [["sglang-tp2-h800-baseline", "sglang-tp2-h800-optimized"]]
+    assert out["valid"] is False and "hostNetwork is not allowed" in out["errors"]
+    assert "odd" in out["warnings"]
+    res = await http.post("/api/catalog-export/archive", json=body)
+    assert res.status_code == 422 and "hostNetwork" in res.text
+
+
+async def test_a_plugin_check_that_raises_is_not_a_pass(stack, monkeypatch):
+    from app import plugins
+
+    http, factory = stack
+    await _seed(factory)
+
+    def check(session, variants):
+        raise RuntimeError("rules table missing")
+
+    monkeypatch.setattr(plugins, "enabled", lambda: (
+        plugins.Plugin(name="rules", api_version=plugins.PLUGIN_API_VERSION,
+                       catalog_export_check=check),
+    ))
+    out = (await http.post("/api/catalog-export/preview",
+                           json={"variants": PAIR, "hf": HF, "use_catalog": False})).json()
+    assert out["valid"] is False
+    assert out["errors"] == ["plugin rules could not check the export: rules table missing"]
+
+
 @pytest.mark.parametrize("source", ["platform", "plugin", "saved_report"])
 async def test_incomparable_catalog_export_omits_all_gains(stack, monkeypatch, source):
     from sqlalchemy import select
