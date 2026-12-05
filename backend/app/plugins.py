@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from importlib.metadata import EntryPoint, entry_points
@@ -166,6 +166,13 @@ class Plugin:
         joined the machine queue, for a campaign that represents something
         older than itself (a request made before its campaign existed). None
         leaves the platform's own answer.
+    catalog_export_check: `(session, variants) -> ExportFindings`, the
+        plugin's own rules on the variant documents a catalog export would
+        write (`variants`: the documents of every new or updated variant;
+        an unchanged one writes no file and is not passed). Its errors make
+        the export invalid, so it can be neither published nor archived; its
+        warnings are shown with the export's own. One that raises makes the
+        export invalid too: a check that could not run is not a pass.
     """
 
     name: str
@@ -185,6 +192,7 @@ class Plugin:
     run_overlay: Callable[[Session, Run, Campaign | None], RunOverlay | None] | None = None
     run_selector: Callable[[Session, str], int | None] | None = None
     finalize_comparison: Callable[[dict[str, Any], dict[int, dict[str, Any]]], None] | None = None
+    catalog_export_check: Callable[[Session, list[dict[str, Any]]], ExportFindings] | None = None
 
     @property
     def version_table(self) -> str:
@@ -335,6 +343,31 @@ def run_overlay(session: Session, run: Any, campaign: Any) -> RunOverlay | None:
         if overlay is not None:
             return overlay
     return None
+
+
+@dataclass
+class ExportFindings:
+    """What a plugin's `catalog_export_check` found."""
+
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def check_catalog_export(session: Session, variants: list[dict[str, Any]]) -> ExportFindings:
+    """Every enabled plugin's findings on these variant documents, together."""
+    found = ExportFindings()
+    for plugin in enabled():
+        if plugin.catalog_export_check is None:
+            continue
+        try:
+            mine = plugin.catalog_export_check(session, variants)
+        except Exception as exc:
+            logger.exception("plugin %s: checking a catalog export failed", plugin.name)
+            found.errors.append(f"plugin {plugin.name} could not check the export: {exc}")
+            continue
+        found.errors.extend(mine.errors)
+        found.warnings.extend(mine.warnings)
+    return found
 
 
 def resolve_run_selector(session: Session, token: str) -> int | None:

@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import plugins
 from app.agent import comparison as cmp
 from app.agent import export as report_export
 from app.agent.loader import load_run
@@ -532,6 +533,12 @@ async def _export(
         export.catalog = "unreachable"
         export.details.insert(0, note)
     export.errors += report_errors
+    # The rules an enabled plugin keeps on what the catalog may carry.
+    written = [v.document for v in export.variants if v.status != "unchanged"]
+    if written:
+        found = await session.run_sync(lambda sync: plugins.check_catalog_export(sync, written))
+        export.errors += found.errors
+        export.warnings += found.warnings
     if report_html:
         export.files.append(CatalogFile(report_path, "report", report_html))
         export.report_source = report_source
