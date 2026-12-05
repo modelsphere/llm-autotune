@@ -117,7 +117,10 @@ def of_run(session: Session, run: Run) -> ConfigRecord | None:
     """The config a run ran: its campaign's recipe (or the recipe its fields
     make) with its candidate's config and its own image applied, and the
     files it mounted. None, logged, for a run whose shape the recipe code
-    cannot read: a record must never cost a measurement."""
+    cannot read: a record must never cost a measurement. A job's run ran its
+    job's config."""
+    if run.job_id is not None:
+        return run.job.config if run.job is not None else None
     campaign, candidate = run.campaign, run.candidate
     if campaign is None:
         return None
@@ -162,7 +165,7 @@ def document(row: ConfigRecord) -> dict[str, Any]:
 
 def out(row: ConfigRecord, measurements: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     body: dict[str, Any] = {
-        "id": row.id,
+        "id": str(row.id),
         "config_hash": row.config_hash,
         "document": document(row),
         "origin": {"kind": row.origin_kind, "ref": row.origin_ref},

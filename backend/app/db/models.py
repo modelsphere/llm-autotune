@@ -770,8 +770,15 @@ class Run(Base):
     __tablename__ = "runs"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), index=True)
-    candidate_id: Mapped[int] = mapped_column(ForeignKey("candidates.id"), index=True)
+    # A campaign's run carries its campaign and candidate; a job's run carries
+    # its job instead (app/control/orchestrator/jobs.py), and neither of those.
+    campaign_id: Mapped[int | None] = mapped_column(
+        ForeignKey("campaigns.id"), nullable=True, index=True
+    )
+    candidate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("candidates.id"), nullable=True, index=True
+    )
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, index=True)
     machine_id: Mapped[int | None] = mapped_column(ForeignKey("machines.id"), nullable=True)
     kind: Mapped[str] = mapped_column(String(16), default=RunKind.EXPERIMENT.value, index=True)
     status: Mapped[str] = mapped_column(String(24), default=RunStatus.PENDING.value, index=True)
@@ -883,8 +890,9 @@ class Run(Base):
     node_group: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    campaign: Mapped[Campaign] = relationship()
-    candidate: Mapped[Candidate] = relationship()
+    campaign: Mapped[Campaign | None] = relationship()
+    candidate: Mapped[Candidate | None] = relationship()
+    job: Mapped["Job | None"] = relationship()
     machine: Mapped[Machine | None] = relationship()
     # Every run has at least one RunNode (rank 0, the master); a multi-node run
     # has one per machine. Kept in lockstep with the master columns above by the
@@ -1372,6 +1380,7 @@ class Event(Base):
     kind: Mapped[str] = mapped_column(String(64), index=True)
     campaign_id: Mapped[int | None] = mapped_column(ForeignKey("campaigns.id"), nullable=True)
     run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id"), nullable=True)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, index=True)
     payload: Mapped[dict] = mapped_column(JsonCol, default=dict)
 
 
@@ -1811,3 +1820,117 @@ class ConfigRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+# -- jobs and allocations -------------------------------------------------------
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    LAUNCHING = "launching"
+    GATING = "gating"
+    BENCHMARKING = "benchmarking"
+    RELEASING = "releasing"
+    DONE = "done"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+JOB_TERMINAL = frozenset({JobStatus.DONE.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value})
+
+
+class Job(Base):
+    """One measurement of one config: launch it, gate on liveness, run the
+    benchmark, release the engine (app/control/orchestrator/jobs.py).
+
+    A job waits in the machine queue like anything else and runs as a run with
+    no campaign: what it launches is its config record, on the machines it
+    names. An infrastructure failure queues it again, up to a bound; anything
+    else ends it. Its measurements are the results of its runs."""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"), index=True)
+    # The locked LLMBench benchmark it runs, by slug; its hash is LLMBench's
+    # own, stamped on each result and copied here from the first one.
+    benchmark_slug: Mapped[str] = mapped_column(String(100))
+    benchmark_hash: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    method: Mapped[str] = mapped_column(String(16), default="llmbench", server_default="llmbench")
+    # Where the weights are on the machine. Not part of the config: the same
+    # config reads its weights from wherever a machine keeps them.
+    model_path: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    # Where it may run: machines by name, or one node group (a gang); and on a
+    # cluster, the nodes the engine may land on ([] = any).
+    machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
+    node_group: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    node_names: Mapped[list] = mapped_column(JsonCol, default=list)
+    share_machine: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # How long a placed run may take, setup included; its deadline is set when
+    # it is placed and the run is stopped there.
+    max_minutes: Mapped[int] = mapped_column(Integer, default=150, server_default="150")
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default=JobStatus.QUEUED.value, server_default="queued", index=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    failure_class: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # {step: {"status", "started_at", "ended_at"}} for launch, gate, benchmark, release.
+    steps: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # Who asked, in their terms ("hub_entry", "entry 12"; "api", "").
+    origin_kind: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    origin_ref: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    config: Mapped[ConfigRecord] = relationship()
+
+
+class AllocationStatus(StrEnum):
+    WAITING = "waiting"
+    HELD = "held"
+    RELEASED = "released"
+
+
+class Allocation(Base):
+    """Cards held on named machines until a deadline
+    (app/control/orchestrator/allocations.py).
+
+    It waits in the machine queue in arrival order like a job, and once
+    granted its cards count as taken wherever the scheduler counts cards. The
+    deadline is the safety net: whatever its holder does, the cards come back
+    then."""
+
+    __tablename__ = "allocations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
+    cards: Mapped[int] = mapped_column(Integer, default=1)  # per machine
+    share_machine: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    minutes: Mapped[int] = mapped_column(Integer, default=60)
+    status: Mapped[str] = mapped_column(
+        String(16), default=AllocationStatus.WAITING.value, server_default="waiting", index=True
+    )
+    # Once held: {machine name: [card indices]}.
+    held_cards: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    release_reason: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    origin_kind: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    origin_ref: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    granted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

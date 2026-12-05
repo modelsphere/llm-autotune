@@ -65,7 +65,10 @@ def stage_of_run(run: Run) -> str:
 
 
 def is_probe(run: Run) -> bool:
-    """Does this run measure with a benchmark of its own, not its campaign's?"""
+    """Does this run measure with a benchmark of its own, not its campaign's?
+    A job's run names its job's benchmark, which is no probe: it is the job."""
+    if getattr(run, "job_id", None) is not None:
+        return False
     return bool(getattr(run, "benchmark_slug", "") or "")
 
 
