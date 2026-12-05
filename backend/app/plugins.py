@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -173,6 +173,11 @@ class Plugin:
         the export invalid, so it can be neither published nor archived; its
         warnings are shown with the export's own. One that raises makes the
         export invalid too: a check that could not run is not a pass.
+    config_sources: `{name: (session, settings) -> app.ledger.configs.Found}`,
+        sources `POST /api/v1/configs/import` reads besides the platform's
+        (recipe, command, catalog, live): `{"<name>": {settings}}` calls the
+        source with the settings. Raise ValueError to refuse them with that
+        message.
     """
 
     name: str
@@ -193,6 +198,9 @@ class Plugin:
     run_selector: Callable[[Session, str], int | None] | None = None
     finalize_comparison: Callable[[dict[str, Any], dict[int, dict[str, Any]]], None] | None = None
     catalog_export_check: Callable[[Session, list[dict[str, Any]]], ExportFindings] | None = None
+    config_sources: Mapping[str, Callable[[Session, dict[str, Any]], Any]] = field(
+        default_factory=dict
+    )
 
     @property
     def version_table(self) -> str:
