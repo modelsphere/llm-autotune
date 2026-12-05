@@ -92,6 +92,7 @@ from app.control.orchestrator.packing import Placement, choose_next, free_indice
 from app.control.orchestrator.queue_tickets import Entry, TicketBook, place_in_line
 from app.control.orchestrator.states import can_transition
 from app.control.recipe.campaign import base_recipe, config_cards, run_recipe, split_flat
+from app.control.recipe.check import CONTEXT_FLAGS
 from app.control.run_nodes import machine_hosts_live_gang, nodes_of, run_ids_on_machine
 from app.control.search import CandidateConfig
 from app.control.search.space import expand
@@ -2621,6 +2622,13 @@ class Supervisor:
         recipe = run_recipe(campaign, config, run.image or "")
         if stored is not None:
             engine_args, config_env = dict(recipe.flags()), dict(recipe.env())
+            # The chart renders the context length from `model.contextLength`;
+            # a driver that takes flags passes it as the engine's own flag.
+            context = str((recipe.values.get("model") or {}).get("contextLength") or "")
+            if context and not CONTEXT_FLAGS & set(engine_args):
+                engine_args["max_model_len" if recipe.engine == "vllm" else "context_length"] = (
+                    context
+                )
         else:
             flat, _ = split_flat(config)
             engine_args, config_env = split_env(flat)

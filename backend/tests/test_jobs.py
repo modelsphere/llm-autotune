@@ -390,3 +390,22 @@ class Modules(StubEvaluator):
                      "perf_guidellm_sweep.c8.ttft_p99_ms": 300.0},
             raw={"status": "done", "benchmark_config_hash": "4bb0fdbe"},
         )
+
+
+def test_a_flag_driver_gets_the_context_length_the_chart_would_render():
+    # A catalog recipe: the context length is the chart's value, not a flag.
+    base = from_fields(engine="sglang", image="img:1", served_model_name="qwen",
+                       engine_args={"tp": 2})
+    values = {**base.values, "model": {**base.values["model"], "contextLength": "32768"}}
+    recipe = base.model_copy(update={"values": values})
+    assert "context_length" not in recipe.flags()
+    sup, factory = _stack(driver=NullDriver())
+    with factory() as s:
+        config = ledger_configs.record(s, recipe, model="qwen")
+        job_book.create_job(s, config=config, benchmark_slug="b", machine_names=["node-1"])
+        s.commit()
+    _ticks(sup, 1)
+    with factory() as s:
+        run = s.scalars(select(Run)).one()
+        args = sup._spec_for(s, run).engine_args
+        assert args["context_length"] == "32768" and args["tp"] == 2
