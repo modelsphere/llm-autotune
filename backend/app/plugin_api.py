@@ -110,6 +110,7 @@ from app.db.models import (
     CandidateKind,
     CandidateStatus,
     Cluster,
+    ConfigRecord,
     Event,
     Machine,
     MachineGroup,
@@ -135,6 +136,10 @@ from app.evaluation.bfcl_sweep import BFCLSweepPlan, bfcl_levels, select_bfcl_le
 from app.evaluation.gate import Gate
 from app.evaluation.llmbench import LLMBenchClient, instance_keys, module_reports
 from app.hardware import coerce_gpu_type, normalize_gpu_type
+from app.ledger.configs import Found as ConfigFound
+from app.ledger.configs import of_run as config_of_run
+from app.ledger.configs import out as config_out
+from app.ledger.configs import record as record_config
 from app.measures import Reader as MeasureReader
 from app.measures import problem_with as measure_problem
 from app.metrics_catalog import DEFAULT_TARGET_METRIC, DEFAULT_VERIFY_TARGET_METRIC
@@ -298,6 +303,12 @@ __all__ = [
     "config_hash",
     "file_digests",
     "run_recipe",
+    # The shared config record (app/ledger): one row per configuration
+    "ConfigFound",
+    "ConfigRecord",
+    "config_of_run",
+    "config_out",
+    "record_config",
     # Engines and configs
     "MODEL_MOUNT",
     "LaunchConfig",

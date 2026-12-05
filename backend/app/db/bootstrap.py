@@ -244,6 +244,25 @@ def _seed(engine) -> None:
     _seed_policies(engine)
     _register_local_cluster(engine)
     _ensure_screen_benchmark()
+    _link_results(engine)
+
+
+def _link_results(engine) -> None:
+    """Results measured before the shared config record, linked to their
+    configs (app/ledger/backfill.py). Before any plugin's bootstrap, which
+    may link its own rows to the same configs."""
+    from sqlalchemy.orm import Session
+
+    from app.ledger.backfill import link_results
+
+    try:
+        with Session(engine) as session:
+            linked = link_results(session)
+    except Exception:
+        logger.exception("linking results to configs failed; the next deploy tries again")
+        return
+    if linked:
+        logger.info("linked %d result(s) to their configs", linked)
 
 
 def _seed_admin(engine) -> None:

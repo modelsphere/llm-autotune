@@ -1034,6 +1034,15 @@ class Result(Base):
     # expect), and the human-readable form of the ones that were crossed.
     constraints: Mapped[list] = mapped_column(JsonCol, default=list)
     breaches: Mapped[list] = mapped_column(JsonCol, default=list)
+    # What was measured and how, for the shared ledger: the config the run
+    # ran (NULL for a health result, or one not resolved yet), the LLMBench
+    # benchmark's own config hash, and the measurement method. A result of
+    # method `llmbench` is a measurement in the sense of the product API.
+    config_id: Mapped[int | None] = mapped_column(
+        ForeignKey("configs.id"), nullable=True, index=True
+    )
+    benchmark_hash: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    method: Mapped[str] = mapped_column(String(16), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     run: Mapped[Run] = relationship()
@@ -1759,6 +1768,41 @@ class ModelConfig(Base):
     facts: Mapped[dict] = mapped_column(JsonCol, default=dict)
     config: Mapped[dict] = mapped_column(JsonCol, default=dict)
     notes: Mapped[list] = mapped_column(JsonCol, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ConfigRecord(Base):
+    """One engine configuration, shared by every feature: a recipe (the chart
+    and its values, as the catalog writes them) and the files its engine
+    mounts, named by `config_hash` (app/control/recipe/campaign.py). A Hub
+    entry, a campaign's run and an agent's experiment that ran the same
+    document are the same row, so their measurements compare directly.
+
+    The facets (model, card type, image) are for finding configs; they are
+    filled by whoever wrote the row first and completed, never changed, by
+    later writers. Identity is the hash alone."""
+
+    __tablename__ = "configs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    config_hash: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    # The document's format. A new format is a new value, not a migration.
+    schema: Mapped[str] = mapped_column(String(32), default="config/v1", server_default="config/v1")
+    engine: Mapped[str] = mapped_column(String(16), default="sglang", server_default="sglang")
+    recipe: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    files: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    image: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    image_digest: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    model: Mapped[str] = mapped_column(String(255), default="", server_default="", index=True)
+    gpu_type: Mapped[str] = mapped_column(String(64), default="", server_default="", index=True)
+    gpus: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Where it was first seen: live | catalog | hub_entry | recipe | command |
+    # run | agent, and a reference in that source's terms.
+    origin_kind: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    origin_ref: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

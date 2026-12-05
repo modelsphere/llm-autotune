@@ -45,6 +45,7 @@ known-first-party = ["example_plugin"]
 "app.db".msg = "import from app.plugin_api"
 "app.evaluation".msg = "import from app.plugin_api"
 "app.hardware".msg = "import from app.plugin_api"
+"app.ledger".msg = "import from app.plugin_api"
 "app.main".msg = "import from app.plugin_api"
 "app.measures".msg = "import from app.plugin_api"
 "app.metrics_catalog".msg = "import from app.plugin_api"

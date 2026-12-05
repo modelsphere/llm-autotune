@@ -1,0 +1,229 @@
+"""Configs: find them wherever they came from, read one, import one (S1).
+
+A config is one recipe and the files its engine mounts, named by its config
+hash (app/ledger/configs.py). Its measurements are the benchmark results
+linked to it, from any feature: a Hub entry's run, a campaign's run, a probe.
+"""
+
+from __future__ import annotations
+
+import statistics
+from collections import defaultdict
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Body, Depends, Query
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+
+from app import plugins
+from app.api.v1 import ApiError
+from app.control.catalog_export import catalog_index
+from app.control.recipe.campaign import config_hash
+from app.control.recipe.importer import NotARecipe, parse
+from app.core import platform_settings
+from app.core.auth import Principal, get_principal
+from app.db.base import get_async_session
+from app.db.models import ConfigRecord, Result
+from app.ledger import configs as ledger
+
+router = APIRouter(prefix="/configs", tags=["Ledger"])
+
+DEFAULT_METHOD = "llmbench"
+
+
+def _summaries(rows: list[Result]) -> list[dict[str, Any]]:
+    """One summary per benchmark (and method): runs, and each metric's mean,
+    CV, min and max over them."""
+    groups: dict[tuple[str, str], list[Result]] = defaultdict(list)
+    for row in rows:
+        groups[(row.benchmark_hash, row.method)].append(row)
+    out = []
+    for (benchmark_hash, method), results in sorted(groups.items()):
+        values: dict[str, list[float]] = defaultdict(list)
+        for result in results:
+            for key, value in (result.metrics or {}).items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    values[key].append(float(value))
+        metrics = {}
+        for key, series in sorted(values.items()):
+            mean = statistics.fmean(series)
+            cv = (statistics.pstdev(series) / abs(mean)) if len(series) > 1 and mean else 0.0
+            metrics[key] = {"mean": mean, "cv": cv, "min": min(series), "max": max(series)}
+        out.append({
+            "benchmark_hash": benchmark_hash,
+            "target_revision": None,
+            "method": method,
+            "runs": len(results),
+            "metrics": metrics,
+        })
+    return out
+
+
+@router.get("", summary="Find configs, wherever they came from")
+async def list_configs(
+    model: str | None = None,
+    gpu_type: str | None = None,
+    image: str | None = None,
+    origin: str | None = None,
+    benchmark_hash: str | None = None,
+    method: str = DEFAULT_METHOD,
+    limit: int = Query(50, ge=1, le=500),
+    cursor: str | None = None,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    query = select(ConfigRecord).order_by(ConfigRecord.id.desc())
+    if model:
+        query = query.where(ConfigRecord.model == model)
+    if gpu_type:
+        query = query.where(func.lower(ConfigRecord.gpu_type) == gpu_type.lower())
+    if image:
+        query = query.where(ConfigRecord.image == image)
+    if origin:
+        query = query.where(ConfigRecord.origin_kind == origin)
+    if benchmark_hash:
+        measured = select(Result.config_id).where(
+            Result.benchmark_hash == benchmark_hash, Result.method == method
+        )
+        query = query.where(ConfigRecord.id.in_(measured))
+    if cursor:
+        try:
+            query = query.where(ConfigRecord.id < int(cursor))
+        except ValueError as exc:
+            raise ApiError(422, "invalid", "cursor is not one this API gave") from exc
+    rows = (await db.execute(query.limit(limit + 1))).scalars().all()
+    page, more = rows[:limit], len(rows) > limit
+    results = (await db.execute(
+        select(Result).where(
+            Result.config_id.in_([r.id for r in page]), Result.method == method
+        )
+    )).scalars().all() if page else []
+    by_config: dict[int, list[Result]] = defaultdict(list)
+    for result in results:
+        by_config[result.config_id].append(result)
+    return {
+        "items": [ledger.out(row, _summaries(by_config.get(row.id, []))) for row in page],
+        "next_cursor": str(page[-1].id) if more else None,
+    }
+
+
+@router.get("/{config_id}", summary="A config document, and its measurements on each benchmark")
+async def get_config(
+    config_id: int,
+    method: str = DEFAULT_METHOD,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    row = await db.get(ConfigRecord, config_id)
+    if row is None:
+        raise ApiError(404, "not_found", f"no config {config_id}")
+    results = (await db.execute(
+        select(Result).where(Result.config_id == row.id, Result.method == method)
+    )).scalars().all()
+    return ledger.out(row, _summaries(list(results)))
+
+
+def _one_key(body: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    if not isinstance(body, dict) or len(body) != 1:
+        raise ApiError(
+            422, "invalid", 'name exactly one source, e.g. {"recipe": {"text": ...}}'
+        )
+    key, settings = next(iter(body.items()))
+    if not isinstance(settings, dict):
+        raise ApiError(422, "invalid", f"{key} takes an object of settings",
+                       [{"path": f"/{key}", "message": "expected an object"}])
+    return key, settings
+
+
+def _parsed(text: str, path: str) -> ledger.Found:
+    try:
+        imported = parse(text)
+    except NotARecipe as exc:
+        raise ApiError(422, "invalid", str(exc), [{"path": path, "message": str(exc)}]) from exc
+    return ledger.Found(recipe=imported.recipe, notes=list(imported.notes))
+
+
+async def _catalog(db: AsyncSession, settings: dict[str, Any]) -> ledger.Found:
+    name, variant = str(settings.get("model") or ""), str(settings.get("variant") or "")
+    if not name or not variant:
+        raise ApiError(422, "invalid", "catalog takes model and variant")
+    url = (await platform_settings.resolve(db)).catalog_index_url
+    if not url:
+        raise ApiError(404, "not_found", "no model catalog is set (Settings)")
+    try:
+        found = await catalog_index.variant(url, name, variant)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ApiError(502, "catalog_unreachable", f"could not read the catalog: {exc}") from exc
+    if found is None:
+        raise ApiError(404, "not_found", f"the catalog has no {name}/{variant}")
+    if settings.get("version") and str(settings["version"]) != found["version"]:
+        raise ApiError(
+            404, "not_found",
+            f"the catalog publishes {name}/{variant} at {found['version']},"
+            f" not {settings['version']}",
+        )
+    read = _parsed(found["text"], "/catalog")
+    read.model, read.origin_ref = name, found["ref"]
+    return read
+
+
+@router.post("/import", summary="S1: turn something that already runs into a config")
+async def import_config(
+    body: dict[str, Any] = Body(...),
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    kind, settings = _one_key(body)
+    sources = {
+        name: source
+        for plugin in plugins.enabled()
+        for name, source in (plugin.config_sources or {}).items()
+    }
+    if kind == "recipe":
+        found = _parsed(str(settings.get("text") or ""), "/recipe/text")
+    elif kind == "command":
+        found = _parsed(str(settings.get("text") or ""), "/command/text")
+        if settings.get("image"):
+            from app.control.recipe.campaign import with_image
+
+            found.recipe = with_image(found.recipe, str(settings["image"]))
+    elif kind == "catalog":
+        found = await _catalog(db, settings)
+    elif kind == "live":
+        raise ApiError(422, "not_supported", "importing from a live replica comes with Setup (P4)")
+    elif kind in sources:
+        source = sources[kind]
+
+        def _read(session: Session) -> ledger.Found:
+            return source(session, settings)
+
+        try:
+            found = await db.run_sync(_read)
+        except ValueError as exc:
+            raise ApiError(422, "invalid", str(exc)) from exc
+    else:
+        known = ["recipe", "command", "catalog", "live", *sorted(sources)]
+        raise ApiError(422, "invalid", f"unknown source {kind!r}; known: {', '.join(known)}")
+
+    digest = config_hash(found.recipe, found.files)
+
+    def _record(session: Session) -> tuple[ConfigRecord, bool]:
+        existed = session.execute(
+            select(ConfigRecord.id).where(ConfigRecord.config_hash == digest)
+        ).first() is not None
+        row = ledger.record(
+            session, found.recipe, found.files, model=found.model, gpu_type=found.gpu_type,
+            origin_kind=kind, origin_ref=found.origin_ref, actor=principal.actor,
+        )
+        return row, existed
+
+    row, existed = await db.run_sync(_record)
+    await db.commit()
+    await db.refresh(row)
+    return {
+        "config": ledger.out(row),
+        "existed": existed,
+        "dropped": [{"what": note} for note in found.notes],
+    }

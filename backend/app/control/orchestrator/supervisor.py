@@ -139,6 +139,7 @@ from app.evaluation import (
 )
 from app.evaluation.aggregate import summary_of
 from app.hardware import is_node_pool, record_capacity
+from app.ledger import configs as ledger_configs
 from app.measures import reader_for
 from app.objective import baseline_repeats, sort_key
 from app.staging import (
@@ -2936,6 +2937,13 @@ class Supervisor:
             metrics=outcome.metrics,
             raw=outcome.raw,
         )
+        if source in ("llmbench", PROBE):
+            # A benchmark result is a measurement of the config the run ran,
+            # on the benchmark LLMBench stamped it with (app/ledger).
+            config = ledger_configs.of_run(session, run)
+            result.config_id = config.id if config is not None else None
+            result.benchmark_hash = str((outcome.raw or {}).get("benchmark_config_hash") or "")[:16]
+            result.method = "llmbench"
         # Resolve the objective now, against the objective this campaign had
         # when the run was measured. Only the benchmark reports the metrics an
         # objective names; a health probe has nothing to score.

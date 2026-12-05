@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from importlib.metadata import EntryPoint, entry_points
@@ -166,6 +166,11 @@ class Plugin:
         joined the machine queue, for a campaign that represents something
         older than itself (a request made before its campaign existed). None
         leaves the platform's own answer.
+    config_sources: `{name: (session, settings) -> app.ledger.configs.Found}`,
+        sources `POST /api/v1/configs/import` reads besides the platform's
+        (recipe, command, catalog, live): `{"<name>": {settings}}` calls the
+        source with the settings. Raise ValueError to refuse them with that
+        message.
     """
 
     name: str
@@ -185,6 +190,9 @@ class Plugin:
     run_overlay: Callable[[Session, Run, Campaign | None], RunOverlay | None] | None = None
     run_selector: Callable[[Session, str], int | None] | None = None
     finalize_comparison: Callable[[dict[str, Any], dict[int, dict[str, Any]]], None] | None = None
+    config_sources: Mapping[str, Callable[[Session, dict[str, Any]], Any]] = field(
+        default_factory=dict
+    )
 
     @property
     def version_table(self) -> str:
