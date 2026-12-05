@@ -50,6 +50,10 @@ from app.control.managed import (
     stop_managed_campaign,
 )
 from app.control.orchestrator.groups import group_blockers, group_lease_warnings, members_by_rank
+from app.control.orchestrator.jobs import JobRefused, cancel_job, create_job
+from app.control.orchestrator.jobs import failure_kind as job_failure_kind
+from app.control.orchestrator.jobs import measurement_of as job_measurement_of
+from app.control.orchestrator.jobs import runs_of as job_runs
 from app.control.orchestrator.lifecycle import (
     accepts_new_work,
     as_utc,
@@ -59,7 +63,7 @@ from app.control.orchestrator.lifecycle import (
     machine_warnings,
     now,
 )
-from app.control.orchestrator.machine_queue import campaign_key, session_key
+from app.control.orchestrator.machine_queue import campaign_key, job_key, session_key
 from app.control.orchestrator.occupancy import Reservation, busy_reason, reservations_on
 from app.control.orchestrator.policy_lifecycle import settings_of as policy_settings_of
 from app.control.orchestrator.supervisor import Supervisor
@@ -100,6 +104,7 @@ from app.datasets import pinning
 from app.datasets.profiles import BuildInFlight, DatasetBuild, DatasetProfileError
 from app.db.base import get_async_session, sync_session_factory
 from app.db.models import (
+    JOB_TERMINAL,
     TERMINAL_RUN_STATES,
     TERMINAL_SESSION_STATES,
     AgentReport,
@@ -112,6 +117,8 @@ from app.db.models import (
     Cluster,
     ConfigRecord,
     Event,
+    Job,
+    JobStatus,
     Machine,
     MachineGroup,
     MachineState,
@@ -309,6 +316,18 @@ __all__ = [
     "config_of_run",
     "config_out",
     "record_config",
+    # Jobs: one config measured once, with no campaign (Supervisor.place_job
+    # places one a plugin made in its own turn in the queue)
+    "JOB_TERMINAL",
+    "Job",
+    "JobRefused",
+    "JobStatus",
+    "cancel_job",
+    "create_job",
+    "job_failure_kind",
+    "job_key",
+    "job_measurement_of",
+    "job_runs",
     # Engines and configs
     "MODEL_MOUNT",
     "LaunchConfig",

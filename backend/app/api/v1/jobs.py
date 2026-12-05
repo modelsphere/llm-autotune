@@ -1,0 +1,341 @@
+"""Jobs: one config measured once on a locked benchmark (Ledger).
+
+A job outside any workspace waits in the same machine queue as everything
+else (app/control/orchestrator/jobs.py). Hub entries are measured this way.
+Its measurements are its runs' benchmark results, one per module, by
+measure name and by raw LLMBench key.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import anyio
+from fastapi import APIRouter, Body, Depends, Header, Query
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+
+from app.api.v1 import ApiError
+from app.control.orchestrator import jobs as job_book
+from app.core.auth import Principal, get_principal
+from app.db.base import get_async_session
+from app.db.models import (
+    ConfigRecord,
+    Event,
+    Job,
+    Machine,
+    MachineGroup,
+    Result,
+    Run,
+    RunStatus,
+)
+from app.evaluation.llmbench import LLMBenchClient, module_reports
+from app.measures import measures_of
+
+router = APIRouter(prefix="/jobs", tags=["Ledger"])
+
+# What a job may take, setup included, when it does not say.
+DEFAULT_MINUTES = 150
+
+
+def _iso(moment) -> str | None:
+    return moment.isoformat() if moment is not None else None
+
+
+def measurements(
+    job: Job, result: Result | None, run: Run | None, *, partial: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """One measurement per benchmark module: its operating point by measure
+    name, its own raw keys by raw LLMBench key. `partial` is a running
+    benchmark's progress: the modules already done, readable before the rest."""
+    if result is not None:
+        metrics, raw = dict(result.metrics or {}), dict(result.raw or {})
+        try:
+            reports = module_reports(raw) if raw else []
+        except Exception:
+            reports = []
+        at, rid = _iso(result.created_at), f"r{result.id}"
+        done = None
+    elif partial:
+        metrics, reports, at, rid = dict(partial.get("metrics") or {}), [], None, f"j{job.id}"
+        done = {m.get("key") for m in partial.get("modules") or [] if m.get("status") == "done"}
+    else:
+        return []
+    try:
+        cards = float(job_book.cards_of(job))
+    except Exception:
+        cards = None
+    out = []
+    for scenario in measures_of(metrics, reports, cards):
+        if done is not None and scenario.key not in done:
+            continue
+        prefix = f"{scenario.key}."
+        out.append({
+            "id": f"{rid}.{scenario.key}",
+            "job": str(job.id),
+            "module": scenario.key,
+            "benchmark_hash": (result.benchmark_hash if result is not None else "")
+            or job.benchmark_hash,
+            "target_revision": None,
+            "method": job.method,
+            "metrics": {k: v for k, v in scenario.operating.items() if v is not None},
+            "raw": {k: v for k, v in metrics.items() if k.startswith(prefix)},
+            "at": at,
+            "partial": result is None,
+        })
+    return out
+
+
+def out(session: Session, job: Job) -> dict[str, Any]:
+    """A job as the product API returns it."""
+    runs = job_book.runs_of(session, job)
+    latest = runs[-1] if runs else None
+    result = None
+    for run in reversed(runs):
+        result = job_book.measurement_of(session, run)
+        if result is not None:
+            break
+    partial = None
+    if result is None and latest is not None and latest.status == RunStatus.BENCHING.value:
+        partial = latest.progress or None
+    failure = None
+    if job.failure_class:
+        failure = {
+            "class": job_book.failure_kind(job.failure_class),
+            "reason": job.failure_class,
+            "message": job.error,
+        }
+    steps = job.steps or {}
+    return {
+        "id": str(job.id),
+        "workspace": None,
+        "config": {"id": str(job.config_id), "config_hash": job.config.config_hash},
+        "benchmark": job.benchmark_slug,
+        "benchmark_hash": job.benchmark_hash,
+        "target_revision": None,
+        "dataset": "",
+        "machine": job.node_group or ",".join(job.machine_names or []),
+        "deployment": None,
+        "method": job.method,
+        "final": False,
+        "status": job.status,
+        "attempts": job.attempts,
+        "deadline": _iso(job.deadline),
+        "steps": [
+            {"step": step, **{k: steps[step].get(k) for k in ("status", "started_at",
+                                                               "ended_at")}}
+            for step in job_book.STEPS if step in steps
+        ],
+        "failure": failure,
+        "measurements": measurements(job, result, latest, partial=partial),
+        "runs": [str(r.id) for r in runs],
+        "origin": {"kind": job.origin_kind, "ref": job.origin_ref},
+        "actor": job.created_by,
+        "created_at": _iso(job.created_at),
+        "started_at": _iso(job.started_at),
+        "finished_at": _iso(job.finished_at),
+        "annotations": dict(job.annotations or {}),
+    }
+
+
+def _config_ref(session: Session, ref: Any) -> ConfigRecord:
+    """A config by id ("12" or 12), {"id": ...} or {"config_hash": ...}."""
+    if isinstance(ref, dict):
+        if "document" in ref:
+            raise ApiError(422, "not_supported",
+                           "store a document with POST /configs/import first, then name its id",
+                           [{"path": "/config/document", "message": "not taken here yet"}])
+        if "config_hash" in ref:
+            row = session.scalars(select(ConfigRecord).where(
+                ConfigRecord.config_hash == str(ref["config_hash"]))).first()
+            if row is None:
+                raise ApiError(404, "not_found", f"no config {ref['config_hash']}")
+            return row
+        ref = ref.get("id")
+    try:
+        row = session.get(ConfigRecord, int(str(ref)))
+    except (TypeError, ValueError):
+        raise ApiError(422, "invalid", "config names a config id",
+                       [{"path": "/config", "message": "expected a config id"}]) from None
+    if row is None:
+        raise ApiError(404, "not_found", f"no config {ref}")
+    return row
+
+
+def _where(session: Session, name: str) -> tuple[list[str], str]:
+    """(machine names, node group) for a machine or a node group's name."""
+    if session.scalars(select(Machine.id).where(Machine.name == name)).first() is not None:
+        return [name], ""
+    if session.scalars(
+        select(MachineGroup.id).where(MachineGroup.name == name)
+    ).first() is not None:
+        return [], name
+    raise ApiError(404, "not_found", f"no machine or node group {name!r}",
+                   [{"path": "/machine", "message": "unknown"}])
+
+
+def _locked(slug: str) -> None:
+    """The benchmark must be one LLMBench holds, locked: a job measures on
+    something that cannot change under it."""
+    held = LLMBenchClient().get_benchmark(slug)
+    if held is None:
+        raise ApiError(404, "not_found", f"LLMBench has no benchmark {slug}",
+                       [{"path": "/benchmark", "message": "unknown"}])
+    if not held.get("is_locked"):
+        raise ApiError(
+            409, "conflict", f"benchmark {slug} is not locked; POST /benchmarks locks it",
+            [{"path": "/benchmark", "message": "not locked"}],
+        )
+
+
+@router.post("", status_code=202, summary="A one-off measurement outside any workspace")
+async def create_job(
+    body: dict[str, Any] = Body(...),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    missing = [k for k in ("config", "benchmark", "machine") if not body.get(k)]
+    if missing:
+        raise ApiError(422, "invalid", f"a job needs {', '.join(missing)}",
+                       [{"path": f"/{k}", "message": "required"} for k in missing])
+    slug = str(body["benchmark"])
+    minutes = body.get("max_minutes", DEFAULT_MINUTES)
+    if not isinstance(minutes, int) or minutes <= 0:
+        raise ApiError(422, "invalid", "max_minutes is a positive number of minutes",
+                       [{"path": "/max_minutes", "message": "expected a positive integer"}])
+    annotations = body.get("annotations") or {}
+    if not isinstance(annotations, dict):
+        raise ApiError(422, "invalid", "annotations is an object",
+                       [{"path": "/annotations", "message": "expected an object"}])
+
+    def _again(session: Session) -> Job | None:
+        if not idempotency_key:
+            return None
+        return session.scalars(select(Job).where(
+            Job.idempotency_key == idempotency_key, Job.created_by == principal.actor,
+        )).first()
+
+    again = await db.run_sync(_again)
+    if again is not None:
+        return await db.run_sync(lambda s: out(s, s.get(Job, again.id)))
+    await anyio.to_thread.run_sync(_locked, slug)
+
+    def _create(session: Session) -> int:
+        config = _config_ref(session, body["config"])
+        machines, group = _where(session, str(body["machine"]))
+        try:
+            job = job_book.create_job(
+                session, config=config, benchmark_slug=slug, machine_names=machines,
+                node_group=group, model_path=str(body.get("model_path") or ""),
+                share_machine=bool(body.get("share_machine", False)), max_minutes=minutes,
+                origin_kind="api", actor=principal.actor, annotations=annotations,
+                idempotency_key=idempotency_key,
+            )
+        except job_book.JobRefused as exc:
+            raise ApiError(422, "invalid", str(exc)) from exc
+        return job.id
+
+    job_id = await db.run_sync(_create)
+    await db.commit()
+    return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
+
+
+@router.get("", summary="Jobs, newest first")
+async def list_jobs(
+    status: str | None = None,
+    config: str | None = None,
+    origin: str | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    cursor: str | None = None,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    def _list(session: Session) -> dict[str, Any]:
+        query = select(Job).order_by(Job.id.desc())
+        if status:
+            query = query.where(Job.status == status)
+        if config:
+            query = query.where(Job.config_id == int(config))
+        if origin:
+            query = query.where(Job.origin_kind == origin)
+        if cursor:
+            query = query.where(Job.id < int(cursor))
+        page = list(session.scalars(query.limit(limit + 1)).all())
+        more = len(page) > limit
+        page = page[:limit]
+        return {
+            "items": [out(session, job) for job in page],
+            "next_cursor": str(page[-1].id) if more and page else None,
+        }
+
+    try:
+        return await db.run_sync(_list)
+    except ValueError as exc:
+        raise ApiError(422, "invalid", "config and cursor are ids") from exc
+
+
+async def _job(db: AsyncSession, job_id: int) -> Job:
+    job = await db.get(Job, job_id)
+    if job is None:
+        raise ApiError(404, "not_found", f"no job {job_id}")
+    return job
+
+
+@router.get("/{job_id}", summary="One job, its steps and its measurements")
+async def get_job(
+    job_id: int,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    await _job(db, job_id)
+    return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
+
+
+@router.post("/{job_id}/cancel", status_code=202, summary="Stop a job where it is")
+async def cancel_job(
+    job_id: int,
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    await _job(db, job_id)
+
+    def _cancel(session: Session) -> None:
+        job_book.cancel_job(session, session.get(Job, job_id), actor=principal.actor)
+
+    await db.run_sync(_cancel)
+    await db.commit()
+    return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
+
+
+@router.get("/{job_id}/events", summary="The job's own event stream")
+async def job_events(
+    job_id: int,
+    limit: int = Query(100, ge=1, le=500),
+    cursor: str | None = None,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    await _job(db, job_id)
+
+    def _events(session: Session) -> dict[str, Any]:
+        run_ids = [r.id for r in session.scalars(select(Run).where(Run.job_id == job_id))]
+        query = select(Event).where(
+            or_(Event.job_id == job_id, Event.run_id.in_(run_ids or [0]))
+        ).order_by(Event.id)
+        if cursor:
+            query = query.where(Event.id > int(cursor))
+        page = list(session.scalars(query.limit(limit + 1)).all())
+        more = len(page) > limit
+        page = page[:limit]
+        return {
+            "items": [
+                {"id": str(e.id), "at": _iso(e.ts), "kind": e.kind, "actor": e.actor,
+                 "run": str(e.run_id) if e.run_id else None, "data": dict(e.payload or {})}
+                for e in page
+            ],
+            "next_cursor": str(page[-1].id) if more and page else None,
+        }
+
+    return await db.run_sync(_events)

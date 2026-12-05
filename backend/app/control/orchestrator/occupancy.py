@@ -6,6 +6,8 @@ oldest waiter first. Two things hold cards while it does:
 - RUNS. A live run holds the cards its nodes recorded; a run still tearing
   down holds them until the janitor confirms its container gone; a run that
   recorded no cards holds the whole machine (the baseline canary, legacy rows).
+- ALLOCATIONS. Cards a granted allocation holds, until its deadline
+  (allocations.py); one that does not share holds the whole machine.
 - RESERVATIONS. A campaign admitted to a machine before its first run exists
   holds it from admission until that run is placed, so the gap between "this
   machine is yours" and "your run is placed" (one tick for planning, longer
@@ -25,12 +27,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.control.orchestrator.lifecycle import live_runs_on, teardown_pending_on
 from app.control.orchestrator.node_ports import port_busy_reason
-from app.db.models import Campaign, Machine
+from app.db.models import Machine
 
 logger = logging.getLogger(__name__)
 
@@ -83,28 +84,38 @@ def busy_reason(
     """Why a run of `cards` per node cannot go on this machine right now, or
     None if it can. Only occupancy: whether the machine is usable at all
     (leased, cleared, the right hardware) is the caller's question."""
+    from app.control.orchestrator import allocations
+    from app.control.orchestrator.jobs import shares
+
     if (port := port_busy_reason(session, machine, campaign_id=campaign_id)) is not None:
         return port
-    live = [r for r in live_runs_on(session, machine) if r.campaign_id != campaign_id]
+    live = [
+        r for r in live_runs_on(session, machine)
+        if campaign_id is None or r.campaign_id != campaign_id
+    ]
     dying = teardown_pending_on(session, machine)
     held = reservations_on(session, machine, exclude_campaign=campaign_id)
+    allocated = allocations.held_on(session, machine)
     if not share:
         if live or dying:
             return "a run is using it"
         if held:
             return f"held for {held[0].label}"
+        if allocated:
+            return f"held for allocation #{allocated[0].id}"
         return None
-    sharers = session.scalars(
-        select(Campaign).where(Campaign.id.in_({r.campaign_id for r in live} or {0}))
-    ).all()
-    if any(not c.share_machine for c in sharers):
+    if any(not shares(session, r) for r in live):
         return "a run that does not share is using it"
     exclusive = next((r for r in held if not r.share), None)
     if exclusive is not None:
         return f"held for {exclusive.label}"
+    unshared = next((row for row in allocated if not row.share_machine), None)
+    if unshared is not None:
+        return f"held for allocation #{unshared.id}"
     if any(not (r.gpu_indices or []) for r in live + dying):
         return "a run of unknown width holds the whole machine"
     taken = {i for r in live + dying for i in (r.gpu_indices or [])}
+    taken |= allocations.taken_on(session, machine)
     free = machine.gpu_count - len(taken) - sum(r.cards for r in held)
     if free < cards:
         return f"only {max(free, 0)} card(s) free of {machine.gpu_count}, needs {cards}"

@@ -1,0 +1,392 @@
+"""Jobs and allocations in the machine queue (app/control/orchestrator/jobs.py,
+allocations.py): a job measures one config with no campaign underneath; an
+allocation holds cards until its deadline; both wait in one queue with
+everything else, in arrival order."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+
+from app.control.orchestrator import allocations as alloc_book
+from app.control.orchestrator import jobs as job_book
+from app.control.orchestrator.supervisor import Supervisor
+from app.control.recipe.legacy import from_fields
+from app.db.base import Base
+from app.db.models import (
+    Allocation,
+    AllocationStatus,
+    Event,
+    Job,
+    JobStatus,
+    Machine,
+    MachineState,
+    QueueTicket,
+    Result,
+    Run,
+    RunStatus,
+    User,
+)
+from app.evaluation.base import EvalOutcome, EvalStatus
+from app.ledger import configs as ledger_configs
+from tests.fakes import CompletingDriver, EndlessEvaluator, NullDriver, StubEvaluator
+
+RECIPE = from_fields(
+    engine="sglang", image="lmsysorg/sglang:v1", served_model_name="qwen",
+    engine_args={"tp": 4, "mem-fraction-static": 0.85},
+    extra_volumes={"/data/cache": "/cache:ro"},
+)
+
+
+class Measured(StubEvaluator):
+    """A benchmark that ran to the end, stamped by LLMBench."""
+
+    def poll(self, external_ref) -> EvalOutcome:
+        return EvalOutcome(
+            status=EvalStatus.PASSED, metrics={"score_total": 0.9, "tps": 120.0},
+            raw={"status": "done", "benchmark_config_hash": "4bb0fdbe"},
+        )
+
+
+class MissedRedlines(StubEvaluator):
+    """A benchmark that ran to the end and found the config short of its redlines."""
+
+    def poll(self, external_ref) -> EvalOutcome:
+        return EvalOutcome(
+            status=EvalStatus.FAILED, metrics={"tps": 80.0}, error="redline ttft breached",
+            raw={"status": "done", "benchmark_config_hash": "4bb0fdbe"},
+        )
+
+
+def _stack(*, gpu_count: int = 8, driver=None, bench=None):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory() as s:
+        s.add(User(id=1, username="u", password_hash="x"))
+        s.add(Machine(id=1, name="node-1", host="10.0.0.1", gpu_count=gpu_count,
+                      gpu_type="H100", state=MachineState.AVAILABLE.value))
+        s.commit()
+    sup = Supervisor(
+        session_factory=factory,
+        health_evaluator=StubEvaluator(),
+        bench_evaluator=bench or Measured(),
+    )
+    sup.driver = driver or CompletingDriver()
+    sup.driver.mounts_files = True  # the config mounts a file
+    return sup, factory
+
+
+def _job(factory, **kw) -> int:
+    with factory() as s:
+        config = ledger_configs.record(s, RECIPE, {"/opt/patch.py": "x = 1"},
+                                       model="qwen", origin_kind="recipe")
+        job = job_book.create_job(
+            s, config=config, benchmark_slug=kw.pop("benchmark_slug", "track-bench"),
+            machine_names=kw.pop("machine_names", ["node-1"]), model_path="/models/qwen",
+            actor="alice", origin_kind="api", **kw,
+        )
+        s.commit()
+        return job.id
+
+
+def _ticks(sup, n: int) -> None:
+    for _ in range(n):
+        sup.tick()
+
+
+def _get(factory, model, ident):
+    with factory() as s:
+        return s.get(model, ident)
+
+
+def test_a_job_launches_its_config_and_measures_it_with_no_campaign():
+    sup, factory = _stack()
+    job_id = _job(factory)
+    _ticks(sup, 6)
+    with factory() as s:
+        job = s.get(Job, job_id)
+        run = s.scalars(select(Run).where(Run.job_id == job_id)).one()
+        assert job.status == JobStatus.DONE.value, (job.status, run.status, run.error)
+        assert run.campaign_id is None and run.candidate_id is None
+        assert run.benchmark_slug == "track-bench" and run.files == {"/opt/patch.py": "x = 1"}
+        assert len(run.gpu_indices) == 4, "the recipe's tp, on cards of its own"
+        result = s.scalars(select(Result).where(Result.run_id == run.id,
+                                                Result.source == "llmbench")).one()
+        assert result.config_id == job.config_id and result.method == "llmbench"
+        assert job.benchmark_hash == "4bb0fdbe" == result.benchmark_hash
+        assert [job.steps[k]["status"] for k in job_book.STEPS] == ["done"] * 4
+        assert job.attempts == 1 and job.deadline is not None
+        assert s.scalars(select(Event).where(Event.job_id == job_id,
+                                             Event.kind == "job_done")).first()
+        spec = sup._spec_for(s, run)
+        assert (spec.engine, spec.image, spec.served_model_name, spec.model_path) == (
+            "sglang", "lmsysorg/sglang:v1", "qwen", "/models/qwen")
+        assert spec.volumes == {"/data/cache": "/cache:ro"}, "host volumes from the recipe"
+        context = sup._bench_context(run)
+        assert context["benchmark_slug"] == "track-bench"
+        assert context["contributor"] == "autotune:alice"
+        assert context["hardware"]["cards_per_machine"] == 4
+
+
+def test_a_benchmark_that_ran_to_the_end_is_a_measurement_even_short_of_redlines():
+    sup, factory = _stack(bench=MissedRedlines())
+    job_id = _job(factory)
+    _ticks(sup, 6)
+    job = _get(factory, Job, job_id)
+    assert job.status == JobStatus.DONE.value and job.failure_class == ""
+
+
+def test_an_infrastructure_failure_queues_the_job_again_and_a_config_one_ends_it():
+    sup, factory = _stack(driver=NullDriver())
+    job_id = _job(factory)
+    _ticks(sup, 2)
+    # The engine's container vanished under it: no fault of the config.
+    sup.driver._gone.add(f"autotune-run-{_get_run(factory, job_id).id}")
+    _ticks(sup, 2)
+    with factory() as s:
+        runs = s.scalars(select(Run).where(Run.job_id == job_id).order_by(Run.id)).all()
+        job = s.get(Job, job_id)
+        assert runs[0].failure_class == "gone"
+        assert len(runs) == 2 and job.attempts == 2, "placed again"
+        assert job.status == JobStatus.LAUNCHING.value
+    # This time the engine dies of its config.
+    second = _get_run(factory, job_id)
+    sup.driver.crashed.add(second.container_name)
+    sup.driver.workload_logs[second.container_name] = "torch.OutOfMemoryError: CUDA out of memory"
+    _ticks(sup, 3)
+    job = _get(factory, Job, job_id)
+    assert job.status == JobStatus.FAILED.value
+    assert job_book.failure_kind(job.failure_class) == "config", job.failure_class
+
+
+def _get_run(factory, job_id) -> Run:
+    with factory() as s:
+        return s.scalars(select(Run).where(Run.job_id == job_id).order_by(Run.id.desc())).first()
+
+
+def test_cancel_and_the_deadline_stop_the_run_where_it_is():
+    bench = EndlessEvaluator()
+    sup, factory = _stack(bench=bench)
+    # Sharing, so the two tp=4 configs run side by side on the 8 cards.
+    cancelled, timed = _job(factory, share_machine=True), _job(factory, share_machine=True)
+    _ticks(sup, 4)
+    with factory() as s:
+        assert s.get(Job, cancelled).status == JobStatus.BENCHMARKING.value
+        job_book.cancel_job(s, s.get(Job, cancelled), actor="alice")
+        s.get(Job, timed).deadline = datetime.now(UTC) - timedelta(seconds=1)
+        s.commit()
+    _ticks(sup, 2)
+    with factory() as s:
+        a, b = s.get(Job, cancelled), s.get(Job, timed)
+        assert a.status == JobStatus.CANCELLED.value
+        assert (b.status, b.failure_class) == (JobStatus.FAILED.value, "deadline")
+        assert len(bench.cancelled) == 2, "both benchmarks were stopped on LLMBench"
+
+
+def test_a_queued_job_cancels_at_once():
+    sup, factory = _stack(gpu_count=2)  # a tp=4 config waits on 2 cards
+    job_id = _job(factory)
+    _ticks(sup, 1)
+    with factory() as s:
+        job = s.get(Job, job_id)
+        assert job.status == JobStatus.QUEUED.value
+        job_book.cancel_job(s, job)
+        assert job.status == JobStatus.CANCELLED.value
+        assert s.scalars(select(Run).where(Run.job_id == job_id)).first() is None
+
+
+def test_an_allocation_and_a_job_are_served_in_arrival_order_on_one_machine():
+    sup, factory = _stack(driver=NullDriver())
+    with factory() as s:
+        row = alloc_book.request_allocation(s, machine_names=["node-1"], cards=8, minutes=60)
+        s.commit()
+        alloc_id = row.id
+    job_id = _job(factory)
+    _ticks(sup, 1)
+    with factory() as s:
+        row, job = s.get(Allocation, alloc_id), s.get(Job, job_id)
+        assert row.status == AllocationStatus.HELD.value
+        assert row.held_cards == {"node-1": list(range(8))}
+        assert job.status == JobStatus.QUEUED.value, "the allocation came first"
+        ticket = s.scalars(select(QueueTicket).where(QueueTicket.waiter == f"job:{job_id}")).one()
+        assert ticket.position == 1 and "allocation" in ticket.reason
+        alloc_book.release_allocation(s, row)
+        s.commit()
+    _ticks(sup, 1)
+    assert _get(factory, Job, job_id).status == JobStatus.LAUNCHING.value
+
+
+def test_a_job_that_arrived_first_keeps_its_machine_from_a_later_allocation():
+    sup, factory = _stack(driver=NullDriver())
+    job_id = _job(factory)
+    with factory() as s:
+        alloc_id = alloc_book.request_allocation(
+            s, machine_names=["node-1"], cards=8, minutes=60).id
+        s.commit()
+    _ticks(sup, 1)
+    assert _get(factory, Job, job_id).status == JobStatus.LAUNCHING.value
+    assert _get(factory, Allocation, alloc_id).status == AllocationStatus.WAITING.value
+
+
+def test_sharing_on_both_sides_puts_a_job_next_to_an_allocation():
+    sup, factory = _stack(driver=NullDriver())
+    with factory() as s:
+        alloc_id = alloc_book.request_allocation(
+            s, machine_names=["node-1"], cards=4, minutes=60, share_machine=True).id
+        s.commit()
+    job_id = _job(factory, share_machine=True)
+    _ticks(sup, 1)
+    with factory() as s:
+        assert s.get(Allocation, alloc_id).held_cards == {"node-1": [0, 1, 2, 3]}
+        run = s.scalars(select(Run).where(Run.job_id == job_id)).one()
+        assert run.gpu_indices == [4, 5, 6, 7], "the cards the allocation does not hold"
+
+
+def test_an_allocation_comes_back_at_its_deadline():
+    sup, factory = _stack(driver=NullDriver())
+    with factory() as s:
+        alloc_id = alloc_book.request_allocation(
+            s, machine_names=["node-1"], cards=2, minutes=60).id
+        s.commit()
+    _ticks(sup, 1)
+    with factory() as s:
+        s.get(Allocation, alloc_id).deadline = datetime.now(UTC) - timedelta(seconds=1)
+        s.commit()
+    _ticks(sup, 1)
+    with factory() as s:
+        row = s.get(Allocation, alloc_id)
+        assert (row.status, row.release_reason) == (AllocationStatus.RELEASED.value, "deadline")
+
+
+def test_a_finished_job_hands_its_machine_back():
+    sup, factory = _stack()
+    _job(factory)
+    _ticks(sup, 7)
+    with factory() as s:
+        assert s.get(Machine, 1).state == MachineState.AVAILABLE.value
+        assert all(r.status == RunStatus.SUCCEEDED.value for r in s.scalars(select(Run)))
+
+
+# -- the routes ---------------------------------------------------------------------
+
+import itertools  # noqa: E402
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+import pytest_asyncio  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+
+from app.api.v1 import jobs as route  # noqa: E402
+from app.core.auth import create_token  # noqa: E402
+from app.db.base import get_async_session  # noqa: E402
+from app.main import app  # noqa: E402
+
+_counter = itertools.count()
+
+
+class FakeLLMBench:
+    def __init__(self, *a, **k):
+        pass
+
+    def get_benchmark(self, slug):
+        return {"track-bench": {"is_locked": True}, "draft": {"is_locked": False}}.get(slug)
+
+
+@pytest_asyncio.fixture
+async def http(monkeypatch):
+    monkeypatch.setattr(route, "LLMBenchClient", FakeLLMBench)
+    url = f"sqlite+aiosqlite:///file:jobs_{next(_counter)}?mode=memory&cache=shared&uri=true"
+    engine = create_async_engine(url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _session():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_async_session] = _session
+    async with factory() as session:
+        session.add(User(id=1, username="admin", password_hash="x", role="admin"))
+        session.add(Machine(id=1, name="node-1", host="h", gpu_count=8,
+                            state=MachineState.AVAILABLE.value))
+        await session.commit()
+        token = create_token(await session.get(User, 1))
+        config = await session.run_sync(
+            lambda s: ledger_configs.record(s, RECIPE, model="qwen", origin_kind="recipe"))
+        await session.commit()
+        config_id = config.id
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        client.headers["Authorization"] = f"Bearer {token}"
+        yield client, factory, config_id
+    app.dependency_overrides.clear()
+    await engine.dispose()
+
+
+async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
+    client, factory, config_id = http
+    body = {"config": str(config_id), "benchmark": "track-bench", "machine": "node-1",
+            "model_path": "/models/qwen", "annotations": {"ticket": "T-1"}}
+    made = await client.post("/api/v1/jobs", json=body, headers={"Idempotency-Key": "k1"})
+    assert made.status_code == 202, made.text
+    job = made.json()
+    assert job["status"] == "queued" and job["config"]["id"] == str(config_id)
+    assert job["machine"] == "node-1" and job["benchmark"] == "track-bench"
+    assert job["actor"] == "admin" and job["annotations"] == {"ticket": "T-1"}
+    again = await client.post("/api/v1/jobs", json=body, headers={"Idempotency-Key": "k1"})
+    assert again.json()["id"] == job["id"], "a retried POST gets the job it made"
+    read = await client.get(f"/api/v1/jobs/{job['id']}")
+    assert read.json()["steps"] == [] and read.json()["measurements"] == []
+    listed = await client.get("/api/v1/jobs", params={"origin": "api"})
+    assert [j["id"] for j in listed.json()["items"]] == [job["id"]]
+    cancelled = await client.post(f"/api/v1/jobs/{job['id']}/cancel")
+    assert cancelled.json()["status"] == "cancelled"
+    events = await client.get(f"/api/v1/jobs/{job['id']}/events")
+    assert [e["kind"] for e in events.json()["items"]] == [
+        "job_created", "job_cancel_requested", "job_cancelled"]
+
+
+@pytest.mark.parametrize("change, status, path", [
+    ({"benchmark": "draft"}, 409, "/benchmark"),
+    ({"benchmark": "none-such"}, 404, "/benchmark"),
+    ({"machine": "nowhere"}, 404, "/machine"),
+    ({"config": "999"}, 404, None),
+    ({"max_minutes": 0}, 422, "/max_minutes"),
+])
+async def test_a_job_is_refused_with_what_is_wrong(http, change, status, path):
+    client, _, config_id = http
+    body = {"config": config_id, "benchmark": "track-bench", "machine": "node-1", **change}
+    refused = await client.post("/api/v1/jobs", json=body)
+    assert refused.status_code == status, refused.text
+    error = refused.json()["error"]
+    if path:
+        assert error["problems"][0]["path"] == path
+
+
+def test_a_job_reads_its_measurements_by_module():
+    sup, factory = _stack(bench=Modules())
+    job_id = _job(factory)
+    _ticks(sup, 6)
+    with factory() as s:
+        body = route.out(s, s.get(Job, job_id))
+    assert body["status"] == "done" and body["failure"] is None
+    by_module = {m["module"]: m for m in body["measurements"]}
+    assert set(by_module) == {"perf_guidellm_sweep"}
+    m = by_module["perf_guidellm_sweep"]
+    assert m["benchmark_hash"] == "4bb0fdbe" and m["method"] == "llmbench"
+    assert all(k.startswith("perf_guidellm_sweep.") for k in m["raw"])
+    assert not m["partial"]
+
+
+class Modules(StubEvaluator):
+    def poll(self, external_ref) -> EvalOutcome:
+        return EvalOutcome(
+            status=EvalStatus.PASSED,
+            metrics={"score_total": 1.0, "perf_guidellm_sweep.c8.output_tps": 900.0,
+                     "perf_guidellm_sweep.c8.ttft_p99_ms": 300.0},
+            raw={"status": "done", "benchmark_config_hash": "4bb0fdbe"},
+        )

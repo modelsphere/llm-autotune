@@ -30,6 +30,7 @@ from app.api import (
 )
 from app.api.v1 import benchmarks as v1_benchmarks
 from app.api.v1 import configs as v1_configs
+from app.api.v1 import jobs as v1_jobs
 from app.core.config import get_settings
 
 DESCRIPTION = """
@@ -168,6 +169,7 @@ app.include_router(settings.router, prefix=api_prefix)
 v1.install(app)
 app.include_router(v1_configs.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_benchmarks.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_jobs.router, prefix=v1.V1_PREFIX)
 # After the platform's own, so a plugin cannot shadow a platform route.
 plugins.mount(app, plugins.enabled(), api_prefix)
 
