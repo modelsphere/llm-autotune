@@ -34,6 +34,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.campaign_rules import ALLOWED_ENGINES
 from app.control.launch.failures import is_infrastructure
 from app.control.orchestrator.lifecycle import as_utc, now
 from app.control.recipe.model import Recipe
@@ -45,6 +46,7 @@ from app.db.models import (
     Event,
     Job,
     JobStatus,
+    MachineGroup,
     Result,
     Run,
     RunStatus,
@@ -198,11 +200,12 @@ def cards_of(job: Job) -> int:
 
 def shares(session: Session, run: Run) -> bool:
     """Whether a live run lets others onto its machine: its campaign's or its
-    job's choice."""
+    job's choice. A run whose campaign is gone holds only the cards it
+    recorded, as it always has."""
     if run.job_id is not None:
         job = session.get(Job, run.job_id)
         return bool(job is not None and job.share_machine)
-    return bool(run.campaign is not None and run.campaign.share_machine)
+    return run.campaign is None or bool(run.campaign.share_machine)
 
 
 # -- making and stopping one ------------------------------------------------------
@@ -234,6 +237,13 @@ def create_job(
         raise JobRefused("a job runs on machines or on one node group, not both")
     if max_minutes <= 0:
         raise JobRefused("a job needs a time limit")
+    engine = Recipe.model_validate(config.recipe or {}).engine
+    if engine not in ALLOWED_ENGINES:
+        raise JobRefused(f"engine must be {'|'.join(sorted(ALLOWED_ENGINES))}, not {engine!r}")
+    if node_group and session.scalars(
+        select(MachineGroup.id).where(MachineGroup.name == node_group)
+    ).first() is None:
+        raise JobRefused(f"no node group {node_group!r}")
     job = Job(
         config_id=config.id,
         config=config,
