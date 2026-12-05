@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CatalogVariantIn(BaseModel):
     """One config to publish as a variant: a measured run (a campaign's
-    baseline, its winner, or any other run with a benchmark result)."""
+    baseline, its winner, or any other run with a benchmark result), or a
+    config from the shared record (/api/v1/configs), published with the
+    evidence of the run behind its newest feasible measurement (on
+    `benchmark_hash`, when given). Exactly one of the two."""
 
-    run_id: int
+    run_id: int | None = None
+    config_id: int | None = None
+    benchmark_hash: str = ""
     role: str = ""  # baseline | optimized | ""
     # A human name for the provenance lines; the campaign's name and the run
     # id when empty.
@@ -25,6 +30,12 @@ class CatalogVariantIn(BaseModel):
     nodes: int | None = None  # pods per group; 1 when empty
     # The tag to publish when the run's image was named by digest alone.
     image_tag: str = ""
+
+    @model_validator(mode="after")
+    def _one_source(self) -> CatalogVariantIn:
+        if (self.run_id is None) == (self.config_id is None):
+            raise ValueError("give exactly one of run_id and config_id")
+        return self
 
 
 class CatalogExportRequest(BaseModel):
