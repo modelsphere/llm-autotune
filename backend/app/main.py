@@ -28,6 +28,7 @@ from app.api import (
     settings,
     v1,
 )
+from app.api.v1 import benchmarks as v1_benchmarks
 from app.api.v1 import configs as v1_configs
 from app.core.config import get_settings
 
@@ -166,6 +167,7 @@ app.include_router(settings.router, prefix=api_prefix)
 # The product API (docs/rework/openapi.yaml), with its own error shape.
 v1.install(app)
 app.include_router(v1_configs.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_benchmarks.router, prefix=v1.V1_PREFIX)
 # After the platform's own, so a plugin cannot shadow a platform route.
 plugins.mount(app, plugins.enabled(), api_prefix)
 
