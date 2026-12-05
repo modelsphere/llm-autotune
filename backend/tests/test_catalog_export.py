@@ -1296,3 +1296,54 @@ def test_an_export_replaces_its_own_variant_s_recorded_origin_and_keeps_the_othe
             "from": "sglang-tp2-h100-baseline@1.0.0",
         },
     ]
+
+
+# -- by config id (the shared config record) ---------------------------------------
+
+
+async def test_a_config_publishes_with_the_run_behind_its_measurement(stack):
+    from sqlalchemy import select
+
+    from app.ledger.backfill import link_results
+
+    http, factory = stack
+    await _seed(factory)
+    async with factory() as s:
+        await s.run_sync(link_results)
+        configs = {
+            r.run_id: r.config_id
+            for r in (await s.execute(select(Result))).scalars()
+        }
+    by_run = await http.post(
+        "/api/catalog-export/preview", json={"variants": PAIR, "hf": HF, "use_catalog": False}
+    )
+    by_config = await http.post(
+        "/api/catalog-export/preview",
+        json={
+            "variants": [
+                {"config_id": configs[101], "role": "baseline"},
+                {"config_id": configs[102], "role": "optimized", "label": "tuned"},
+            ],
+            "hf": HF,
+            "use_catalog": False,
+        },
+    )
+    assert by_config.status_code == 200, by_config.text
+    assert [f["text"] for f in by_config.json()["files"]] == [
+        f["text"] for f in by_run.json()["files"]
+    ], "the same files as exporting the runs that measured them"
+
+
+async def test_a_config_needs_one_source_and_a_measurement(stack):
+    from app.db.models import ConfigRecord
+
+    http, factory = stack
+    async with factory() as s:
+        s.add(ConfigRecord(id=5, config_hash="sha256:x", recipe={}, files={}))
+        await s.commit()
+    both = await http.post("/api/catalog-export/preview", json={
+        "variants": [{"run_id": 101, "config_id": 5}], "hf": HF, "use_catalog": False})
+    unmeasured = await http.post("/api/catalog-export/preview", json={
+        "variants": [{"config_id": 5}], "hf": HF, "use_catalog": False})
+    assert both.status_code == 422
+    assert unmeasured.status_code == 409 and "has no measurement" in unmeasured.json()["detail"]

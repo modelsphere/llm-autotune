@@ -154,6 +154,26 @@ def _launched_recipe(campaign: Campaign, candidate: Candidate, run: Run) -> Reci
     return recipe
 
 
+async def _run_of_config(session: AsyncSession, item: CatalogVariantIn) -> int:
+    """The run whose measurement publishes a config: its newest feasible one
+    (any newest one when none is feasible), on the given benchmark if any."""
+    query = select(Result).where(
+        Result.config_id == item.config_id, Result.method == "llmbench"
+    )
+    if item.benchmark_hash:
+        query = query.where(Result.benchmark_hash == item.benchmark_hash)
+    result = (
+        await session.execute(query.order_by(Result.feasible.desc(), Result.id.desc()).limit(1))
+    ).scalar_one_or_none()
+    if result is None:
+        on = f" on benchmark {item.benchmark_hash}" if item.benchmark_hash else ""
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"config {item.config_id} has no measurement{on}; nothing to publish it with",
+        )
+    return result.run_id
+
+
 async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[VariantSource, str]:
     run = await session.get(Run, item.run_id)
     campaign = await session.get(Campaign, run.campaign_id) if run is not None else None
@@ -470,6 +490,8 @@ async def _export(
     sources: list[VariantSource] = []
     model_names: list[str] = []
     for item in body.variants:
+        if item.config_id is not None:
+            item.run_id = await _run_of_config(session, item)
         source, model_name = await _from_run(session, item)
         sources.append(source)
         model_names.append(model_name)
