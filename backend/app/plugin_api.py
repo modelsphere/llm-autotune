@@ -25,6 +25,8 @@ is something the platform can no longer change freely.
 from app.agent.loader import RunBundle, load_run
 from app.agent.overlay import RunOverlay
 from app.agent.parts import benchmark_part, launch_part, results_part
+from app.api.v1 import ApiError
+from app.api.v1.jobs import out as job_out
 from app.campaign_rules import campaign_errors
 from app.control.engine_command import baseline_engine_args, parse_launch_command
 from app.control.engines.base import MODEL_MOUNT
@@ -316,6 +318,9 @@ __all__ = [
     "config_of_run",
     "config_out",
     "record_config",
+    # The product API's error (`{"error": {code, message, problems}}`), for a
+    # plugin's own routes under /api/v1
+    "ApiError",
     # Jobs: one config measured once, with no campaign (Supervisor.place_job
     # places one a plugin made in its own turn in the queue)
     "JOB_TERMINAL",
@@ -327,6 +332,7 @@ __all__ = [
     "job_failure_kind",
     "job_key",
     "job_measurement_of",
+    "job_out",
     "job_runs",
     # Engines and configs
     "MODEL_MOUNT",
