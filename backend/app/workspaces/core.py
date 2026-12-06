@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import statistics
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -84,8 +84,45 @@ def _event(session: Session, ws: Workspace, kind: str, **payload) -> None:
 
 
 def notice(session: Session, ws: Workspace, body: dict[str, Any], *, to: str = "agent") -> None:
+    """A notice from the platform: in the agent's inbox, and in the
+    workspace's events for whoever follows those."""
     session.add(WorkspaceMessage(workspace_id=ws.id, author="platform", to=to, kind="notice",
                                  body=body, created_at=now()))
+    (kind, data), = body.items() if len(body) == 1 else (("notice", body),)
+    _event(session, ws, "notice", notice=kind, **(data if isinstance(data, dict) else {}))
+
+
+# A deployment that has served nothing of the agent's this long is pointed
+# out to it, once; never released for it.
+IDLE_DEPLOYMENT = timedelta(minutes=20)
+# The share of the LLM grant at which the agent is told it is running out.
+BUDGET_NEAR = 0.8
+
+
+def _told(session: Session, ws: Workspace, kind: str) -> list[dict[str, Any]]:
+    return [m.body[kind] for m in session.scalars(select(WorkspaceMessage).where(
+        WorkspaceMessage.workspace_id == ws.id, WorkspaceMessage.kind == "notice",
+    )) if kind in (m.body or {})]
+
+
+def _notices(session: Session, ws: Workspace) -> None:
+    """What the agent should hear while it runs: the LLM grant nearly spent,
+    and deployments standing idle."""
+    tokens = (ws.grant.get("llm") or {}).get("tokens")
+    used = ws.llm_input_tokens + ws.llm_output_tokens
+    if tokens and used >= BUDGET_NEAR * tokens and not _told(session, ws, "budget_near"):
+        notice(session, ws, {"budget_near": {"used": used, "limit": tokens}})
+    told = {str(t.get("deployment")) for t in _told(session, ws, "idle_deployment")}
+    moment = now()
+    for d in deployments(session, ws, live_only=True):
+        if str(d.id) in told or d.status != JobStatus.SERVING.value:
+            continue
+        since = deployment_out(session, d).get("idle_since")
+        if since and moment - as_utc(datetime.fromisoformat(since)) >= IDLE_DEPLOYMENT:
+            notice(session, ws, {"idle_deployment": {
+                "deployment": str(d.id), "cards": job_book.cards_of(d),
+                "idle_minutes": int((moment - as_utc(datetime.fromisoformat(since)))
+                                    .total_seconds() // 60)}})
 
 
 # -- making one -----------------------------------------------------------------
@@ -465,6 +502,8 @@ def _advance_one(session: Session, ws: Workspace) -> None:
             request_stop(session, ws, by="platform", reason="deadline")
         elif tokens is not None and ws.llm_input_tokens + ws.llm_output_tokens >= tokens:
             request_stop(session, ws, by="platform", reason="budget")
+        else:
+            _notices(session, ws)
         return
     # stopping: past the grace (or the deadline), what is left is cancelled.
     asked = as_utc(ws.stop_requested_at) or moment
@@ -512,12 +551,57 @@ def target_document(session: Session, ws: Workspace) -> dict[str, Any]:
     return dict(target_book.revision(session, target, ws.target_revision).document or {})
 
 
+def _lever(ws: Workspace, name: str) -> bool:
+    return bool(((ws.search or {}).get("levers") or {}).get(name, {}).get("allowed"))
+
+
+def check_levers(session: Session, ws: Workspace, config: ConfigRecord) -> None:
+    """What the search allows a config to change from the start: another
+    image only one the target or a base names; mounted files only with the
+    `files` lever; precision (quantization, the KV cache's dtype, the
+    weights' dtype) only with the `precision` lever."""
+    from app.workspaces import insights
+
+    start = session.get(ConfigRecord, int(ws.search["start"]))
+    if config.id == start.id:
+        return
+    doc = target_document(session, ws)
+    images = {insights.image_of(start), *[i.get("tag") for i in doc.get("images") or []]}
+    for base in (ws.search or {}).get("bases") or []:
+        row = session.get(ConfigRecord, int(base)) if str(base).isdigit() else None
+        if row is not None:
+            images.add(insights.image_of(row))
+    image = insights.image_of(config)
+    if image not in images:
+        raise WorkspaceRefused(
+            f"image {image} is not one this workspace may run; it may run: "
+            f"{', '.join(sorted(i for i in images if i))}",
+            [{"path": "/config/image", "message": "not allowed"}], code="lever_not_allowed")
+    if (config.files or {}) != (start.files or {}) and not _lever(ws, "files"):
+        raise WorkspaceRefused(
+            "this search does not let a config mount files of its own (the files lever)",
+            [{"path": "/config/files", "message": "not allowed"}], code="lever_not_allowed")
+    if not _lever(ws, "precision"):
+        before, after = insights.config_levers(start), insights.config_levers(config)
+        changed = [f for f in {*before, *after}
+                   if insights.canonical(before.get(f)) != insights.canonical(after.get(f))
+                   and insights.rule_direction(f) == "precision"]
+        if changed:
+            raise WorkspaceRefused(
+                f"this search keeps precision as the start has it (the precision lever): "
+                f"{', '.join(sorted(changed))}",
+                [{"path": f"/config/{f}", "message": "precision is not a lever here"}
+                 for f in sorted(changed)], code="lever_not_allowed")
+
+
 def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str,
             final: bool = False, annotations: dict | None = None) -> Job:
     """Measure `config` on the workspace's allocation, on the target's benchmark."""
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; jobs run while it is running",
                                code="state_conflict", status=409)
+    if not final:
+        check_levers(session, ws, config)
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
@@ -554,6 +638,7 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; deployments run while it is running",
                                code="state_conflict", status=409)
+    check_levers(session, ws, config)
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
