@@ -895,6 +895,21 @@ async def workspace_events(workspace_id: int, after: str | None = None,
     return await db.run_sync(_list)
 
 
+@router.get("/workspaces/{workspace_id}/report", response_class=PlainTextResponse,
+            summary="The run as one Markdown page")
+async def workspace_report(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    from app.workspaces import report
+
+    def _read(session: Session) -> str:
+        ws = _visible(session, workspace_id, principal)
+        if ws.target_id is None:
+            raise ApiError(409, "state_conflict", "a draft has no run to report yet")
+        return report.markdown(session, ws)
+
+    return PlainTextResponse(await db.run_sync(_read), media_type="text/markdown")
+
+
 @router.get("/workspaces/{workspace_id}/summary", summary="Where the run stands, or how it ended")
 async def workspace_summary(workspace_id: int, db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):

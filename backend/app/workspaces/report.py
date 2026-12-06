@@ -1,0 +1,101 @@
+"""A workspace's report (plan P5): the run as one Markdown page, made from
+the ledger alone, so any agent's run reads the same way. The summary links
+to it; a report plugin may make a richer one (`Plugin.workspace_report`).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.models import Event, Workspace
+from app.workspaces import core
+
+# The events a reader of the run wants on its timeline.
+_TIMELINE = {f"workspace_{k}" for k in (
+    "created", "setup_done", "confirmed", "running", "paused", "resumed", "declared",
+    "final_check_started", "final_check_passed", "final_check_failed", "stop_requested",
+    "stopped",
+)}
+
+
+def _pct(value: Any) -> str:
+    return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "–"
+
+
+def _num(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "–"
+    return f"{value:,.0f}" if abs(value) >= 100 else f"{value:.3g}"
+
+
+def markdown(session: Session, ws: Workspace) -> str:
+    s = core.summary(session, ws)
+    doc = core.target_document(session, ws)
+    objective = doc.get("objective") or {}
+    lines = [f"# {ws.name or f'Workspace {ws.id}'}", ""]
+    lines += [
+        f"- **Model:** {(doc.get('model') or {}).get('hf_id', '')} on "
+        f"{doc.get('card_type', '')}",
+        f"- **Objective:** {objective.get('metric')} ({objective.get('direction')}), on "
+        f"benchmark `{(doc.get('benchmark') or {}).get('id')}` "
+        f"(hash {(doc.get('benchmark') or {}).get('benchmark_hash')})",
+        f"- **Status:** {s['status']}" + (f", {s['outcome']}" if s.get("outcome") else ""),
+        f"- **Used:** {s['usage']['hours']} h, {s['usage']['card_hours']} card-hours, "
+        f"{s['usage']['llm_tokens']:,} LLM tokens",
+        f"- **Agent:** {ws.agent.get('kind')} {ws.agent.get('version') or ''}".rstrip(),
+        "",
+        "## Outcome",
+        "",
+    ]
+    start = s["start"] or {}
+    if s["final"]:
+        f = s["final"]
+        check = f.get("final_check") or {}
+        lines.append(f"Final result: config {f['config']}, {_pct(f.get('gain'))} over the "
+                     f"start ({f['runs']} runs, CV {_pct(f.get('cv')).lstrip('+')}). "
+                     f"Its final check {check.get('status', 'did not run')}.")
+        for p in check.get("problems") or []:
+            lines.append(f"- {p.get('message')}")
+    elif s["best"]:
+        b = s["best"]
+        lines.append(f"No final result. The best {'declared' if s['best_declared'] else 'measured'}"
+                     f" was config {b['config']}, {_pct(b.get('gain'))} over the start "
+                     f"({b['runs']} runs).")
+    else:
+        lines.append("Nothing was measured.")
+    lines += ["", f"The start, config {start.get('config')}, measured "
+              f"{_num(start.get('mean'))} over {start.get('runs', 0)} runs "
+              f"(CV {_pct(start.get('cv')).lstrip('+')}).", ""]
+
+    rows = sorted(core.results(session, ws), key=lambda r: -((r.get("objective") or {})
+                                                            .get("gain") or -1e9))
+    lines += ["## Configs measured", "",
+              "| Config | Runs | Mean | Gain | CV | Feasible | Declared |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
+    for r in rows:
+        if not r["runs"]:
+            continue
+        o = r.get("objective") or {}
+        lines.append(f"| {r['config']['id']} | {r['runs']} | {_num(o.get('mean'))} | "
+                     f"{_pct(o.get('gain'))} | {_pct(o.get('cv')).lstrip('+')} | "
+                     f"{'yes' if r['feasible'] else 'no'} | {r['declared'] or ''} |")
+    lines += ["", "## Directions", ""]
+    for t in s["tried"]:
+        lines.append(f"- {t['direction']}: {t['configs']} configs, best {_pct(t['best_gain'])}")
+    if s["untried"]:
+        lines.append(f"- Not tried: {', '.join(s['untried'])}")
+    plan = (ws.brief or {}).get("plan")
+    if plan:
+        lines += ["", "## The plan as confirmed", "", plan.strip()]
+    events = session.scalars(select(Event).where(Event.workspace_id == ws.id)
+                             .order_by(Event.id)).all()
+    shown = [e for e in events if e.kind in _TIMELINE]
+    if shown:
+        lines += ["", "## Timeline", ""]
+        for e in shown:
+            at = e.ts.strftime("%Y-%m-%d %H:%M UTC") if e.ts else ""
+            lines.append(f"- {at} {e.kind.removeprefix('workspace_')} ({e.actor})")
+    return "\n".join(lines) + "\n"
