@@ -38,7 +38,7 @@ def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled 
         "version": held.get("version"),
         "modules": [
             {"module_name": m.get("module_name"), "params": m.get("params_json") or {},
-             "metric_configs": m.get("metric_configs_json") or [],
+             "metric_configs": m.get("metric_configs", m.get("metric_configs_json")) or [],
              "weight": float(m.get("weight") or 0), "order_index": m.get("order_index", i),
              "skip_if_prev_failed": bool(m.get("skip_if_prev_failed", False))}
             for i, m in enumerate(held.get("modules") or [])
