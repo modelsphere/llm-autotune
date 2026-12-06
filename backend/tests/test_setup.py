@@ -296,7 +296,7 @@ def _dataset(**kw) -> DatasetRecord:
     (_dataset(timing=False, load={"category": "moderate", "c_typ": 6}),
      {"replay": {"fixed": {"concurrency": 8}}}, []),
     (_dataset(timing=False, load={"category": "unclear"}), {"replay": "timed"},
-     ["timed_unavailable", "load_unclear"]),
+     ["timed_needs_timing", "load_unclear"]),
     (_dataset(timing=True, load={"category": "busy", "c_typ": 9}),
      {"replay": "timed", "objective": "e2e_latency_ms@p90", "equivalent_tpm": True},
      ["equivalent_tpm_surrogate"]),
