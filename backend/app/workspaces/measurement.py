@@ -106,7 +106,7 @@ def checks(dataset: DatasetRecord | None, measurement: dict[str, Any]) -> list[d
     category = load.get("category") or "unclear"
     metric = str(objective["metric"])
     if dataset is not None and mode == "timed" and not dataset.timing:
-        out.append({"level": "warn", "code": "timed_unavailable",
+        out.append({"level": "error", "code": "timed_needs_timing",
                     "message": "This dataset has no timing, so it cannot be replayed timed. "
                                "Use a fixed concurrency.",
                     "suggest": ["fixed"]})
