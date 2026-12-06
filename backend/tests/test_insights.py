@@ -89,6 +89,7 @@ async def test_a_workspace_reads_its_noise_directions_and_reference_figures(stac
     assert noise["configs_measured_twice"] == 2 and noise["between_runs_cv"] > 0
 
     job = (await http.get(f"/jobs/{jobs[3]['id']}", headers=agent)).json()
+    assert job["objective"]["metric"] == METRIC and job["objective"]["value"] > 100
     ref = job["for_reference"]
     spread = ref["spread between runs of this config"]
     assert spread["runs"] == 2 and spread["jobs"] == [jobs[2]["id"], jobs[3]["id"]]
