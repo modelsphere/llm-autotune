@@ -22,6 +22,14 @@ Its life, on the job row:
 - a benchmark that ran to the end is a measurement even when the config
   failed its redlines: the job is done, and the result says how it did.
 - cancel and the deadline stop the run where it is.
+
+In a workspace a job has a mode (JobMode). "measure" is the above. "deploy"
+is the agent's deployment: launch and gate, then serve on the allocation
+until released (cancelled, or the workspace's deadline), and end done. It
+fails if it never served or its engine died while serving; only one that
+never served is queued again. "bench" measures a serving deployment: gate
+and benchmark, no launch and no release, placed when its deployment serves
+and nothing else is benchmarking it.
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from app.db.models import (
     ConfigRecord,
     Event,
     Job,
+    JobMode,
     JobStatus,
     MachineGroup,
     Result,
@@ -60,7 +69,7 @@ MAX_ATTEMPTS = 3
 # free one on the machine is taken (Supervisor._free_port).
 DEFAULT_PORT = 28200
 
-STEPS = ("launch", "gate", "benchmark", "release")
+STEPS = ("launch", "gate", "serve", "benchmark", "release")
 # A run the platform stopped before the job's deadline (a lease ending, a
 # machine drained): queued again, like an infrastructure failure.
 INTERRUPTED = "interrupted"
@@ -72,6 +81,7 @@ _STEP_OF_RUN = {
     RunStatus.WAITING_READY.value: ("launch", JobStatus.LAUNCHING),
     RunStatus.HEALTH_CHECK.value: ("gate", JobStatus.GATING),
     RunStatus.BENCHING.value: ("benchmark", JobStatus.BENCHMARKING),
+    RunStatus.SERVING.value: ("serve", JobStatus.SERVING),
 }
 
 
@@ -227,8 +237,14 @@ def create_job(
     actor: str = "",
     annotations: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
+    mode: str = JobMode.MEASURE.value,
+    deployment: Job | None = None,
 ) -> Job:
     """A queued job, flushed (it has an id), committing with the caller."""
+    if mode not in {m.value for m in JobMode}:
+        raise JobRefused(f"no job mode {mode!r}")
+    if (mode == JobMode.BENCH.value) != (deployment is not None):
+        raise JobRefused("a bench job, and only a bench job, names its deployment")
     if not benchmark_slug:
         raise JobRefused("a job names the benchmark it runs")
     if not machine_names and not node_group:
@@ -261,6 +277,8 @@ def create_job(
         created_by=actor[:128],
         annotations=dict(annotations or {}),
         idempotency_key=idempotency_key,
+        mode=mode,
+        deployment_id=deployment.id if deployment is not None else None,
         created_at=now(),
     )
     session.add(job)
@@ -268,7 +286,8 @@ def create_job(
     session.add(Event(actor=actor or "worker", kind="job_created", job_id=job.id, payload={
         "config": config.id, "benchmark": benchmark_slug,
         "machines": list(machine_names or []), "node_group": node_group,
-        "origin": f"{origin_kind} {origin_ref}".strip(),
+        "origin": f"{origin_kind} {origin_ref}".strip(), "mode": mode,
+        **({"deployment": deployment.id} if deployment is not None else {}),
     }))
     return job
 
@@ -346,12 +365,22 @@ def waiting_since(session: Session, job: Job) -> datetime:
 
 
 def placed(job: Job, moment: datetime) -> None:
-    """The scheduler placed a run of the job: its clock starts."""
+    """The scheduler placed a run of the job: its clock starts. A bench job's
+    run starts at the gate: its engine is already up."""
     job.attempts = (job.attempts or 0) + 1
     job.started_at = job.started_at or moment
     job.deadline = moment + timedelta(minutes=job.max_minutes)
+    if job.mode == JobMode.BENCH.value:
+        _step(job, "gate", moment)
+        job.status = JobStatus.GATING.value
+        return
     _step(job, "launch", moment)
     job.status = JobStatus.LAUNCHING.value
+
+
+def served(job: Job) -> bool:
+    """A deployment that came up and served (whatever it does now)."""
+    return "serve" in (job.steps or {})
 
 
 def sync(session: Session) -> None:
@@ -381,12 +410,19 @@ def _sync_one(session: Session, job: Job) -> None:
         return
     if job.status == JobStatus.QUEUED.value and (job.attempts or 0) >= _attempts(session, job):
         return  # its last run already ended; waiting for the next placement
-    if run.teardown_pending:
+    if job.mode == JobMode.DEPLOY.value:
+        _sync_deployment(session, job, run, moment)
+        return
+    if job.mode == JobMode.BENCH.value:
+        _close_step(job, "gate", moment)
+        _close_step(job, "benchmark", moment)
+    elif run.teardown_pending:
         _step(job, "release", moment)
         job.status = JobStatus.RELEASING.value
         return
-    _step(job, "release", moment)
-    _close_step(job, "release", moment)
+    else:
+        _step(job, "release", moment)
+        _close_step(job, "release", moment)
     measured = measurement_of(session, run)
     if measured is not None:
         job.benchmark_hash = (job.benchmark_hash or measured.benchmark_hash or "")[:16]
@@ -413,6 +449,48 @@ def _sync_one(session: Session, job: Job) -> None:
         return
     _end(session, job, JobStatus.FAILED, failure or "failed",
          run.error or "the run ended without a measurement")
+
+
+def refuse(session: Session, job: Job, failure_class: str, error: str) -> None:
+    """End a queued job that can no longer run (a bench job whose deployment
+    is gone)."""
+    _end(session, job, JobStatus.FAILED, failure_class, error)
+
+
+def _sync_deployment(session: Session, job: Job, run: Run, moment: datetime) -> None:
+    """A deployment whose run ended: released (cancelled, or out of time)
+    after serving is done; one that died serving failed; one that never came
+    up is queued again on an infrastructure failure, like any job."""
+    if run.teardown_pending:
+        _step(job, "release", moment)
+        job.status = JobStatus.RELEASING.value
+        return
+    _step(job, "release", moment)
+    _close_step(job, "release", moment)
+    stopped = run.status == RunStatus.KILLED.value or (
+        run.status == RunStatus.SUCCEEDED.value
+    )
+    if served(job) and stopped and not run.failure_class:
+        _end(session, job, JobStatus.DONE)
+        return
+    if job.cancel_requested_at is not None and not served(job):
+        _end(session, job, JobStatus.CANCELLED, "cancelled", run.error or "released")
+        return
+    failure = run.failure_class or (INTERRUPTED if run.status == RunStatus.KILLED.value
+                                    else "failed")
+    if not served(job) and (is_infrastructure(failure) or failure == INTERRUPTED) and (
+        job.attempts or 0
+    ) < MAX_ATTEMPTS:
+        job.status = JobStatus.QUEUED.value
+        job.deadline = None
+        job.steps = {}
+        session.add(Event(actor="worker", kind="job_requeued", job_id=job.id, run_id=run.id,
+                          payload={"attempt": job.attempts, "failure_class": failure,
+                                   "error": (run.error or "")[:500]}))
+        return
+    _end(session, job, JobStatus.FAILED, failure,
+         run.error or ("the engine stopped while serving" if served(job)
+                       else "the engine never served"))
 
 
 def _attempts(session: Session, job: Job) -> int:

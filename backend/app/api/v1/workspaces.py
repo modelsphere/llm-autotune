@@ -10,22 +10,31 @@ their routes answer `not_supported` until then.
 from __future__ import annotations
 
 import asyncio
+import shlex
 from typing import Any
 
 import anyio
+import httpx
 from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError
 from app.api.v1.jobs import out as job_out
+from app.control.launch import MachineInfo, get_driver
+from app.control.launch.base import DeploymentHandle
+from app.control.orchestrator import jobs as job_book
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import (
     AgentKindRow,
     ConfigRecord,
     Job,
+    JobMode,
+    Machine,
+    Run,
     Target,
     UserRole,
     Workspace,
@@ -33,6 +42,7 @@ from app.db.models import (
     WorkspaceResult,
 )
 from app.evaluation.llmbench import LLMBenchClient
+from app.reporting.run_log import read_run_log
 from app.workspaces import core
 from app.workspaces import targets as target_book
 
@@ -326,8 +336,9 @@ async def workspace_jobs(workspace_id: int, db: AsyncSession = Depends(get_async
                          principal: Principal = Depends(get_principal)):
     def _list(session: Session) -> dict[str, Any]:
         _visible(session, workspace_id, principal)
-        jobs = session.scalars(select(Job).where(Job.workspace_id == workspace_id)
-                               .order_by(Job.id.desc())).all()
+        jobs = session.scalars(select(Job).where(
+            Job.workspace_id == workspace_id, Job.mode != JobMode.DEPLOY.value,
+        ).order_by(Job.id.desc())).all()
         return {"items": [job_out(session, j) for j in jobs], "next_cursor": None}
 
     return await db.run_sync(_list)
@@ -496,3 +507,231 @@ async def inbox(workspace_id: int, after: str | None = None,
         db.expire_all()
         items = await db.run_sync(_read)
     return {"items": items, "next": items[-1]["id"] if items else after}
+
+
+# -- deployments -----------------------------------------------------------------------
+
+
+def _config_of(session: Session, ref: Any) -> ConfigRecord:
+    if isinstance(ref, dict):
+        if "document" in ref:
+            raise ApiError(422, "not_supported",
+                           "store a document with POST /configs/import, then name its id",
+                           [{"path": "/config/document", "message": "not taken here yet"}])
+        ref = ref.get("id")
+    config = session.get(ConfigRecord, int(str(ref))) if str(ref or "").isdigit() else None
+    if config is None:
+        raise ApiError(404, "not_found", f"no config {ref}",
+                       [{"path": "/config", "message": "unknown"}])
+    return config
+
+
+def _deployment(session: Session, ws: Workspace, deployment_id: str) -> Job:
+    row = session.get(Job, int(deployment_id)) if deployment_id.isdigit() else None
+    if row is None or row.workspace_id != ws.id or row.mode != JobMode.DEPLOY.value:
+        raise ApiError(404, "not_found", f"workspace {ws.id} has no deployment {deployment_id}")
+    return row
+
+
+@router.get("/workspaces/{workspace_id}/deployments", summary="Engines kept up on the allocation")
+async def list_deployments(workspace_id: int, live: bool = False,
+                           db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    def _list(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        rows = core.deployments(session, ws, live_only=live)
+        return {"items": [core.deployment_out(session, d) for d in reversed(rows)],
+                "next_cursor": None}
+
+    return await db.run_sync(_list)
+
+
+@router.post("/workspaces/{workspace_id}/deployments", status_code=202,
+             summary="Agent: launch a config and keep it up")
+async def create_deployment(workspace_id: int, body: dict[str, Any] = Body(...),
+                            idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                            db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    cards = body.get("cards")
+    if cards is not None and (not isinstance(cards, int) or isinstance(cards, bool)):
+        raise ApiError(422, "invalid", "cards is a whole number",
+                       [{"path": "/cards", "message": "expected an integer"}])
+
+    def _add(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        if idempotency_key:
+            again = session.scalars(select(Job).where(
+                Job.workspace_id == ws.id, Job.mode == JobMode.DEPLOY.value,
+                Job.idempotency_key == idempotency_key)).first()
+            if again is not None:
+                return again.id
+        config = _config_of(session, body.get("config"))
+        try:
+            job = core.add_deployment(session, ws, config, actor=principal.actor, cards=cards,
+                                      annotations=body.get("annotations") or {})
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+        job.idempotency_key = idempotency_key
+        return job.id
+
+    job_id = await db.run_sync(_add)
+    await db.commit()
+    return await db.run_sync(lambda s: core.deployment_out(s, s.get(Job, job_id)))
+
+
+@router.get("/workspaces/{workspace_id}/deployments/{deployment_id}", summary="A deployment")
+async def get_deployment(workspace_id: int, deployment_id: str,
+                         db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    def _get(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        return core.deployment_out(session, _deployment(session, ws, deployment_id))
+
+    return await db.run_sync(_get)
+
+
+@router.delete("/workspaces/{workspace_id}/deployments/{deployment_id}", status_code=202,
+               summary="Agent: release a deployment")
+async def release_deployment(workspace_id: int, deployment_id: str,
+                             db: AsyncSession = Depends(get_async_session),
+                             principal: Principal = Depends(get_principal)):
+    def _release(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        row = _deployment(session, ws, deployment_id)
+        core.release_deployment(session, row, actor=principal.actor)
+        return row.id
+
+    job_id = await db.run_sync(_release)
+    await db.commit()
+    return await db.run_sync(lambda s: core.deployment_out(s, s.get(Job, job_id)))
+
+
+@router.post("/workspaces/{workspace_id}/deployments/{deployment_id}/benchmarks",
+             status_code=202, summary="Agent: benchmark a kept deployment")
+async def benchmark_deployment(workspace_id: int, deployment_id: str,
+                               body: dict[str, Any] | None = Body(None),
+                               idempotency_key: str | None = Header(None,
+                                                                    alias="Idempotency-Key"),
+                               db: AsyncSession = Depends(get_async_session),
+                               principal: Principal = Depends(get_principal)):
+    body = body or {}
+    if body.get("dataset") not in (None, "validation"):
+        raise ApiError(422, "not_supported", "v1 measures on the validation dataset only",
+                       [{"path": "/dataset", "message": "not supported yet"}])
+    if body.get("final"):
+        raise ApiError(422, "not_supported",
+                       "a final check runs on a fresh launch: declare the result final "
+                       "(POST /workspaces/{id}/results/{result}/declare)",
+                       [{"path": "/final", "message": "declare the result instead"}])
+
+    def _add(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        row = _deployment(session, ws, deployment_id)
+        if idempotency_key:
+            again = session.scalars(select(Job).where(
+                Job.workspace_id == ws.id, Job.deployment_id == row.id,
+                Job.idempotency_key == idempotency_key)).first()
+            if again is not None:
+                return again.id
+        try:
+            job = core.add_benchmark(session, ws, row, actor=principal.actor,
+                                     annotations=body.get("annotations") or {})
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+        job.idempotency_key = idempotency_key
+        return job.id
+
+    job_id = await db.run_sync(_add)
+    await db.commit()
+    return await db.run_sync(lambda s: job_out(s, s.get(Job, job_id)))
+
+
+async def _engine(db: AsyncSession, workspace_id: int, deployment_id: str,
+                  principal: Principal, *, serving: bool) -> Run:
+    """The deployment's engine run: the serving one, or (`serving=False`)
+    its latest, live or not."""
+    def _find(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        row = _deployment(session, ws, deployment_id)
+        if serving:
+            run = core.engine_run(session, row)
+            if run is None:
+                raise ApiError(409, "state_conflict",
+                               f"deployment {row.id} is {core.deployment_status(session, row)}, "
+                               "not serving")
+            return run.id
+        runs = job_book.runs_of(session, row)
+        if not runs:
+            raise ApiError(404, "not_found", f"deployment {row.id} has not launched yet")
+        return runs[-1].id
+
+    return await db.get(Run, await db.run_sync(_find))
+
+
+@router.get("/workspaces/{workspace_id}/deployments/{deployment_id}/log",
+            response_class=PlainTextResponse, summary="The engine's log")
+async def deployment_log(workspace_id: int, deployment_id: str,
+                         tail: int = Query(500, ge=1, le=20000),
+                         db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    run = await _engine(db, workspace_id, deployment_id, principal, serving=False)
+    text = await read_run_log(db, run)
+    return "\n".join((text or "").splitlines()[-tail:])
+
+
+@router.post("/workspaces/{workspace_id}/deployments/{deployment_id}/exec",
+             summary="Agent: run a command inside the engine container")
+async def deployment_exec(workspace_id: int, deployment_id: str,
+                          body: dict[str, Any] = Body(...),
+                          db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    """For diagnosis. The deployment is tainted from here on, whatever the
+    command did: it can no longer be benchmarked; deploy its config again to
+    measure it. stdout carries stdout and stderr together."""
+    command = body.get("command")
+    if isinstance(command, list) and command and all(isinstance(c, str) for c in command):
+        line = shlex.join(command)
+    elif isinstance(command, str) and command.strip():
+        line = command
+    else:
+        raise ApiError(422, "invalid", "command is a list of arguments",
+                       [{"path": "/command", "message": 'expected e.g. ["nvidia-smi"]'}])
+    timeout = body.get("timeout_seconds", 60)
+    if not isinstance(timeout, int) or not 1 <= timeout <= 600:
+        raise ApiError(422, "invalid", "timeout_seconds is 1 to 600",
+                       [{"path": "/timeout_seconds", "message": "out of range"}])
+    run = await _engine(db, workspace_id, deployment_id, principal, serving=True)
+    run.tainted = True
+    await db.commit()
+    machine = await db.get(Machine, run.machine_id)
+    driver = get_driver(machine.driver or "ssh_docker", cluster_id=machine.cluster_id)
+    handle = DeploymentHandle(
+        driver=getattr(driver, "name", ""),
+        container_name=run.container_name or f"autotune-run-{run.id}",
+        machine=MachineInfo.of(machine), endpoint_url=run.endpoint_url or "",
+    )
+    try:
+        code, output = await anyio.to_thread.run_sync(driver.exec_in, handle, line, timeout)
+    except NotImplementedError as exc:
+        raise ApiError(422, "not_supported", str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - the cluster's or the ssh's reason
+        raise ApiError(502, "upstream_failed", f"exec failed: {exc}") from exc
+    return {"exit_code": code, "stdout": output[-65536:], "stderr": ""}
+
+
+@router.get("/workspaces/{workspace_id}/deployments/{deployment_id}/metrics",
+            response_class=PlainTextResponse,
+            summary="The engine's own metrics endpoint, passed through")
+async def deployment_metrics(workspace_id: int, deployment_id: str,
+                             db: AsyncSession = Depends(get_async_session),
+                             principal: Principal = Depends(get_principal)):
+    run = await _engine(db, workspace_id, deployment_id, principal, serving=True)
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            answer = await client.get(run.endpoint_url.rstrip("/") + "/metrics")
+    except httpx.HTTPError as exc:
+        raise ApiError(502, "upstream_failed", f"the engine did not answer: {exc}") from exc
+    if answer.status_code != 200:
+        raise ApiError(502, "upstream_failed",
+                       f"the engine answered {answer.status_code} on /metrics")
+    return answer.text

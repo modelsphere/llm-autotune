@@ -7,6 +7,10 @@
   allocations.py), asked for at confirm and held from the queue's grant
   until the workspace's deadline.
 - Its agent measures only with jobs on that allocation and declares results.
+  A job measures one config from launch to release; or the agent keeps a
+  config up as a deployment (a "deploy" job) and benchmarks it as often as
+  it likes ("bench" jobs). Deployments draw on the allocation's cards like
+  jobs do; the grant caps their cards and their number.
   A result declared `final` gets a final check (a job on the same
   benchmark); it becomes final only if that holds.
 - Stop asks the agent to release what it started within a grace period;
@@ -39,8 +43,11 @@ from app.db.models import (
     ConfigRecord,
     Event,
     Job,
+    JobMode,
     JobStatus,
     Result,
+    Run,
+    RunStatus,
     Target,
     Workspace,
     WorkspaceMessage,
@@ -104,7 +111,16 @@ def _grant(raw: Any) -> dict[str, Any]:
     return {"cards": [{"machine": str(c["machine"]), "count": c["count"]} for c in cards],
             "hours": float(hours),
             "llm": {"tokens": llm.get("tokens")} if llm.get("tokens") is not None else {},
-            "max_deployments": raw.get("max_deployments")}
+            "max_deployments": _max_deployments(raw.get("max_deployments"))}
+
+
+def _max_deployments(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1:
+        raise WorkspaceRefused("max_deployments is a positive whole number",
+                               [{"path": "/grant/max_deployments", "message": "expected >= 1"}])
+    return raw
 
 
 def _search(session: Session, raw: Any) -> dict[str, Any]:
@@ -351,6 +367,148 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     return job
 
 
+# -- deployments ------------------------------------------------------------------------
+
+
+def deployments(session: Session, ws: Workspace, *, live_only: bool = False) -> list[Job]:
+    query = select(Job).where(Job.workspace_id == ws.id, Job.mode == JobMode.DEPLOY.value)
+    if live_only:
+        query = query.where(Job.status.not_in(list(JOB_TERMINAL)),
+                            Job.cancel_requested_at.is_(None))
+    return list(session.scalars(query.order_by(Job.id)))
+
+
+def _held_cards(allocation: Allocation) -> int:
+    return sum(len(cards) for cards in (allocation.held_cards or {}).values())
+
+
+def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str,
+                   cards: int | None = None, annotations: dict | None = None) -> Job:
+    """Launch `config` on the allocation and keep it up until released."""
+    if ws.status != WorkspaceStatus.RUNNING.value:
+        raise WorkspaceRefused(f"workspace is {ws.status}; deployments run while it is running",
+                               code="state_conflict", status=409)
+    allocation = session.get(Allocation, ws.allocation_id)
+    doc = target_document(session, ws)
+    left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
+    job = job_book.create_job(
+        session, config=config, benchmark_slug=doc["benchmark"]["id"],
+        machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
+        max_minutes=left, origin_kind="workspace", origin_ref=f"workspace {ws.id}",
+        actor=actor, annotations=annotations, mode=JobMode.DEPLOY.value,
+    )
+    needs = job_book.cards_of(job)
+    if cards is not None and cards != needs:
+        raise WorkspaceRefused(
+            f"config {config.id} launches on {needs} card(s); a deployment takes what its "
+            "config launches on", [{"path": "/cards", "message": f"expected {needs}"}])
+    live = [d for d in deployments(session, ws, live_only=True) if d.id != job.id]
+    cap = (ws.grant or {}).get("max_deployments")
+    if cap is not None and len(live) >= cap:
+        raise WorkspaceRefused(
+            f"the grant allows {cap} deployment(s) at once; release one first",
+            [{"path": "/config", "message": "over max_deployments"}],
+            code="grant_exceeded", status=409)
+    held = _held_cards(allocation)
+    used = sum(job_book.cards_of(d) for d in live)
+    if held and used + needs > held:
+        raise WorkspaceRefused(
+            f"the deployments would take {used + needs} of the allocation's {held} card(s); "
+            "release one first",
+            [{"path": "/config", "message": f"needs {needs}, {held - used} free"}],
+            code="grant_exceeded", status=409)
+    job.workspace_id, job.allocation_id = ws.id, allocation.id
+    return job
+
+
+def add_benchmark(session: Session, ws: Workspace, deployment: Job, *, actor: str,
+                  annotations: dict | None = None) -> Job:
+    """Benchmark a kept deployment on the target's benchmark: a job that
+    measures its config, with no launch and no release."""
+    if ws.status != WorkspaceStatus.RUNNING.value:
+        raise WorkspaceRefused(f"workspace is {ws.status}; jobs run while it is running",
+                               code="state_conflict", status=409)
+    if deployment.status in JOB_TERMINAL or deployment.cancel_requested_at is not None:
+        raise WorkspaceRefused(f"deployment {deployment.id} is not up",
+                               code="state_conflict", status=409)
+    engine = job_book.live_run(session, deployment)
+    if engine is not None and engine.tainted:
+        raise WorkspaceRefused(
+            f"deployment {deployment.id} is tainted (a command ran in its engine): what it "
+            "serves may not be its config; deploy the config again to measure it",
+            code="state_conflict", status=409)
+    doc = target_document(session, ws)
+    job = job_book.create_job(
+        session, config=deployment.config, benchmark_slug=doc["benchmark"]["id"],
+        machine_names=list(deployment.machine_names or []),
+        model_path=deployment.model_path, max_minutes=240, origin_kind="workspace",
+        origin_ref=f"workspace {ws.id}", actor=actor, annotations=annotations,
+        mode=JobMode.BENCH.value, deployment=deployment,
+    )
+    job.workspace_id, job.allocation_id = ws.id, deployment.allocation_id
+    _result_row(session, ws, deployment.config)
+    return job
+
+
+def release_deployment(session: Session, deployment: Job, *, actor: str) -> None:
+    job_book.cancel_job(session, deployment, actor=actor, reason="released")
+
+
+def deployment_status(session: Session, job: Job) -> str:
+    """launching, serving, releasing, released or failed."""
+    if job.status == JobStatus.DONE.value or (
+        job.status == JobStatus.CANCELLED.value
+    ):
+        return "released"
+    if job.status == JobStatus.FAILED.value:
+        return "failed"
+    if job.status == JobStatus.RELEASING.value or (
+        job.cancel_requested_at is not None
+    ):
+        return "releasing"
+    if job.status == JobStatus.SERVING.value:
+        return "serving"
+    return "launching"
+
+
+def deployment_out(session: Session, job: Job) -> dict[str, Any]:
+    engine = job_book.live_run(session, job) or (job_book.runs_of(session, job) or [None])[-1]
+    serving = deployment_status(session, job) == "serving"
+    idle_since = None
+    if serving:
+        benches = session.scalars(select(Job).where(Job.deployment_id == job.id)).all()
+        if not any(b.status not in JOB_TERMINAL for b in benches):
+            ends = [as_utc(b.finished_at) for b in benches if b.finished_at is not None]
+            began = ((job.steps or {}).get("serve") or {}).get("started_at")
+            idle_since = max(ends).isoformat() if ends else began
+    failure = None
+    if job.failure_class:
+        failure = {"class": job_book.failure_kind(job.failure_class),
+                   "reason": job.failure_class, "message": job.error}
+    return {
+        "id": str(job.id),
+        "config": str(job.config_id),
+        "status": deployment_status(session, job),
+        "cards": job_book.cards_of(job),
+        "machine": engine.machine.name if engine is not None and engine.machine else None,
+        "gpus": list(engine.gpu_indices or []) if engine is not None else [],
+        "address": engine.endpoint_url if engine is not None and serving else None,
+        "tainted": bool(engine is not None and engine.tainted),
+        "idle_since": idle_since,
+        "failure": failure,
+        "benchmarks": [str(b) for b in session.scalars(
+            select(Job.id).where(Job.deployment_id == job.id).order_by(Job.id))],
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "annotations": dict(job.annotations or {}),
+    }
+
+
+def engine_run(session: Session, deployment: Job) -> Run | None:
+    """The run serving a deployment, if it is serving."""
+    run = job_book.live_run(session, deployment)
+    return run if run is not None and run.status == RunStatus.SERVING.value else None
+
+
 def _result_row(session: Session, ws: Workspace, config: ConfigRecord) -> WorkspaceResult:
     row = session.scalars(select(WorkspaceResult).where(
         WorkspaceResult.workspace_id == ws.id, WorkspaceResult.config_id == config.id,
@@ -364,7 +522,7 @@ def _result_row(session: Session, ws: Workspace, config: ConfigRecord) -> Worksp
 
 def _ensure_results(session: Session, ws: Workspace) -> None:
     for job in _jobs(session, ws):
-        if not job.final:
+        if not job.final and job.mode != JobMode.DEPLOY.value:
             _result_row(session, ws, job.config)
 
 
@@ -414,7 +572,8 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
     doc = target_document(session, ws)
     objective = doc["objective"]
     metric, better = objective["metric"], objective["direction"]
-    jobs = [j for j in _jobs(session, ws) if j.config_id == row.config_id and not j.final]
+    jobs = [j for j in _jobs(session, ws) if j.config_id == row.config_id and not j.final
+            and j.mode != JobMode.DEPLOY.value]
     measured = [(j, r) for j in jobs if (r := _measured(session, j)) is not None]
     names = [metric, *[line["metric"] for line in doc.get("redlines") or []]]
     series: dict[str, list[float]] = {name: [] for name in names}
