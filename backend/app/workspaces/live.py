@@ -146,5 +146,9 @@ def import_live(session: Session, endpoint_id: str, image: str = "") -> ledger.F
                *args]
     found = parse(shlex.join(command))
     found_recipe = with_image(found.recipe, vocab.image)
-    return ledger.Found(recipe=found_recipe, notes=[*found.notes, *dropped],
+    # The command carries no image (the vocabulary's is set after), nor the
+    # weights' path (the target's): neither is something dropped.
+    notes = [n for n in found.notes if "no image in the command" not in n
+             and "weights were at" not in n]
+    return ledger.Found(recipe=found_recipe, notes=[*notes, *dropped],
                         model=ref.model, origin_ref=f"{ref.address} (SGLang {version})")
