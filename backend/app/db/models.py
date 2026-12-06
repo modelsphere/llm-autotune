@@ -88,6 +88,14 @@ class RunKind(StrEnum):
     # a baseline canary (starts at the health gate, never launches, never tears
     # down); unlike a baseline it IS a search measurement and ranks.
     EXTERNAL = "external"
+    # A workspace's deployment (a job in mode "deploy"): launched and gated
+    # like an experiment, then held at SERVING on the allocation until the
+    # agent releases it. Benchmarks of it are EXTERNAL runs pointed at it.
+    DEPLOYMENT = "deployment"
+
+
+# The run kinds that launch an engine and hold it for someone to use.
+HELD_KINDS = frozenset({RunKind.POLICY_LAUNCH.value, RunKind.DEPLOYMENT.value})
 
 
 # Legacy marker. Before the baseline config was unified with search configs, a
@@ -1835,6 +1843,8 @@ class JobStatus(StrEnum):
     LAUNCHING = "launching"
     GATING = "gating"
     BENCHMARKING = "benchmarking"
+    # A deployment, up and kept until released.
+    SERVING = "serving"
     RELEASING = "releasing"
     DONE = "done"
     FAILED = "failed"
@@ -1844,9 +1854,20 @@ class JobStatus(StrEnum):
 JOB_TERMINAL = frozenset({JobStatus.DONE.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value})
 
 
+class JobMode(StrEnum):
+    # Launch, gate, benchmark, release: one measurement.
+    MEASURE = "measure"
+    # Launch, gate, then serve on the allocation until released (a deployment).
+    DEPLOY = "deploy"
+    # Gate and benchmark a serving deployment: no launch, no release.
+    BENCH = "bench"
+
+
 class Job(Base):
     """One measurement of one config: launch it, gate on liveness, run the
-    benchmark, release the engine (app/control/orchestrator/jobs.py).
+    benchmark, release the engine (app/control/orchestrator/jobs.py). In a
+    workspace a job may instead keep its engine up (mode "deploy": the
+    agent's deployment) or benchmark one that is up (mode "bench").
 
     A job waits in the machine queue like anything else and runs as a run with
     no campaign: what it launches is its config record, on the machines it
@@ -1901,6 +1922,13 @@ class Job(Base):
         ForeignKey("allocations.id"), nullable=True, index=True
     )
     final: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    mode: Mapped[str] = mapped_column(
+        String(16), default=JobMode.MEASURE.value, server_default="measure"
+    )
+    # A bench job's deployment (the deploy job whose engine it measures).
+    deployment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("jobs.id"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

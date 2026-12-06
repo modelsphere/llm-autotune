@@ -112,6 +112,8 @@ from app.datasets.profiles import (
     DatasetProfileError,
 )
 from app.db.models import (
+    HELD_KINDS,
+    JOB_TERMINAL,
     TERMINAL_RUN_STATES,
     TERMINAL_SESSION_STATES,
     Allocation,
@@ -124,6 +126,7 @@ from app.db.models import (
     CandidateStatus,
     Event,
     Job,
+    JobMode,
     JobStatus,
     LeaseEndMode,
     LeaseState,
@@ -1584,6 +1587,9 @@ class Supervisor:
                 Job.allocation_id.is_not(None),
             ).order_by(Job.id)
         ).all():
+            if job.mode == JobMode.BENCH.value:
+                self._place_on_deployment(session, job)
+                continue
             row = session.get(Allocation, job.allocation_id)
             if row is None or row.status != AllocationStatus.HELD.value:
                 continue
@@ -1610,6 +1616,47 @@ class Supervisor:
                     cards = free[:world]
                 self._create_run(session, plan, machine, None, cards, blockers, job=job)
                 break
+
+    def _place_on_deployment(self, session: Session, job: Job) -> None:
+        """A bench job on its deployment: an EXTERNAL run against the engine,
+        once it serves and nothing else is benchmarking it (two benchmarks at
+        once would measure each other). A deployment that is gone ends it."""
+        deployment = session.get(Job, job.deployment_id) if job.deployment_id else None
+        engine = job_book.live_run(session, deployment) if deployment is not None else None
+        if deployment is None or deployment.status in JOB_TERMINAL or (
+            deployment.cancel_requested_at is not None
+        ):
+            job_book.refuse(session, job, "deployment_gone",
+                            f"deployment {job.deployment_id} is no longer up")
+            return
+        if engine is None or engine.status != RunStatus.SERVING.value:
+            return  # still coming up
+        busy = session.scalars(
+            select(Run.id).where(
+                Run.launch_run_id == engine.id,
+                Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
+            ).limit(1)
+        ).first()
+        if busy is not None:
+            return
+        run = Run(
+            job_id=job.id,
+            benchmark_slug=job.benchmark_slug,
+            machine_id=engine.machine_id,
+            kind=RunKind.EXTERNAL.value,
+            status=RunStatus.HEALTH_CHECK.value,
+            endpoint_url=engine.endpoint_url,
+            gpu_indices=[],  # the cards are the deployment's
+            service_port=0,
+            launch_run_id=engine.id,
+            started_at=_now(),
+        )
+        session.add(run)
+        session.flush()
+        job_book.placed(job, _now())
+        self._event(session, "run_scheduled", run_id=run.id, job_id=job.id,
+                    payload={"deployment": deployment.id, "engine_run": engine.id,
+                             "endpoint": engine.endpoint_url})
 
     def _place_job_gang(
         self,
@@ -1865,6 +1912,9 @@ class Supervisor:
             campaign_id=campaign.id if job is None else None,
             candidate_id=candidate.id if candidate is not None else None,
             job_id=job.id if job is not None else None,
+            kind=(RunKind.DEPLOYMENT.value
+                  if job is not None and job.mode == JobMode.DEPLOY.value
+                  else RunKind.EXPERIMENT.value),
             # The benchmark a job runs is its own, recorded like its files.
             benchmark_slug=job.benchmark_slug if job is not None else "",
             machine_id=machine.id,
@@ -2317,8 +2367,9 @@ class Supervisor:
                 why = (outcome.raw or {}).get("failure_class") or "health_check"
                 self._fail(session, run, why, outcome.error)
                 return
-            if run.kind == RunKind.POLICY_LAUNCH.value:
-                # A delegated launch is FOR the policy, not for a benchmark:
+            if run.kind in HELD_KINDS:
+                # A delegated launch (or a workspace's deployment) is FOR the
+                # policy (the agent), not for a benchmark:
                 # healthy means hold it here until released. Benchmarks of it
                 # are separate EXTERNAL runs pointed at this endpoint.
                 if handle is not None:
@@ -2425,7 +2476,7 @@ class Supervisor:
     def _advance_baseline(self, session: Session, run: Run) -> None:
         """A run against an endpoint the platform did not launch: health-check
         then benchmark it. No launch, no teardown."""
-        campaign = run.campaign
+        campaign = plan_of(run)
         served_model = campaign.served_model_name
 
         if run.status == RunStatus.HEALTH_CHECK.value:
@@ -2566,7 +2617,9 @@ class Supervisor:
             # numbers it gets are the per-node width and the node count — for a
             # single-node run that is (cards, 1), exactly as before.
             session = Session.object_session(run)
-            machine_count = len(nodes_of(session, run.id)) if session is not None else 1
+            # A benchmark of a held engine runs on that engine's nodes.
+            engine_run = run.launch_run_id or run.id
+            machine_count = len(nodes_of(session, engine_run)) if session is not None else 1
             machine_count = max(1, machine_count)
             context["hardware"] = {
                 "cards_per_machine": max(1, cards // machine_count)
@@ -2873,7 +2926,7 @@ class Supervisor:
         # offers back every member, not just the master.
         if cleaned:
             self._release_run_machines(session, run)
-        if run.kind == RunKind.POLICY_LAUNCH.value:
+        if run.kind in HELD_KINDS:
             self._stop_benchmarks_of(session, run)
 
     def _stop_benchmarks_of(self, session: Session, launch: Run) -> None:
@@ -2959,8 +3012,8 @@ class Supervisor:
         """
         if run.kind == RunKind.BASELINE.value:
             return  # a measurement of something we did not launch; not ours to retry
-        if run.kind in (RunKind.POLICY_LAUNCH.value, RunKind.EXTERNAL.value):
-            return  # the policy decides whether to retry its own requests
+        if run.kind in HELD_KINDS or run.kind == RunKind.EXTERNAL.value:
+            return  # the policy (or the job) decides whether to retry its own requests
         if run.candidate is None:
             return  # a job queues itself again (jobs.sync)
         if not is_infrastructure(run.failure_class):

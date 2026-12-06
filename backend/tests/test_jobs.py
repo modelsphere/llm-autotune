@@ -117,7 +117,8 @@ def test_a_job_launches_its_config_and_measures_it_with_no_campaign():
                                                 Result.source == "llmbench")).one()
         assert result.config_id == job.config_id and result.method == "llmbench"
         assert job.benchmark_hash == "4bb0fdbe" == result.benchmark_hash
-        assert [job.steps[k]["status"] for k in job_book.STEPS] == ["done"] * 4
+        assert {k: v["status"] for k, v in job.steps.items()} == dict.fromkeys(
+            ("launch", "gate", "benchmark", "release"), "done")
         assert job.attempts == 1 and job.deadline is not None
         assert s.scalars(select(Event).where(Event.job_id == job_id,
                                              Event.kind == "job_done")).first()
