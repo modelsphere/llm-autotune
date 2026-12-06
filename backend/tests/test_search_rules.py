@@ -92,7 +92,7 @@ async def test_the_agent_hears_its_grant_running_out_and_an_idle_deployment(stac
 async def test_a_config_with_a_settled_mean_is_noted_and_still_measured(stack):  # noqa: F811
     http, sup, factory, configs = stack
     wid, agent = await _running(http, sup, configs)
-    for i in range(5):
+    for _ in range(5):
         r = await http.post(f"/workspaces/{wid}/jobs", headers=agent,
                             json={"config": configs[1]})
         assert "note" not in r.json()
