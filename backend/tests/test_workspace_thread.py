@@ -1,0 +1,131 @@
+"""The workspace's message thread, its events, pause and resume, and its
+summary (plan P3), through /api/v1 and the worker's ticks."""
+
+from __future__ import annotations
+
+from sqlalchemy import select
+
+from app.db.models import Allocation, Workspace
+from tests.test_workspaces import _ticks, _workspace, stack  # noqa: F401
+
+
+async def _running(http, sup, configs, capabilities=()):
+    if capabilities:
+        r = await http.post("/agents", json={"kind": "chatty", "version": "1", "contract": "1",
+                                             "hosting": "external",
+                                             "capabilities": list(capabilities)})
+        assert r.status_code == 201, r.text
+    ws = await _workspace(http, configs)
+    wid = ws["id"]
+    if capabilities:
+        with sup.session_factory() as s:
+            row = s.get(Workspace, int(wid))
+            row.agent = {**row.agent, "kind": "chatty", "capabilities": list(capabilities)}
+            s.commit()
+    await http.post(f"/workspaces/{wid}/confirm")
+    _ticks(sup, 1)
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    return wid, {"Authorization": f"Bearer {token}"}
+
+
+async def test_the_thread_carries_steers_asks_and_answers_by_the_contract(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent = await _running(http, sup, configs, capabilities=("steer", "ask"))
+    msgs = f"/workspaces/{wid}/messages"
+
+    steer = await http.post(msgs, json={"kind": "steer", "text": "Leave speculative decoding."},
+                            headers={"Idempotency-Key": "s1"})
+    assert steer.status_code == 201, steer.text
+    again = await http.post(msgs, json={"kind": "steer", "text": "Leave speculative decoding."},
+                            headers={"Idempotency-Key": "s1"})
+    assert again.json()["id"] == steer.json()["id"]
+    query = await http.post(msgs, json={"kind": "query", "text": "How is it going?"})
+    assert query.status_code == 422 and query.json()["error"]["code"] == "not_supported_by_agent"
+    as_agent = await http.post(msgs, json={"kind": "steer", "text": "x"}, headers=agent)
+    assert as_agent.status_code == 422, "the agent does not steer"
+
+    blocking = await http.post(msgs, json={"kind": "ask", "text": "tp=4?", "blocking": True,
+                                           "default": "stay"}, headers=agent)
+    assert blocking.json()["error"]["code"] == "blocking_not_allowed"
+    no_default = await http.post(msgs, json={"kind": "ask", "text": "tp=4?"}, headers=agent)
+    assert no_default.status_code == 422
+    ask = (await http.post(msgs, json={"kind": "ask", "text": "Shall I try tp=4?",
+                                       "default": "Without an answer I stay at tp=2."},
+                           headers=agent)).json()
+    assert ask["status"] == "open" and ask["default"].startswith("Without")
+    assert [m["id"] for m in (await http.get(msgs, params={"open": True})).json()["items"]] == [
+        ask["id"]]
+    own = await http.post(msgs, json={"kind": "answer", "text": "yes", "in_reply_to": ask["id"]},
+                          headers=agent)
+    assert own.status_code == 422, "the agent does not answer its own question"
+    answer = await http.post(msgs, json={"kind": "answer", "text": "Yes, try it.",
+                                         "in_reply_to": ask["id"]})
+    assert answer.status_code == 201 and answer.json()["in_reply_to"] == ask["id"]
+    assert (await http.get(msgs, params={"open": True})).json()["items"] == []
+
+    inbox = (await http.get(f"/workspaces/{wid}/agent/inbox", headers=agent)).json()["items"]
+    assert [m["kind"] for m in inbox] == ["notice", "steer", "answer"]
+    assert inbox[0]["notice"]["type"] == "started" and "started" in inbox[0]["body"]
+    assert inbox[1]["text"] == "Leave speculative decoding." and inbox[1]["from"] == "admin"
+
+    events = (await http.get(f"/workspaces/{wid}/events", headers=agent)).json()["items"]
+    kinds = [e["kind"] for e in events]
+    assert kinds[:3] == ["workspace.created", "workspace.confirmed", "workspace.running"]
+    assert kinds.count("workspace.message") == 3, "steer, ask, answer: the retry made none"
+    assert all(e["subject"] == {"type": "workspace", "id": wid} for e in events)
+    later = (await http.get(f"/workspaces/{wid}/events",
+                            params={"after": events[-2]["id"]})).json()["items"]
+    assert [e["id"] for e in later] == [events[-1]["id"]]
+
+
+async def test_pause_gives_the_cards_back_and_resume_takes_up_the_time_left(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent = await _running(http, sup, configs)
+    job = (await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[1]},
+                           headers=agent)).json()
+    dep = (await http.post(f"/workspaces/{wid}/deployments", json={"config": configs[2]},
+                           headers=agent)).json()
+    _ticks(sup, 2)
+    refused = await http.post(f"/workspaces/{wid}/pause", headers=agent)
+    assert refused.status_code == 403, "a person pauses"
+    paused = await http.post(f"/workspaces/{wid}/pause")
+    assert paused.status_code == 202 and paused.json()["status"] == "paused"
+    _ticks(sup, 4)
+    assert (await http.get(f"/jobs/{job['id']}", headers=agent)).json()["status"] == "cancelled"
+    assert (await http.get(f"/workspaces/{wid}/deployments/{dep['id']}",
+                           headers=agent)).json()["status"] in ("released", "releasing")
+    with factory() as s:
+        first = s.scalars(select(Allocation).order_by(Allocation.id)).first()
+        assert first.status == "released"
+    beat = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={"doing": "waiting"},
+                           headers=agent)
+    assert beat.status_code == 200, "a paused workspace's agent stays reachable"
+    late = await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[1]}, headers=agent)
+    assert late.status_code == 409
+
+    resumed = await http.post(f"/workspaces/{wid}/resume")
+    assert resumed.json()["status"] == "waiting"
+    _ticks(sup, 1)
+    back = (await http.get(f"/workspaces/{wid}")).json()
+    assert back["status"] == "running"
+    with factory() as s:
+        second = s.scalars(select(Allocation).order_by(Allocation.id.desc())).first()
+        assert second.id != first.id and second.status == "held"
+        assert 115 <= second.minutes <= 120, "the time left, not the whole grant again"
+    inbox = (await http.get(f"/workspaces/{wid}/agent/inbox", headers=agent)).json()["items"]
+    assert [m["notice"]["type"] for m in inbox if m["kind"] == "notice"] == [
+        "started", "pause", "resumed"]
+
+    again = (await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[1]},
+                             headers={**agent, "Idempotency-Key": "after"})).json()
+    _ticks(sup, 8)
+    assert (await http.get(f"/jobs/{again['id']}", headers=agent)).json()["status"] == "done"
+    summary = (await http.get(f"/workspaces/{wid}/summary", headers=agent)).json()
+    assert summary["status"] == "running" and summary["best"]["config"] == configs[1]
+    assert summary["start"]["config"] == configs[0] and summary["start"]["runs"] == 0
+    assert summary["usage"]["card_hours"] == summary["usage"]["hours"] * 4
+    assert {t["direction"] for t in summary["tried"]} == {"memory and KV cache"}
+
+    await http.post(f"/workspaces/{wid}/pause")
+    stopped = await http.post(f"/workspaces/{wid}/stop")
+    assert stopped.json()["status"] == "stopped", "a paused workspace stops at once"

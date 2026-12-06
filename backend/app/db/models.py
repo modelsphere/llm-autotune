@@ -1389,6 +1389,9 @@ class Event(Base):
     campaign_id: Mapped[int | None] = mapped_column(ForeignKey("campaigns.id"), nullable=True)
     run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id"), nullable=True)
     job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, index=True)
+    workspace_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workspaces.id"), nullable=True, index=True
+    )
     payload: Mapped[dict] = mapped_column(JsonCol, default=dict)
 
 
@@ -1773,6 +1776,9 @@ class EngineVocabulary(Base):
     entries: Mapped[list] = mapped_column(JsonCol, default=list)
     # What could not be read, and where descriptions came from.
     notes: Mapped[list] = mapped_column(JsonCol, default=list)
+    # {flag: direction} for the flags the direction rules do not know, as an
+    # agent classified them from their help (app/workspaces/insights.py).
+    directions: Mapped[dict] = mapped_column(JsonCol, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -2056,6 +2062,10 @@ class Workspace(Base):
         DateTime(timezone=True), nullable=True
     )
     stop_reason: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    # Paused: the cards given back and the clock stopped. `run_minutes` is
+    # the run time used before the last pause; resume asks for what is left.
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    run_minutes: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -2077,6 +2087,7 @@ class WorkspaceResult(Base):
     workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id"), index=True)
     config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"))
     declared: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    declared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     final_check_job_id: Mapped[int | None] = mapped_column(
         ForeignKey("jobs.id"), nullable=True
     )
@@ -2098,8 +2109,17 @@ class WorkspaceMessage(Base):
     workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id"), index=True)
     author: Mapped[str] = mapped_column(String(128))  # "platform", "agent", a username
     to: Mapped[str] = mapped_column(String(16), default="agent")  # agent | user
-    kind: Mapped[str] = mapped_column(String(16), default="notice")  # notice | message
+    # notice (the platform's), or what a person or the agent wrote: steer,
+    # query, review, answer (a person); ask, answer (the agent).
+    kind: Mapped[str] = mapped_column(String(16), default="notice")
+    # A notice's subject ({"stop": {...}}); for a written message, its fields.
     body: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    text: Mapped[str] = mapped_column(Text, default="", server_default="")
+    in_reply_to: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # An ask or a query: open until answered.
+    status: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

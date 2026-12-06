@@ -17,7 +17,7 @@ import anyio
 import httpx
 from fastapi import APIRouter, Body, Depends, Header, Query
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -31,6 +31,7 @@ from app.db.base import get_async_session
 from app.db.models import (
     AgentKindRow,
     ConfigRecord,
+    Event,
     Job,
     JobMode,
     Machine,
@@ -43,7 +44,7 @@ from app.db.models import (
 )
 from app.evaluation.llmbench import LLMBenchClient
 from app.reporting.run_log import read_run_log
-from app.workspaces import core
+from app.workspaces import core, insights, vitals
 from app.workspaces import targets as target_book
 
 router = APIRouter(tags=["Workspaces"])
@@ -308,6 +309,24 @@ async def stop_workspace(workspace_id: int, db: AsyncSession = Depends(get_async
                       lambda s, ws: core.request_stop(s, ws, by=principal.actor, reason=reason))
 
 
+@router.post("/workspaces/{workspace_id}/pause", status_code=202,
+             summary="Release the cards and stop the clock")
+async def pause_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    _owner_only(principal)
+    return await _act(db, workspace_id, principal,
+                      lambda s, ws: core.pause(s, ws, actor=principal.actor))
+
+
+@router.post("/workspaces/{workspace_id}/resume", status_code=202,
+             summary="Queue the cards again for the time left")
+async def resume_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    _owner_only(principal)
+    return await _act(db, workspace_id, principal,
+                      lambda s, ws: core.resume(s, ws, actor=principal.actor))
+
+
 @router.post("/workspaces/{workspace_id}/agent/token", status_code=201,
              tags=["Agent hosting"],
              summary="Issue the workspace token an external agent runs with (shown once)")
@@ -336,10 +355,12 @@ async def workspace_jobs(workspace_id: int, db: AsyncSession = Depends(get_async
                          principal: Principal = Depends(get_principal)):
     def _list(session: Session) -> dict[str, Any]:
         _visible(session, workspace_id, principal)
+        ws = session.get(Workspace, workspace_id)
         jobs = session.scalars(select(Job).where(
             Job.workspace_id == workspace_id, Job.mode != JobMode.DEPLOY.value,
         ).order_by(Job.id.desc())).all()
-        return {"items": [job_out(session, j) for j in jobs], "next_cursor": None}
+        known = insights.measurements(session, ws)
+        return {"items": [job_out(session, j, known) for j in jobs], "next_cursor": None}
 
     return await db.run_sync(_list)
 
@@ -478,9 +499,7 @@ async def usage(workspace_id: int, body: dict[str, Any] = Body(...),
     return {"llm_tokens_left": left}
 
 
-def _message_out(m: WorkspaceMessage) -> dict[str, Any]:
-    return {"id": str(m.id), "from": m.author, "to": m.to, "kind": m.kind, "body": m.body,
-            "at": m.created_at.isoformat() if m.created_at else None}
+_message_out = core.message_out
 
 
 @router.get("/workspaces/{workspace_id}/agent/inbox", tags=["Agent hosting"],
@@ -735,3 +754,148 @@ async def deployment_metrics(workspace_id: int, deployment_id: str,
         raise ApiError(502, "upstream_failed",
                        f"the engine answered {answer.status_code} on /metrics")
     return answer.text
+
+
+# -- insights ------------------------------------------------------------------------------
+
+
+@router.get("/workspaces/{workspace_id}/insights/noise", summary="How noisy the measurement is")
+async def workspace_noise(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    return await db.run_sync(
+        lambda s: insights.noise(s, _visible(s, workspace_id, principal)))
+
+
+@router.get("/workspaces/{workspace_id}/insights/directions",
+            summary="The image's flags grouped by what they change, and which were tried")
+async def workspace_directions(workspace_id: int, image: str | None = None,
+                               db: AsyncSession = Depends(get_async_session),
+                               principal: Principal = Depends(get_principal)):
+    return await db.run_sync(
+        lambda s: insights.directions(s, _visible(s, workspace_id, principal), image))
+
+
+@router.put("/workspaces/{workspace_id}/insights/directions",
+            summary="Agent: classify the image's flags the rules do not know")
+async def classify_directions(workspace_id: int, body: dict[str, Any] = Body(...),
+                              db: AsyncSession = Depends(get_async_session),
+                              principal: Principal = Depends(get_principal)):
+    answers = body.get("directions")
+    if not isinstance(answers, dict) or not all(isinstance(v, str) for v in answers.values()):
+        raise ApiError(422, "invalid", "directions is {flag: direction}",
+                       [{"path": "/directions", "message": "expected an object of strings"}])
+
+    def _save(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        image = body.get("image") or insights.image_of(
+            session.get(ConfigRecord, int(ws.search["start"])))
+        try:
+            saved = insights.save_directions(session, image, answers)
+        except ValueError as exc:
+            raise ApiError(422, "invalid", str(exc),
+                           [{"path": "/directions", "message": "not accepted"}]) from exc
+        return {"image": image, "saved": saved}
+
+    out = await db.run_sync(_save)
+    await db.commit()
+    return out
+
+
+@router.get("/workspaces/{workspace_id}/vitals",
+            summary="Each measurement's vitals and flags, and each config against the start")
+async def workspace_vitals(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    return await db.run_sync(
+        lambda s: vitals.workspace_vitals(s, _visible(s, workspace_id, principal)))
+
+
+# -- the message thread, events, summary ------------------------------------------------------
+
+
+@router.get("/workspaces/{workspace_id}/messages", summary="The message thread, oldest first")
+async def list_messages(workspace_id: int, open: bool = False, after: str | None = None,
+                        limit: int = Query(100, ge=1, le=500),
+                        db: AsyncSession = Depends(get_async_session),
+                        principal: Principal = Depends(get_principal)):
+    after_id = int(after) if after and after.isdigit() else 0
+
+    def _list(session: Session) -> dict[str, Any]:
+        _visible(session, workspace_id, principal)
+        query = select(WorkspaceMessage).where(WorkspaceMessage.workspace_id == workspace_id,
+                                               WorkspaceMessage.id > after_id)
+        if open:
+            query = query.where(WorkspaceMessage.status == "open")
+        rows = session.scalars(query.order_by(WorkspaceMessage.id).limit(limit + 1)).all()
+        items = [core.message_out(m) for m in rows[:limit]]
+        return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
+
+    return await db.run_sync(_list)
+
+
+@router.post("/workspaces/{workspace_id}/messages", status_code=201, summary="Add a message")
+async def post_message(workspace_id: int, body: dict[str, Any] = Body(...),
+                       idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                       db: AsyncSession = Depends(get_async_session),
+                       principal: Principal = Depends(get_principal)):
+    def _post(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        author = "agent" if principal.is_agent else principal.actor
+        if idempotency_key:
+            again = session.scalars(select(WorkspaceMessage).where(
+                WorkspaceMessage.workspace_id == ws.id, WorkspaceMessage.author == author,
+                WorkspaceMessage.idempotency_key == idempotency_key)).first()
+            if again is not None:
+                return again.id
+        try:
+            row = core.post_message(session, ws, author=author, from_agent=principal.is_agent,
+                                    body=body)
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+        row.idempotency_key = idempotency_key
+        return row.id
+
+    message_id = await db.run_sync(_post)
+    await db.commit()
+    return await db.run_sync(lambda s: core.message_out(s.get(WorkspaceMessage, message_id)))
+
+
+def _event_out(e: Event) -> dict[str, Any]:
+    head, _, rest = e.kind.partition("_")
+    if e.job_id is not None and head != "workspace":
+        subject = {"type": "job", "id": str(e.job_id)}
+    else:
+        subject = {"type": "workspace", "id": str(e.workspace_id or "")}
+    return {"id": str(e.id), "at": e.ts.isoformat() if e.ts else None,
+            "kind": f"{head}.{rest}" if rest else head, "subject": subject,
+            "actor": e.actor, "data": dict(e.payload or {})}
+
+
+@router.get("/workspaces/{workspace_id}/events",
+            summary="Everything that happens on the workspace, in order")
+async def workspace_events(workspace_id: int, after: str | None = None,
+                           kind: str | None = None, limit: int = Query(200, ge=1, le=1000),
+                           db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    after_id = int(after) if after and after.isdigit() else 0
+
+    def _list(session: Session) -> dict[str, Any]:
+        _visible(session, workspace_id, principal)
+        jobs = select(Job.id).where(Job.workspace_id == workspace_id)
+        query = select(Event).where(
+            or_(Event.workspace_id == workspace_id, Event.job_id.in_(jobs)),
+            Event.id > after_id,
+        )
+        if kind:
+            query = query.where(Event.kind == kind.replace(".", "_", 1))
+        rows = session.scalars(query.order_by(Event.id).limit(limit + 1)).all()
+        items = [_event_out(e) for e in rows[:limit]]
+        return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
+
+    return await db.run_sync(_list)
+
+
+@router.get("/workspaces/{workspace_id}/summary", summary="Where the run stands, or how it ended")
+async def workspace_summary(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    return await db.run_sync(
+        lambda s: core.summary(s, _visible(s, workspace_id, principal)))

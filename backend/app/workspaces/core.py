@@ -78,7 +78,8 @@ class WorkspaceRefused(ValueError):
 
 
 def _event(session: Session, ws: Workspace, kind: str, **payload) -> None:
-    session.add(Event(actor="worker", kind=f"workspace_{kind}",
+    actor = str(payload.get("actor") or payload.get("by") or "worker")[:64]
+    session.add(Event(actor=actor, kind=f"workspace_{kind}", workspace_id=ws.id,
                       payload={"workspace": ws.id, **payload}))
 
 
@@ -250,7 +251,7 @@ def request_stop(session: Session, ws: Workspace, *, by: str, reason: str) -> No
     if ws.status in (WorkspaceStatus.STOPPED.value,):
         return
     if ws.status in (WorkspaceStatus.READY.value, WorkspaceStatus.WAITING.value,
-                     WorkspaceStatus.DRAFT.value):
+                     WorkspaceStatus.DRAFT.value, WorkspaceStatus.PAUSED.value):
         ws.stop_reason = reason
         _finish(session, ws)
         return
@@ -262,6 +263,149 @@ def request_stop(session: Session, ws: Workspace, *, by: str, reason: str) -> No
         _event(session, ws, "stop_requested", by=by, reason=reason)
     ws.status = WorkspaceStatus.STOPPING.value
     ws.updated_at = now()
+
+
+def _grant_minutes(ws: Workspace) -> float:
+    return float(ws.grant.get("hours") or 0) * 60
+
+
+def pause(session: Session, ws: Workspace, *, actor: str) -> None:
+    """Give the cards back and stop the clock. What is measuring is cancelled
+    and the deployments released (the agent asks again after resume, with
+    its idempotency keys); the agent is told, and stays reachable."""
+    if ws.status == WorkspaceStatus.PAUSED.value:
+        return
+    if ws.status != WorkspaceStatus.RUNNING.value:
+        raise WorkspaceRefused(f"workspace is {ws.status}; only a running one pauses",
+                               code="state_conflict", status=409)
+    moment = now()
+    left = max(0.0, ((as_utc(ws.deadline) or moment) - moment).total_seconds() / 60)
+    ws.run_minutes = max(0.0, _grant_minutes(ws) - left)
+    live = [j for j in _jobs(session, ws) if j.status not in JOB_TERMINAL]
+    for job in live:
+        job_book.cancel_job(session, job, actor=actor, reason="workspace paused")
+    for row in session.scalars(select(WorkspaceResult).where(
+        WorkspaceResult.workspace_id == ws.id, WorkspaceResult.final_check_status == "running",
+    )):
+        row.final_check_status = ""
+        row.final_check_problems = [{"path": "", "message": "paused before it ended; "
+                                     "declare it final again"}]
+    allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+    if allocation is not None:
+        alloc_book.release_allocation(session, allocation, reason="workspace paused")
+    ws.status = WorkspaceStatus.PAUSED.value
+    ws.paused_at = moment
+    ws.updated_at = moment
+    notice(session, ws, {"pause": {"by": actor, "minutes_left": round(left, 1),
+                                   "cancelled_jobs": [str(j.id) for j in live]}})
+    _event(session, ws, "paused", actor=actor, jobs=[j.id for j in live],
+           minutes_used=round(ws.run_minutes, 1))
+
+
+def resume(session: Session, ws: Workspace, *, actor: str) -> None:
+    """Queue the cards again for the time left; the agent is told when they
+    are held, and picks up where it was."""
+    if ws.status != WorkspaceStatus.PAUSED.value:
+        raise WorkspaceRefused(f"workspace is {ws.status}, not paused", code="state_conflict",
+                               status=409)
+    left = int(_grant_minutes(ws) - (ws.run_minutes or 0))
+    if left < 1:
+        request_stop(session, ws, by=actor, reason="deadline")
+        return
+    grant = ws.grant
+    row = alloc_book.request_allocation(
+        session, machine_names=[c["machine"] for c in grant["cards"]],
+        cards=grant["cards"][0]["count"], minutes=left,
+        origin_kind="workspace", origin_ref=f"workspace {ws.id}", actor=actor,
+    )
+    ws.allocation_id = row.id
+    ws.status = WorkspaceStatus.WAITING.value
+    ws.updated_at = now()
+    _event(session, ws, "resumed", actor=actor, allocation=row.id, minutes=left)
+
+
+# -- the message thread -------------------------------------------------------------------
+
+# Who may write what. A person: steer, query, review, answer. The agent: ask,
+# answer. Kinds an agent kind does not declare are refused.
+PERSON_KINDS = ("steer", "query", "review", "answer")
+AGENT_KINDS = ("ask", "answer")
+# The capability a kind needs from the agent kind (an answer needs none).
+NEEDS = {"steer": "steer", "query": "query", "review": "review", "ask": "ask"}
+
+
+def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bool,
+                 body: dict[str, Any]) -> WorkspaceMessage:
+    kind = str(body.get("kind") or "")
+    allowed = AGENT_KINDS if from_agent else PERSON_KINDS
+    if kind not in allowed:
+        raise WorkspaceRefused(
+            f"{'the agent' if from_agent else 'a person'} writes {', '.join(allowed)}",
+            [{"path": "/kind", "message": f"expected one of {', '.join(allowed)}"}])
+    need = NEEDS.get(kind)
+    if need and need not in (ws.agent.get("capabilities") or []):
+        raise WorkspaceRefused(
+            f"agent kind {ws.agent.get('kind')} does not take {kind!r} messages",
+            [{"path": "/kind", "message": "not declared by the agent kind"}],
+            code="not_supported_by_agent")
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise WorkspaceRefused("a message has text", [{"path": "/text", "message": "required"}])
+    if body.get("blocking"):
+        raise WorkspaceRefused(
+            "an ask blocks only during Brief; during the run it carries a default",
+            [{"path": "/blocking", "message": "not allowed while running"}],
+            code="blocking_not_allowed")
+    if kind == "ask" and not str(body.get("default") or "").strip():
+        raise WorkspaceRefused(
+            "an ask during the run says what the agent does without an answer",
+            [{"path": "/default", "message": "required"}])
+    if ws.status in (WorkspaceStatus.STOPPED.value,):
+        raise WorkspaceRefused("the workspace has stopped", code="state_conflict", status=409)
+    asked = None
+    reply = body.get("in_reply_to")
+    if reply is not None:
+        asked = session.get(WorkspaceMessage, int(reply)) if str(reply).isdigit() else None
+        if asked is None or asked.workspace_id != ws.id:
+            raise WorkspaceRefused(f"no message {reply} in this workspace",
+                                   [{"path": "/in_reply_to", "message": "unknown"}],
+                                   code="not_found", status=404)
+    if kind == "answer":
+        if asked is None or asked.kind not in ("ask", "query"):
+            raise WorkspaceRefused("an answer replies to an ask or a query",
+                                   [{"path": "/in_reply_to", "message": "required"}])
+        if (asked.kind == "ask") == from_agent:
+            raise WorkspaceRefused("answer the other side's question",
+                                   [{"path": "/in_reply_to", "message": "your own question"}])
+        asked.status = "answered"
+    row = WorkspaceMessage(
+        workspace_id=ws.id, author=author, to="user" if from_agent else "agent", kind=kind,
+        text=text, in_reply_to=asked.id if asked is not None else None,
+        status="open" if kind in ("ask", "query") else "",
+        body={"default": str(body["default"])} if body.get("default") else {},
+        annotations=dict(body.get("annotations") or {}), created_at=now(),
+    )
+    session.add(row)
+    session.flush()
+    _event(session, ws, "message", actor=author, message=row.id, message_kind=kind)
+    return row
+
+
+def message_out(m: WorkspaceMessage) -> dict[str, Any]:
+    """A message as the contract has it; `body` keeps a notice's subject as
+    it was sent (agents written against the first cut read it)."""
+    notice_ = None
+    if m.kind == "notice" and len(m.body or {}) == 1:
+        (kind, data), = m.body.items()
+        notice_ = {"type": kind, **(data if isinstance(data, dict) else {"value": data})}
+    return {
+        "id": str(m.id), "at": m.created_at.isoformat() if m.created_at else None,
+        "from": m.author, "to": m.to, "kind": m.kind, "text": m.text or "",
+        "in_reply_to": str(m.in_reply_to) if m.in_reply_to else None,
+        "blocking": False, "default": (m.body or {}).get("default") if m.kind == "ask" else None,
+        "status": m.status or None, "notice": notice_, "body": dict(m.body or {}),
+        "annotations": dict(m.annotations or {}),
+    }
 
 
 def advance(session: Session) -> None:
@@ -280,13 +424,15 @@ def _advance_one(session: Session, ws: Workspace) -> None:
     allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
     if ws.status == WorkspaceStatus.WAITING.value:
         if allocation is not None and allocation.status == AllocationStatus.HELD.value:
+            resumed = ws.started_at is not None
             ws.status = WorkspaceStatus.RUNNING.value
-            ws.started_at = moment
+            ws.started_at = ws.started_at or moment
+            ws.paused_at = None
             ws.deadline = allocation.deadline
             ws.updated_at = moment
-            notice(session, ws, {"started": {"deadline": ws.deadline.isoformat(),
-                                             "cards": allocation.held_cards}})
-            _event(session, ws, "running", cards=allocation.held_cards)
+            notice(session, ws, {"resumed" if resumed else "started": {
+                "deadline": ws.deadline.isoformat(), "cards": allocation.held_cards}})
+            _event(session, ws, "running", cards=allocation.held_cards, resumed=resumed)
         return
     _follow_final_checks(session, ws)
     _ensure_results(session, ws)
@@ -650,6 +796,7 @@ def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
         )):
             other.declared = ""
         row.declared = "best"
+        row.declared_at = now()
         _event(session, ws, "declared", result=row.id, declared="best", actor=actor)
         return
     if row.final_check_status == "running":
@@ -693,7 +840,7 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
                 WorkspaceResult.workspace_id == ws.id, WorkspaceResult.declared == "final",
             )):
                 other.declared = ""
-            row.declared = "final"
+            row.declared, row.declared_at = "final", now()
         notice(session, ws, {"final_check": {"result": str(row.id),
                                              "status": row.final_check_status,
                                              "problems": problems}})
@@ -771,4 +918,59 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         "created_at": ws.created_at.isoformat() if ws.created_at else None,
         "updated_at": ws.updated_at.isoformat() if ws.updated_at else None,
         "annotations": dict(ws.annotations or {}),
+    }
+
+
+# -- the summary ------------------------------------------------------------------------
+
+
+def run_hours(ws: Workspace) -> float:
+    """Run time used: what was used before the last pause, and the time on
+    the cards since."""
+    minutes = float(ws.run_minutes or 0)
+    if ws.status in (WorkspaceStatus.RUNNING.value, WorkspaceStatus.STOPPING.value,
+                     WorkspaceStatus.STOPPED.value) and ws.deadline is not None:
+        end = as_utc(ws.stopped_at) if ws.stopped_at else now()
+        segment = _grant_minutes(ws) - minutes - max(
+            0.0, (as_utc(ws.deadline) - end).total_seconds() / 60)
+        minutes += max(0.0, segment)
+    return round(minutes / 60, 2)
+
+
+def summary(session: Session, ws: Workspace) -> dict[str, Any]:
+    """Where the run stands, or how it ended: the final result (one per
+    workspace), the best so far, the start, the directions tried, usage."""
+    from app.workspaces import insights
+
+    rows = {r["config"]["id"]: r for r in results(session, ws)}
+    start = rows.get(str(ws.search["start"]))
+
+    def brief(r: dict[str, Any] | None) -> dict[str, Any] | None:
+        if r is None:
+            return None
+        obj = r.get("objective") or {}
+        return {"result": r["id"], "config": r["config"]["id"], "gain": obj.get("gain"),
+                "runs": r["runs"], "cv": obj.get("cv"), "mean": obj.get("mean")}
+
+    final = next((r for r in rows.values() if r["declared"] == "final"), None)
+    feasible = [r for r in rows.values() if r["feasible"] and r.get("objective")]
+    declared_best = next((r for r in rows.values() if r["declared"] == "best"), None)
+    leader = max(feasible, key=lambda r: r["objective"].get("gain") or 0.0, default=None)
+    found = insights.directions(session, ws)
+    cards = sum(c["count"] for c in ws.grant.get("cards") or [])
+    hours = run_hours(ws)
+    return {
+        "status": ws.status,
+        "outcome": ws.outcome or None,
+        "final": {**brief(final), "final_check": final["final_check"]} if final else None,
+        "best": brief(declared_best or leader),
+        "best_declared": declared_best is not None,
+        "start": brief(start) or {"config": str(ws.search["start"]), "runs": 0, "cv": None},
+        "measured_configs": len([r for r in rows.values() if r["runs"]]),
+        "tried": [{"direction": g["name"], "configs": g["configs"], "best_gain": g["best_gain"]}
+                  for g in found["groups"] if g["tried"]],
+        "untried": found["untried"],
+        "usage": {"hours": hours, "card_hours": round(hours * cards, 2),
+                  "llm_tokens": int(ws.llm_input_tokens + ws.llm_output_tokens)},
+        "report": None,
     }
