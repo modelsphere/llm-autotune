@@ -129,3 +129,37 @@ async def test_pause_gives_the_cards_back_and_resume_takes_up_the_time_left(stac
     await http.post(f"/workspaces/{wid}/pause")
     stopped = await http.post(f"/workspaces/{wid}/stop")
     assert stopped.json()["status"] == "stopped", "a paused workspace stops at once"
+
+
+async def test_agent_events_compare_and_the_model(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent = await _running(http, sup, configs)
+    base = f"/workspaces/{wid}"
+    bad = await http.post(f"{base}/agent/events", json={"kind": "round"}, headers=agent)
+    assert bad.status_code == 422
+    person = await http.post(f"{base}/agent/events", json={"kind": "agent.round"})
+    assert person.status_code == 403
+    made = await http.post(f"{base}/agent/events", headers=agent, json={
+        "kind": "agent.round_digest", "text": "tried cuda graphs", "data": {"gain": False}})
+    assert made.status_code == 201, made.text
+    assert made.json()["kind"] == "agent.round_digest"
+    assert made.json()["data"]["text"] == "tried cuda graphs"
+    listed = (await http.get(f"{base}/events", params={"kind": "agent.round_digest"})).json()
+    assert [e["id"] for e in listed["items"]] == [made.json()["id"]]
+
+    jobs = [(await http.post(f"{base}/jobs", json={"config": c}, headers=agent)).json()["id"]
+            for c in (configs[0], configs[1])]
+    _ticks(sup, 10)
+    side = (await http.get(f"{base}/compare", params={"jobs": ",".join(jobs)},
+                           headers=agent)).json()
+    assert side["reference"] == jobs[0] and side["jobs"][1]["objective_change_pct"] == 20.0
+    row = next(m for m in side["metrics"] if m["metric"].endswith("total_tpm_card_norm"))
+    assert row["values"] == [100.0, 120.0] and row["change_pct"] == [20.0]
+    one = await http.get(f"{base}/compare", params={"jobs": jobs[0]}, headers=agent)
+    assert one.status_code == 422
+    unknown = await http.get(f"{base}/compare", params={"jobs": f"{jobs[0]},999"},
+                             headers=agent)
+    assert unknown.status_code == 404
+
+    model = (await http.get(f"{base}/model", headers=agent)).json()
+    assert model["model_path"] == "/models/qwen" and model["status"] == "not read"

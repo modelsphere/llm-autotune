@@ -372,8 +372,52 @@ class Supervisor:
             job_book.sync(session)
             from app.workspaces import core as workspaces
 
-            workspaces.advance(session)
+            for ws in workspaces.advance(session):
+                self._read_for_workspace(session, ws)
             session.commit()
+
+    def _read_for_workspace(self, session: Session, ws) -> None:
+        """Read, in the background, what a workspace's agent will ask about
+        and the platform does not know yet: its images' flags and env vars,
+        and the model's own config. On the first machine of its allocation,
+        as a policy session's are read on its machine."""
+        from app.control.engines import model_facts, vocabulary_store
+        from app.control.launch.base import DeploymentDriver
+        from app.db.models import EngineVocabulary, ModelConfig
+        from app.workspaces import core as workspaces
+
+        try:
+            allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+            names = list((allocation.held_cards or {}) if allocation else [])
+            machine = session.scalars(
+                select(Machine).where(Machine.name == names[0])).first() if names else None
+            if machine is None:
+                return
+            info = self._machine_info(machine)
+            driver = self._driver_for(info)
+            if getattr(type(driver), "run_in_image", None) in (
+                None, DeploymentDriver.run_in_image
+            ):
+                return
+            engine, images, model_path = workspaces.images_and_model(session, ws)
+            for image in images:
+                if vocabulary_store.needs_reading(session, engine, image):
+                    vocabulary_store.in_background(
+                        self.session_factory, ("image", image),
+                        lambda image=image: EngineVocabulary(**vocabulary_store.read_image(
+                            driver, info, engine, image)),
+                    )
+            if images and model_path and vocabulary_store.needs_model_reading(
+                session, model_path
+            ):
+                vocabulary_store.in_background(
+                    self.session_factory, ("model", model_path),
+                    lambda: ModelConfig(**model_facts.read_model(
+                        driver, info, images[0], model_path,
+                        self.settings.engine_vocab_timeout_seconds)),
+                )
+        except Exception:  # noqa: BLE001 - an extra, never a reason to fail a workspace
+            logger.exception("could not start reading for workspace %s", ws.id)
 
     def _run_plugin_steps(self, session: Session) -> None:
         """Each enabled plugin's tick steps, each in a savepoint: a step that
