@@ -156,6 +156,14 @@ def set_flag(engine: str, items: list[Any] | None, key: str, value: Any) -> list
     take them for the value. A flag not yet present is appended."""
     items = list(items or [])
     found = _positions(engine, items, key)
+    if not found:
+        # A key the flag catalog does not know keeps its own spelling
+        # ("cuda-graph-max-bs"), while what is on the list reads back in the
+        # parser's ("cuda_graph_max_bs"): look for it that way too, or a
+        # removal misses it and a change appends a duplicate.
+        spelled, _ = _canonical(engine, "--" + key.lstrip("-"), True)
+        if spelled != key:
+            found = _positions(engine, items, spelled)
     last = found[-1] if found else None
     replacement = None if value is None else _rendered(engine, key, value, last)
     drop = {i for arg in found for i in range(arg.start, arg.start + arg.width)}

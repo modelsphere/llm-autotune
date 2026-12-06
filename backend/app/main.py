@@ -170,6 +170,7 @@ app.include_router(settings.router, prefix=api_prefix)
 # The product API (docs/rework/openapi.yaml), with its own error shape.
 v1.install(app)
 app.include_router(v1_configs.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_configs.engine_router, prefix=v1.V1_PREFIX)
 app.include_router(v1_benchmarks.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_jobs.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_workspaces.router, prefix=v1.V1_PREFIX)

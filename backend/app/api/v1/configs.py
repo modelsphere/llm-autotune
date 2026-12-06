@@ -227,3 +227,129 @@ async def import_config(
         "existed": existed,
         "dropped": [{"what": note} for note in found.notes],
     }
+
+
+# -- would it launch --------------------------------------------------------------------
+
+
+def _vocabulary_row(session: Session, image: str):
+    from app.db.models import EngineVocabulary
+
+    return session.scalars(select(EngineVocabulary).where(EngineVocabulary.image == image)
+                           .order_by(EngineVocabulary.id.desc()).limit(1)).first()
+
+
+def check(session: Session, ref: Any, cards: int | None = None) -> dict[str, Any]:
+    """Everything a launch of the config would meet, without launching it or
+    storing it. Never refuses: the answer is the point."""
+    from fnmatch import fnmatch
+
+    from app.campaign_rules import ALLOWED_ENGINES
+    from app.control.engines import rules
+    from app.control.engines import vocabulary as vocab_mod
+    from app.control.recipe.render import chart_commands
+    from app.control.recipe.shape import shape
+    from app.ledger import refs
+
+    try:
+        recipe, files, _ = refs.build(session, ref)
+    except refs.RefRefused as exc:
+        if exc.status == 404:
+            raise ApiError(404, exc.code, str(exc),
+                           [{"path": exc.path, "message": str(exc)}]) from exc
+        return {"ok": False, "problems": [{"path": exc.path, "message": str(exc)}]}
+    problems: list[dict[str, Any]] = []
+    if recipe.engine not in ALLOWED_ENGINES:
+        problems.append({"path": "/config/engine",
+                         "message": f"engine must be {'|'.join(sorted(ALLOWED_ENGINES))}"})
+    flags = recipe.flags()
+    env = {f"env.{k}": v for k, v in recipe.env().items()}
+    keys = [*(f"--{k.lstrip('-')}" for k in flags), *env]
+    for key in keys:
+        hit = next((p for p in rules.never() if fnmatch(key, p) or fnmatch(key.lstrip("-"), p)),
+                   None)
+        if hit:
+            problems.append({"path": f"/config/{key}",
+                             "message": f"{key} is the platform's to set ({hit})"})
+    row = _vocabulary_row(session, recipe.image)
+    vocabulary_status = "none"
+    if row is not None and row.status != "failed":
+        vocabulary_status = row.status
+        vocab = vocab_mod.from_row(row)
+        # Only the engine's own variables, and only when the image's list of
+        # them was read: the container's other env (the GPU runtime's) is not
+        # the engine's to read.
+        mine = {k: v for k, v in env.items()
+                if k.split(".", 1)[1].startswith(f"{recipe.engine.upper()}_")}
+        env_problems = vocab_mod.unknown_env_problems(mine, vocab) if vocab.names("env") else []
+        for p in vocab_mod.unknown_flag_problems(flags, vocab, recipe.engine) + env_problems:
+            problems.append({"path": f"/config/{p['param']}", "message": p["message"]})
+    try:
+        world = shape(recipe).total_gpus
+    except Exception as exc:  # noqa: BLE001
+        world = None
+        problems.append({"path": "/config/values", "message": f"no parallel layout: {exc}"})
+    if cards is not None and world is not None and world != cards:
+        problems.append({"path": "/cards", "message": f"the config launches on {world} card(s), "
+                                                       f"not {cards}"})
+    try:
+        commands = chart_commands(recipe)
+    except Exception as exc:  # noqa: BLE001
+        commands = {}
+        problems.append({"path": "/config", "message": f"cannot render the command: {exc}"})
+    return {
+        "ok": not problems, "problems": problems, "cards": world, "engine": recipe.engine,
+        "image": recipe.image, "flags": flags, "env": recipe.env(), "files": sorted(files),
+        "commands": commands, "vocabulary": vocabulary_status,
+        "config_hash": config_hash(recipe, files),
+    }
+
+
+@router.post("/check", summary="Whether a config would launch, without launching it")
+async def check_config(body: dict[str, Any] = Body(...),
+                       db: AsyncSession = Depends(get_async_session),
+                       _: Principal = Depends(get_principal)):
+    cards = body.get("cards")
+    if cards is not None and (not isinstance(cards, int) or isinstance(cards, bool)):
+        raise ApiError(422, "invalid", "cards is a whole number",
+                       [{"path": "/cards", "message": "expected an integer"}])
+    return await db.run_sync(lambda s: check(s, body.get("config"), cards))
+
+
+engine_router = APIRouter(prefix="/engine", tags=["Ledger"])
+
+
+@engine_router.get("/vocabulary", summary="What an engine image accepts")
+async def engine_vocabulary(image: str = Query(..., max_length=512),
+                            kind: str = Query("", pattern="^(|flag|env)$"),
+                            query: str = Query("", max_length=200),
+                            direction: str | None = None,
+                            db: AsyncSession = Depends(get_async_session),
+                            _: Principal = Depends(get_principal)):
+    """Flags and env vars, read once per image digest, each with its
+    direction (the rules, else what an agent classified)."""
+    from app.control.engines import vocabulary as vocab_mod
+    from app.workspaces import insights
+
+    def _read(session: Session) -> dict[str, Any]:
+        row = _vocabulary_row(session, image)
+        if row is None or row.status == "failed":
+            raise ApiError(404, "not_found", f"no vocabulary for {image}: the image has not "
+                           "been read" + (f" ({'; '.join(row.notes or [])})" if row else ""))
+        directions = insights.image_flags(row) or {}
+        entries = []
+        for e in vocab_mod.lookup(vocab_mod.annotate(vocab_mod.from_row(row)),
+                                  kind=kind, query=query, level=""):
+            name = e.get("name", "")
+            flag = insights.normal_flag(name if e.get("kind") != "env" else f"env.{name}")
+            d = directions.get(flag)
+            if direction and d != direction:
+                continue
+            entries.append({**e, "direction": d})
+        return {"image": {"tag": row.image, "digest": row.image_digest}, "engine": row.engine,
+                "version": row.engine_version, "status": row.status,
+                "flags": [e for e in entries if e.get("kind") != "env"],
+                "env": [e for e in entries if e.get("kind") == "env"],
+                "notes": list(row.notes or [])}
+
+    return await db.run_sync(_read)
