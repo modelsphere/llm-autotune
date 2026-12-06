@@ -556,3 +556,10 @@ def compare(session: Session, ws: Workspace, job_ids: list[int], filter_: str = 
                     for k in keys],
         "missing": len({k for t in tables for k in t if not filter_ or filter_ in k} - set(keys)),
     }
+
+
+def note_for(session: Session, ws: Workspace, config_id: int) -> str | None:
+    """Said beside a new measurement of a config whose mean is already known."""
+    values = [m.value for m in measurements(session, ws)
+              if m.job.config_id == config_id and m.value is not None]
+    return settled_note(len(values), _cv(values))

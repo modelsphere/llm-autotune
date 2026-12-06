@@ -402,7 +402,16 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
 
     job_id = await db.run_sync(_add)
     await db.commit()
-    return await db.run_sync(lambda s: job_out(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: _with_note(s, s.get(Job, job_id)))
+
+
+def _with_note(session: Session, job: Job) -> dict[str, Any]:
+    """A new measurement, and a note when its config's mean is already known."""
+    out = job_out(session, job)
+    note = insights.note_for(session, session.get(Workspace, job.workspace_id), job.config_id)
+    if note:
+        out["note"] = note
+    return out
 
 
 @router.get("/workspaces/{workspace_id}/results", summary="One row per measured config")
@@ -653,7 +662,7 @@ async def benchmark_deployment(workspace_id: int, deployment_id: str,
 
     job_id = await db.run_sync(_add)
     await db.commit()
-    return await db.run_sync(lambda s: job_out(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: _with_note(s, s.get(Job, job_id)))
 
 
 async def _engine(db: AsyncSession, workspace_id: int, deployment_id: str,
