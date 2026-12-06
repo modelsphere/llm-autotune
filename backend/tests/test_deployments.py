@@ -99,6 +99,14 @@ async def test_deployments_are_kept_up_and_benchmarked_on_the_allocation(stack):
     _ticks(sup, 4)
     assert (await http.get(f"{base}/{d1['id']}")).json()["status"] == "released"
     assert (await http.get(f"/workspaces/{wid}")).json()["status"] == "stopped"
+    events = (await http.get(f"/workspaces/{wid}/events")).json()["items"]
+    told = [(e["kind"], e["data"].get("deployment")) for e in events
+            if e["kind"].startswith("deployment.")]
+    assert ("deployment.serving", int(d1["id"])) in told
+    assert ("deployment.released", int(d2["id"])) in told
+    done = next(e for e in events if e["kind"] == "job.done"
+                and e["data"]["job"] == int(b1.json()["id"]))
+    assert done["data"]["mode"] == "bench" and done["data"]["deployment"] == int(d1["id"])
 
 
 async def test_exec_taints_a_deployment_and_the_grant_caps_their_number(stack, monkeypatch):  # noqa: F811
