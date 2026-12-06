@@ -303,11 +303,12 @@ async def _act(db: AsyncSession, workspace_id: int, principal: Principal, fn) ->
 
 @router.post("/workspaces/{workspace_id}/confirm",
              summary="Start it: the allocation joins the queue")
-async def confirm_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+async def confirm_workspace(workspace_id: int, body: dict[str, Any] = Body(default={}),
+                            db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
     _owner_only(principal)
     return await _act(db, workspace_id, principal,
-                      lambda s, ws: core.confirm(s, ws, actor=principal.actor))
+                      lambda s, ws: core.confirm(s, ws, actor=principal.actor, body=body or {}))
 
 
 @router.post("/workspaces/{workspace_id}/stop", status_code=202, summary="End the run")

@@ -192,7 +192,17 @@ async def import_config(
     elif kind == "catalog":
         found = await _catalog(db, settings)
     elif kind == "live":
-        raise ApiError(422, "not_supported", "importing from a live replica comes with Setup (P4)")
+        from app.workspaces import live
+
+        def _live(session: Session) -> ledger.Found:
+            return live.import_live(session, str(settings.get("endpoint") or ""),
+                                    str(settings.get("image") or ""))
+
+        try:
+            found = await db.run_sync(_live)
+        except live.LiveImportRefused as exc:
+            raise ApiError(exc.status, exc.code, str(exc),
+                           [{"path": "/live", "message": str(exc)}]) from exc
     elif kind in sources:
         source = sources[kind]
 

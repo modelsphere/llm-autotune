@@ -198,7 +198,7 @@ async def test_errors_have_the_product_api_shape(stack):
     assert "unknown source 'ftp'" in unknown.json()["error"]["message"]
     assert two.json()["error"]["code"] == "invalid"
     assert missing.status_code == 404 and missing.json()["error"]["code"] == "not_found"
-    assert live.json()["error"]["code"] == "not_supported"
+    assert live.status_code == 404 and live.json()["error"]["code"] == "not_found"  # not an ep_ id
     assert anonymous.status_code == 401
     assert anonymous.json()["error"]["code"] == "unauthenticated"
 

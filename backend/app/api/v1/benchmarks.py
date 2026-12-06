@@ -60,35 +60,38 @@ def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled 
     }
 
 
+def lock(body: dict[str, Any], client: LLMBenchClient | None = None) -> dict[str, Any]:
+    """Compile a benchmark in any form, create it on LLMBench and lock it.
+    Blocking; ApiError says why not."""
+    client = client or LLMBenchClient()
+    try:
+        compiled = forms.compile_benchmark(body, client)
+    except ValueError as exc:  # the spec's own validation
+        raise ApiError(422, "invalid", str(exc)) from exc
+    if compiled.problems:
+        raise ApiError(422, "invalid", "the benchmark is not valid", compiled.problems)
+    slug = str(compiled.doc["slug"])
+    try:
+        ensure_document(client, compiled.doc, slug)
+    except (BenchmarkRefused, ValueError) as exc:
+        raise ApiError(409, "conflict", str(exc)) from exc
+    held = client.get_benchmark(slug) or {}
+    drift = forms.differences(compiled.doc, held)
+    if drift:
+        raise ApiError(
+            409, "conflict",
+            f"LLMBench already holds another benchmark as {slug}",
+            [{"path": "", "message": d} for d in drift],
+        )
+    return _out(held, client, compiled)
+
+
 @router.post("", summary="S4: compile a benchmark and lock it")
 async def create_benchmark(
     body: dict[str, Any] = Body(...),
     _: Principal = Depends(get_principal),
 ):
-    def _create() -> dict[str, Any]:
-        client = LLMBenchClient()
-        try:
-            compiled = forms.compile_benchmark(body, client)
-        except ValueError as exc:  # the spec's own validation
-            raise ApiError(422, "invalid", str(exc)) from exc
-        if compiled.problems:
-            raise ApiError(422, "invalid", "the benchmark is not valid", compiled.problems)
-        slug = str(compiled.doc["slug"])
-        try:
-            ensure_document(client, compiled.doc, slug)
-        except (BenchmarkRefused, ValueError) as exc:
-            raise ApiError(409, "conflict", str(exc)) from exc
-        held = client.get_benchmark(slug) or {}
-        drift = forms.differences(compiled.doc, held)
-        if drift:
-            raise ApiError(
-                409, "conflict",
-                f"LLMBench already holds another benchmark as {slug}",
-                [{"path": "", "message": d} for d in drift],
-            )
-        return _out(held, client, compiled)
-
-    return await anyio.to_thread.run_sync(_create)
+    return await anyio.to_thread.run_sync(lambda: lock(body))
 
 
 @router.get("/{slug}", summary="A benchmark, in every form")

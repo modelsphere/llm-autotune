@@ -244,6 +244,30 @@ class DatasetProfileClient:
         frozen = body.get("frozen", body) if isinstance(body, dict) else body
         return [d for d in frozen or [] if isinstance(d, dict)]
 
+    def freeze(self, profile_id: int, build_row_id: int, name: str) -> dict[str, Any]:
+        """Freeze one build of a profile this platform created: a file that never
+        changes, which retention leaves alone."""
+        return self._json(
+            "POST", f"/replay-datasets/profiles/{profile_id}/builds/{build_row_id}/freeze",
+            "freeze the sample", json={"name": name},
+        )
+
+    def delete_frozen(self, name: str) -> None:
+        """Delete a frozen dataset this platform froze. A missing one is gone."""
+        response = self._request("DELETE", f"/replay-datasets/frozen/{name}")
+        if response.status_code not in (204, 404) and response.status_code >= 400:
+            raise DatasetProfileError(_refusal("delete the frozen dataset", response))
+
+    def frozen_content(self, name: str) -> bytes:
+        """A frozen dataset's requests, one per line (decompressed)."""
+        import gzip
+
+        response = self._request("GET", f"/replay-datasets/frozen/{name}/download")
+        if response.status_code >= 400:
+            raise DatasetProfileError(_refusal("read the frozen dataset", response))
+        body = response.content
+        return gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body
+
     def builds(self, profile_id: int, limit: int = 10) -> list[dict[str, Any]]:
         body = self._json(
             "GET", f"/replay-datasets/profiles/{profile_id}/builds", "read the builds",

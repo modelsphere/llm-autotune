@@ -235,12 +235,24 @@ def _kind(session: Session, ws: Workspace) -> AgentKindRow | None:
     ).order_by(AgentKindRow.id.desc())).first()
 
 
+def wanted(ws: Workspace) -> bool:
+    """While it runs, while its agent writes its plan (Brief), and from a
+    Brief on through the wait for cards: the pod that wrote the plan runs it."""
+    from app.workspaces import brief
+
+    if ws.status in UP or brief.in_brief(ws):
+        return True
+    return ws.status == St.WAITING.value and (ws.brief or {}).get("status") == brief.CONFIRMED
+
+
 def reconcile(session: Session) -> None:
     """Every hosted agent's pod as its workspace wants it."""
     # A pod is wanted while the workspace runs, and removed once after.
+    statuses = (*UP, St.READY.value, St.WAITING.value)
     live = [w for w in session.scalars(select(Workspace).where(or_(
-        Workspace.status.in_(UP), Workspace.pod_applied.is_(True),
-    )).order_by(Workspace.id)).all() if (w.agent or {}).get("hosting") == "hosted"]
+        Workspace.status.in_(statuses), Workspace.pod_applied.is_(True),
+    )).order_by(Workspace.id)).all() if (w.agent or {}).get("hosting") == "hosted"
+        and (w.status in UP or w.pod_applied or wanted(w))]
     if not live:
         return
     conf = settings(session)
@@ -268,7 +280,7 @@ def _one(session: Session, kube, conf: dict[str, Any], ws: Workspace) -> None:
 
     name = name_of(ws)
     state = _state(ws)
-    if ws.status in UP:
+    if wanted(ws):
         if not state.get("applied"):
             kind = _kind(session, ws)
             if kind is None or not (kind.pod or {}).get("containers"):
