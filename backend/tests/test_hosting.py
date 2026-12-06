@@ -1,0 +1,139 @@
+"""Agent hosting (plan P3d): the platform runs a hosted kind's pod for a
+workspace while it runs, takes it down on pause and stop, keeps its volume,
+and gives it a fresh token and the LLM endpoint the settings name, never
+writing either into the pod's spec."""
+
+from __future__ import annotations
+
+from app.db.models import Cluster, LlmEndpoint, Workspace
+from app.workspaces import hosting
+from tests.test_workspaces import _ticks, stack  # noqa: F401
+
+POD = {"containers": [
+    {"name": "runtime", "image": "reg/agent:1", "command": ["node", "/app/main.ts"],
+     "env": {"TA_URL": "{api}", "TA_WORKSPACE": "{workspace}", "TA_TOKEN": "{token}",
+             "TA_LLM_BASE_URL": "{llm.base_url}", "TA_LLM_MODEL": "{llm.model}",
+             "TA_LLM_API_KEY": "{llm.api_key}", "STYLE": "{params.style}"},
+     "mounts": {"/ws": "ws", "/runtime": "runtime"}},
+    {"name": "sandbox", "image": "reg/sandbox:1", "env": {"TA_TOKEN": "{token}"},
+     "mounts": {"/ws": "ws"}, "workdir": "/ws"},
+]}
+
+
+class FakeKube:
+    def __init__(self):
+        self.objects: dict[tuple[str, str], dict] = {}
+        self.deleted: list[tuple[str, str]] = []
+
+    def apply(self, manifest):
+        for item in manifest if isinstance(manifest, list) else [manifest]:
+            self.objects[(item["kind"].lower(), item["metadata"]["name"])] = item
+            if item["kind"] == "StatefulSet":
+                name = item["metadata"]["name"] + "-0"
+                self.objects[("pod", name)] = {"spec": {"nodeName": "a100-5"}, "status": {
+                    "phase": "Running", "containerStatuses": [
+                        {"ready": True, "restartCount": 0, "state": {"running": {}}}] * 2}}
+
+    def get(self, resource, name):
+        return self.objects.get((resource, name))
+
+    def delete(self, resource, name):
+        self.deleted.append((resource, name))
+        self.objects.pop((resource, name), None)
+        if resource == "statefulset":
+            self.objects.pop(("pod", f"{name}-0"), None)
+
+    def logs(self, selector, tail=200):
+        return f"logs of {selector}"
+
+
+async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):  # noqa: F811
+    http, sup, factory, configs = stack
+    kube = FakeKube()
+    monkeypatch.setattr(hosting, "kube_for", lambda session, conf: kube)
+    with factory() as s:
+        s.add(Cluster(id=7, name="agents", namespace="agents"))
+        endpoint = LlmEndpoint(id=3, name="kimi", base_url="http://llm/v1/", model="kimi-k3")
+        endpoint.set_api_key("sk-secret")
+        s.add(endpoint)
+        s.commit()
+
+    bad = await http.post("/agents", json={"kind": "ta", "version": "1", "contract": "1",
+                                           "hosting": "hosted"})
+    assert bad.status_code == 422 and bad.json()["error"]["problems"][0]["path"] == "/pod"
+    kind = await http.post("/agents", json={"kind": "ta", "version": "1", "contract": "1",
+                                            "hosting": "hosted", "pod": POD,
+                                            "capabilities": ["steer"]})
+    assert kind.status_code == 201, kind.text
+    assert kind.json()["image"] == "reg/agent:1"
+
+    r = await http.post("/targets", json={"model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": "H100",
+                                          "benchmark": "bench", "objective": "x",
+                                          "model_path": "/models/qwen"})
+    target = r.json()["id"]
+    body = {"name": "hosted", "target": {"id": target}, "search": {"start": {"config": configs[0]}},
+            "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
+            "agent": {"kind": "ta", "params": {"style": "careful"}}}
+    refused = await http.post("/workspaces", json=body)
+    assert refused.status_code == 422 and refused.json()["error"]["code"] == "not_supported"
+
+    nope = await http.put("/agents/hosting", json={"cluster": 99, "api_url": "http://x"})
+    assert nope.status_code == 422
+    put = await http.put("/agents/hosting", json={
+        "cluster": 7, "namespace": "agents", "llm_endpoint": 3, "api_url": "http://plat/api/v1/",
+        "node_selector": {"kubernetes.io/hostname": "a100-5"}, "storage_class": "ceph-block"})
+    assert put.status_code == 200, put.text
+    assert put.json()["api_url"] == "http://plat/api/v1"
+
+    ws = (await http.post("/workspaces", json=body)).json()
+    wid = ws["id"]
+    await http.post(f"/workspaces/{wid}/confirm")
+    _ticks(sup, 1)
+    name = f"agent-ws{wid}"
+    secret = kube.objects[("secret", name)]
+    assert secret["stringData"]["llm_api_key"] == "sk-secret"
+    assert secret["stringData"]["token"].startswith("atk_")
+    sts = kube.objects[("statefulset", name)]
+    spec = sts["spec"]["template"]["spec"]
+    assert spec["nodeSelector"] == {"kubernetes.io/hostname": "a100-5"}
+    assert sts["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] == "ceph-block"
+    env = {e["name"]: e for e in spec["containers"][0]["env"]}
+    assert env["TA_URL"]["value"] == "http://plat/api/v1" and env["TA_WORKSPACE"]["value"] == wid
+    assert env["TA_LLM_BASE_URL"]["value"] == "http://llm/v1" and env["STYLE"]["value"] == "careful"
+    assert env["TA_TOKEN"]["valueFrom"]["secretKeyRef"] == {"name": name, "key": "token"}
+    assert "sk-secret" not in str(sts) and "atk_" not in str(sts), "secrets stay in the Secret"
+    assert spec["containers"][1]["workingDir"] == "/ws"
+    assert spec["initContainers"][0]["command"][-1] == "mkdir -p /data/runtime /data/ws"
+
+    # The token works for the agent, and the workspace shows the pod.
+    token = secret["stringData"]["token"]
+    beat = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={},
+                           headers={"Authorization": f"Bearer {token}"})
+    assert beat.status_code == 200
+    _ticks(sup, 1)
+    shown = (await http.get(f"/workspaces/{wid}")).json()["agent"]["pod"]
+    assert shown["applied"] and shown["pod"]["phase"] == "Running" and shown["pod"]["ready"]
+    assert (await http.post(f"/workspaces/{wid}/agent/restart")).status_code == 202
+    assert ("pod", f"{name}-0") in kube.deleted
+    assert "logs of autotune/workspace=" in (await http.get(f"/workspaces/{wid}/agent/logs")).text
+
+    # Paused: the pod goes, the Secret and the volume stay; resumed: back, a new token.
+    await http.post(f"/workspaces/{wid}/pause")
+    _ticks(sup, 1)
+    assert ("statefulset", name) in kube.deleted and ("secret", name) not in kube.deleted
+    assert ("statefulset", name) not in kube.objects
+    await http.post(f"/workspaces/{wid}/resume")
+    _ticks(sup, 2)
+    assert kube.objects[("secret", name)]["stringData"]["token"] != token
+    assert ("statefulset", name) in kube.objects
+
+    # Stopped: the pod and the Secret go; the old token is dead.
+    await http.post(f"/workspaces/{wid}/stop")
+    _ticks(sup, 3)
+    assert ("secret", name) in kube.deleted and ("statefulset", name) not in kube.objects
+    with factory() as s:
+        row = s.get(Workspace, int(wid))
+        assert row.status == "stopped" and not row.pod_applied
+    dead = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={},
+                           headers={"Authorization": f"Bearer {token}"})
+    assert dead.status_code == 401

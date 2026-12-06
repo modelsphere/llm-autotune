@@ -374,6 +374,10 @@ class ClientApi(K8sApi):
             return "pod"
         if kind == "ConfigMap":
             return "configmap"
+        if kind == "StatefulSet":
+            return "statefulset"
+        if kind == "Secret":
+            return "secret"
         if kind == "LLMService":
             return LLMSVC_RESOURCE
         return f"{self.cluster.k8s_cr_plural}.{self.cluster.k8s_cr_group}"
@@ -465,6 +469,17 @@ class ClientApi(K8sApi):
                 lambda item: self._core.create_namespaced_config_map(self._ns, item),
                 lambda name, item: self._core.replace_namespaced_config_map(name, self._ns, item),
             )
+        # A hosted agent's pod (app/workspaces/hosting.py).
+        if kind == "StatefulSet":
+            return (
+                lambda item: self._apps.create_namespaced_stateful_set(self._ns, item),
+                lambda name, item: self._apps.replace_namespaced_stateful_set(name, self._ns, item),
+            )
+        if kind == "Secret":
+            return (
+                lambda item: self._core.create_namespaced_secret(self._ns, item),
+                lambda name, item: self._core.replace_namespaced_secret(name, self._ns, item),
+            )
         g, v, plural = (
             (LLMSVC_GROUP, LLMSVC_VERSION, LLMSVC_PLURAL) if kind == "LLMService" else self._cr()
         )
@@ -527,6 +542,11 @@ class ClientApi(K8sApi):
                 return self._sanitize(self._core.read_namespaced_config_map(name, self._ns))
             if resource == "endpoints":
                 return self._sanitize(self._core.read_namespaced_endpoints(name, self._ns))
+            if resource == "statefulset":
+                return self._sanitize(self._apps.read_namespaced_stateful_set(name, self._ns))
+            if resource == "secret":
+                found = self._sanitize(self._core.read_namespaced_secret(name, self._ns))
+                return {k: v for k, v in found.items() if k not in ("data", "stringData")}
             if resource == LLMSVC_RESOURCE:
                 return self._custom.get_namespaced_custom_object(
                     LLMSVC_GROUP, LLMSVC_VERSION, self._ns, LLMSVC_PLURAL, name
@@ -556,6 +576,12 @@ class ClientApi(K8sApi):
                 self._core.delete_namespaced_pod(name, self._ns, grace_period_seconds=0)
             elif resource == "configmap":
                 self._core.delete_namespaced_config_map(name, self._ns)
+            elif resource == "statefulset":
+                self._apps.delete_namespaced_stateful_set(
+                    name, self._ns, propagation_policy="Background"
+                )
+            elif resource == "secret":
+                self._core.delete_namespaced_secret(name, self._ns)
             elif resource == LLMSVC_RESOURCE:
                 self._custom.delete_namespaced_custom_object(
                     LLMSVC_GROUP, LLMSVC_VERSION, self._ns, LLMSVC_PLURAL, name
