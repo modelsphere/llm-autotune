@@ -374,6 +374,9 @@ class Supervisor:
 
             for ws in workspaces.advance(session):
                 self._read_for_workspace(session, ws)
+            from app.workspaces import hosting
+
+            hosting.reconcile(session)
             session.commit()
 
     def _read_for_workspace(self, session: Session, ws) -> None:

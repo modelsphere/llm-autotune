@@ -45,7 +45,7 @@ from app.db.models import (
 )
 from app.evaluation.llmbench import LLMBenchClient
 from app.reporting.run_log import read_run_log
-from app.workspaces import core, insights, vitals
+from app.workspaces import core, hosting, insights, vitals
 from app.workspaces import targets as target_book
 
 router = APIRouter(tags=["Workspaces"])
@@ -69,7 +69,8 @@ def _kind_out(row: AgentKindRow) -> dict[str, Any]:
     return {"kind": row.kind, "version": row.version, "image": row.image,
             "contract": row.contract, "hosting": row.hosting,
             "capabilities": list(row.capabilities or []),
-            "params_schema": dict(row.params_schema or {}), "description": row.description,
+            "params_schema": dict(row.params_schema or {}), "pod": dict(row.pod or {}),
+            "description": row.description,
             "registered_at": row.registered_at.isoformat() if row.registered_at else None,
             "actor": row.actor}
 
@@ -103,15 +104,21 @@ async def register_agent(body: dict[str, Any] = Body(...),
     if body["hosting"] not in ("hosted", "external"):
         raise ApiError(422, "invalid", "hosting is hosted or external",
                        [{"path": "/hosting", "message": "unknown"}])
-    if body["hosting"] == "hosted" and not body.get("image"):
-        raise ApiError(422, "invalid", "a hosted kind names its image",
-                       [{"path": "/image", "message": "required"}])
+    pod: dict[str, Any] = {}
+    if body["hosting"] == "hosted":
+        try:
+            pod = hosting.check_pod(body.get("pod"))
+        except hosting.HostingRefused as exc:
+            raise ApiError(422, "invalid", str(exc),
+                           [{"path": "/pod", "message": "required for a hosted kind"}]) from exc
+        body.setdefault("image", pod["containers"][0]["image"])
     taken = (await db.execute(select(AgentKindRow).where(
         AgentKindRow.kind == body["kind"], AgentKindRow.version == str(body["version"]),
     ))).scalars().first()
     if taken is not None:
         if _kind_out(taken)["capabilities"] == list(body.get("capabilities") or []) and \
-                taken.hosting == body["hosting"] and taken.image == (body.get("image") or ""):
+                taken.hosting == body["hosting"] and taken.image == (body.get("image") or "") \
+                and dict(taken.pod or {}) == pod:
             return _kind_out(taken)  # registered already, the same
         raise ApiError(409, "conflict", f"{body['kind']} {body['version']} is registered "
                        "differently; register a new version")
@@ -119,7 +126,7 @@ async def register_agent(body: dict[str, Any] = Body(...),
                        image=str(body.get("image") or ""), contract=str(body["contract"]),
                        hosting=body["hosting"],
                        capabilities=[str(c) for c in body.get("capabilities") or []],
-                       params_schema=dict(body.get("params_schema") or {}),
+                       params_schema=dict(body.get("params_schema") or {}), pod=pod,
                        description=str(body.get("description") or ""), actor=principal.actor)
     db.add(row)
     await db.commit()
@@ -138,8 +145,9 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
         raise ApiError(422, "invalid", f"no agent kind {kind}"
                        + (f" {raw['version']}" if raw.get("version") else ""),
                        [{"path": "/agent/kind", "message": "not registered"}])
-    if row.hosting != "external":
-        raise ApiError(422, "not_supported", "v1 runs external agents; hosted ones come next",
+    if row.hosting == "hosted" and not hosting.settings(session):
+        raise ApiError(422, "not_supported", "this install hosts no agents yet: an admin sets "
+                       "PUT /api/v1/agents/hosting first, or use an external kind",
                        [{"path": "/agent/kind", "message": "hosted"}])
     return {"kind": row.kind, "version": row.version, "params": dict(raw.get("params") or {}),
             "contract": row.contract, "hosting": row.hosting,
@@ -934,3 +942,75 @@ async def workspace_model(workspace_id: int, db: AsyncSession = Depends(get_asyn
                           principal: Principal = Depends(get_principal)):
     return await db.run_sync(
         lambda s: core.model_facts(s, _visible(s, workspace_id, principal)))
+
+
+# -- agent hosting ----------------------------------------------------------------------------
+
+
+def _admin(principal: Principal) -> None:
+    _person(principal)
+    if principal.user.role != UserRole.ADMIN.value:
+        raise ApiError(403, "forbidden", "admins set up agent hosting")
+
+
+@router.get("/agents/hosting", tags=["Agent hosting"], summary="Where hosted agents run")
+async def get_hosting(db: AsyncSession = Depends(get_async_session),
+                      principal: Principal = Depends(get_principal)):
+    _admin(principal)
+    return await db.run_sync(lambda s: hosting.settings(s) or None)
+
+
+@router.put("/agents/hosting", tags=["Agent hosting"], summary="Set where hosted agents run")
+async def put_hosting(body: dict[str, Any] = Body(...),
+                      db: AsyncSession = Depends(get_async_session),
+                      principal: Principal = Depends(get_principal)):
+    """The cluster (by id) and namespace the agents' pods run in, their node
+    selector and tolerations, the storage class of their volumes, the LLM
+    endpoint they get by default, and the address they reach this platform
+    at."""
+    _admin(principal)
+
+    def _put(session: Session) -> dict[str, Any]:
+        try:
+            return hosting.put_settings(session, body, principal.user.id)
+        except hosting.HostingRefused as exc:
+            raise ApiError(422, "invalid", str(exc)) from exc
+
+    out = await db.run_sync(_put)
+    await db.commit()
+    return out
+
+
+@router.post("/workspaces/{workspace_id}/agent/restart", status_code=202,
+             tags=["Agent hosting"], summary="Restart a hosted agent's pod on its volume")
+async def restart_agent(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                        principal: Principal = Depends(get_principal)):
+    _owner_only(principal)
+
+    def _restart(session: Session) -> None:
+        ws = _visible(session, workspace_id, principal)
+        try:
+            hosting.restart(session, ws)
+        except hosting.HostingRefused as exc:
+            raise ApiError(409, "state_conflict", str(exc)) from exc
+        core._event(session, ws, "agent_restart_requested", actor=principal.actor)
+
+    await db.run_sync(_restart)
+    await db.commit()
+    return await db.run_sync(lambda s: core.out(s, s.get(Workspace, workspace_id)))
+
+
+@router.get("/workspaces/{workspace_id}/agent/logs", response_class=PlainTextResponse,
+            tags=["Agent hosting"], summary="A hosted agent's own log")
+async def agent_logs(workspace_id: int, tail: int = Query(200, ge=1, le=5000),
+                     db: AsyncSession = Depends(get_async_session),
+                     principal: Principal = Depends(get_principal)):
+    _owner_only(principal)
+
+    def _read(session: Session) -> str:
+        ws = _visible(session, workspace_id, principal)
+        if (ws.agent or {}).get("hosting") != "hosted":
+            raise ApiError(422, "not_supported", "an external agent keeps its own log")
+        return hosting.logs(session, ws, tail)
+
+    return await db.run_sync(_read)

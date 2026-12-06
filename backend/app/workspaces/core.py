@@ -930,7 +930,10 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
                   "used": {"llm_tokens": ws.llm_input_tokens + ws.llm_output_tokens}},
         "agent": {**agent, "last_heartbeat": ws.last_heartbeat.isoformat()
                   if ws.last_heartbeat else None,
-                  "stalled": stalled(ws), "doing": ws.doing or None},
+                  "stalled": stalled(ws), "doing": ws.doing or None,
+                  **({"pod": {k: v for k, v in (ws.hosting or {}).items()
+                              if k in ("name", "pod", "applied", "error", "applied_at")}}
+                     if agent.get("hosting") == "hosted" else {})},
         "heartbeat_seconds": ws.heartbeat_seconds,
         "queue": queue,
         "allocation": ({"id": str(allocation.id), "status": allocation.status,

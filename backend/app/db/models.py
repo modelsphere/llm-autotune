@@ -2071,6 +2071,12 @@ class Workspace(Base):
     # the run time used before the last pause; resume asks for what is left.
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     run_minutes: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    # A hosted agent's pod (app/workspaces/hosting.py): what the worker last
+    # did and saw of it, and whether it is applied (the worker's index).
+    hosting: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    pod_applied: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), index=True
+    )
     annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -2144,6 +2150,8 @@ class AgentKindRow(Base):
     hosting: Mapped[str] = mapped_column(String(16), default="hosted")
     capabilities: Mapped[list] = mapped_column(JsonCol, default=list)
     params_schema: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # A hosted kind's pod: {containers: [{name, image, command, env, mounts}]}.
+    pod: Mapped[dict] = mapped_column(JsonCol, default=dict)
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     actor: Mapped[str] = mapped_column(String(128), default="", server_default="")
     registered_at: Mapped[datetime] = mapped_column(
