@@ -1157,6 +1157,45 @@ class Dataset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class DatasetRecord(Base):
+    """A dataset Setup built and froze (plan P4, `/api/v1/datasets`): sampled
+    from a production replica's traffic, an LLMBench frozen dataset taken as
+    it is, or a synthetic workload described in numbers. The requests live on
+    LLMBench as a frozen dataset (`frozen_name`); this row is what the
+    platform knows of it: where it came from, its load reading and summary,
+    who made it and how long its content is kept."""
+
+    __tablename__ = "workload_datasets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    # building | frozen | failed | content_deleted
+    status: Mapped[str] = mapped_column(String(24), default="building", index=True)
+    layout: Mapped[str] = mapped_column(String(16), default="closed")
+    # One key: {"online": {...}} | {"frozen": {...}} | {"synthetic": {...}}
+    origin: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    model: Mapped[str] = mapped_column(String(255), default="", index=True)
+    requests: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(128), default="")
+    load: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    summary: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    timing: Mapped[bool] = mapped_column(Boolean, default=False)
+    retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # On LLMBench: the profile sampled from, the build, the frozen dataset.
+    profile_name: Mapped[str] = mapped_column(String(128), default="")
+    profile_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    build_row_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    frozen_name: Mapped[str] = mapped_column(String(128), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str] = mapped_column(String(128), default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    content_deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
 class CampaignOwner(Base):
     """A campaign a plugin runs for something of its own (a managed campaign,
     app/control/managed.py): which plugin, what to call it, and the page it
@@ -2044,7 +2083,9 @@ class Workspace(Base):
     labels: Mapped[list] = mapped_column(JsonCol, default=list)
     status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
     outcome: Mapped[str] = mapped_column(String(16), default="", server_default="")
-    target_id: Mapped[int] = mapped_column(ForeignKey("targets.id"), index=True)
+    # None while a draft's Setup has not made its target yet.
+    target_id: Mapped[int | None] = mapped_column(ForeignKey("targets.id"), index=True,
+                                                  nullable=True)
     target_revision: Mapped[int] = mapped_column(Integer, default=1)
     # {start: config id, bases, levers, stop, notes, datasets, submit}
     search: Mapped[dict] = mapped_column(JsonCol, default=dict)
@@ -2074,6 +2115,13 @@ class Workspace(Base):
     # A hosted agent's pod (app/workspaces/hosting.py): what the worker last
     # did and saw of it, and whether it is applied (the worker's index).
     hosting: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # Setup (plan P4): what the draft asked for, and each step's state
+    # ({"input": {...}, "steps": {name: {status, ...}}}). Empty for a workspace
+    # made from a target id or a track, which needs no setup.
+    setup: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # Brief: the agent's plan, the levers and search datasets it asks for,
+    # and its state (drafting | waiting_for_user | ready | skipped | confirmed).
+    brief: Mapped[dict] = mapped_column(JsonCol, default=dict)
     pod_applied: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), index=True
     )

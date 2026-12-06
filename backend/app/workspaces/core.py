@@ -198,11 +198,17 @@ def create(
     session: Session, body: dict[str, Any], *, owner, actor: str, agent: dict[str, Any],
     idempotency_key: str | None = None,
 ) -> Workspace:
-    """A workspace ready to run. `agent` is the resolved agent kind."""
+    """A workspace ready to run, or a draft Setup builds (app/workspaces/setup.py).
+    `agent` is the resolved agent kind."""
+    from app.workspaces import setup
+
     target_in = body.get("target")
     if not isinstance(target_in, dict):
         raise WorkspaceRefused("a workspace needs a target",
                                [{"path": "/target", "message": "required"}])
+    if "model" in target_in:
+        return setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
+                                  idempotency_key=idempotency_key)
     if "track" in target_in:
         try:
             target = target_book.of_track(session, str(target_in["track"]), actor=actor)
@@ -221,6 +227,10 @@ def create(
         raise WorkspaceRefused(
             "v1 takes a target by id or a track; building one from a model comes with Setup",
             [{"path": "/target", "message": "expected {id} or {track}"}], code="not_supported")
+    if setup.wants_setup(body):
+        return setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
+                                  idempotency_key=idempotency_key, target_id=target.id,
+                                  revision=revision)
     ws = Workspace(
         name=str(body.get("name") or "")[:255],
         owner_id=owner.id,
@@ -265,11 +275,16 @@ def _revoke_tokens(session: Session, ws: Workspace) -> None:
 # -- its life -----------------------------------------------------------------------
 
 
-def confirm(session: Session, ws: Workspace, *, actor: str) -> None:
-    """Ready → waiting: the allocation joins the queue."""
+def confirm(session: Session, ws: Workspace, *, actor: str,
+            body: dict[str, Any] | None = None) -> None:
+    """Ready → waiting: the allocation joins the queue. Refused while the
+    agent's Brief has a blocking question open; keeps the plan as edited."""
+    from app.workspaces import brief as brief_book
+
     if ws.status != WorkspaceStatus.READY.value:
         raise WorkspaceRefused(f"workspace is {ws.status}, not ready", code="state_conflict",
                                status=409)
+    brief_book.confirm(session, ws, body or {}, actor=actor)
     grant = ws.grant
     row = alloc_book.request_allocation(
         session, machine_names=[c["machine"] for c in grant["cards"]],
@@ -388,12 +403,15 @@ def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bo
     text = str(body.get("text") or "").strip()
     if not text:
         raise WorkspaceRefused("a message has text", [{"path": "/text", "message": "required"}])
-    if body.get("blocking"):
+    from app.workspaces import brief as brief_book
+
+    blocking = bool(body.get("blocking"))
+    if blocking and not (from_agent and kind == "ask" and brief_book.in_brief(ws)):
         raise WorkspaceRefused(
             "an ask blocks only during Brief; during the run it carries a default",
             [{"path": "/blocking", "message": "not allowed while running"}],
             code="blocking_not_allowed")
-    if kind == "ask" and not str(body.get("default") or "").strip():
+    if kind == "ask" and not blocking and not str(body.get("default") or "").strip():
         raise WorkspaceRefused(
             "an ask during the run says what the agent does without an answer",
             [{"path": "/default", "message": "required"}])
@@ -420,7 +438,8 @@ def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bo
         text=text, in_reply_to=asked.id if asked is not None else None,
         status="open" if kind in ("ask", "query") else "",
         body={"default": str(body["default"])} if body.get("default") else {},
-        annotations=dict(body.get("annotations") or {}), created_at=now(),
+        annotations={**dict(body.get("annotations") or {}),
+                     **({"blocking": True} if blocking else {})}, created_at=now(),
     )
     session.add(row)
     session.flush()
@@ -440,7 +459,8 @@ def message_out(m: WorkspaceMessage) -> dict[str, Any]:
         "id": str(m.id), "at": m.created_at.isoformat() if m.created_at else None,
         "from": m.author, "to": m.to, "kind": m.kind, "text": m.text or "",
         "in_reply_to": str(m.in_reply_to) if m.in_reply_to else None,
-        "blocking": False, "default": (m.body or {}).get("default") if m.kind == "ask" else None,
+        "blocking": bool((m.annotations or {}).get("blocking")),
+        "default": (m.body or {}).get("default") if m.kind == "ask" else None,
         "status": m.status or None, "notice": notice_, "body": dict(m.body or {}),
         "annotations": dict(m.annotations or {}),
     }
@@ -605,8 +625,11 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
+    # The final check runs the whole benchmark (quality included) where the
+    # target splits it; every other job runs the part measured every run.
+    bench = (doc.get("final_benchmark") or doc["benchmark"]) if final else doc["benchmark"]
     job = job_book.create_job(
-        session, config=config, benchmark_slug=doc["benchmark"]["id"],
+        session, config=config, benchmark_slug=bench["id"],
         machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
         max_minutes=min(left, 240), origin_kind="workspace", origin_ref=f"workspace {ws.id}",
         actor=actor, annotations=annotations,
@@ -938,6 +961,16 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
                     problems.append({"path": line["metric"],
                                      "message": f"{line['metric']} {value} breaks "
                                                 f"{line['op']} {line['value']}"})
+            for q in doc.get("quality") or []:
+                if q.get("floor") is None:
+                    continue
+                metric = f"accuracy[{q['task']}]"
+                value = reader.get(metric)
+                if not isinstance(value, (int, float)):
+                    problems.append({"path": metric, "message": f"{metric} was not reported"})
+                elif value < float(q["floor"]):
+                    problems.append({"path": metric, "message":
+                                     f"{metric} {value} is below its floor {q['floor']}"})
         row.final_check_status = "failed" if problems else "passed"
         row.final_check_problems = problems
         if not problems:
@@ -986,8 +1019,8 @@ def stalled(ws: Workspace) -> bool:
 
 
 def out(session: Session, ws: Workspace) -> dict[str, Any]:
-    doc = target_document(session, ws)
-    target = session.get(Target, ws.target_id)
+    target = session.get(Target, ws.target_id) if ws.target_id else None
+    doc = target_document(session, ws) if target is not None else {"benchmark": {}}
     allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
     queue = None
     if ws.status == WorkspaceStatus.WAITING.value and allocation is not None:
@@ -1005,11 +1038,15 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         "labels": list(ws.labels or []),
         "status": ws.status,
         "outcome": ws.outcome or None,
-        "target": {"id": str(ws.target_id), "revision": ws.target_revision,
+        "target": None if target is None else {
+                   "id": str(ws.target_id), "revision": ws.target_revision,
                    "track": target.track or None,
                    "benchmark_hash": doc["benchmark"].get("benchmark_hash", ""),
                    "validation_dataset": doc.get("validation_dataset")},
-        "search": dict(ws.search or {}),
+        "search": dict((ws.search or {}).get("pending") or ws.search or {}),
+        **({"setup": {n: v.get("status") for n, v in (ws.setup.get("steps") or {}).items()}}
+           if ws.setup else {}),
+        **({"brief": {"status": ws.brief.get("status")}} if ws.brief else {}),
         "grant": {**dict(ws.grant or {}),
                   "deadline": ws.deadline.isoformat() if ws.deadline else None,
                   "used": {"llm_tokens": ws.llm_input_tokens + ws.llm_output_tokens}},

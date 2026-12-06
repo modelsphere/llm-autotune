@@ -263,9 +263,9 @@ async def test_what_v1_does_not_take_is_refused_by_name(stack):
     http, sup, factory, configs = stack
     await _workspace(http, configs)
     for body, code, path in (
-        ({"target": {"model": {"hf_id": "x"}}}, "not_supported", "/target"),
-        ({"target": {"id": "1"}, "search": {"start": {"live": {}}}}, "not_supported",
-         "/search/start"),
+        ({"target": {"model": {"hf_id": "x"}}}, "invalid", "/target/workload"),
+        ({"target": {"id": "1"}, "search": {"start": {"live": {}}}}, "invalid",
+         "/search/start/live/endpoint"),
         ({"target": {"id": "1"}, "search": {"start": {"config": configs[0]}},
           "grant": {"cards": [{"machine": "node-1", "count": 2}], "hours": 1},
           "agent": {"kind": "nope"}}, "invalid", "/agent/kind"),

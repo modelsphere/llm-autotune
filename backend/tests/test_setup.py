@@ -1,0 +1,359 @@
+"""Setup (plan P4): from a model and a production replica to a workspace ready
+to confirm, with the main-flow calls only and no hand-written benchmark or
+target: the replicas the log store has seen, a sample of one frozen with its
+load reading, the start config imported from the live replica, the measurement
+checks, the benchmarks locked and the target made from them, the preflight,
+and then Brief, where the agent's blocking question holds confirm back."""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+
+from app.api.v1 import benchmarks as bench_route
+from app.core import platform_settings
+from app.db.models import DatasetRecord, EngineVocabulary, Machine, MachineState, Workspace
+from app.evaluation.benchmark_spec import BenchmarkSpec
+from app.workspaces import datasets as dataset_book
+from app.workspaces import discovery, live
+from app.workspaces import measurement as measure
+from tests.test_workspaces import _ticks, stack  # noqa: F401
+
+MODEL = "Qwen/Qwen3.6-35B-A3B"
+SERVED = "qwen3.6"
+ADDRESS = "10.0.0.114:8050"
+
+
+class FakeProfiles:
+    """LLMBench's dataset service: one profile per create, builds that are
+    ready on the second look, freezes that keep the build's numbers."""
+
+    profiles: dict[int, dict] = {}
+    builds: dict[int, dict] = {}
+    frozen_names: list[str] = []
+    deleted: list[str] = []
+
+    def __init__(self, *a, **k):
+        pass
+
+    def values(self, body):
+        if body["field"] == "forwarded_to" and body["models"] == [SERVED]:
+            return {"values": [{"value": ADDRESS, "count": 41200},
+                               {"value": "10.0.0.9:8050", "count": 900}]}
+        return {"values": []}
+
+    def create(self, body):
+        pid = len(self.profiles) + 1
+        self.profiles[pid] = {"id": pid, **body}
+        return self.profiles[pid]
+
+    def trigger_build(self, pid):
+        row = len(self.builds) + 1
+        self.builds[row] = {"id": row, "status": "running", "profile": pid, "looks": 0}
+        return row
+
+    def latest_build_row(self, pid):
+        return 0
+
+    def build(self, row):
+        b = self.builds[row]
+        b["looks"] += 1
+        if b["looks"] >= 2:
+            b.update(status="ready", records=1500, sha256="feed",
+                     stats_json={"load": {"category": "moderate", "c_typ": 6, "knee_group": 4},
+                                 "summary": {"input_tokens": {"p50": 3100}},
+                                 "timed": {"windows": 1}})
+        return b
+
+    def freeze(self, pid, row, name):
+        self.frozen_names.append(name)
+        return {"name": name, "records": 1500, "sha256": "feed"}
+
+    def delete_frozen(self, name):
+        self.deleted.append(name)
+
+    def delete(self, pid):
+        self.profiles.pop(pid, None)
+
+    def frozen(self):
+        return [{"name": n, "records": 1500} for n in self.frozen_names]
+
+
+@pytest.fixture(autouse=True)
+def _llmbench(monkeypatch):
+    FakeProfiles.profiles, FakeProfiles.builds = {}, {}
+    FakeProfiles.frozen_names, FakeProfiles.deleted = [], []
+    monkeypatch.setattr(dataset_book, "_client", lambda: FakeProfiles())
+    monkeypatch.setattr("app.datasets.profiles.DatasetProfileClient", FakeProfiles)
+    monkeypatch.setattr(platform_settings, "resolve_sync",
+                        lambda s: types.SimpleNamespace(victorialogs_url="http://vl"))
+    locked: list[dict] = []
+
+    def _lock(body, client=None):
+        spec = BenchmarkSpec.model_validate(body["spec"])
+        locked.append(body["spec"])
+        return {"id": spec.slug, "benchmark_hash": spec.slug[-8:]}
+
+    monkeypatch.setattr(bench_route, "lock", _lock)
+    monkeypatch.setattr(live, "server_info", lambda address, timeout=10.0: {
+        "version": "0.5.23", "model_path": "/model", "host": "0.0.0.0", "port": 8050,
+        "tp_size": 2, "mem_fraction_static": 0.85, "enable_mixed_chunk": True,
+        "chunked_prefill_size": 8192, "max_running_requests": None, "last_gen_throughput": 9.1,
+    })
+    return locked
+
+
+def _vocabulary(factory):
+    with factory() as s:
+        s.add(EngineVocabulary(engine="sglang", image="lmsys/sglang:v0.5.23",
+                               engine_version="0.5.23", entries=[
+            {"kind": "flag", "name": "--tp-size", "default": 1},
+            {"kind": "flag", "name": "--mem-fraction-static", "default": None},
+            {"kind": "flag", "name": "--enable-mixed-chunk", "default": False},
+            {"kind": "flag", "name": "--chunked-prefill-size", "default": 8192},
+            {"kind": "flag", "name": "--max-running-requests", "default": None},
+            {"kind": "flag", "name": "--host", "default": "127.0.0.1"},
+            {"kind": "flag", "name": "--port", "default": 30000},
+        ]))
+        s.commit()
+
+
+def test_an_endpoint_id_names_its_replica():
+    ref = discovery.EndpointRef(SERVED, ADDRESS)
+    assert discovery.endpoint_ref(ref.id) == ref
+    with pytest.raises(ValueError):
+        discovery.endpoint_ref("ep_!!")
+    with pytest.raises(ValueError):
+        discovery.endpoint_ref("ds_1")
+
+
+async def test_setup_builds_a_ready_workspace_from_a_replica(stack, _llmbench):  # noqa: F811
+    http, sup, factory, configs = stack
+    _vocabulary(factory)
+    # The model is known by its target's served name, so its replicas are found.
+    await http.post("/targets", json={"model": {"hf_id": MODEL, "served_name": SERVED},
+                                      "card_type": "H100", "benchmark": "bench",
+                                      "objective": "total_tpm_per_gpu"})
+    models = (await http.get("/models")).json()["items"]
+    assert {"hf_id": MODEL, "served_names": [SERVED]}.items() <= next(
+        m for m in models if m["hf_id"] == MODEL).items()
+    eps = (await http.get("/endpoints", params={"model": MODEL})).json()["items"]
+    assert [e["address"] for e in eps] == [ADDRESS, "10.0.0.9:8050"]
+    assert eps[0]["load"] == {"category": "unclear"} and eps[0]["requests_24h"] == 41200
+    endpoint = eps[0]["id"]
+    machines = (await http.get("/machines", params={"card_type": "h100"})).json()["items"]
+    assert machines[0] == {"id": "node-1", "card_type": "H100", "cards_total": 8,
+                           "cards_free": 8, "status": "ready", "pool": None, "images": []}
+
+    await http.post("/agents", json={"kind": "ta", "version": "1", "contract": "1",
+                                     "hosting": "external",
+                                     "capabilities": ["brief", "ask", "steer"]})
+    r = await http.post("/workspaces", json={
+        "name": "qwen3.6 · H100 · production replay",
+        "target": {"model": {"hf_id": MODEL, "served_name": SERVED},
+                   "model_path": "/models/qwen",
+                   "workload": {"online": {"endpoint": endpoint, "window_hours": 24,
+                                           "requests": 1500}},
+                   "measurement": {"replay": "timed", "objective": "total_tpm_per_gpu",
+                                   "quality": [{"task": "gpqa_diamond", "floor": 0.6}]}},
+        "grant": {"cards": [{"machine": "node-1", "count": 8}], "hours": 4},
+        "agent": {"kind": "ta"}})
+    assert r.status_code == 201, r.text
+    ws = r.json()
+    wid = ws["id"]
+    assert ws["status"] == "draft" and ws["target"] is None
+    assert ws["search"]["start"] == {"live": {"endpoint": endpoint}}
+
+    _ticks(sup, 1)  # S1 done, S2 sampling
+    setup = (await http.get(f"/workspaces/{wid}/setup")).json()
+    steps = {s["step"]: s for s in setup["steps"]}
+    assert steps["start_config"]["status"] == "done"
+    assert steps["workload"]["status"] == "running"
+    config = (await http.get(f"/configs/{steps['start_config']['config']}")).json()
+    args = str(config["document"])
+    assert "--enable-mixed-chunk" in args and "--tp-size=2" in args
+    assert "--mem-fraction-static=0.85" in args and "chunked-prefill" not in args, \
+        "defaults are not written into the config"
+    assert any("port" in d for d in steps["start_config"]["dropped"])
+
+    _ticks(sup, 2)  # frozen; S3-S5
+    setup = (await http.get(f"/workspaces/{wid}/setup")).json()
+    steps = {s["step"]: s for s in setup["steps"]}
+    assert [s["status"] for s in setup["steps"]] == ["done"] * 5, setup
+    assert steps["workload"]["load"] == {"category": "moderate", "c_typ": 6, "knee": 4}
+    assert [c["code"] for c in setup["checks"]] == ["tpm_on_timed_low_load"]
+    dataset = (await http.get(f"/datasets/{steps['workload']['dataset']}")).json()
+    assert dataset["status"] == "frozen" and dataset["timing"] and dataset["requests"] == 1500
+    assert dataset["frozen_name"] in FakeProfiles.frozen_names
+    profile = FakeProfiles.profiles[1]
+    assert profile["forwarded_to"] == [ADDRESS] and profile["models"] == [SERVED]
+    assert profile["layout"] == "timed"
+
+    search, final = _llmbench
+    assert search["schedule"] == "timed" and "quality" not in search
+    assert final["quality"] == {"tasks": ["gpqa_diamond"]}
+    target = (await http.get(f"/targets/{steps['lock']['target']}")).json()
+    assert target["benchmark"]["id"] == steps["lock"]["benchmark"]
+    assert target["final_benchmark"]["id"] == steps["lock"]["final_benchmark"]
+    assert target["quality"] == [{"task": "gpqa_diamond", "floor": 0.6}]
+    assert target["validation_dataset"] == dataset["id"]
+    ws = (await http.get(f"/workspaces/{wid}")).json()
+    assert ws["status"] == "ready" and ws["target"]["id"] == target["id"]
+    assert ws["search"]["start"] == steps["start_config"]["config"]
+    assert (await http.get("/endpoints", params={"model": MODEL})).json()["items"][0][
+        "load"]["category"] == "moderate", "a sampled replica shows its reading"
+
+    # Brief: the agent writes a plan, and its blocking question holds confirm.
+    brief = (await http.post(f"/workspaces/{wid}/brief")).json()
+    assert brief["status"] == "drafting" and brief["checks"]
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    ask = await http.post(f"/workspaces/{wid}/messages", headers=agent, json={
+        "kind": "ask", "text": "May I try an fp8 KV cache? It can cost accuracy.",
+        "blocking": True})
+    assert ask.status_code in (200, 201), ask.text
+    put = await http.put(f"/workspaces/{wid}/brief", headers=agent, json={
+        "plan": "## First round\nmixed chunk, then the KV cache", "levers": {"precision": True}})
+    assert put.json()["status"] == "waiting_for_user"
+    assert put.json()["questions"][0]["blocking"] is True
+    held = await http.post(f"/workspaces/{wid}/confirm", json={})
+    assert held.status_code == 409 and held.json()["error"]["code"] == "question_open"
+    await http.post(f"/workspaces/{wid}/messages", json={
+        "kind": "answer", "text": "yes, with the quality floor", "in_reply_to": ask.json()["id"]})
+    ok = await http.post(f"/workspaces/{wid}/confirm",
+                         json={"plan": "## First round\nmixed chunk first"})
+    assert ok.status_code == 200, ok.text
+    ws = (await http.get(f"/workspaces/{wid}")).json()
+    assert ws["status"] == "waiting" and ws["search"]["levers"] == {"precision": {"allowed": True}}
+    brief = (await http.get(f"/workspaces/{wid}/brief")).json()
+    assert brief["status"] == "confirmed" and brief["plan"].endswith("mixed chunk first")
+
+
+async def test_a_failed_step_says_why_and_runs_again(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    await http.post("/agents", json={"kind": "minimal", "version": "0.1", "contract": "1",
+                                     "hosting": "external"})
+    endpoint = discovery.EndpointRef(SERVED, ADDRESS).id
+    r = await http.post("/workspaces", json={
+        "target": {"model": {"hf_id": MODEL}, "workload": {"online": {"endpoint": endpoint}}},
+        "grant": {"cards": [{"machine": "node-1", "count": 8}], "hours": 1},
+        "agent": {"kind": "minimal"}})
+    wid = r.json()["id"]
+    _ticks(sup, 1)
+    steps = {s["step"]: s for s in (await http.get(f"/workspaces/{wid}/setup")).json()["steps"]}
+    assert steps["start_config"]["status"] == "failed"
+    assert "SGLang 0.5.23" in steps["start_config"]["message"], "no recorded image runs it"
+    assert steps["workload"]["status"] == "pending", "the steps after a failed one wait"
+    _vocabulary(factory)
+    again = await http.post(f"/workspaces/{wid}/setup", json={})
+    assert again.status_code == 202
+    _ticks(sup, 3)
+    statuses = [s["status"] for s in (await http.get(f"/workspaces/{wid}/setup")).json()["steps"]]
+    assert statuses == ["done"] * 5
+    no = await http.post(f"/workspaces/{wid}/confirm", json={})
+    assert no.status_code == 200, "a kind without brief is confirmed at once"
+
+
+async def test_preflight_names_the_machine_that_is_not_ours(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    with factory() as s:
+        s.add(Machine(id=2, name="prod-1", host="10.0.0.2", gpu_count=8, gpu_type="H100",
+                      state=MachineState.AWAY.value))
+        s.commit()
+    await http.post("/agents", json={"kind": "minimal", "version": "0.1", "contract": "1",
+                                     "hosting": "external"})
+    r = await http.post("/workspaces", json={
+        "target": {"model": {"hf_id": MODEL},
+                   "workload": {"synthetic": {"requests": 320, "input_tokens": 4096,
+                                              "output_tokens": 256}},
+                   "measurement": {"replay": {"fixed": {"concurrency": 16}}, "quality": []}},
+        "search": {"start": {"config": configs[0]}},
+        "grant": {"cards": [{"machine": "prod-1", "count": 8}], "hours": 1},
+        "agent": {"kind": "minimal"}})
+    wid = r.json()["id"]
+    _ticks(sup, 2)
+    steps = {s["step"]: s for s in (await http.get(f"/workspaces/{wid}/setup")).json()["steps"]}
+    assert [steps[n]["status"] for n in ("start_config", "workload", "measurement", "lock")] == \
+        ["done"] * 4
+    assert steps["preflight"]["status"] == "failed"
+    assert "prod-1 is away" in steps["preflight"]["problems"][0]["message"]
+    with factory() as s:
+        assert s.get(Workspace, int(wid)).status == "draft"
+
+
+def _dataset(**kw) -> DatasetRecord:
+    return DatasetRecord(origin={"online": {}}, frozen_name="d", status="frozen", **kw)
+
+
+@pytest.mark.parametrize(("dataset", "measurement", "codes"), [
+    (_dataset(timing=True, load={"category": "idle", "c_typ": 2}),
+     {"replay": "timed", "objective": "total_tpm_per_gpu"}, ["tpm_on_timed_low_load"]),
+    (_dataset(timing=True, load={"category": "busy", "c_typ": 20}),
+     {"replay": "timed", "objective": "total_tpm_per_gpu"}, []),
+    (_dataset(timing=False, load={"category": "moderate", "c_typ": 6}),
+     {"replay": {"fixed": {"concurrency": 32}}}, ["concurrency_off_traffic"]),
+    (_dataset(timing=False, load={"category": "moderate", "c_typ": 6}),
+     {"replay": {"fixed": {"concurrency": 8}}}, []),
+    (_dataset(timing=False, load={"category": "unclear"}), {"replay": "timed"},
+     ["timed_unavailable", "load_unclear"]),
+    (_dataset(timing=True, load={"category": "busy", "c_typ": 9}),
+     {"replay": "timed", "objective": "e2e_latency_ms@p90", "equivalent_tpm": True},
+     ["equivalent_tpm_surrogate"]),
+])
+def test_each_measurement_check_fires_on_its_case(dataset, measurement, codes):
+    assert [c["code"] for c in measure.checks(dataset, measurement)] == codes
+
+
+def test_a_fixed_replay_defaults_to_the_traffics_concurrency():
+    d = _dataset(timing=False, load={"category": "moderate", "c_typ": 6.4})
+    search, final = measure.specs(d, {"quality": []})
+    assert search["schedule"] == "closed" and search["concurrency"] == 6 and final is None
+    with pytest.raises(measure.MeasurementRefused):
+        measure.specs(d, {"replay": "timed"})
+
+
+async def test_the_checks_answer_before_anything_is_saved(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    with factory() as s:
+        s.add(DatasetRecord(id=7, origin={"online": {}}, status="frozen", timing=True,
+                            frozen_name="x", load={"category": "moderate", "c_typ": 6}))
+        s.commit()
+    r = await http.post("/benchmarks/check", json={
+        "dataset": "7", "measurement": {"replay": "timed", "objective": "total_tpm_per_gpu"}})
+    assert r.status_code == 200
+    assert [c["code"] for c in r.json()["checks"]] == ["tpm_on_timed_low_load"]
+    assert r.json()["measurement"]["quality"] == [{"task": "gpqa_diamond", "floor": None}]
+
+
+async def test_a_dataset_keeps_its_row_when_its_content_goes(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    endpoint = discovery.EndpointRef(SERVED, ADDRESS).id
+    r = await http.post("/datasets", json={"online": {"endpoint": endpoint, "layout": "closed"},
+                                           "retention_days": 30})
+    assert r.status_code == 202 and r.json()["status"] == "building"
+    did = r.json()["id"]
+    _ticks(sup, 2)
+    d = (await http.get(f"/datasets/{did}")).json()
+    assert d["status"] == "frozen" and d["layout"] == "closed" and not d["timing"]
+    gone = await http.delete(f"/datasets/{did}")
+    assert gone.json()["status"] == "content_deleted"
+    assert FakeProfiles.deleted == [d["frozen_name"]]
+    assert (await http.get(f"/datasets/{did}/content")).status_code == 409
+    bad = await http.post("/datasets", json={"online": {"endpoint": "nope"}})
+    assert bad.status_code == 404
+
+
+async def test_a_target_change_is_a_new_revision(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    t = (await http.post("/targets", json={"model": {"hf_id": MODEL}, "card_type": "H100",
+                                           "benchmark": "bench",
+                                           "objective": "total_tpm_per_gpu"})).json()
+    r = await http.patch(f"/targets/{t['id']}", json={
+        "redlines": [{"metric": "ttft_ms@p99", "op": "<=", "value": 2000}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["revision"] == 2 and r.json()["redlines"][0]["metric"] == "ttft_ms@p99"
+    first = (await http.get(f"/targets/{t['id']}", params={"revision": 1})).json()
+    assert first["redlines"] == []
+    bad = await http.patch(f"/targets/{t['id']}", json={"model": {"hf_id": "other"}})
+    assert bad.status_code == 422

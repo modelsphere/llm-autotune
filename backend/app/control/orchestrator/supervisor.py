@@ -371,7 +371,12 @@ class Supervisor:
             # then each workspace from its allocation and its jobs.
             job_book.sync(session)
             from app.workspaces import core as workspaces
+            from app.workspaces import datasets as workspace_datasets
+            from app.workspaces import setup as workspace_setup
 
+            # Setup: freeze finished samples, then move every draft's steps.
+            workspace_datasets.advance(session)
+            workspace_setup.advance(session)
             for ws in workspaces.advance(session):
                 self._read_for_workspace(session, ws)
             from app.workspaces import hosting
