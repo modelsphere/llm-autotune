@@ -135,7 +135,11 @@ def _modules(doc: dict[str, Any]) -> list[dict[str, Any]]:
         out.append({
             "module_name": m.get("module_name"),
             "params": m.get("params", m.get("params_json")) or {},
-            "metric_configs": m.get("metric_configs", m.get("metric_configs_json")) or [],
+            # LLMBench's read merges its module's display rows in (shown, not
+            # stored, not hashed): only the rules that score and judge count.
+            "metric_configs": [c for c in (m.get("metric_configs", m.get("metric_configs_json"))
+                                           or []) if not (isinstance(c, dict)
+                                                          and c.get("role") == "display")],
             "weight": float(m.get("weight") or 0),
             "skip_if_prev_failed": bool(m.get("skip_if_prev_failed", False)),
         })

@@ -60,7 +60,8 @@ def test_yaml_is_taken_as_it_is_and_read_back_when_a_spec_can_say_it():
     taken = compile_benchmark({"llmbench_yaml": yaml.safe_dump(doc)})
     assert taken.doc == doc and taken.spec is not None
     custom = copy.deepcopy(doc)
-    custom["modules"][0]["metric_configs"].append({"key": "itl_p50_ms", "role": "display"})
+    custom["modules"][0]["metric_configs"].append({"key": "itl_p50_ms", "role": "score",
+                                                   "weight": 1.0})
     assert to_spec(custom) is None, "a spec cannot say another evaluation"
     other = copy.deepcopy(doc)
     other["modules"][0]["module_name"] = "perf_vllm_bench"
@@ -97,6 +98,15 @@ def test_a_document_is_the_benchmark_llmbench_holds_field_by_field():
     moved["modules"][2]["params_json"]["sample_cap_gpqa"] = 60
     assert differences(doc, moved) == ["module 2 (opencompass) params differs"]
     assert differences(doc, {**_held(doc), "version": "2"})[0].startswith("version")
+    # LLMBench's read adds its module's display rows; they are not stored or hashed.
+    shown = _held(doc)
+    shown["modules"][0]["metric_configs"] = [
+        *(shown["modules"][0].pop("metric_configs_json", None) or []),
+        {"key": "ttft_ms_p99", "role": "display"}]
+    assert differences(doc, shown) == []
+    judged = _held(doc)
+    judged["modules"][0]["metric_configs_json"] = [{"key": "x", "role": "score", "weight": 1}]
+    assert differences(doc, judged) == ["module 0 (perf_guidellm_sweep) metric_configs differs"]
 
 
 # -- the routes -----------------------------------------------------------------------
