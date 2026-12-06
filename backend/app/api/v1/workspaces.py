@@ -1,0 +1,498 @@
+"""Targets, workspaces, their jobs and results, and the agent's channel.
+
+The first cut of the main flow (plan P2.5): a workspace is created ready to
+run from a target (by id, or a Hub track) and a start config, confirmed into
+the queue, and run by an external agent holding a workspace token. Setup,
+Brief, hosted agents, deployments and messages from the user come later;
+their routes answer `not_supported` until then.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import anyio
+from fastapi import APIRouter, Body, Depends, Header, Query
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+
+from app.api.v1 import ApiError
+from app.api.v1.jobs import out as job_out
+from app.core.auth import Principal, get_principal
+from app.db.base import get_async_session
+from app.db.models import (
+    AgentKindRow,
+    ConfigRecord,
+    Job,
+    Target,
+    UserRole,
+    Workspace,
+    WorkspaceMessage,
+    WorkspaceResult,
+)
+from app.evaluation.llmbench import LLMBenchClient
+from app.workspaces import core
+from app.workspaces import targets as target_book
+
+router = APIRouter(tags=["Workspaces"])
+
+
+def _refused(exc: core.WorkspaceRefused | target_book.TargetRefused) -> ApiError:
+    if isinstance(exc, core.WorkspaceRefused):
+        return ApiError(exc.status, exc.code, str(exc), exc.problems)
+    return ApiError(422, "invalid", str(exc), exc.problems)
+
+
+def _person(principal: Principal) -> None:
+    if principal.is_agent:
+        raise ApiError(403, "forbidden", "an agent cannot do this")
+
+
+# -- agent kinds ------------------------------------------------------------------
+
+
+def _kind_out(row: AgentKindRow) -> dict[str, Any]:
+    return {"kind": row.kind, "version": row.version, "image": row.image,
+            "contract": row.contract, "hosting": row.hosting,
+            "capabilities": list(row.capabilities or []),
+            "params_schema": dict(row.params_schema or {}), "description": row.description,
+            "registered_at": row.registered_at.isoformat() if row.registered_at else None,
+            "actor": row.actor}
+
+
+@router.get("/agents", tags=["Agent hosting"], summary="The registered agent kinds")
+async def list_agents(db: AsyncSession = Depends(get_async_session),
+                      _: Principal = Depends(get_principal)):
+    rows = (await db.execute(select(AgentKindRow).order_by(AgentKindRow.kind,
+                                                           AgentKindRow.id))).scalars()
+    return {"items": [_kind_out(r) for r in rows]}
+
+
+SUPPORTED_CONTRACTS = ("1",)
+
+
+@router.post("/agents", status_code=201, tags=["Agent hosting"],
+             summary="Register an agent kind, or a new version of one")
+async def register_agent(body: dict[str, Any] = Body(...),
+                         db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    _person(principal)
+    if principal.user.role != UserRole.ADMIN.value:
+        raise ApiError(403, "forbidden", "admins register agent kinds")
+    missing = [k for k in ("kind", "version", "contract", "hosting") if not body.get(k)]
+    if missing:
+        raise ApiError(422, "invalid", f"an agent kind needs {', '.join(missing)}",
+                       [{"path": f"/{k}", "message": "required"} for k in missing])
+    if str(body["contract"]) not in SUPPORTED_CONTRACTS:
+        raise ApiError(422, "not_supported", f"contract {body['contract']} is not supported",
+                       [{"path": "/contract", "message": "supported: 1"}])
+    if body["hosting"] not in ("hosted", "external"):
+        raise ApiError(422, "invalid", "hosting is hosted or external",
+                       [{"path": "/hosting", "message": "unknown"}])
+    if body["hosting"] == "hosted" and not body.get("image"):
+        raise ApiError(422, "invalid", "a hosted kind names its image",
+                       [{"path": "/image", "message": "required"}])
+    taken = (await db.execute(select(AgentKindRow).where(
+        AgentKindRow.kind == body["kind"], AgentKindRow.version == str(body["version"]),
+    ))).scalars().first()
+    if taken is not None:
+        if _kind_out(taken)["capabilities"] == list(body.get("capabilities") or []) and \
+                taken.hosting == body["hosting"] and taken.image == (body.get("image") or ""):
+            return _kind_out(taken)  # registered already, the same
+        raise ApiError(409, "conflict", f"{body['kind']} {body['version']} is registered "
+                       "differently; register a new version")
+    row = AgentKindRow(kind=str(body["kind"]), version=str(body["version"]),
+                       image=str(body.get("image") or ""), contract=str(body["contract"]),
+                       hosting=body["hosting"],
+                       capabilities=[str(c) for c in body.get("capabilities") or []],
+                       params_schema=dict(body.get("params_schema") or {}),
+                       description=str(body.get("description") or ""), actor=principal.actor)
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return _kind_out(row)
+
+
+def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
+    raw = raw or {}
+    kind = str(raw.get("kind") or "tuning-agent")
+    query = select(AgentKindRow).where(AgentKindRow.kind == kind)
+    if raw.get("version"):
+        query = query.where(AgentKindRow.version == str(raw["version"]))
+    row = session.scalars(query.order_by(AgentKindRow.id.desc())).first()
+    if row is None:
+        raise ApiError(422, "invalid", f"no agent kind {kind}"
+                       + (f" {raw['version']}" if raw.get("version") else ""),
+                       [{"path": "/agent/kind", "message": "not registered"}])
+    if row.hosting != "external":
+        raise ApiError(422, "not_supported", "v1 runs external agents; hosted ones come next",
+                       [{"path": "/agent/kind", "message": "hosted"}])
+    return {"kind": row.kind, "version": row.version, "params": dict(raw.get("params") or {}),
+            "contract": row.contract, "hosting": row.hosting,
+            "capabilities": list(row.capabilities or []),
+            "image": {"tag": row.image, "digest": ""} if row.image else None}
+
+
+# -- targets -----------------------------------------------------------------------
+
+
+@router.post("/targets", status_code=201, tags=["Setup"], summary="Create a target")
+async def create_target(body: dict[str, Any] = Body(...),
+                        db: AsyncSession = Depends(get_async_session),
+                        principal: Principal = Depends(get_principal)):
+    _person(principal)
+    slug = body.get("benchmark")
+    held = None
+    if isinstance(slug, str) and slug:
+        held = await anyio.to_thread.run_sync(lambda: LLMBenchClient().get_benchmark(slug))
+        if held is None:
+            raise ApiError(404, "not_found", f"LLMBench has no benchmark {slug}",
+                           [{"path": "/benchmark", "message": "unknown"}])
+        if not held.get("is_locked"):
+            raise ApiError(409, "conflict", f"benchmark {slug} is not locked",
+                           [{"path": "/benchmark", "message": "not locked"}])
+    try:
+        document = target_book.document_from_input(body, (held or {}).get("config_hash") or "")
+    except target_book.TargetRefused as exc:
+        raise _refused(exc) from exc
+
+    def _create(session: Session) -> int:
+        return target_book.create(session, document, actor=principal.actor).id
+
+    target_id = await db.run_sync(_create)
+    await db.commit()
+    return await db.run_sync(lambda s: _target_out(s, target_id, None))
+
+
+def _target_out(session: Session, target_id: int, revision: int | None) -> dict[str, Any]:
+    target = session.get(Target, target_id)
+    if target is None:
+        raise ApiError(404, "not_found", f"no target {target_id}")
+    try:
+        rev = target_book.revision(session, target, revision)
+    except Exception:
+        raise ApiError(404, "not_found", f"target {target_id} has no revision {revision}") \
+            from None
+    return target_book.out(target, rev)
+
+
+@router.get("/targets/{target_id}", tags=["Setup"], summary="A target, at a revision")
+async def get_target(target_id: int, revision: int | None = None,
+                     db: AsyncSession = Depends(get_async_session),
+                     _: Principal = Depends(get_principal)):
+    return await db.run_sync(lambda s: _target_out(s, target_id, revision))
+
+
+# -- workspaces ----------------------------------------------------------------------
+
+
+def _visible(session: Session, workspace_id: int, principal: Principal) -> Workspace:
+    ws = session.get(Workspace, workspace_id)
+    allowed = ws is not None and (
+        principal.for_workspace(workspace_id)
+        or (not principal.is_agent and (ws.owner_id == principal.user.id
+                                        or principal.user.role == UserRole.ADMIN.value))
+    )
+    if not allowed:
+        raise ApiError(404, "not_found", f"no workspace {workspace_id}")
+    return ws
+
+
+def _owner_only(principal: Principal) -> None:
+    if principal.is_agent:
+        raise ApiError(403, "forbidden", "only a person acts on the workspace itself")
+
+
+@router.post("/workspaces", status_code=201, summary="Create a workspace")
+async def create_workspace(body: dict[str, Any] = Body(...),
+                           idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                           db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    _person(principal)
+
+    def _create(session: Session) -> int:
+        if idempotency_key:
+            again = session.scalars(select(Workspace).where(
+                Workspace.idempotency_key == idempotency_key,
+                Workspace.owner_id == principal.user.id)).first()
+            if again is not None:
+                return again.id
+        agent = _agent_of(session, body.get("agent"))
+        try:
+            return core.create(session, body, owner=principal.user, actor=principal.actor,
+                               agent=agent, idempotency_key=idempotency_key).id
+        except (core.WorkspaceRefused, target_book.TargetRefused) as exc:
+            raise _refused(exc) from exc
+
+    ws_id = await db.run_sync(_create)
+    await db.commit()
+    return await db.run_sync(lambda s: core.out(s, s.get(Workspace, ws_id)))
+
+
+@router.get("/workspaces", summary="Workspaces, newest first")
+async def list_workspaces(status: str | None = None, label: str | None = None,
+                          track: str | None = None, owner: str | None = None,
+                          limit: int = Query(50, ge=1, le=500), cursor: str | None = None,
+                          db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    _person(principal)
+
+    def _list(session: Session) -> dict[str, Any]:
+        query = select(Workspace).order_by(Workspace.id.desc())
+        if principal.user.role != UserRole.ADMIN.value:
+            query = query.where(Workspace.owner_id == principal.user.id)
+        if status:
+            query = query.where(Workspace.status == status)
+        if owner:
+            query = query.where(Workspace.owner == owner)
+        if track:
+            query = query.join(Target, Target.id == Workspace.target_id).where(
+                Target.track == track)
+        if cursor and cursor.isdigit():
+            query = query.where(Workspace.id < int(cursor))
+        rows = [w for w in session.scalars(query.limit(limit + 1))
+                if not label or label in (w.labels or [])]
+        more = len(rows) > limit
+        rows = rows[:limit]
+        return {"items": [core.out(session, w) for w in rows],
+                "next_cursor": str(rows[-1].id) if more and rows else None}
+
+    return await db.run_sync(_list)
+
+
+@router.get("/workspaces/{workspace_id}", summary="A workspace")
+async def get_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                        principal: Principal = Depends(get_principal)):
+    return await db.run_sync(lambda s: core.out(s, _visible(s, workspace_id, principal)))
+
+
+async def _act(db: AsyncSession, workspace_id: int, principal: Principal, fn) -> dict[str, Any]:
+    def _do(session: Session) -> None:
+        ws = _visible(session, workspace_id, principal)
+        try:
+            fn(session, ws)
+        except (core.WorkspaceRefused, target_book.TargetRefused) as exc:
+            raise _refused(exc) from exc
+
+    await db.run_sync(_do)
+    await db.commit()
+    return await db.run_sync(lambda s: core.out(s, s.get(Workspace, workspace_id)))
+
+
+@router.post("/workspaces/{workspace_id}/confirm",
+             summary="Start it: the allocation joins the queue")
+async def confirm_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    _owner_only(principal)
+    return await _act(db, workspace_id, principal,
+                      lambda s, ws: core.confirm(s, ws, actor=principal.actor))
+
+
+@router.post("/workspaces/{workspace_id}/stop", status_code=202, summary="End the run")
+async def stop_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    reason = "agent" if principal.is_agent else "user"
+    return await _act(db, workspace_id, principal,
+                      lambda s, ws: core.request_stop(s, ws, by=principal.actor, reason=reason))
+
+
+@router.post("/workspaces/{workspace_id}/agent/token", status_code=201,
+             tags=["Agent hosting"],
+             summary="Issue the workspace token an external agent runs with (shown once)")
+async def workspace_token(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    _owner_only(principal)
+
+    def _issue(session: Session) -> str:
+        ws = _visible(session, workspace_id, principal)
+        if ws.status == "stopped":
+            raise ApiError(409, "state_conflict", "the workspace is stopped")
+        return core.issue_token(session, ws)
+
+    token = await db.run_sync(_issue)
+    await db.commit()
+    return {"token": token, "workspace": str(workspace_id),
+            "note": "Shown once. Send it as `Authorization: Bearer <token>`; it reaches this "
+                    "workspace only and is revoked when the workspace stops."}
+
+
+# -- jobs and results ----------------------------------------------------------------
+
+
+@router.get("/workspaces/{workspace_id}/jobs", summary="The workspace's jobs, newest first")
+async def workspace_jobs(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    def _list(session: Session) -> dict[str, Any]:
+        _visible(session, workspace_id, principal)
+        jobs = session.scalars(select(Job).where(Job.workspace_id == workspace_id)
+                               .order_by(Job.id.desc())).all()
+        return {"items": [job_out(session, j) for j in jobs], "next_cursor": None}
+
+    return await db.run_sync(_list)
+
+
+@router.post("/workspaces/{workspace_id}/jobs", status_code=202,
+             summary="Agent: measure one config on the allocation")
+async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
+                            idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                            db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    ref = body.get("config")
+    if isinstance(ref, dict):
+        if "document" in ref:
+            raise ApiError(422, "not_supported",
+                           "store a document with POST /configs/import, then name its id",
+                           [{"path": "/config/document", "message": "not taken here yet"}])
+        ref = ref.get("id")
+    if body.get("dataset") not in (None, "validation"):
+        raise ApiError(422, "not_supported", "v1 measures on the validation dataset only",
+                       [{"path": "/dataset", "message": "not supported yet"}])
+
+    def _add(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        if idempotency_key:
+            again = session.scalars(select(Job).where(
+                Job.workspace_id == ws.id, Job.idempotency_key == idempotency_key)).first()
+            if again is not None:
+                return again.id
+        config = session.get(ConfigRecord, int(str(ref))) if str(ref or "").isdigit() else None
+        if config is None:
+            raise ApiError(404, "not_found", f"no config {ref}",
+                           [{"path": "/config", "message": "unknown"}])
+        try:
+            job = core.add_job(session, ws, config, actor=principal.actor,
+                               annotations=body.get("annotations") or {})
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+        job.idempotency_key = idempotency_key
+        return job.id
+
+    job_id = await db.run_sync(_add)
+    await db.commit()
+    return await db.run_sync(lambda s: job_out(s, s.get(Job, job_id)))
+
+
+@router.get("/workspaces/{workspace_id}/results", summary="One row per measured config")
+async def workspace_results(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    def _list(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        return {"items": core.results(session, ws), "next_cursor": None}
+
+    out = await db.run_sync(_list)
+    await db.commit()
+    return out
+
+
+def _result_row(session: Session, ws: Workspace, result_id: str) -> WorkspaceResult:
+    row = session.get(WorkspaceResult, int(result_id)) if result_id.isdigit() else None
+    if row is None or row.workspace_id != ws.id:
+        raise ApiError(404, "not_found", f"workspace {ws.id} has no result {result_id}")
+    return row
+
+
+@router.get("/workspaces/{workspace_id}/results/{result_id}", summary="One result")
+async def workspace_result(workspace_id: int, result_id: str,
+                           db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    def _one(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        row = _result_row(session, ws, result_id)
+        return next(r for r in core.results(session, ws) if r["id"] == str(row.id))
+
+    return await db.run_sync(_one)
+
+
+@router.post("/workspaces/{workspace_id}/results/{result_id}/declare",
+             summary="Agent: declare a result best, or final")
+async def declare_result(workspace_id: int, result_id: str, body: dict[str, Any] = Body(...),
+                         db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    def _declare(session: Session) -> None:
+        ws = _visible(session, workspace_id, principal)
+        row = _result_row(session, ws, result_id)
+        try:
+            core.declare(session, ws, row, str(body.get("as") or ""), actor=principal.actor)
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+
+    await db.run_sync(_declare)
+    await db.commit()
+    return await workspace_result(workspace_id, result_id, db, principal)
+
+
+# -- the agent's channel --------------------------------------------------------------
+
+
+def _agent_only(principal: Principal, workspace_id: int) -> None:
+    if not principal.for_workspace(workspace_id):
+        raise ApiError(403, "forbidden", "the agent's channel takes the workspace token")
+
+
+@router.post("/workspaces/{workspace_id}/agent/heartbeat", tags=["Agent hosting"],
+             summary="Agent: alive, and what it is doing")
+async def heartbeat(workspace_id: int, body: dict[str, Any] | None = Body(None),
+                    db: AsyncSession = Depends(get_async_session),
+                    principal: Principal = Depends(get_principal)):
+    _agent_only(principal, workspace_id)
+
+    def _beat(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        return core.heartbeat(session, ws, str((body or {}).get("doing") or ""))
+
+    out = await db.run_sync(_beat)
+    await db.commit()
+    return out
+
+
+@router.post("/workspaces/{workspace_id}/agent/usage", tags=["Agent hosting"],
+             summary="Agent: LLM tokens used since the last report")
+async def usage(workspace_id: int, body: dict[str, Any] = Body(...),
+                db: AsyncSession = Depends(get_async_session),
+                principal: Principal = Depends(get_principal)):
+    _agent_only(principal, workspace_id)
+    counts = [body.get("input_tokens"), body.get("output_tokens")]
+    if not all(isinstance(c, int) and c >= 0 for c in counts):
+        raise ApiError(422, "invalid", "usage is input_tokens and output_tokens",
+                       [{"path": "/input_tokens", "message": "expected a count"}])
+
+    def _report(session: Session) -> int | None:
+        ws = _visible(session, workspace_id, principal)
+        return core.report_usage(session, ws, counts[0], counts[1])
+
+    left = await db.run_sync(_report)
+    await db.commit()
+    return {"llm_tokens_left": left}
+
+
+def _message_out(m: WorkspaceMessage) -> dict[str, Any]:
+    return {"id": str(m.id), "from": m.author, "to": m.to, "kind": m.kind, "body": m.body,
+            "at": m.created_at.isoformat() if m.created_at else None}
+
+
+@router.get("/workspaces/{workspace_id}/agent/inbox", tags=["Agent hosting"],
+            summary="Agent: messages and notices since the last one seen")
+async def inbox(workspace_id: int, after: str | None = None,
+                wait_seconds: int = Query(0, ge=0, le=60),
+                db: AsyncSession = Depends(get_async_session),
+                principal: Principal = Depends(get_principal)):
+    _agent_only(principal, workspace_id)
+    after_id = int(after) if after and after.isdigit() else 0
+
+    def _read(session: Session) -> list[dict[str, Any]]:
+        _visible(session, workspace_id, principal)
+        rows = session.scalars(select(WorkspaceMessage).where(
+            WorkspaceMessage.workspace_id == workspace_id, WorkspaceMessage.to == "agent",
+            WorkspaceMessage.id > after_id).order_by(WorkspaceMessage.id)).all()
+        return [_message_out(m) for m in rows]
+
+    items = await db.run_sync(_read)
+    waited = 0
+    while not items and waited < wait_seconds:
+        await asyncio.sleep(1)
+        waited += 1
+        db.expire_all()
+        items = await db.run_sync(_read)
+    return {"items": items, "next": items[-1]["id"] if items else after}

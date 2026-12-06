@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,6 +94,17 @@ class Principal:
     user: User
     actor: str
     via_key: bool = False
+    # Set for a workspace token: the agent of this workspace, and nothing
+    # else (`for_workspace`, `not_an_agent`).
+    workspace_id: int | None = None
+
+    def for_workspace(self, workspace_id: int) -> bool:
+        """May this caller act on that workspace's agent routes?"""
+        return self.workspace_id == workspace_id
+
+    @property
+    def is_agent(self) -> bool:
+        return self.workspace_id is not None
 
 
 async def _principal_from_key(
@@ -117,6 +128,11 @@ async def _principal_from_key(
     owner = await session.get(User, key.owner_id)
     if owner is None:
         return None
+    if key.workspace_id is not None:
+        key.last_used_at = datetime.now(UTC)
+        await session.commit()
+        return Principal(user=owner, actor=f"agent:workspace-{key.workspace_id}",
+                         via_key=True, workspace_id=key.workspace_id)
     # Cheap liveness signal, and the only way to tell a key that is still in
     # use from one that was minted and forgotten — which is what you need to
     # know before revoking anything.
@@ -125,7 +141,23 @@ async def _principal_from_key(
     return Principal(user=owner, actor=f"key:{key.name}", via_key=True)
 
 
+def agent_may(workspace_id: int, method: str, path: str) -> bool:
+    """What a workspace token may call: its own workspace's routes, and
+    reading the ledger (configs, benchmarks, a job) and importing a config.
+    Everything else is refused, so a token in an agent's pod can never act
+    as its owner anywhere else. A job route checks the job is the
+    workspace's own."""
+    own = f"/api/v1/workspaces/{workspace_id}"
+    if path == own or path.startswith(own + "/"):
+        return True
+    if method == "GET" and path.startswith(("/api/v1/configs", "/api/v1/benchmarks/",
+                                            "/api/v1/jobs/")):
+        return True
+    return method == "POST" and path == "/api/v1/configs/import"
+
+
 async def get_principal(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     api_key: str | None = Depends(_api_key_header),
     session: AsyncSession = Depends(get_async_session),
@@ -136,11 +168,20 @@ async def get_principal(
     falling through to the JWT path would answer it with "Not authenticated"
     rather than something it can act on.
     """
+    # A key may also come as a bearer token (`Authorization: Bearer atk_…`),
+    # which is how the product API names it.
+    if not api_key and credentials is not None and apikeys.split(credentials.credentials):
+        api_key = credentials.credentials
     if api_key:
         principal = await _principal_from_key(api_key, session)
-        if principal is not None:
-            return principal
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or revoked API key")
+        if principal is None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or revoked API key")
+        if principal.is_agent and not agent_may(
+            principal.workspace_id, request.method, request.url.path
+        ):
+            raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                "a workspace token reaches its own workspace only")
+        return principal
     user = await get_current_user(credentials, session)
     return Principal(user=user, actor=user.username)
 

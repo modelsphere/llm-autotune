@@ -115,6 +115,7 @@ from app.db.models import (
     TERMINAL_RUN_STATES,
     TERMINAL_SESSION_STATES,
     Allocation,
+    AllocationStatus,
     Baseline,
     Campaign,
     CampaignStatus,
@@ -363,8 +364,12 @@ class Supervisor:
             # when its container goes quietly — matching the old immediate
             # release — and lingers only when it genuinely refuses to.
             self._reap_teardowns(session)
-            # Each job's status from its run, once everything above has moved.
+            # Each job's status from its run, once everything above has moved,
+            # then each workspace from its allocation and its jobs.
             job_book.sync(session)
+            from app.workspaces import core as workspaces
+
+            workspaces.advance(session)
             session.commit()
 
     def _run_plugin_steps(self, session: Session) -> None:
@@ -1117,6 +1122,9 @@ class Supervisor:
         machine sharing that port too, so the port goes in ticket order as
         well, whichever registration of the cluster a later waiter would use.
         """
+        # A workspace's jobs run on its allocation's cards, which are its own:
+        # they do not queue again.
+        self._place_allocation_jobs(session)
         book = TicketBook(session)
         entries: list[Entry] = []
         campaigns = session.scalars(
@@ -1164,7 +1172,11 @@ class Supervisor:
                 book.keep(prefix)
         for job in session.scalars(
             select(Job)
-            .where(Job.status == JobStatus.QUEUED.value, Job.cancel_requested_at.is_(None))
+            .where(
+                Job.status == JobStatus.QUEUED.value,
+                Job.cancel_requested_at.is_(None),
+                Job.allocation_id.is_(None),
+            )
             .order_by(Job.id)
         ).all():
             ticket = book.take(f"job:{job.id}", job_key(session, job), label=f"job #{job.id}")
@@ -1559,6 +1571,45 @@ class Supervisor:
             self._create_run(session, plan, machine, None, cards, blockers, job=job)
             return True
         return False
+
+    def _place_allocation_jobs(self, session: Session) -> None:
+        """Queued jobs of a held allocation, oldest first, each on the first of
+        its machines with enough of the allocation's cards free of its other
+        runs. The allocation's cards are its holder's; only the cluster's
+        fixed NodePort is waited for, as by any run."""
+        for job in session.scalars(
+            select(Job).where(
+                Job.status == JobStatus.QUEUED.value,
+                Job.cancel_requested_at.is_(None),
+                Job.allocation_id.is_not(None),
+            ).order_by(Job.id)
+        ).all():
+            row = session.get(Allocation, job.allocation_id)
+            if row is None or row.status != AllocationStatus.HELD.value:
+                continue
+            plan = job_book.plan_for(job)
+            world = job_book.cards_of(job)
+            for name, held in (row.held_cards or {}).items():
+                machine = session.scalars(select(Machine).where(Machine.name == name)).first()
+                if machine is None or port_busy_reason(session, machine):
+                    continue
+                live = self._live_runs_on(session, machine)
+                blockers = live + self._teardown_pending_on(session, machine)
+                mine = [r for r in blockers
+                        if r.job_id and (r.job.allocation_id if r.job else None) == row.id]
+                if machine.gpu_count <= 0:
+                    if mine:
+                        continue
+                    cards: list[int] = []
+                else:
+                    used = {i for r in mine for node in nodes_of(session, r.id)
+                            for i in (node.gpu_indices or [])}
+                    free = [i for i in held if i not in used]
+                    if len(free) < world:
+                        continue
+                    cards = free[:world]
+                self._create_run(session, plan, machine, None, cards, blockers, job=job)
+                break
 
     def _place_job_gang(
         self,

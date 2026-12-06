@@ -1354,6 +1354,11 @@ class ApiKey(Base):
     policy_session_id: Mapped[int | None] = mapped_column(
         ForeignKey("policy_sessions.id"), nullable=True, index=True
     )
+    # Workspace tokens only: the agent's credential, scoped to one workspace
+    # (app/api/v1/workspaces.py), the way a session token is to its session.
+    workspace_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workspaces.id"), nullable=True, index=True
+    )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -1882,6 +1887,15 @@ class Job(Base):
     cancel_requested_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # A workspace's job runs on the workspace's allocation, not through the
+    # queue; `final` marks its final check.
+    workspace_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workspaces.id"), nullable=True, index=True
+    )
+    allocation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("allocations.id"), nullable=True, index=True
+    )
+    final: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -1929,3 +1943,175 @@ class Allocation(Base):
     )
     granted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# -- targets and workspaces ------------------------------------------------------
+
+
+class Target(Base):
+    """What a workspace tunes for: the model, the card type, the benchmark,
+    the objective and the redlines (app/workspaces). Every change is a new
+    revision; older ones stay readable, and every result names the one it was
+    measured under. A track's target is the track's (`track`)."""
+
+    __tablename__ = "targets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    track: Mapped[str] = mapped_column(String(64), default="", server_default="", index=True)
+    latest_revision: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class TargetRevision(Base):
+    __tablename__ = "target_revisions"
+    __table_args__ = (UniqueConstraint("target_id", "revision"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    target_id: Mapped[int] = mapped_column(ForeignKey("targets.id"), index=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    # model {hf_id, served_name}, checkpoints, card_type, images, benchmark
+    # {id, benchmark_hash}, validation_dataset, objective {metric, direction},
+    # redlines, quality, accepted_benchmark_hashes.
+    document: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class WorkspaceStatus(StrEnum):
+    DRAFT = "draft"
+    READY = "ready"
+    WAITING = "waiting"
+    RUNNING = "running"
+    PAUSED = "paused"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+
+
+class Workspace(Base):
+    """A tuning run: a target, where the search starts, the cards it holds as
+    one allocation until its deadline, and the agent that searches."""
+
+    __tablename__ = "workspaces"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    owner: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    labels: Mapped[list] = mapped_column(JsonCol, default=list)
+    status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
+    outcome: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    target_id: Mapped[int] = mapped_column(ForeignKey("targets.id"), index=True)
+    target_revision: Mapped[int] = mapped_column(Integer, default=1)
+    # {start: config id, bases, levers, stop, notes, datasets, submit}
+    search: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # {cards: [{machine, count}], hours, llm: {tokens}, max_deployments}
+    grant: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # {kind, version, params, contract, hosting, capabilities}
+    agent: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    allocation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("allocations.id"), nullable=True
+    )
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_seconds: Mapped[int] = mapped_column(Integer, default=60, server_default="60")
+    last_heartbeat: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    doing: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    llm_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_output_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    stop_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stop_reason: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkspaceResult(Base):
+    """One per config a workspace measured: what the agent declared of it and
+    its final check. Its numbers are read from the workspace's jobs."""
+
+    __tablename__ = "workspace_results"
+    __table_args__ = (UniqueConstraint("workspace_id", "config_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"))
+    declared: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    final_check_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("jobs.id"), nullable=True
+    )
+    final_check_status: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    final_check_problems: Mapped[list] = mapped_column(JsonCol, default=list)
+    annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class WorkspaceMessage(Base):
+    """The workspace's one thread: the user's messages, the platform's
+    notices (a stop, the deadline coming) and the agent's own."""
+
+    __tablename__ = "workspace_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    author: Mapped[str] = mapped_column(String(128))  # "platform", "agent", a username
+    to: Mapped[str] = mapped_column(String(16), default="agent")  # agent | user
+    kind: Mapped[str] = mapped_column(String(16), default="notice")  # notice | message
+    body: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class AgentKindRow(Base):
+    """A registered agent kind at one version (app/api/v1/agents.py)."""
+
+    __tablename__ = "agent_kinds"
+    __table_args__ = (UniqueConstraint("kind", "version"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(64), index=True)
+    version: Mapped[str] = mapped_column(String(64))
+    image: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    contract: Mapped[str] = mapped_column(String(16), default="1", server_default="1")
+    hosting: Mapped[str] = mapped_column(String(16), default="hosted")
+    capabilities: Mapped[list] = mapped_column(JsonCol, default=list)
+    params_schema: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    actor: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    registered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class Handoff(Base):
+    """A config handed on: to a Hub track, the catalog, a merge request."""
+
+    __tablename__ = "handoffs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), default="preparing")
+    config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"))
+    evidence: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    to: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    outcome: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    problems: Mapped[list] = mapped_column(JsonCol, default=list)
+    actor: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

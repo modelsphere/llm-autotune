@@ -1,0 +1,277 @@
+"""The main flow, thinnest (plan P2.5), through /api/v1 and the worker's
+ticks: a target, a workspace on one machine, an external agent with its
+workspace token measuring configs on the workspace's allocation, a result
+declared and final-checked, the workspace stopped, and the result handed on."""
+
+from __future__ import annotations
+
+import itertools
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from app import plugins
+from app.api.v1 import workspaces as route
+from app.control.orchestrator.supervisor import Supervisor
+from app.control.recipe.legacy import from_fields
+from app.core.auth import create_token
+from app.db.base import Base, get_async_session
+from app.db.models import Allocation, Machine, MachineState, Run, User
+from app.evaluation.base import EvalOutcome, EvalStatus
+from app.ledger import configs as ledger_configs
+from app.main import app
+from app.plugins import PLUGIN_API_VERSION, Plugin
+from tests.fakes import CompletingDriver, StubEvaluator
+
+_counter = itertools.count()
+METRIC = "perf_guidellm_sweep.total_tpm_card_norm"
+
+
+class ByConfig(StubEvaluator):
+    """A benchmark whose number depends on the config's memory fraction."""
+
+    better: str = ""  # the head of the config hash that measures higher
+
+    def __init__(self):
+        super().__init__()
+        self.refs: dict[str, float] = {}
+
+    def start(self, endpoint_url, served_model_name, context) -> str:
+        ref = f"b{len(self.refs)}"
+        summary = context.get("description_summary", "")
+        self.refs[ref] = 120.0 if self.better and self.better in summary else 100.0
+        return ref
+
+    def poll(self, ref) -> EvalOutcome:
+        return EvalOutcome(status=EvalStatus.PASSED, metrics={
+            METRIC: self.refs[ref], "perf_guidellm_sweep.ttft_p99_ms": 300.0},
+            raw={"status": "done", "benchmark_config_hash": "abcd1234"})
+
+
+class FakeLLMBench:
+    def __init__(self, *a, **k):
+        pass
+
+    def get_benchmark(self, slug):
+        return {"is_locked": True, "config_hash": "abcd1234"} if slug == "bench" else None
+
+
+@pytest_asyncio.fixture
+async def stack(monkeypatch, tmp_path):
+    monkeypatch.setattr(route, "LLMBenchClient", FakeLLMBench)
+    path = tmp_path / f"ws{next(_counter)}.db"
+    sync = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(sync)
+    factory = sessionmaker(sync, expire_on_commit=False)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    afactory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _session():
+        async with afactory() as session:
+            yield session
+
+    app.dependency_overrides[get_async_session] = _session
+    with factory() as s:
+        s.add(User(id=1, username="admin", password_hash="x", role="admin"))
+        s.add(Machine(id=1, name="node-1", host="10.0.0.1", gpu_count=8, gpu_type="H100",
+                      state=MachineState.AVAILABLE.value))
+        configs = []
+        for fraction in (0.85, 0.9, 0.8):
+            recipe = from_fields(engine="sglang", image="img:1", served_model_name="qwen",
+                                 engine_args={"tp": 2, "mem-fraction-static": fraction})
+            row = ledger_configs.record(s, recipe, model="qwen")
+            configs.append(str(row.id))
+            if fraction == 0.9:
+                ByConfig.better = row.config_hash[:20]
+        s.commit()
+        token = create_token(s.get(User, 1))
+    sup = Supervisor(session_factory=factory, health_evaluator=StubEvaluator(),
+                     bench_evaluator=ByConfig())
+    sup.driver = CompletingDriver()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://t/api/v1") as http:
+        http.headers["Authorization"] = f"Bearer {token}"
+        yield http, sup, factory, configs
+    app.dependency_overrides.clear()
+    await engine.dispose()
+
+
+def _ticks(sup, n):
+    for _ in range(n):
+        sup.tick()
+
+
+async def _workspace(http, configs, **search):
+    r = await http.post("/agents", json={"kind": "minimal", "version": "0.1",
+                                         "contract": "1", "hosting": "external"})
+    assert r.status_code == 201, r.text
+    r = await http.post("/targets", json={
+        "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": "H100", "benchmark": "bench",
+        "objective": METRIC, "model_path": "/models/qwen",
+        "redlines": [{"metric": "perf_guidellm_sweep.ttft_p99_ms", "op": "<=", "value": 500}]})
+    assert r.status_code == 201, r.text
+    target = r.json()
+    assert target["benchmark"] == {"id": "bench", "benchmark_hash": "abcd1234"}
+    assert target["objective"] == {"metric": METRIC, "direction": "maximize"}
+    r = await http.post("/workspaces", json={
+        "name": "thin", "target": {"id": target["id"]},
+        "search": {"start": {"config": configs[0]}, **search},
+        "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
+        "agent": {"kind": "minimal", "params": {"configs": configs[1:]}}})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+async def test_the_main_flow_end_to_end(stack, monkeypatch):
+    http, sup, factory, configs = stack
+    ws = await _workspace(http, configs)
+    assert ws["status"] == "ready" and ws["agent"]["hosting"] == "external"
+    wid = ws["id"]
+    assert (await http.post(f"/workspaces/{wid}/confirm")).json()["status"] == "waiting"
+    _ticks(sup, 1)
+    running = (await http.get(f"/workspaces/{wid}")).json()
+    assert running["status"] == "running" and running["grant"]["deadline"]
+    assert running["allocation"]["cards"] == {"node-1": [0, 1, 2, 3]}
+
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    beat = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={"doing": "start"},
+                           headers=agent)
+    assert beat.json()["unread"] == 1 and not beat.json()["stop_requested"]
+    inbox = (await http.get(f"/workspaces/{wid}/agent/inbox", headers=agent)).json()
+    assert "started" in inbox["items"][0]["body"]
+
+    jobs = []
+    for i, config in enumerate(configs):
+        r = await http.post(f"/workspaces/{wid}/jobs", json={"config": config},
+                            headers={**agent, "Idempotency-Key": f"m{i}"})
+        assert r.status_code == 202, r.text
+        jobs.append(r.json()["id"])
+    again = await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]},
+                            headers={**agent, "Idempotency-Key": "m0"})
+    assert again.json()["id"] == jobs[0], "a retried POST gets the job it made"
+    _ticks(sup, 2)
+    with factory() as s:
+        live = s.scalars(select(Run).where(Run.job_id.is_not(None))).all()
+        assert sorted(i for r in live for i in r.gpu_indices) == [0, 1, 2, 3], (
+            "two jobs at a time, on the allocation's four cards only")
+    _ticks(sup, 12)
+    for job in jobs:
+        assert (await http.get(f"/jobs/{job}", headers=agent)).json()["status"] == "done"
+
+    results = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
+    by_config = {r["config"]["id"]: r for r in results}
+    best = by_config[configs[1]]
+    assert best["runs"] == 1 and best["objective"]["mean"] == 120.0
+    assert best["objective"]["gain"] == pytest.approx(0.2)
+    assert by_config[configs[0]]["objective"]["gain"] == 0
+    assert best["feasible"] and best["redline_margins"][0]["margin"] == pytest.approx(0.4)
+
+    r = await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", json={"as": "final"},
+                        headers=agent)
+    assert r.json()["final_check"]["status"] == "running"
+    _ticks(sup, 8)
+    checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
+    assert checked["declared"] == "final" and checked["final_check"]["status"] == "passed"
+    assert checked["runs"] == 1, "the final check is not one of the search's runs"
+
+    await http.post(f"/workspaces/{wid}/stop", headers=agent)
+    _ticks(sup, 2)
+    done = (await http.get(f"/workspaces/{wid}")).json()
+    assert (done["status"], done["outcome"]) == ("stopped", "completed")
+    assert done["allocation"]["status"] == "released"
+    revoked = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={}, headers=agent)
+    assert revoked.status_code == 401, "the token dies with the workspace"
+
+    # Handed on to a track (a destination a plugin gives).
+    handed = []
+
+    async def to_track(session, principal, config, evidence, settings):
+        handed.append((config.id, evidence, settings))
+        return {"entry": "7", "track": settings["slug"]}
+
+    fake = Plugin(name="fakehub", api_version=PLUGIN_API_VERSION,
+                  handoff_destinations={"track": to_track})
+    monkeypatch.setattr(plugins, "enabled", lambda: [fake])
+    r = await http.post("/handoffs", json={
+        "config": best["config"]["id"],
+        "evidence": {"workspace": {"id": wid, "result": best["id"]}},
+        "to": {"track": "qwen-h100"}})
+    assert r.status_code == 202, r.text
+    assert r.json()["status"] == "done" and r.json()["outcome"]["entry"] == "7"
+    assert r.json()["to"] == {"track": {"slug": "qwen-h100"}}
+    assert handed[0][1] == {"workspace": {"id": wid, "result": best["id"]}}
+    not_final = by_config[configs[2]]
+    refused = await http.post("/handoffs", json={
+        "config": not_final["config"]["id"],
+        "evidence": {"workspace": {"id": wid, "result": not_final["id"]}},
+        "to": {"track": "qwen-h100"}})
+    assert refused.status_code == 409
+
+
+async def test_a_workspace_token_reaches_its_own_workspace_only(stack):
+    http, sup, factory, configs = stack
+    ws = await _workspace(http, configs)
+    other = await _workspace(http, configs)
+    token = (await http.post(f"/workspaces/{ws['id']}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    assert (await http.get(f"/workspaces/{ws['id']}", headers=agent)).status_code == 200
+    assert (await http.get(f"/workspaces/{other['id']}", headers=agent)).status_code == 403
+    assert (await http.get("/configs", headers=agent)).status_code == 200, "reads the ledger"
+    assert (await http.post("/jobs", json={}, headers=agent)).status_code == 403
+    assert (await http.post(f"/workspaces/{ws['id']}/confirm",
+                            headers=agent)).status_code == 403, "a person starts it"
+    for path in ("/api/campaigns", "/api/machines", "/api/auth/me"):
+        outside = await http.get(f"http://t{path}", headers=agent)
+        assert outside.status_code in (401, 403), (path, "never the owner anywhere else")
+    person = await http.post(f"/workspaces/{ws['id']}/agent/heartbeat", json={})
+    assert person.status_code == 403, "the agent's channel takes the token"
+
+
+async def test_stop_gives_the_agent_its_grace_then_releases_what_is_left(stack, monkeypatch):
+    http, sup, factory, configs = stack
+    from app.workspaces import core
+
+    ws = await _workspace(http, configs)
+    wid = ws["id"]
+    await http.post(f"/workspaces/{wid}/confirm")
+    _ticks(sup, 1)
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]}, headers=agent)
+    _ticks(sup, 1)
+    await http.post(f"/workspaces/{wid}/stop")  # the user's stop
+    beat = (await http.post(f"/workspaces/{wid}/agent/heartbeat", json={},
+                            headers=agent)).json()
+    assert beat["stop_requested"]
+    _ticks(sup, 1)
+    assert (await http.get(f"/workspaces/{wid}")).json()["status"] == "stopping", (
+        "the agent has its grace period")
+    monkeypatch.setattr(core, "STOP_GRACE", core.timedelta(0))
+    _ticks(sup, 4)
+    done = (await http.get(f"/workspaces/{wid}")).json()
+    assert (done["status"], done["outcome"]) == ("stopped", "stopped")
+    with factory() as s:
+        assert s.get(Allocation, int(done["allocation"]["id"])).status == "released"
+
+
+async def test_what_v1_does_not_take_is_refused_by_name(stack):
+    http, sup, factory, configs = stack
+    await _workspace(http, configs)
+    for body, code, path in (
+        ({"target": {"model": {"hf_id": "x"}}}, "not_supported", "/target"),
+        ({"target": {"id": "1"}, "search": {"start": {"live": {}}}}, "not_supported",
+         "/search/start"),
+        ({"target": {"id": "1"}, "search": {"start": {"config": configs[0]}},
+          "grant": {"cards": [{"machine": "node-1", "count": 2}], "hours": 1},
+          "agent": {"kind": "nope"}}, "invalid", "/agent/kind"),
+    ):
+        r = await http.post("/workspaces", json={
+            "grant": {"cards": [{"machine": "node-1", "count": 2}], "hours": 1},
+            "agent": {"kind": "minimal"}, **body})
+        assert r.status_code == 422 and r.json()["error"]["code"] == code, r.text
+        assert r.json()["error"]["problems"][0]["path"] == path
