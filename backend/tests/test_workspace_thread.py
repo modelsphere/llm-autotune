@@ -70,7 +70,8 @@ async def test_the_thread_carries_steers_asks_and_answers_by_the_contract(stack)
 
     events = (await http.get(f"/workspaces/{wid}/events", headers=agent)).json()["items"]
     kinds = [e["kind"] for e in events]
-    assert kinds[:3] == ["workspace.created", "workspace.confirmed", "workspace.running"]
+    assert kinds[:4] == ["workspace.created", "workspace.confirmed", "workspace.notice",
+                         "workspace.running"]
     assert kinds.count("workspace.message") == 3, "steer, ask, answer: the retry made none"
     assert all(e["subject"] == {"type": "workspace", "id": wid} for e in events)
     later = (await http.get(f"/workspaces/{wid}/events",
