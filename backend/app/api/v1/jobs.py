@@ -145,7 +145,27 @@ def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]
         "finished_at": _iso(job.finished_at),
         "annotations": dict(job.annotations or {}),
         "for_reference": _reference(session, job, known),
+        "objective": _objective(session, job, known),
     }
+
+
+def _objective(session: Session, job: Job, known: list | None) -> dict[str, Any] | None:
+    """A workspace measurement's own score on the target's objective."""
+    if job.workspace_id is None or job.status != JobStatus.DONE.value or (
+        job.mode == JobMode.DEPLOY.value
+    ):
+        return None
+    from app.workspaces import core, insights
+
+    ws = session.get(Workspace, job.workspace_id)
+    metric = core.target_document(session, ws)["objective"]["metric"]
+    rows = insights.measurements(session, ws) if known is None and not job.final else known
+    if job.final:
+        result = core._measured(session, job)
+        value = core._reader(job, result).get(metric) if result is not None else None
+    else:
+        value = next((m.value for m in rows or [] if m.job.id == job.id), None)
+    return {"metric": metric, "value": value}
 
 
 def _reference(session: Session, job: Job, known: list | None) -> dict[str, Any] | None:
