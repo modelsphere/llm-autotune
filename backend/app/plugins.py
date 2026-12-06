@@ -178,6 +178,14 @@ class Plugin:
         (recipe, command, catalog, live): `{"<name>": {settings}}` calls the
         source with the settings. Raise ValueError to refuse them with that
         message.
+    track_targets: `(session, slug) -> dict | None`, a track's target: the
+        target document (model, card_type, images, benchmark, objective,
+        redlines, quality, accepted_benchmark_hashes) a workspace with
+        `target: {"track": slug}` tunes for, or None for no such track.
+    handoff_destinations: `{name: async (session, principal, config, evidence,
+        settings) -> outcome}`, where `POST /api/v1/handoffs` with
+        `to: {"<name>": {settings}}` hands a config on (`track`, say). The
+        outcome is a dict (`{"entry": "12"}`); raise ValueError to refuse.
     """
 
     name: str
@@ -201,6 +209,8 @@ class Plugin:
     config_sources: Mapping[str, Callable[[Session, dict[str, Any]], Any]] = field(
         default_factory=dict
     )
+    track_targets: Callable[[Session, str], dict[str, Any] | None] | None = None
+    handoff_destinations: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
 
     @property
     def version_table(self) -> str:

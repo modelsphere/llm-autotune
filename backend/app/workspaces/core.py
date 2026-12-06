@@ -1,0 +1,615 @@
+"""Workspaces: a tuning run on cards held until a deadline.
+
+    ready ─confirm─▶ waiting ─allocation held─▶ running ─stop/deadline/budget─▶ stopping ─▶ stopped
+      └──────────────────────── stop ────────────────────────────────────────────────────▶ stopped
+
+- A workspace's cards are one allocation (app/control/orchestrator/
+  allocations.py), asked for at confirm and held from the queue's grant
+  until the workspace's deadline.
+- Its agent measures only with jobs on that allocation and declares results.
+  A result declared `final` gets a final check (a job on the same
+  benchmark); it becomes final only if that holds.
+- Stop asks the agent to release what it started within a grace period;
+  after it, and at the deadline, the platform cancels what is left, releases
+  the allocation and the workspace is stopped, with an outcome: completed (a
+  final result holds), deadline, budget, stopped, failed.
+
+`advance` moves every live workspace one step; the worker calls it each tick.
+"""
+
+from __future__ import annotations
+
+import logging
+import statistics
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.control.orchestrator import allocations as alloc_book
+from app.control.orchestrator import jobs as job_book
+from app.control.orchestrator.lifecycle import as_utc, now
+from app.core import apikeys
+from app.db.models import (
+    JOB_TERMINAL,
+    Allocation,
+    AllocationStatus,
+    ApiKey,
+    ConfigRecord,
+    Event,
+    Job,
+    JobStatus,
+    Result,
+    Target,
+    Workspace,
+    WorkspaceMessage,
+    WorkspaceResult,
+    WorkspaceStatus,
+)
+from app.evaluation.llmbench import module_reports
+from app.measures import Reader
+from app.workspaces import targets as target_book
+
+logger = logging.getLogger(__name__)
+
+# How long an agent has to release what it started after a stop notice.
+STOP_GRACE = timedelta(minutes=5)
+# Heartbeats missed before the agent reads as stalled.
+STALL_BEATS = 3
+LIVE = (WorkspaceStatus.WAITING.value, WorkspaceStatus.RUNNING.value,
+        WorkspaceStatus.STOPPING.value)
+
+
+class WorkspaceRefused(ValueError):
+    def __init__(self, message: str, problems: list[dict[str, str]] | None = None,
+                 code: str = "invalid", status: int = 422):
+        super().__init__(message)
+        self.problems = problems or []
+        self.code = code
+        self.status = status
+
+
+def _event(session: Session, ws: Workspace, kind: str, **payload) -> None:
+    session.add(Event(actor="worker", kind=f"workspace_{kind}",
+                      payload={"workspace": ws.id, **payload}))
+
+
+def notice(session: Session, ws: Workspace, body: dict[str, Any], *, to: str = "agent") -> None:
+    session.add(WorkspaceMessage(workspace_id=ws.id, author="platform", to=to, kind="notice",
+                                 body=body, created_at=now()))
+
+
+# -- making one -----------------------------------------------------------------
+
+
+def _grant(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise WorkspaceRefused("a workspace needs a grant",
+                               [{"path": "/grant", "message": "required"}])
+    cards = raw.get("cards") or []
+    if not cards or not all(isinstance(c, dict) and c.get("machine") and
+                            isinstance(c.get("count"), int) and c["count"] >= 1 for c in cards):
+        raise WorkspaceRefused("the grant names machines and a card count on each",
+                               [{"path": "/grant/cards", "message": "expected [{machine, count}]"}])
+    if len({c["count"] for c in cards}) > 1:
+        raise WorkspaceRefused("v1 holds the same number of cards on every machine",
+                               [{"path": "/grant/cards", "message": "counts differ"}],
+                               code="not_supported")
+    hours = raw.get("hours")
+    if not isinstance(hours, (int, float)) or hours <= 0:
+        raise WorkspaceRefused("the grant needs hours",
+                               [{"path": "/grant/hours", "message": "expected a positive number"}])
+    llm = raw.get("llm") or {}
+    return {"cards": [{"machine": str(c["machine"]), "count": c["count"]} for c in cards],
+            "hours": float(hours),
+            "llm": {"tokens": llm.get("tokens")} if llm.get("tokens") is not None else {},
+            "max_deployments": raw.get("max_deployments")}
+
+
+def _search(session: Session, raw: Any) -> dict[str, Any]:
+    raw = raw or {}
+    start = raw.get("start") or {}
+    if not isinstance(start, dict) or "config" not in start:
+        raise WorkspaceRefused(
+            "v1 starts from a config id; starting from a live replica comes with Setup",
+            [{"path": "/search/start", "message": "expected {\"config\": \"<id>\"}"}],
+            code="not_supported" if start else "invalid",
+        )
+    ids = [start["config"], *(raw.get("bases") or [])]
+    for i, ref in enumerate(ids):
+        if not str(ref).isdigit() or session.get(ConfigRecord, int(str(ref))) is None:
+            path = "/search/start/config" if i == 0 else f"/search/bases/{i - 1}"
+            raise WorkspaceRefused(f"no config {ref}", [{"path": path, "message": "unknown"}],
+                                   code="not_found", status=404)
+    datasets = raw.get("datasets") or "validation"
+    if datasets not in ("validation", {"validation": {}}):
+        raise WorkspaceRefused("v1 searches on the validation dataset only",
+                               [{"path": "/search/datasets", "message": "not supported yet"}],
+                               code="not_supported")
+    return {
+        "start": str(start["config"]),
+        "bases": [str(b) for b in raw.get("bases") or []],
+        "levers": {k: (v if isinstance(v, dict) else {"allowed": bool(v)})
+                   for k, v in (raw.get("levers") or {}).items()},
+        "stop": {"plateau_hours": (raw.get("stop") or {}).get("plateau_hours")},
+        "notes": str(raw.get("notes") or ""),
+        "datasets": {"validation": {}},
+        "search_datasets": ["validation"],
+        "submit": raw.get("submit") or "off",
+    }
+
+
+def create(
+    session: Session, body: dict[str, Any], *, owner, actor: str, agent: dict[str, Any],
+    idempotency_key: str | None = None,
+) -> Workspace:
+    """A workspace ready to run. `agent` is the resolved agent kind."""
+    target_in = body.get("target")
+    if not isinstance(target_in, dict):
+        raise WorkspaceRefused("a workspace needs a target",
+                               [{"path": "/target", "message": "required"}])
+    if "track" in target_in:
+        try:
+            target = target_book.of_track(session, str(target_in["track"]), actor=actor)
+        except target_book.TargetRefused as exc:
+            raise WorkspaceRefused(str(exc), exc.problems, code="not_found", status=404) from exc
+        revision = target.latest_revision
+    elif "id" in target_in:
+        target = (session.get(Target, int(str(target_in["id"])))
+                  if str(target_in["id"]).isdigit() else None)
+        if target is None:
+            raise WorkspaceRefused(f"no target {target_in['id']}",
+                                   [{"path": "/target/id", "message": "unknown"}],
+                                   code="not_found", status=404)
+        revision = int(target_in.get("revision") or target.latest_revision)
+    else:
+        raise WorkspaceRefused(
+            "v1 takes a target by id or a track; building one from a model comes with Setup",
+            [{"path": "/target", "message": "expected {id} or {track}"}], code="not_supported")
+    ws = Workspace(
+        name=str(body.get("name") or "")[:255],
+        owner_id=owner.id,
+        owner=owner.username,
+        labels=[str(label) for label in body.get("labels") or []],
+        status=WorkspaceStatus.READY.value,
+        target_id=target.id,
+        target_revision=revision,
+        search=_search(session, body.get("search")),
+        grant=_grant(body.get("grant")),
+        agent=agent,
+        annotations=dict(body.get("annotations") or {}),
+        idempotency_key=idempotency_key,
+        created_at=now(),
+        updated_at=now(),
+    )
+    session.add(ws)
+    session.flush()
+    _event(session, ws, "created", actor=actor)
+    return ws
+
+
+def issue_token(session: Session, ws: Workspace) -> str:
+    """A new workspace token (the old ones are revoked), shown once."""
+    for key in session.scalars(select(ApiKey).where(
+        ApiKey.workspace_id == ws.id, ApiKey.revoked_at.is_(None)
+    )):
+        key.revoked_at = now()
+    plaintext, prefix, digest = apikeys.mint()
+    session.add(ApiKey(name=f"workspace-{ws.id}", prefix=prefix, key_hash=digest,
+                       owner_id=ws.owner_id, workspace_id=ws.id))
+    return plaintext
+
+
+def _revoke_tokens(session: Session, ws: Workspace) -> None:
+    for key in session.scalars(select(ApiKey).where(
+        ApiKey.workspace_id == ws.id, ApiKey.revoked_at.is_(None)
+    )):
+        key.revoked_at = now()
+
+
+# -- its life -----------------------------------------------------------------------
+
+
+def confirm(session: Session, ws: Workspace, *, actor: str) -> None:
+    """Ready → waiting: the allocation joins the queue."""
+    if ws.status != WorkspaceStatus.READY.value:
+        raise WorkspaceRefused(f"workspace is {ws.status}, not ready", code="state_conflict",
+                               status=409)
+    grant = ws.grant
+    row = alloc_book.request_allocation(
+        session, machine_names=[c["machine"] for c in grant["cards"]],
+        cards=grant["cards"][0]["count"], minutes=max(1, int(grant["hours"] * 60)),
+        origin_kind="workspace", origin_ref=f"workspace {ws.id}", actor=actor,
+    )
+    ws.allocation_id = row.id
+    ws.status = WorkspaceStatus.WAITING.value
+    ws.updated_at = now()
+    _event(session, ws, "confirmed", actor=actor, allocation=row.id)
+
+
+def request_stop(session: Session, ws: Workspace, *, by: str, reason: str) -> None:
+    """Stop the run. Before it runs, at once; running, the agent is told and
+    has STOP_GRACE to release what it started (none when it asked itself)."""
+    if ws.status in (WorkspaceStatus.STOPPED.value,):
+        return
+    if ws.status in (WorkspaceStatus.READY.value, WorkspaceStatus.WAITING.value,
+                     WorkspaceStatus.DRAFT.value):
+        ws.stop_reason = reason
+        _finish(session, ws)
+        return
+    if ws.stop_requested_at is None:
+        ws.stop_requested_at = now()
+        ws.stop_reason = reason
+        grace = 0 if reason == "agent" else int(STOP_GRACE.total_seconds())
+        notice(session, ws, {"stop": {"reason": reason, "grace_seconds": grace, "by": by}})
+        _event(session, ws, "stop_requested", by=by, reason=reason)
+    ws.status = WorkspaceStatus.STOPPING.value
+    ws.updated_at = now()
+
+
+def advance(session: Session) -> None:
+    for ws in session.scalars(
+        select(Workspace).where(Workspace.status.in_(LIVE)).order_by(Workspace.id)
+    ).all():
+        try:
+            with session.begin_nested():
+                _advance_one(session, ws)
+        except Exception:
+            logger.exception("advancing workspace %d failed", ws.id)
+
+
+def _advance_one(session: Session, ws: Workspace) -> None:
+    moment = now()
+    allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+    if ws.status == WorkspaceStatus.WAITING.value:
+        if allocation is not None and allocation.status == AllocationStatus.HELD.value:
+            ws.status = WorkspaceStatus.RUNNING.value
+            ws.started_at = moment
+            ws.deadline = allocation.deadline
+            ws.updated_at = moment
+            notice(session, ws, {"started": {"deadline": ws.deadline.isoformat(),
+                                             "cards": allocation.held_cards}})
+            _event(session, ws, "running", cards=allocation.held_cards)
+        return
+    _follow_final_checks(session, ws)
+    _ensure_results(session, ws)
+    if ws.status == WorkspaceStatus.RUNNING.value:
+        deadline = as_utc(ws.deadline)
+        tokens = (ws.grant.get("llm") or {}).get("tokens")
+        if allocation is None or allocation.status != AllocationStatus.HELD.value or (
+            deadline is not None and moment >= deadline
+        ):
+            request_stop(session, ws, by="platform", reason="deadline")
+        elif tokens is not None and ws.llm_input_tokens + ws.llm_output_tokens >= tokens:
+            request_stop(session, ws, by="platform", reason="budget")
+        return
+    # stopping: past the grace (or the deadline), what is left is cancelled.
+    asked = as_utc(ws.stop_requested_at) or moment
+    grace = timedelta(0) if ws.stop_reason in ("agent", "deadline") else STOP_GRACE
+    live = [j for j in _jobs(session, ws) if j.status not in JOB_TERMINAL]
+    if live and moment >= asked + grace:
+        for job in live:
+            job_book.cancel_job(session, job, actor="platform", reason="workspace stopping")
+        if ws.stop_reason not in ("agent", "deadline"):
+            _event(session, ws, "released_for_agent", jobs=[j.id for j in live])
+        return
+    if not live:
+        _finish(session, ws)
+
+
+def _finish(session: Session, ws: Workspace) -> None:
+    allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+    if allocation is not None:
+        alloc_book.release_allocation(session, allocation, reason=f"workspace {ws.stop_reason}")
+    final = session.scalars(select(WorkspaceResult.id).where(
+        WorkspaceResult.workspace_id == ws.id, WorkspaceResult.declared == "final",
+    )).first()
+    reason = ws.stop_reason or "stopped"
+    if final is not None and reason in ("agent", "user", "stopped"):
+        ws.outcome = "completed"
+    else:
+        ws.outcome = {"agent": "stopped", "user": "stopped", "platform": "stopped"}.get(
+            reason, reason)
+    ws.status = WorkspaceStatus.STOPPED.value
+    ws.stopped_at = now()
+    ws.updated_at = now()
+    _revoke_tokens(session, ws)
+    _event(session, ws, "stopped", outcome=ws.outcome)
+
+
+# -- jobs on its allocation -----------------------------------------------------------
+
+
+def _jobs(session: Session, ws: Workspace) -> list[Job]:
+    return list(session.scalars(select(Job).where(Job.workspace_id == ws.id).order_by(Job.id)))
+
+
+def target_document(session: Session, ws: Workspace) -> dict[str, Any]:
+    target = session.get(Target, ws.target_id)
+    return dict(target_book.revision(session, target, ws.target_revision).document or {})
+
+
+def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str,
+            final: bool = False, annotations: dict | None = None) -> Job:
+    """Measure `config` on the workspace's allocation, on the target's benchmark."""
+    if ws.status != WorkspaceStatus.RUNNING.value:
+        raise WorkspaceRefused(f"workspace is {ws.status}; jobs run while it is running",
+                               code="state_conflict", status=409)
+    allocation = session.get(Allocation, ws.allocation_id)
+    doc = target_document(session, ws)
+    left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
+    job = job_book.create_job(
+        session, config=config, benchmark_slug=doc["benchmark"]["id"],
+        machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
+        max_minutes=min(left, 240), origin_kind="workspace", origin_ref=f"workspace {ws.id}",
+        actor=actor, annotations=annotations,
+    )
+    job.workspace_id, job.allocation_id, job.final = ws.id, allocation.id, final
+    if not final:
+        _result_row(session, ws, config)
+    return job
+
+
+def _result_row(session: Session, ws: Workspace, config: ConfigRecord) -> WorkspaceResult:
+    row = session.scalars(select(WorkspaceResult).where(
+        WorkspaceResult.workspace_id == ws.id, WorkspaceResult.config_id == config.id,
+    )).first()
+    if row is None:
+        row = WorkspaceResult(workspace_id=ws.id, config_id=config.id, created_at=now())
+        session.add(row)
+        session.flush()
+    return row
+
+
+def _ensure_results(session: Session, ws: Workspace) -> None:
+    for job in _jobs(session, ws):
+        if not job.final:
+            _result_row(session, ws, job.config)
+
+
+# -- results -------------------------------------------------------------------------
+
+
+def _measured(session: Session, job: Job) -> Result | None:
+    for run in reversed(job_book.runs_of(session, job)):
+        result = job_book.measurement_of(session, run)
+        if result is not None:
+            return result
+    return None
+
+
+def _reader(job: Job, result: Result) -> Reader:
+    raw = result.raw or {}
+    try:
+        reports = module_reports(raw) if raw else None
+    except Exception:
+        reports = None
+    try:
+        cards = float(job_book.cards_of(job))
+    except Exception:
+        cards = None
+    return Reader(result.metrics or {}, reports, cards, raw.get("benchmark_config_hash") or "")
+
+
+def _stat(values: list[float]) -> dict[str, float] | None:
+    if not values:
+        return None
+    mean = statistics.fmean(values)
+    cv = statistics.pstdev(values) / abs(mean) if len(values) > 1 and mean else 0.0
+    return {"mean": mean, "cv": cv, "min": min(values), "max": max(values)}
+
+
+def _margin(line: dict[str, Any], value: float | None) -> float | None:
+    if value is None or not line.get("value"):
+        return None
+    limit = float(line["value"])
+    if line["op"] in (">", ">="):
+        return (value - limit) / abs(limit)
+    return (limit - value) / abs(limit)
+
+
+def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
+               start_mean: float | None = None) -> dict[str, Any]:
+    doc = target_document(session, ws)
+    objective = doc["objective"]
+    metric, better = objective["metric"], objective["direction"]
+    jobs = [j for j in _jobs(session, ws) if j.config_id == row.config_id and not j.final]
+    measured = [(j, r) for j in jobs if (r := _measured(session, j)) is not None]
+    names = [metric, *[line["metric"] for line in doc.get("redlines") or []]]
+    series: dict[str, list[float]] = {name: [] for name in names}
+    for job, result in measured:
+        reader = _reader(job, result)
+        for name in names:
+            value = reader.get(name)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                series[name].append(float(value))
+    stats = {name: s for name, values in series.items() if (s := _stat(values))}
+    obj = dict(stats.get(metric) or {})
+    if obj and start_mean:
+        sign = 1 if better == "maximize" else -1
+        obj["gain"] = sign * (obj["mean"] - start_mean) / abs(start_mean)
+    elif obj:
+        obj["gain"] = None
+    margins = [
+        {"metric": line["metric"], "margin": m}
+        for line in doc.get("redlines") or []
+        if (m := _margin(line, (stats.get(line["metric"]) or {}).get("mean"))) is not None
+    ]
+    benchmark_hashes = {r.benchmark_hash for _, r in measured if r.benchmark_hash}
+    final_check = None
+    if row.final_check_status:
+        final_check = {"status": row.final_check_status,
+                       "job": str(row.final_check_job_id) if row.final_check_job_id else None,
+                       "problems": list(row.final_check_problems or [])}
+    at = [r.created_at for _, r in measured if r.created_at is not None]
+    return {
+        "id": str(row.id),
+        "config": {"id": str(row.config_id),
+                   "config_hash": session.get(ConfigRecord, row.config_id).config_hash},
+        "benchmark_hash": sorted(benchmark_hashes)[0] if benchmark_hashes else
+        doc["benchmark"].get("benchmark_hash", ""),
+        "target_revision": ws.target_revision,
+        "dataset": "validation",
+        "method": "llmbench",
+        "runs": len(measured),
+        "objective": obj or None,
+        "metrics": stats,
+        "redline_margins": margins,
+        "feasible": bool(measured) and all(r.passed for _, r in measured)
+        and all(m["margin"] >= 0 for m in margins),
+        "declared": row.declared or None,
+        "final_check": final_check,
+        "jobs": [str(j.id) for j in jobs],
+        "first_at": min(at).isoformat() if at else None,
+        "last_at": max(at).isoformat() if at else None,
+        "annotations": dict(row.annotations or {}),
+    }
+
+
+def results(session: Session, ws: Workspace) -> list[dict[str, Any]]:
+    _ensure_results(session, ws)
+    rows = list(session.scalars(select(WorkspaceResult).where(
+        WorkspaceResult.workspace_id == ws.id).order_by(WorkspaceResult.id)))
+    start = next((r for r in rows if str(r.config_id) == ws.search.get("start")), None)
+    start_mean = None
+    if start is not None:
+        start_mean = (result_out(session, ws, start).get("objective") or {}).get("mean")
+    return [result_out(session, ws, row, start_mean) for row in rows]
+
+
+def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
+            actor: str) -> None:
+    """`best` marks it (and unmarks the last best); `final` starts its final
+    check, and it becomes final only if that holds."""
+    if as_ not in ("best", "final"):
+        raise WorkspaceRefused("declare as best or final",
+                               [{"path": "/as", "message": "expected best or final"}])
+    if as_ == "best":
+        for other in session.scalars(select(WorkspaceResult).where(
+            WorkspaceResult.workspace_id == ws.id, WorkspaceResult.declared == "best",
+        )):
+            other.declared = ""
+        row.declared = "best"
+        _event(session, ws, "declared", result=row.id, declared="best", actor=actor)
+        return
+    if row.final_check_status == "running":
+        return
+    job = add_job(session, ws, session.get(ConfigRecord, row.config_id), actor=actor, final=True,
+                  annotations={"final_check": f"result {row.id}"})
+    row.final_check_job_id = job.id
+    row.final_check_status = "running"
+    row.final_check_problems = []
+    _event(session, ws, "final_check_started", result=row.id, job=job.id, actor=actor)
+
+
+def _follow_final_checks(session: Session, ws: Workspace) -> None:
+    for row in session.scalars(select(WorkspaceResult).where(
+        WorkspaceResult.workspace_id == ws.id, WorkspaceResult.final_check_status == "running",
+    )):
+        job = session.get(Job, row.final_check_job_id)
+        if job is None or job.status not in JOB_TERMINAL:
+            continue
+        problems: list[dict[str, str]] = []
+        result = _measured(session, job) if job.status == JobStatus.DONE.value else None
+        if result is None:
+            problems.append({"path": "", "message": f"the final check did not measure: "
+                             f"{job.failure_class or job.status} {job.error}".strip()})
+        else:
+            doc = target_document(session, ws)
+            reader = _reader(job, result)
+            if not result.passed:
+                problems.append({"path": "", "message": "the benchmark's own verdict failed"})
+            for line in doc.get("redlines") or []:
+                value = reader.get(line["metric"])
+                margin = _margin(line, float(value) if isinstance(value, (int, float)) else None)
+                if margin is not None and margin < 0:
+                    problems.append({"path": line["metric"],
+                                     "message": f"{line['metric']} {value} breaks "
+                                                f"{line['op']} {line['value']}"})
+        row.final_check_status = "failed" if problems else "passed"
+        row.final_check_problems = problems
+        if not problems:
+            for other in session.scalars(select(WorkspaceResult).where(
+                WorkspaceResult.workspace_id == ws.id, WorkspaceResult.declared == "final",
+            )):
+                other.declared = ""
+            row.declared = "final"
+        notice(session, ws, {"final_check": {"result": str(row.id),
+                                             "status": row.final_check_status,
+                                             "problems": problems}})
+        _event(session, ws, "final_check_" + row.final_check_status, result=row.id)
+
+
+# -- the agent's channel --------------------------------------------------------------
+
+
+def heartbeat(session: Session, ws: Workspace, doing: str) -> dict[str, Any]:
+    ws.last_heartbeat = now()
+    ws.doing = (doing or "")[:512]
+    unread = session.scalars(select(WorkspaceMessage.id).where(
+        WorkspaceMessage.workspace_id == ws.id, WorkspaceMessage.to == "agent",
+    )).all()
+    return {"unread": len(unread), "stop_requested": ws.stop_requested_at is not None,
+            "deadline": ws.deadline.isoformat() if ws.deadline else None}
+
+
+def report_usage(session: Session, ws: Workspace, input_tokens: int,
+                 output_tokens: int) -> int | None:
+    ws.llm_input_tokens += max(0, int(input_tokens))
+    ws.llm_output_tokens += max(0, int(output_tokens))
+    tokens = (ws.grant.get("llm") or {}).get("tokens")
+    if tokens is None:
+        return None
+    left = tokens - ws.llm_input_tokens - ws.llm_output_tokens
+    if left <= 0 and ws.status == WorkspaceStatus.RUNNING.value:
+        request_stop(session, ws, by="platform", reason="budget")
+    return max(0, left)
+
+
+def stalled(ws: Workspace) -> bool:
+    if ws.status != WorkspaceStatus.RUNNING.value or ws.started_at is None:
+        return False
+    last = as_utc(ws.last_heartbeat) or as_utc(ws.started_at)
+    return now() - last > timedelta(seconds=STALL_BEATS * ws.heartbeat_seconds)
+
+
+def out(session: Session, ws: Workspace) -> dict[str, Any]:
+    doc = target_document(session, ws)
+    target = session.get(Target, ws.target_id)
+    allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+    queue = None
+    if ws.status == WorkspaceStatus.WAITING.value and allocation is not None:
+        from app.db.models import QueueTicket
+
+        ticket = session.scalars(select(QueueTicket).where(
+            QueueTicket.waiter == f"allocation:{allocation.id}")).first()
+        queue = {"position": ticket.position if ticket else 0,
+                 "reason": ticket.reason if ticket else ""}
+    agent = dict(ws.agent or {})
+    return {
+        "id": str(ws.id),
+        "name": ws.name,
+        "owner": ws.owner,
+        "labels": list(ws.labels or []),
+        "status": ws.status,
+        "outcome": ws.outcome or None,
+        "target": {"id": str(ws.target_id), "revision": ws.target_revision,
+                   "track": target.track or None,
+                   "benchmark_hash": doc["benchmark"].get("benchmark_hash", ""),
+                   "validation_dataset": doc.get("validation_dataset")},
+        "search": dict(ws.search or {}),
+        "grant": {**dict(ws.grant or {}),
+                  "deadline": ws.deadline.isoformat() if ws.deadline else None,
+                  "used": {"llm_tokens": ws.llm_input_tokens + ws.llm_output_tokens}},
+        "agent": {**agent, "last_heartbeat": ws.last_heartbeat.isoformat()
+                  if ws.last_heartbeat else None,
+                  "stalled": stalled(ws), "doing": ws.doing or None},
+        "heartbeat_seconds": ws.heartbeat_seconds,
+        "queue": queue,
+        "allocation": ({"id": str(allocation.id), "status": allocation.status,
+                        "cards": allocation.held_cards} if allocation is not None else None),
+        "created_at": ws.created_at.isoformat() if ws.created_at else None,
+        "updated_at": ws.updated_at.isoformat() if ws.updated_at else None,
+        "annotations": dict(ws.annotations or {}),
+    }

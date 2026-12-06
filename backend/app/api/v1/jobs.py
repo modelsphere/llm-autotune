@@ -276,9 +276,11 @@ async def list_jobs(
         raise ApiError(422, "invalid", "config and cursor are ids") from exc
 
 
-async def _job(db: AsyncSession, job_id: int) -> Job:
+async def _job(db: AsyncSession, job_id: int, principal: Principal | None = None) -> Job:
     job = await db.get(Job, job_id)
-    if job is None:
+    # An agent reads its own workspace's jobs and no others.
+    if job is None or (principal is not None and principal.is_agent
+                       and job.workspace_id != principal.workspace_id):
         raise ApiError(404, "not_found", f"no job {job_id}")
     return job
 
@@ -287,9 +289,9 @@ async def _job(db: AsyncSession, job_id: int) -> Job:
 async def get_job(
     job_id: int,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
-    await _job(db, job_id)
+    await _job(db, job_id, principal)
     return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
 
 
@@ -315,9 +317,9 @@ async def job_events(
     limit: int = Query(100, ge=1, le=500),
     cursor: str | None = None,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
-    await _job(db, job_id)
+    await _job(db, job_id, principal)
 
     def _events(session: Session) -> dict[str, Any]:
         run_ids = [r.id for r in session.scalars(select(Run).where(Run.job_id == job_id))]

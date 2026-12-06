@@ -133,6 +133,8 @@ from app.db.models import (
     RunStatus,
     User,
     UserRole,
+    Workspace,
+    WorkspaceResult,
 )
 from app.db.models import JsonCol as JsonType
 from app.evaluation import scenarios
@@ -336,6 +338,9 @@ __all__ = [
     "job_measurement_of",
     "job_out",
     "job_runs",
+    # Workspaces: what a track's target and a hand-off to a track read
+    "Workspace",
+    "WorkspaceResult",
     # Engines and configs
     "MODEL_MOUNT",
     "LaunchConfig",
