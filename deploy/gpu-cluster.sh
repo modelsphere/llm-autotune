@@ -30,6 +30,11 @@
 #                      free on each node. A pod listing includes other teams'
 #                      pod specs, so it is off unless asked for; without it the
 #                      free count reads "unknown".
+#   --host-agents      also let the account run hosted agents here: one StatefulSet
+#                      per workspace, with its Secret (the workspace token and
+#                      the LLM key) and its volume, in the same namespace. Off
+#                      unless asked for; re-run with it to add it to an
+#                      existing install.
 #   --yes              do not ask before acting on the cluster
 set -euo pipefail
 
@@ -37,7 +42,7 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 command -v kubectl >/dev/null 2>&1 || die "kubectl is required"
 
-action=up context="" ns=llm-autotune-runs out="" yes=0 api_server="" free_cards=0
+action=up context="" ns=llm-autotune-runs out="" yes=0 api_server="" free_cards=0 agents=0
 while [ $# -gt 0 ]; do
   case "$1" in
     remove) action=remove ;;
@@ -46,6 +51,7 @@ while [ $# -gt 0 ]; do
     --out|-o) [ $# -ge 2 ] || die "--out needs a value"; out=$2; shift ;;
     --api-server) [ $# -ge 2 ] || die "--api-server needs a value"; api_server=${2%/}; shift ;;
     --count-free-cards) free_cards=1 ;;
+    --host-agents) agents=1 ;;
     --yes|-y) yes=1 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -93,6 +99,17 @@ for check in "create clusterrolebindings" "create namespaces"; do
 done
 
 say "Creating namespace $ns and the platform's account on $server"
+agent_rules=""
+if [ "$agents" = 1 ]; then
+  # A hosted agent: its StatefulSet, the Secret with its token and LLM key,
+  # and the volume its StatefulSet claims.
+  agent_rules='  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["create", "get", "list", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets", "persistentvolumeclaims"]
+    verbs: ["create", "get", "list", "update", "patch", "delete"]'
+fi
 k apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Namespace
@@ -158,6 +175,7 @@ rules:
   - apiGroups: ["tuning.modelsphere.dev"]
     resources: ["tuningruns"]
     verbs: ["create", "get", "list", "watch", "delete"]
+$agent_rules
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
