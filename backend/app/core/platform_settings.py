@@ -24,9 +24,13 @@ VICTORIALOGS_URL = "victorialogs_url"
 CATALOG_URL = "catalog_url"
 CATALOG_TOKEN = "catalog_token"  # secret
 REPORTS_LLM_ENDPOINT = "reports_llm_endpoint_id"
+# Where a hand-off opens merge requests: a GitLab server and its API token.
+DEPLOY_GIT_URL = "deploy_git_url"
+DEPLOY_GIT_TOKEN = "deploy_git_token"  # secret
 
-KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, REPORTS_LLM_ENDPOINT)
-SECRET_KEYS = (CATALOG_TOKEN,)
+KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, REPORTS_LLM_ENDPOINT, DEPLOY_GIT_URL,
+        DEPLOY_GIT_TOKEN)
+SECRET_KEYS = (CATALOG_TOKEN, DEPLOY_GIT_TOKEN)
 
 
 @dataclass
@@ -39,6 +43,8 @@ class Resolved:
     catalog_index_source: str  # "settings" | "install" | ""
     catalog_token: str
     reports_llm_endpoint_id: int | None
+    deploy_git_url: str = ""
+    deploy_git_token: str = ""
 
     @property
     def catalog_writable(self) -> bool:
@@ -70,6 +76,9 @@ def _resolve(rows: dict[str, PlatformSetting]) -> Resolved:
         catalog_index_source="settings" if catalog else ("install" if env_index else ""),
         catalog_token=decrypt_secret(token_row.secret) if token_row is not None else "",
         reports_llm_endpoint_id=int(endpoint) if endpoint.isdigit() else None,
+        deploy_git_url=_clean_url(value(DEPLOY_GIT_URL)),
+        deploy_git_token=(decrypt_secret(rows[DEPLOY_GIT_TOKEN].secret)
+                          if DEPLOY_GIT_TOKEN in rows else ""),
     )
 
 

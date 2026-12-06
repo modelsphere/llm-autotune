@@ -125,6 +125,61 @@ def _notices(session: Session, ws: Workspace) -> None:
                                     .total_seconds() // 60)}})
 
 
+# A run that reaches its deadline still ends with a final result when it has a
+# declared best (decision 46): time for one fresh launch and benchmark is kept
+# back, and when it comes the platform runs the final check on the declared
+# best, unless the agent has declared a final result already.
+FINAL_RESERVE_MIN = 30.0
+# The final check's own modules (the quality tasks), on top of the search
+# benchmark's, when the target splits them off.
+FINAL_QUALITY_MIN = 40.0
+FINAL_WARNING = timedelta(minutes=15)
+
+
+def final_check_reserve(session: Session, ws: Workspace) -> timedelta:
+    """How long before the deadline the final check starts: one measurement
+    as long as this workspace's have taken (half again, for a cold launch),
+    plus the final check's quality tasks; at most half the grant."""
+    took = sorted((as_utc(j.finished_at) - as_utc(j.started_at)).total_seconds() / 60
+                  for j in _jobs(session, ws)
+                  if j.mode == "measure" and j.status == JobStatus.DONE.value
+                  and j.started_at and j.finished_at)
+    minutes = max(FINAL_RESERVE_MIN, 1.5 * took[len(took) // 2]) if took else FINAL_RESERVE_MIN
+    if target_document(session, ws).get("final_benchmark"):
+        minutes += FINAL_QUALITY_MIN
+    return timedelta(minutes=min(minutes, _grant_minutes(ws) / 2))
+
+
+def _final_check_due(session: Session, ws: Workspace, moment) -> None:
+    deadline = as_utc(ws.deadline)
+    if deadline is None:
+        return
+    rows = list(session.scalars(select(WorkspaceResult).where(
+        WorkspaceResult.workspace_id == ws.id)))
+    if any(r.declared == "final" or r.final_check_status in ("running", "passed")
+           for r in rows):
+        return
+    starts = deadline - final_check_reserve(session, ws)
+    if moment < starts:
+        if moment >= starts - FINAL_WARNING and not _told(session, ws, "final_check_soon"):
+            notice(session, ws, {"final_check_soon": {
+                "at": starts.isoformat(),
+                "text": "the platform will run the final check on your declared best then; "
+                        "declare the result you want checked (or declare one final) before"}})
+        return
+    if _told(session, ws, "final_check_due"):
+        return
+    best = next((r for r in rows if r.declared == "best"), None)
+    if best is None:
+        notice(session, ws, {"final_check_due": {
+            "result": None, "text": "no declared best: the run ends without a final result"}})
+        return
+    notice(session, ws, {"final_check_due": {
+        "result": str(best.id), "config": str(best.config_id),
+        "text": "the deadline is near: the platform runs the final check on the declared best"}})
+    declare(session, ws, best, "final", actor="platform")
+
+
 # -- making one -----------------------------------------------------------------
 
 
@@ -524,6 +579,7 @@ def _advance_one(session: Session, ws: Workspace) -> None:
             request_stop(session, ws, by="platform", reason="budget")
         else:
             _notices(session, ws)
+            _final_check_due(session, ws, moment)
         return
     # stopping: past the grace (or the deadline), what is left is cancelled.
     asked = as_utc(ws.stop_requested_at) or moment
@@ -1117,7 +1173,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
         "untried": found["untried"],
         "usage": {"hours": hours, "card_hours": round(hours * cards, 2),
                   "llm_tokens": int(ws.llm_input_tokens + ws.llm_output_tokens)},
-        "report": None,
+        "report": f"/api/v1/workspaces/{ws.id}/report",
     }
 
 

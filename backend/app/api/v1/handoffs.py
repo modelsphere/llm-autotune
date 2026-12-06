@@ -3,8 +3,15 @@
 The evidence is a workspace's final result (its final check held) or a job
 that measured the config. Destinations come from plugins
 (`Plugin.handoff_destinations`): the Hub's `track` makes an entry, which the
-Hub measures on the track's benchmark. The catalog and merge requests come
-with P5.
+Hub measures on the track's benchmark. The platform's own:
+
+    catalog        {model, variant?, hf?, baseline?}: the catalog variant file
+                   built from the config (the export the Hub site uses), shown
+                   as a preview; `POST /handoffs/{id}/publish` writes it to the
+                   catalog server set in Settings.
+    merge_request  {project, branch, path}: the deploy repository's file with
+                   the config's arguments, a dry run first; publish opens the
+                   merge request (app/workspaces/merge_request.py).
 """
 
 from __future__ import annotations
@@ -33,9 +40,11 @@ router = APIRouter(prefix="/handoffs", tags=["Hand-off"])
 
 
 def _out(row: Handoff) -> dict[str, Any]:
+    outcome = dict(row.outcome or {})
+    preview = outcome.pop("preview", None)
     return {"id": str(row.id), "status": row.status, "config": str(row.config_id),
-            "evidence": dict(row.evidence or {}), "to": dict(row.to or {}), "preview": None,
-            "outcome": dict(row.outcome or {}) or None, "problems": list(row.problems or []),
+            "evidence": dict(row.evidence or {}), "to": dict(row.to or {}), "preview": preview,
+            "outcome": outcome or None, "problems": list(row.problems or []),
             "actor": row.actor,
             "created_at": row.created_at.isoformat() if row.created_at else None}
 
@@ -104,7 +113,7 @@ async def create_handoff(
     if principal.is_agent:
         raise ApiError(403, "forbidden", "a person hands a config on")
     name, settings = _normalized_to(body.get("to"))
-    destinations = _destinations()
+    destinations = {**_destinations(), **BUILTIN}
     if name not in destinations:
         known = sorted(destinations)
         raise ApiError(422, "not_supported" if name in ("catalog", "merge_request") else
@@ -133,7 +142,11 @@ async def create_handoff(
     except ValueError as exc:
         row.status, row.problems = "failed", [{"path": f"/to/{name}", "message": str(exc)}]
     else:
-        row.status, row.outcome = "done", dict(outcome or {})
+        outcome = dict(outcome or {})
+        # A destination that shows a preview first waits for publish.
+        row.status = "preview" if "preview" in outcome else "done"
+        row.outcome = outcome
+        row.problems = list(outcome.pop("problems", []) or [])
     await db.commit()
     await db.refresh(row)
     return _out(row)
@@ -157,3 +170,130 @@ async def get_handoff(handoff_id: int, db: AsyncSession = Depends(get_async_sess
     if row is None:
         raise ApiError(404, "not_found", f"no hand-off {handoff_id}")
     return _out(row)
+
+
+# -- the platform's own destinations ------------------------------------------------
+
+
+async def _benchmark_hash(db: AsyncSession, evidence: dict[str, Any]) -> str:
+    def _read(session: Session) -> str:
+        if "workspace" in evidence:
+            from app.workspaces import core
+
+            ws = session.get(Workspace, int(evidence["workspace"]["id"]))
+            return str((core.target_document(session, ws).get("benchmark") or {})
+                       .get("benchmark_hash") or "")
+        job = session.get(Job, int(evidence["job"]))
+        return job.benchmark_hash or ""
+
+    return await db.run_sync(_read)
+
+
+async def _start_of(db: AsyncSession, evidence: dict[str, Any]) -> int | None:
+    if "workspace" not in evidence:
+        return None
+    ws = await db.get(Workspace, int(evidence["workspace"]["id"]))
+    start = (ws.search or {}).get("start") if ws is not None else None
+    return int(start) if str(start or "").isdigit() else None
+
+
+async def _catalog_request(db: AsyncSession, config: ConfigRecord, evidence: dict[str, Any],
+                           settings: dict[str, Any]):
+    from app.schemas.catalog_export import CatalogExportRequest, CatalogVariantIn
+
+    bench = await _benchmark_hash(db, evidence)
+    variants = [CatalogVariantIn(config_id=config.id, benchmark_hash=bench, role="optimized",
+                                 id=str(settings.get("variant") or ""))]
+    start = await _start_of(db, evidence)
+    if settings.get("baseline", True) and start and start != config.id:
+        variants.insert(0, CatalogVariantIn(config_id=start, benchmark_hash=bench,
+                                            role="baseline"))
+    return CatalogExportRequest(variants=variants, name=str(settings.get("model") or ""),
+                                hf=str(settings.get("hf") or ""), include_env=True)
+
+
+async def _to_catalog(db: AsyncSession, principal: Principal, config: ConfigRecord,
+                      evidence: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    from fastapi import HTTPException
+
+    from app.api.catalog_export import _export
+
+    request = await _catalog_request(db, config, evidence, settings)
+    try:
+        export = await _export(request, db, with_report=False)
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    preview = {"name": export.name, "valid": export.valid, "errors": list(export.errors),
+               "details": list(export.details),
+               "variants": export.payload()["variants"],
+               "files": [{"path": f.path, "kind": f.kind, "text": f.text} for f in export.files]}
+    problems = [{"path": "/preview", "message": e} for e in export.errors]
+    return {"preview": preview, "request": request.model_dump(mode="json"),
+            "problems": problems}
+
+
+async def _to_merge_request(db: AsyncSession, principal: Principal, config: ConfigRecord,
+                            evidence: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    from app.workspaces import merge_request
+
+    return await merge_request.prepare(db, config, settings)
+
+
+BUILTIN = {"catalog": _to_catalog, "merge_request": _to_merge_request}
+
+
+@router.post("/{handoff_id}/publish", status_code=202,
+             summary="Publish a previewed hand-off")
+async def publish_handoff(handoff_id: int, db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    if principal.is_agent:
+        raise ApiError(403, "forbidden", "a person publishes a hand-off")
+    row = await db.get(Handoff, handoff_id)
+    if row is None:
+        raise ApiError(404, "not_found", f"no hand-off {handoff_id}")
+    if row.status != "preview":
+        raise ApiError(409, "state_conflict", f"hand-off {handoff_id} is {row.status}; "
+                       "only a preview is published")
+    if row.problems:
+        raise ApiError(409, "conflict", "the preview has problems; fix them and hand off again",
+                       list(row.problems))
+    (name, settings), = row.to.items()
+    outcome = dict(row.outcome or {})
+    try:
+        if name == "catalog":
+            published = await _publish_catalog(db, principal, outcome)
+        else:
+            from app.workspaces import merge_request
+
+            published = await merge_request.publish(db, outcome, settings)
+    except ValueError as exc:
+        row.status, row.problems = "failed", [{"path": "", "message": str(exc)}]
+    else:
+        row.status = "done"
+        row.outcome = {**outcome, "published": published}
+    await db.commit()
+    await db.refresh(row)
+    return _out(row)
+
+
+async def _publish_catalog(db: AsyncSession, principal: Principal,
+                           outcome: dict[str, Any]) -> dict[str, Any]:
+    from app.api.catalog_export import _export, _publish_transport
+    from app.control.catalog_export.publish import publish
+    from app.core import platform_settings
+    from app.schemas.catalog_export import CatalogExportRequest
+
+    resolved = await platform_settings.resolve(db)
+    if not resolved.catalog_writable:
+        raise ValueError("no catalog server to publish to: set its address and write key "
+                         "in Settings")
+    request = CatalogExportRequest.model_validate(outcome["request"])
+    export = await _export(request, db, with_report=False)
+    if not export.valid:
+        raise ValueError("; ".join(export.errors))
+    result = await publish(export, resolved.catalog_url, resolved.catalog_token,
+                           dry_run=False, message=f"hand-off by {principal.actor}",
+                           transport=_publish_transport())
+    if not result.ok:
+        raise ValueError(result.message or "the catalog refused the write")
+    return result.payload()
