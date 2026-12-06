@@ -514,3 +514,45 @@ def settled_note(runs: int, cv: float | None) -> str | None:
             f"to about {cv_pct / math.sqrt(runs):.2f}%, and one more run moves it by about "
             f"{cv_pct / math.sqrt(runs + 1):.2f}%. Repeat it only for a question its mean does "
             "not answer; otherwise measure a direction not tried yet")
+
+
+# -- side by side ---------------------------------------------------------------------
+
+
+def _delta(a: float, b: float) -> float | None:
+    return None if a == 0 else round((b - a) / abs(a) * 100, 2)
+
+
+def compare(session: Session, ws: Workspace, job_ids: list[int], filter_: str = "") -> dict:
+    """Finished measurements side by side, each metric's change against the
+    first: computed here, so the agent quotes it instead of working it out."""
+    if not 2 <= len(job_ids) <= 8:
+        raise ValueError("compare takes 2 to 8 job ids; the first is the reference")
+    rows = measurements(session, ws)
+    by = {m.job.id: m for m in rows}
+    missing = [j for j in job_ids if j not in by]
+    if missing:
+        raise LookupError(f"no finished measurement in this workspace for job(s) "
+                          f"{', '.join(map(str, missing))}")
+    picked = [by[j] for j in job_ids]
+    tables = [{k: float(v) for k, v in (m.result.metrics or {}).items()
+               if isinstance(v, (int, float)) and not isinstance(v, bool)} for m in picked]
+    keys = sorted(k for k in tables[0] if all(k in t for t in tables)
+                  and (not filter_ or filter_ in k))
+    ref = picked[0].value
+    return {
+        "reference": str(job_ids[0]),
+        "jobs": [{
+            "id": str(m.job.id), "config": str(m.job.config_id),
+            "deployment": str(m.job.deployment_id) if m.job.deployment_id else None,
+            "objective_value": m.value,
+            "objective_change_pct": _delta(ref, m.value) if ref is not None
+            and m.value is not None else None,
+            "feasible": bool(m.result.passed),
+            "for_reference": reference(session, ws, m.job, rows),
+        } for m in picked],
+        "metrics": [{"metric": k, "values": [t[k] for t in tables],
+                     "change_pct": [_delta(tables[0][k], t[k]) for t in tables[1:]]}
+                    for k in keys],
+        "missing": len({k for t in tables for k in t if not filter_ or filter_ in k} - set(keys)),
+    }

@@ -408,15 +408,34 @@ def message_out(m: WorkspaceMessage) -> dict[str, Any]:
     }
 
 
-def advance(session: Session) -> None:
+def advance(session: Session) -> list[Workspace]:
+    """Every live workspace one step; the ones that started running (or ran
+    again after a pause) this tick."""
+    started = []
     for ws in session.scalars(
         select(Workspace).where(Workspace.status.in_(LIVE)).order_by(Workspace.id)
     ).all():
+        was = ws.status
         try:
             with session.begin_nested():
                 _advance_one(session, ws)
         except Exception:
             logger.exception("advancing workspace %d failed", ws.id)
+            continue
+        if was == WorkspaceStatus.WAITING.value and ws.status == WorkspaceStatus.RUNNING.value:
+            started.append(ws)
+    return started
+
+
+def images_and_model(session: Session, ws: Workspace) -> tuple[str, list[str], str]:
+    """What the platform reads for a workspace's agent: the engine, the start
+    config's image and the target's others, and where the weights are."""
+    from app.workspaces import insights
+
+    start = session.get(ConfigRecord, int(ws.search["start"]))
+    doc = target_document(session, ws)
+    images = [insights.image_of(start), *[i["tag"] for i in doc.get("images") or []]]
+    return start.engine, list(dict.fromkeys(i for i in images if i)), doc.get("model_path") or ""
 
 
 def _advance_one(session: Session, ws: Workspace) -> None:
@@ -973,4 +992,41 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
         "usage": {"hours": hours, "card_hours": round(hours * cards, 2),
                   "llm_tokens": int(ws.llm_input_tokens + ws.llm_output_tokens)},
         "report": None,
+    }
+
+
+# -- the agent's own events, the model ----------------------------------------------------
+
+
+def agent_event(session: Session, ws: Workspace, kind: str, text: str,
+                data: dict[str, Any]) -> Event:
+    """One of the agent's own events (a round's digest, a review), in the
+    workspace's stream. Its kinds are namespaced agent.*."""
+    if not kind.startswith("agent.") or len(kind) > 60 or len(kind) < 7:
+        raise WorkspaceRefused("an agent's own event kind is agent.<name>",
+                               [{"path": "/kind", "message": "expected agent.<name>"}])
+    row = Event(actor="agent", kind=kind.replace(".", "_", 1), workspace_id=ws.id,
+                payload={"workspace": ws.id, "text": text[:20000], **(data or {})})
+    session.add(row)
+    session.flush()
+    return row
+
+
+def model_facts(session: Session, ws: Workspace) -> dict[str, Any]:
+    """The model's own config.json and the facts read from it, for the
+    target's weights; read when the workspace starts."""
+    from app.db.models import ModelConfig
+
+    _engine, _images, path = images_and_model(session, ws)
+    doc = target_document(session, ws)
+    row = session.scalars(select(ModelConfig).where(ModelConfig.model_path == path)
+                          .order_by(ModelConfig.id.desc()).limit(1)).first() if path else None
+    return {
+        "model": doc.get("model"), "model_path": path or None,
+        "status": row.status if row is not None else "not read",
+        "facts": dict(row.facts or {}) if row is not None else {},
+        "config_json": dict(row.config or {}) if row is not None else {},
+        "notes": list(row.notes or []) if row is not None else
+        (["read when the workspace starts running"] if path else
+         ["the target names no model_path"]),
     }

@@ -882,3 +882,55 @@ async def workspace_summary(workspace_id: int, db: AsyncSession = Depends(get_as
                             principal: Principal = Depends(get_principal)):
     return await db.run_sync(
         lambda s: core.summary(s, _visible(s, workspace_id, principal)))
+
+
+@router.post("/workspaces/{workspace_id}/agent/events", status_code=201, tags=["Agent hosting"],
+             summary="Agent: one of its own events")
+async def post_agent_event(workspace_id: int, body: dict[str, Any] = Body(...),
+                           db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    _agent_only(principal, workspace_id)
+
+    def _post(session: Session) -> int:
+        ws = _visible(session, workspace_id, principal)
+        data = body.get("data") or {}
+        if not isinstance(data, dict):
+            raise ApiError(422, "invalid", "data is an object",
+                           [{"path": "/data", "message": "expected an object"}])
+        try:
+            return core.agent_event(session, ws, str(body.get("kind") or ""),
+                                    str(body.get("text") or ""), data).id
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+
+    event_id = await db.run_sync(_post)
+    await db.commit()
+    return await db.run_sync(lambda s: _event_out(s.get(Event, event_id)))
+
+
+@router.get("/workspaces/{workspace_id}/compare",
+            summary="Finished measurements side by side, changes against the first")
+async def compare_jobs(workspace_id: int, jobs: str = Query(..., max_length=200),
+                       metrics: str = "", db: AsyncSession = Depends(get_async_session),
+                       principal: Principal = Depends(get_principal)):
+    ids = [int(x) for x in jobs.split(",") if x.strip().isdigit()]
+
+    def _compare(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        try:
+            return insights.compare(session, ws, ids, metrics)
+        except ValueError as exc:
+            raise ApiError(422, "invalid", str(exc),
+                           [{"path": "/jobs", "message": str(exc)}]) from exc
+        except LookupError as exc:
+            raise ApiError(404, "not_found", str(exc)) from exc
+
+    return await db.run_sync(_compare)
+
+
+@router.get("/workspaces/{workspace_id}/model",
+            summary="The model's own config and the facts read from it")
+async def workspace_model(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    return await db.run_sync(
+        lambda s: core.model_facts(s, _visible(s, workspace_id, principal)))
