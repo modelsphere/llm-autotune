@@ -406,6 +406,10 @@ def _sync_one(session: Session, job: Job) -> None:
             return  # placed this tick by a pass that did not see it
         step, status = _STEP_OF_RUN.get(run.status, ("launch", JobStatus.LAUNCHING))
         _step(job, step, moment)
+        if status == JobStatus.SERVING and job.status != JobStatus.SERVING.value:
+            session.add(Event(actor="worker", kind="deployment_serving", job_id=job.id,
+                              workspace_id=job.workspace_id, run_id=run.id,
+                              payload={**_about(job), "endpoint": run.endpoint_url}))
         job.status = status.value
         return
     if job.status == JobStatus.QUEUED.value and (job.attempts or 0) >= _attempts(session, job):
@@ -509,9 +513,23 @@ def _end(
     if status != JobStatus.DONE:
         job.failure_class = failure_class[:64]
         job.error = error[:2000]
-    session.add(Event(actor="worker", kind=f"job_{status.value}", job_id=job.id, payload={
-        "failure_class": job.failure_class, "error": job.error[:300],
-    }))
+    session.add(Event(actor="worker", kind=f"job_{status.value}", job_id=job.id,
+                      workspace_id=job.workspace_id, payload={
+                          **_about(job), "failure_class": job.failure_class,
+                          "error": job.error[:300]}))
+    if job.mode == JobMode.DEPLOY.value:
+        kind = "deployment_failed" if status == JobStatus.FAILED else "deployment_released"
+        session.add(Event(actor="worker", kind=kind, job_id=job.id,
+                          workspace_id=job.workspace_id,
+                          payload={**_about(job), "error": job.error[:300]}))
+
+
+def _about(job: Job) -> dict[str, Any]:
+    """What an event about a job says it is about."""
+    return {"job": job.id, "mode": job.mode, "config": job.config_id,
+            "deployment": job.deployment_id if job.mode == JobMode.BENCH.value
+            else (job.id if job.mode == JobMode.DEPLOY.value else None),
+            "final": bool(job.final)}
 
 
 def _step(job: Job, step: str, moment: datetime) -> None:

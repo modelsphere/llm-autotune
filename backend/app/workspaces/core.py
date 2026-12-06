@@ -387,7 +387,8 @@ def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bo
     )
     session.add(row)
     session.flush()
-    _event(session, ws, "message", actor=author, message=row.id, message_kind=kind)
+    _event(session, ws, "message", actor=author, message=row.id, message_kind=kind,
+           text=text[:4000], in_reply_to=row.in_reply_to)
     return row
 
 
