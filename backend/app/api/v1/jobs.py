@@ -24,11 +24,14 @@ from app.db.models import (
     ConfigRecord,
     Event,
     Job,
+    JobMode,
+    JobStatus,
     Machine,
     MachineGroup,
     Result,
     Run,
     RunStatus,
+    Workspace,
 )
 from app.evaluation.llmbench import LLMBenchClient, module_reports
 from app.measures import measures_of
@@ -87,8 +90,11 @@ def measurements(
     return out
 
 
-def out(session: Session, job: Job) -> dict[str, Any]:
-    """A job as the product API returns it."""
+def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]:
+    """A job as the product API returns it. A workspace's finished
+    measurement carries the figures to weigh its score with
+    (`for_reference`); a listing passes the workspace's measurements in
+    (`known`) so they are read once, not once per job."""
     runs = job_book.runs_of(session, job)
     latest = runs[-1] if runs else None
     result = None
@@ -137,7 +143,19 @@ def out(session: Session, job: Job) -> dict[str, Any]:
         "started_at": _iso(job.started_at),
         "finished_at": _iso(job.finished_at),
         "annotations": dict(job.annotations or {}),
+        "for_reference": _reference(session, job, known),
     }
+
+
+def _reference(session: Session, job: Job, known: list | None) -> dict[str, Any] | None:
+    if job.workspace_id is None or job.final or job.status != JobStatus.DONE.value or (
+        job.mode == JobMode.DEPLOY.value
+    ):
+        return None
+    from app.workspaces import insights
+
+    ws = session.get(Workspace, job.workspace_id)
+    return insights.reference(session, ws, job, known)
 
 
 def _config_ref(session: Session, ref: Any) -> ConfigRecord:
@@ -294,6 +312,37 @@ async def get_job(
 ):
     await _job(db, job_id, principal)
     return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
+
+
+@router.get("/{job_id}/vitals", summary="A finished measurement's vitals and flags")
+async def job_vitals(
+    job_id: int,
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    await _job(db, job_id, principal)
+
+    def _row(session: Session) -> dict[str, Any]:
+        from app.workspaces import insights, vitals
+
+        job = session.get(Job, job_id)
+        if job.workspace_id is not None:
+            ws = session.get(Workspace, job.workspace_id)
+            found = next((m for m in insights.measurements(session, ws) if m.job.id == job.id),
+                         None)
+            if found is not None:
+                return {"job": str(job.id), **vitals.run_row(found)}
+        result = None
+        for run in reversed(job_book.runs_of(session, job)):
+            result = job_book.measurement_of(session, run)
+            if result is not None:
+                break
+        if result is None:
+            raise ApiError(409, "state_conflict", f"job {job_id} has no measurement yet")
+        return {"job": str(job.id), **vitals.vitals_row(
+            None, vitals.client_figures(result.metrics or {}), None)}
+
+    return await db.run_sync(_row)
 
 
 @router.post("/{job_id}/cancel", status_code=202, summary="Stop a job where it is")
