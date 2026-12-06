@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError
+from app.api.v1.jobs import config_ref
 from app.api.v1.jobs import out as job_out
 from app.control.launch import MachineInfo, get_driver
 from app.control.launch.base import DeploymentHandle
@@ -371,13 +372,6 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
                             idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
                             db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
-    ref = body.get("config")
-    if isinstance(ref, dict):
-        if "document" in ref:
-            raise ApiError(422, "not_supported",
-                           "store a document with POST /configs/import, then name its id",
-                           [{"path": "/config/document", "message": "not taken here yet"}])
-        ref = ref.get("id")
     if body.get("dataset") not in (None, "validation"):
         raise ApiError(422, "not_supported", "v1 measures on the validation dataset only",
                        [{"path": "/dataset", "message": "not supported yet"}])
@@ -389,10 +383,7 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
                 Job.workspace_id == ws.id, Job.idempotency_key == idempotency_key)).first()
             if again is not None:
                 return again.id
-        config = session.get(ConfigRecord, int(str(ref))) if str(ref or "").isdigit() else None
-        if config is None:
-            raise ApiError(404, "not_found", f"no config {ref}",
-                           [{"path": "/config", "message": "unknown"}])
+        config = _config_of(session, body.get("config"), ws, principal.actor)
         try:
             job = core.add_job(session, ws, config, actor=principal.actor,
                                annotations=body.get("annotations") or {})
@@ -531,18 +522,10 @@ async def inbox(workspace_id: int, after: str | None = None,
 # -- deployments -----------------------------------------------------------------------
 
 
-def _config_of(session: Session, ref: Any) -> ConfigRecord:
-    if isinstance(ref, dict):
-        if "document" in ref:
-            raise ApiError(422, "not_supported",
-                           "store a document with POST /configs/import, then name its id",
-                           [{"path": "/config/document", "message": "not taken here yet"}])
-        ref = ref.get("id")
-    config = session.get(ConfigRecord, int(str(ref))) if str(ref or "").isdigit() else None
-    if config is None:
-        raise ApiError(404, "not_found", f"no config {ref}",
-                       [{"path": "/config", "message": "unknown"}])
-    return config
+def _config_of(session: Session, ref: Any, ws: Workspace | None = None,
+               actor: str = "") -> ConfigRecord:
+    return config_ref(session, ref, actor=actor, origin_kind="workspace" if ws else "agent",
+                      origin_ref=f"workspace {ws.id}" if ws else "")
 
 
 def _deployment(session: Session, ws: Workspace, deployment_id: str) -> Job:
@@ -584,7 +567,7 @@ async def create_deployment(workspace_id: int, body: dict[str, Any] = Body(...),
                 Job.idempotency_key == idempotency_key)).first()
             if again is not None:
                 return again.id
-        config = _config_of(session, body.get("config"))
+        config = _config_of(session, body.get("config"), ws, principal.actor)
         try:
             job = core.add_deployment(session, ws, config, actor=principal.actor, cards=cards,
                                       annotations=body.get("annotations") or {})

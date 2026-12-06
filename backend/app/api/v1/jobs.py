@@ -34,6 +34,7 @@ from app.db.models import (
     Workspace,
 )
 from app.evaluation.llmbench import LLMBenchClient, module_reports
+from app.ledger import refs
 from app.measures import measures_of
 
 router = APIRouter(prefix="/jobs", tags=["Ledger"])
@@ -158,28 +159,22 @@ def _reference(session: Session, job: Job, known: list | None) -> dict[str, Any]
     return insights.reference(session, ws, job, known)
 
 
-def _config_ref(session: Session, ref: Any) -> ConfigRecord:
-    """A config by id ("12" or 12), {"id": ...} or {"config_hash": ...}."""
-    if isinstance(ref, dict):
-        if "document" in ref:
-            raise ApiError(422, "not_supported",
-                           "store a document with POST /configs/import first, then name its id",
-                           [{"path": "/config/document", "message": "not taken here yet"}])
-        if "config_hash" in ref:
-            row = session.scalars(select(ConfigRecord).where(
-                ConfigRecord.config_hash == str(ref["config_hash"]))).first()
-            if row is None:
-                raise ApiError(404, "not_found", f"no config {ref['config_hash']}")
-            return row
-        ref = ref.get("id")
+def config_ref(session: Session, ref: Any, *, actor: str = "", origin_kind: str = "agent",
+               origin_ref: str = "") -> ConfigRecord:
+    """The config a request names (app/ledger/refs.py: an id, a hash, a
+    document, or another config with changes), stored if it is new."""
+    if ref is None:
+        raise ApiError(422, "invalid", "name the config",
+                       [{"path": "/config", "message": "required"}])
     try:
-        row = session.get(ConfigRecord, int(str(ref)))
-    except (TypeError, ValueError):
-        raise ApiError(422, "invalid", "config names a config id",
-                       [{"path": "/config", "message": "expected a config id"}]) from None
-    if row is None:
-        raise ApiError(404, "not_found", f"no config {ref}")
-    return row
+        return refs.resolve(session, ref, actor=actor, origin_kind=origin_kind,
+                            origin_ref=origin_ref)
+    except refs.RefRefused as exc:
+        raise ApiError(exc.status, exc.code, str(exc),
+                       [{"path": exc.path, "message": str(exc)}]) from exc
+
+
+_config_ref = config_ref
 
 
 def _where(session: Session, name: str) -> tuple[list[str], str]:
