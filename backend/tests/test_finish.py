@@ -232,3 +232,25 @@ async def test_a_merge_request_is_a_dry_run_until_published(stack, monkeypatch):
         "branches", "commits", "merge_requests"]
     assert "infra%2Fllm-serving-deploy" in gitlab.calls[1][1] or \
         "infra/llm-serving-deploy" in gitlab.calls[1][1]
+
+
+async def test_a_best_declared_after_the_reserve_began_is_checked_at_once(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent, best = await _measured_best(http, sup, factory, configs)
+    with factory() as s:
+        ws = s.get(Workspace, int(wid))
+        ws.deadline = core.now() + timedelta(minutes=20)  # inside the 30-minute reserve
+        s.commit()
+    _ticks(sup, 1)
+    await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", headers=agent,
+                    json={"as": "best"})
+    _ticks(sup, 1)
+    checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
+    assert checked["final_check"]["status"] == "running"
+    inbox = (await http.get(f"/workspaces/{wid}/agent/inbox", headers=agent)).json()["items"]
+    due = [m["notice"]["result"] for m in inbox if m["kind"] == "notice"
+           and m["notice"]["type"] == "final_check_due"]
+    assert due == [None, best["id"]]
+    _ticks(sup, 8)
+    checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
+    assert checked["declared"] == "final" and checked["final_check"]["status"] == "passed"
