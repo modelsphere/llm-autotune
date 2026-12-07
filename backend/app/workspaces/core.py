@@ -1285,7 +1285,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
                "runs": r["runs"], "cv": obj.get("cv"), "mean": obj.get("mean"),
                "dataset": r["dataset"]}
         check = r.get("final_check") or {}
-        if check.get("start_job"):
+        if check.get("start_job") and check.get("status") in ("passed", "failed"):
             # Searched elsewhere: the gain the run reports is the final
             # check's, on the validation dataset, against the start measured
             # beside it.
