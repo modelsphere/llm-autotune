@@ -1,7 +1,8 @@
 """Hand-off as a pull request to the model catalog (plan P5).
 
     {"pull_request": {"model": "<catalog name>", "variant": "<id>"?, "hf": "…"?,
-                      "baseline": true?, "base": "master"?}}
+                      "include": ["baseline", "optimized"]?, "baseline_variant": "<id>"?,
+                      "published_baseline": "<id>"?, "base": "master"?}}
 
 The catalog (github.com/modelsphere/model-catalog, or the repository set in
 Settings as `catalog_repo`) keeps one directory per model, `models/<name>/`,
