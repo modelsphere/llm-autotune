@@ -413,12 +413,17 @@ def _with_note(session: Session, job: Job) -> dict[str, Any]:
     return out
 
 
-@router.get("/workspaces/{workspace_id}/results", summary="One row per measured config")
-async def workspace_results(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+@router.get("/workspaces/{workspace_id}/results",
+            summary="One row per measured config on each search dataset")
+async def workspace_results(workspace_id: int, dataset: str | None = None,
+                            db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
     def _list(session: Session) -> dict[str, Any]:
         ws = _visible(session, workspace_id, principal)
-        return {"items": core.results(session, ws), "next_cursor": None}
+        rows = core.results(session, ws)
+        if dataset:
+            rows = [r for r in rows if r["dataset"] == dataset]
+        return {"items": rows, "next_cursor": None}
 
     out = await db.run_sync(_list)
     await db.commit()
