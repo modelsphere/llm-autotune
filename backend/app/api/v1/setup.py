@@ -213,7 +213,9 @@ async def check_measurement(body: dict[str, Any] = Body(...),
             quality = measure.quality_of(raw)
         except measure.MeasurementRefused as exc:
             raise ApiError(422, exc.code, str(exc), exc.problems) from exc
-        return {"checks": measure.checks(dataset, raw),
+        hours = body.get("hours")
+        return {"checks": measure.checks(
+                    dataset, raw, hours=hours if isinstance(hours, (int, float)) else None),
                 "measurement": {"replay": mode, "concurrency": concurrency,
                                 "objective": objective, "quality": quality}}
 

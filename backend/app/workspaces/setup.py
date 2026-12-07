@@ -222,7 +222,8 @@ def _measurement(session: Session, ws: Workspace, step: dict[str, Any],
         _fail(step, str(exc), exc.problems)
         return
     step.update(status=DONE, replay=mode, concurrency=concurrency, objective=objective,
-                quality=quality, checks=measure.checks(dataset, raw))
+                quality=quality, checks=measure.checks(dataset, raw,
+                                                         hours=(ws.grant or {}).get("hours")))
 
 
 def _card_type(session: Session, ws: Workspace) -> str:
@@ -248,6 +249,11 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
             final = None
         else:
             search_spec, final_spec = measure.specs(dataset, raw)
+            problem = _objective_problem(chosen, search_spec)
+            if problem:
+                _fail(step, f"the search benchmark can never report the objective: {problem}",
+                      [{"path": "/measurement/objective", "message": problem}])
+                return
             search = lock({"spec": search_spec})
             final = lock({"spec": final_spec}) if final_spec else None
     except measure.MeasurementRefused as exc:
@@ -281,6 +287,15 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
     ws.target_id, ws.target_revision = target.id, 1
     step.update(status=DONE, benchmark_hash=search["benchmark_hash"], benchmark=search["id"],
                 final_benchmark=final["id"] if final else None, target=str(target.id))
+
+
+def _objective_problem(chosen: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    """Why the benchmark `spec` builds can never report the objective; so a
+    run is refused at setup, not left with nothing to score."""
+    from app.evaluation.benchmark_spec import BenchmarkSpec, metric_problem
+
+    metric = (chosen.get("objective") or {}).get("metric")
+    return metric_problem(metric, BenchmarkSpec.model_validate(spec)) if metric else None
 
 
 def _locked(benchmark_id: str) -> dict[str, Any]:

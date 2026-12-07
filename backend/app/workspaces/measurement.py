@@ -94,7 +94,17 @@ def quality_of(measurement: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def checks(dataset: DatasetRecord | None, measurement: dict[str, Any]) -> list[dict[str, Any]]:
+# A timed replay longer than the grant over this is too long to compare
+# configs on: the search measures a start, a few candidates, and repeats.
+_RUNS_PER_GRANT = 8
+
+
+def _fewer(requests: int, minutes: float, hours: float) -> int:
+    return max(50, int(requests * (hours * 60 / _RUNS_PER_GRANT) / minutes) // 50 * 50)
+
+
+def checks(dataset: DatasetRecord | None, measurement: dict[str, Any], *,
+           hours: float | None = None) -> list[dict[str, Any]]:
     """What the platform says about these choices. Never a refusal."""
     out: list[dict[str, Any]] = []
     try:
@@ -128,6 +138,14 @@ def checks(dataset: DatasetRecord | None, measurement: dict[str, Any]) -> list[d
                     "message": f"Concurrency {concurrency} is a load production doesn't run "
                                f"at: its typical number of requests in flight is {c_typ:g}.",
                     "suggest": [f"fixed:{max(1, round(float(c_typ)))}"]})
+    minutes = ((dataset.summary or {}).get("replay_minutes") if dataset is not None else None)
+    if mode == "timed" and minutes and hours and minutes > hours * 60 / _RUNS_PER_GRANT:
+        fits = int(hours * 60 // minutes)
+        out.append({"level": "warn", "code": "timed_replay_long",
+                    "message": f"One timed replay of this dataset takes {minutes:g} minutes, so "
+                               f"a {hours:g}-hour run measures about {fits} config(s). Sample "
+                               "fewer requests, or replay at a fixed concurrency.",
+                    "suggest": [f"requests:{_fewer(dataset.requests, minutes, hours)}", "fixed"]})
     if dataset is not None and "synthetic" not in (dataset.origin or {}) and category == "unclear":
         out.append({"level": "note", "code": "load_unclear",
                     "message": "The traffic's load reading is unclear, so nothing here says "
