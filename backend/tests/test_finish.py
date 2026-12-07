@@ -75,6 +75,7 @@ async def test_the_platform_runs_the_final_check_before_the_deadline(stack):  # 
     assert summary["report"] == f"/api/v1/workspaces/{wid}/report"
     report = (await http.get(f"/workspaces/{wid}/report")).text
     assert "## Outcome" in report and "Final result: config" in report
+    assert "It measured" in report and "-0.0%" not in report
     assert "| Config | Runs |" in report and "final_check_passed" in report
 
 

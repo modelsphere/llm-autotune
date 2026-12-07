@@ -922,7 +922,7 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
     obj = dict(stats.get(metric) or {})
     if obj and start_mean:
         sign = 1 if better == "maximize" else -1
-        obj["gain"] = sign * (obj["mean"] - start_mean) / abs(start_mean)
+        obj["gain"] = sign * (obj["mean"] - start_mean) / abs(start_mean) + 0.0  # never -0.0
     elif obj:
         obj["gain"] = None
     margins = [

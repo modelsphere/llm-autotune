@@ -25,6 +25,27 @@ def _pct(value: Any) -> str:
     return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "–"
 
 
+def _cv(value: Any, runs: int) -> str:
+    """A spread needs two runs to mean anything."""
+    return _pct(value).lstrip("+") if runs and runs > 1 else "–"
+
+
+def _runs(n: int) -> str:
+    return f"{n} run" if n == 1 else f"{n} runs"
+
+
+def _final_measured(session: Session, ws: Workspace, check: dict[str, Any],
+                    metric: str) -> str:
+    """What the final check itself measured, on the final benchmark."""
+    from app.db.models import Job
+
+    job = session.get(Job, int(check["job"])) if str(check.get("job") or "").isdigit() else None
+    result = core._measured(session, job) if job is not None else None
+    value = core._reader(job, result).get(metric) if result is not None else None
+    return f" It measured {metric} {_num(value)} on `{job.benchmark_slug}`." \
+        if isinstance(value, (int, float)) else ""
+
+
 def _num(value: Any) -> str:
     if not isinstance(value, (int, float)):
         return "–"
@@ -55,20 +76,21 @@ def markdown(session: Session, ws: Workspace) -> str:
         f = s["final"]
         check = f.get("final_check") or {}
         lines.append(f"Final result: config {f['config']}, {_pct(f.get('gain'))} over the "
-                     f"start ({f['runs']} runs, CV {_pct(f.get('cv')).lstrip('+')}). "
-                     f"Its final check {check.get('status', 'did not run')}.")
+                     f"start ({_runs(f['runs'])}, CV {_cv(f.get('cv'), f['runs'])}). "
+                     f"Its final check {check.get('status', 'did not run')}."
+                     + _final_measured(session, ws, check, objective.get("metric") or ""))
         for p in check.get("problems") or []:
             lines.append(f"- {p.get('message')}")
     elif s["best"]:
         b = s["best"]
         lines.append(f"No final result. The best {'declared' if s['best_declared'] else 'measured'}"
                      f" was config {b['config']}, {_pct(b.get('gain'))} over the start "
-                     f"({b['runs']} runs).")
+                     f"({_runs(b['runs'])}).")
     else:
         lines.append("Nothing was measured.")
     lines += ["", f"The start, config {start.get('config')}, measured "
-              f"{_num(start.get('mean'))} over {start.get('runs', 0)} runs "
-              f"(CV {_pct(start.get('cv')).lstrip('+')}).", ""]
+              f"{_num(start.get('mean'))} over {_runs(start.get('runs', 0))} "
+              f"(CV {_cv(start.get('cv'), start.get('runs', 0))}).", ""]
 
     rows = sorted(core.results(session, ws), key=lambda r: -((r.get("objective") or {})
                                                             .get("gain") or -1e9))
@@ -80,11 +102,13 @@ def markdown(session: Session, ws: Workspace) -> str:
             continue
         o = r.get("objective") or {}
         lines.append(f"| {r['config']['id']} | {r['runs']} | {_num(o.get('mean'))} | "
-                     f"{_pct(o.get('gain'))} | {_pct(o.get('cv')).lstrip('+')} | "
+                     f"{_pct(o.get('gain'))} | {_cv(o.get('cv'), r['runs'])} | "
                      f"{'yes' if r['feasible'] else 'no'} | {r['declared'] or ''} |")
     lines += ["", "## Directions", ""]
     for t in s["tried"]:
-        lines.append(f"- {t['direction']}: {t['configs']} configs, best {_pct(t['best_gain'])}")
+        n = t["configs"]
+        lines.append(f"- {t['direction']}: {n} config{'' if n == 1 else 's'}, best "
+                     f"{_pct(t['best_gain'])}")
     if s["untried"]:
         lines.append(f"- Not tried: {', '.join(s['untried'])}")
     plan = (ws.brief or {}).get("plan")
