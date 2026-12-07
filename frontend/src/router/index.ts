@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { createRouter, createWebHistory, type RouteLocationNormalized } from 'vue-router'
+import { home, isLegacyPage, features } from '../features'
 import { pluginRoutes } from '../plugins'
 import { useAuthStore } from '../stores/auth'
 
@@ -9,7 +10,7 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/login', component: () => import('../views/LoginView.vue') },
-    { path: '/', redirect: '/campaigns' },
+    { path: '/', redirect: () => home() },
     { path: '/campaigns', component: () => import('../views/CampaignsView.vue') },
     { path: '/campaigns/new', component: () => import('../views/CampaignNewView.vue') },
     { path: '/campaigns/:id', component: () => import('../views/CampaignDetailView.vue') },
@@ -46,7 +47,9 @@ router.beforeEach((to) => {
   if (to.path !== '/login' && !auth.isAuthenticated) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
-  if (to.path === '/login' && auth.isAuthenticated) return '/campaigns'
+  if (to.path === '/login' && auth.isAuthenticated) return home()
+  // Switched off on the server: their pages would only show errors.
+  if (!features.campaigns && isLegacyPage(to.path)) return home()
 })
 
 // -- feedback while a page is on its way -------------------------------------

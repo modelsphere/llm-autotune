@@ -1,6 +1,6 @@
 import os
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -155,19 +155,28 @@ app.include_router(api_keys.router, prefix=api_prefix)
 app.include_router(machines.router, prefix=api_prefix)
 app.include_router(machine_groups.router, prefix=api_prefix)
 app.include_router(clusters.router, prefix=api_prefix)
-app.include_router(campaigns.router, prefix=api_prefix)
 app.include_router(runs.router, prefix=api_prefix)
-app.include_router(search_spaces.router, prefix=api_prefix)
-app.include_router(objectives.router, prefix=api_prefix)
 app.include_router(datasets.router, prefix=api_prefix)
 app.include_router(benchmarks.router, prefix=api_prefix)
 app.include_router(baselines.router, prefix=api_prefix)
 app.include_router(catalog.router, prefix=api_prefix)
 app.include_router(catalog_export.router, prefix=api_prefix)
-app.include_router(policies.router, prefix=api_prefix)
-app.include_router(policy_sessions.router, prefix=api_prefix)
 app.include_router(agent.router, prefix=api_prefix)
 app.include_router(settings.router, prefix=api_prefix)
+
+
+def _deprecated(response: Response) -> None:
+    """Campaigns, policies, search spaces and objectives are deprecated:
+    workspaces and jobs (/api/v1) replace them (RFC 9745's header)."""
+    response.headers["Deprecation"] = "true"
+    response.headers["Link"] = '</api/v1/workspaces>; rel="successor-version"'
+
+
+# Served only while the install keeps them on (Settings.legacy_campaigns).
+if get_settings().legacy_campaigns:
+    for _router in (campaigns.router, search_spaces.router, objectives.router,
+                    policies.router, policy_sessions.router):
+        app.include_router(_router, prefix=api_prefix, dependencies=[Depends(_deprecated)])
 # The product API (docs/rework/openapi.yaml), with its own error shape.
 v1.install(app)
 app.include_router(v1_setup.router, prefix=v1.V1_PREFIX)

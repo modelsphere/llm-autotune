@@ -18,6 +18,14 @@ class Settings(BaseSettings):
     # page. Off: an admin adds users on the Account page.
     allow_signup: bool = True
 
+    # Campaigns, policies, search spaces and objectives: deprecated, replaced
+    # by workspaces and jobs (/api/v1). On (this release's default), they work
+    # as before and their routes say they are deprecated. Off: their routes
+    # are not served, the worker never plans, schedules or advances a
+    # campaign or a policy session, and the UI leaves their pages out. What
+    # they recorded (runs, results, old Hub entries) stays readable either way.
+    legacy_campaigns: bool = True
+
     # Installed plugins to enable, comma-separated entry-point names
     # (app/plugins.py, docs/plugins.md). Installed but unlisted ones stay off.
     plugins: str = ""

@@ -5,6 +5,7 @@ import { onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
+import { home } from '../features'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -20,7 +21,7 @@ const { t } = useI18n()
 function afterLogin(): string {
   const wanted = route.query.redirect
   const path = typeof wanted === 'string' ? wanted : ''
-  return path.startsWith('/') && !path.startsWith('//') ? path : '/campaigns'
+  return path.startsWith('/') && !path.startsWith('//') ? path : home()
 }
 
 const username = ref('')
