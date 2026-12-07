@@ -40,7 +40,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.campaign_rules import ALLOWED_ENGINES
 from app.control.launch.failures import is_infrastructure
@@ -173,6 +173,19 @@ class JobPlan:
         return self.job.max_minutes
 
 
+def _target_served_name(job: Job) -> str:
+    session = object_session(job)
+    if session is None or job.workspace_id is None:
+        return ""
+    from app.db.models import Workspace
+    from app.workspaces.core import target_document
+
+    ws = session.get(Workspace, job.workspace_id)
+    if ws is None or ws.target_id is None:
+        return ""
+    return str((target_document(session, ws).get("model") or {}).get("served_name") or "")
+
+
 def plan_for(job: Job) -> JobPlan:
     record = job.config
     recipe = Recipe.model_validate(record.recipe or {})
@@ -180,11 +193,13 @@ def plan_for(job: Job) -> JobPlan:
     if not recipe.served_name:
         # A config that names no served model (one imported from a live
         # replica drops it: it is how the replica is reached, not how it
-        # serves) is served under the name the platform derives from the
-        # weights' path, as for any launch where nobody chose one.
+        # serves) is served under the target's served name, as production
+        # serves it; else the name the platform derives from the weights'
+        # path, as for any launch where nobody chose one.
         inner = dict(values.get("values") or {})
         inner["model"] = {**(inner.get("model") or {}),
-                          "name": served_name_for(job.model_path or "")}
+                          "name": _target_served_name(job)
+                          or served_name_for(job.model_path or "")}
         values["values"] = inner
     return JobPlan(
         job=job,
