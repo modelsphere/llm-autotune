@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n, type Locale } from './i18n'
 import { pluginNav, type NavItem } from './plugins'
 import { AGENT_REPORTS, navigating } from './router'
+import { features, isLegacyPage } from './features'
 import { useAuthStore } from './stores/auth'
 
 const auth = useAuthStore()
@@ -29,7 +30,8 @@ const NAV: NavItem[] = [
   { path: '/baselines', label: 'nav.baselines', hint: 'nav.hint.baselines', group: 'library', order: 50 },
 ]
 function navOf(group: NavItem['group']): NavItem[] {
-  return [...NAV.filter((n) => n.group === group), ...pluginNav(group)]
+  return [...NAV.filter((n) => n.group === group && (features.campaigns || !isLegacyPage(n.path))),
+    ...pluginNav(group)]
     .sort((a, b) => a.order - b.order)
 }
 const libraryNav = navOf('library')

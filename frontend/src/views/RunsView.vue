@@ -11,6 +11,7 @@ import { usePoll } from '../utils/poll'
 import { countOptions, useQueryFilters } from '../utils/queryFilters'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
+import { features } from '../features'
 
 const { t } = useI18n()
 const runs = ref<Run[]>([])
@@ -30,6 +31,7 @@ async function load() {
 }
 
 async function loadCampaigns() {
+  if (!features.campaigns) return
   try {
     campaigns.value = (await api.get('/campaigns')).data
   } catch {

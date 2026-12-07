@@ -334,29 +334,34 @@ class Supervisor:
             # Plugins' steps before everything else: a campaign a step starts
             # is planned, scheduled and advanced by the rest of this same tick.
             self._run_plugin_steps(session)
+            legacy = self.settings.legacy_campaigns
             # Then the clocks. Both of these decide whether work may start at all
             # this tick — a campaign whose window just opened, a machine whose
             # lease just ended — and running them after planning would spend a
             # tick placing runs the very next step tears down.
-            self._advance_campaign_schedules(session)
+            if legacy:
+                self._advance_campaign_schedules(session)
             self._advance_leases(session)
 
             self._process_stop_requests(session)
             # Before planning: a paused campaign stops queueing for cluster
             # cards, and the candidates it gives back are pending again in time
             # for this same tick to consider them if it is resumed.
-            self._release_queued_while_paused(session)
-            self._advance_dataset_pins(session)
+            if legacy:
+                self._release_queued_while_paused(session)
+                self._advance_dataset_pins(session)
             self._refresh_k8s_capacity(session)
             # After the pins: a campaign that pinned this tick holds its build.
             self._refresh_datasets(session)
             # Cards held past their deadline come back before the queue runs.
             alloc_book.expire(session)
-            self._plan(session)
+            if legacy:
+                self._plan(session)
             # After the baseline lifecycle (a session needs a CLEARED machine),
             # before scheduling (its machine must be reserved before _schedule
             # could offer it to a classic campaign).
-            self._advance_policy_sessions(session)
+            if legacy:
+                self._advance_policy_sessions(session)
             self._schedule(session)
             self._advance_runs(session)
             self._enforce_windows(session)
@@ -1203,9 +1208,10 @@ class Supervisor:
         self._place_allocation_jobs(session)
         book = TicketBook(session)
         entries: list[Entry] = []
+        legacy = self.settings.legacy_campaigns
         campaigns = session.scalars(
             select(Campaign).where(Campaign.status == CampaignStatus.ACTIVE.value)
-        ).all()
+        ).all() if legacy else []
         for campaign in campaigns:
             if not self._window_allows_new_run(campaign):
                 continue
@@ -1264,7 +1270,7 @@ class Supervisor:
             # An allocation holds cards; what it launches takes the port later.
             entries.append(Entry(ticket, "allocation", row, needs_port=False))
         engine = self._sessions()
-        for row in engine.waiting(session):
+        for row in (engine.waiting(session) if legacy else []):
             ticket = book.take(
                 f"session:{row.id}", session_key(row),
                 label=f"policy session #{row.id}", campaign_id=row.campaign_id,

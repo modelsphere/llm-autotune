@@ -30,8 +30,11 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.get("/options")
 async def options():
-    """What the sign-in page offers, before anyone is signed in."""
-    return {"signup": get_settings().allow_signup}
+    """What the sign-in page offers, before anyone is signed in, and which of
+    the deprecated parts this install still serves (the UI shows their pages
+    only then)."""
+    settings = get_settings()
+    return {"signup": settings.allow_signup, "campaigns": settings.legacy_campaigns}
 
 
 @router.post("/register", response_model=TokenResponse)
