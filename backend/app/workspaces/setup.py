@@ -247,7 +247,7 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
 
     target_in = ws.setup["input"]["target"]
     raw = target_in.get("measurement") or {}
-    given: dict[str, dict[str, str]] = {}
+    searched: dict[str, dict[str, str]] = {}
     try:
         if target_in.get("benchmark"):
             given = target_in["benchmark"]
@@ -263,7 +263,7 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
                 return
             search = lock({"spec": search_spec})
             final = lock({"spec": final_spec}) if final_spec else None
-            given = _lock_given(session, ws, dataset, raw, lock)
+            searched = _lock_search_on(session, ws, dataset, raw, lock)
     except measure.MeasurementRefused as exc:
         _fail(step, str(exc), exc.problems)
         return
@@ -293,11 +293,11 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
         document["validation_dataset"] = str(dataset.id)
     target = target_book.create(session, document, actor=f"setup:workspace {ws.id}")
     ws.target_id, ws.target_revision = target.id, 1
-    if given:
-        ws.search = {**ws.search, "benchmarks": given}
+    if searched:
+        ws.search = {**ws.search, "benchmarks": searched}
     step.update(status=DONE, benchmark_hash=search["benchmark_hash"], benchmark=search["id"],
                 final_benchmark=final["id"] if final else None, target=str(target.id),
-                **({"search_benchmarks": given} if given else {}))
+                **({"search_benchmarks": searched} if searched else {}))
 
 
 def _search_rows(session: Session, ws: Workspace) -> list[DatasetRecord]:
@@ -305,9 +305,10 @@ def _search_rows(session: Session, ws: Workspace) -> list[DatasetRecord]:
     return [session.get(DatasetRecord, int(d)) for d in names if str(d).isdigit()]
 
 
-def _lock_given(session: Session, ws: Workspace, validation: DatasetRecord | None,
+def _lock_search_on(session: Session, ws: Workspace, validation: DatasetRecord | None,
                 raw: dict[str, Any], lock) -> dict[str, dict[str, str]]:
-    """Each given search dataset's benchmark: the search measurement, on it."""
+    """Each held-out workspace's search dataset's benchmark: the search
+    measurement, on it."""
     from app.workspaces.core import VALIDATION
 
     out: dict[str, dict[str, str]] = {}
@@ -317,7 +318,7 @@ def _lock_given(session: Session, ws: Workspace, validation: DatasetRecord | Non
         if validation is not None and ref == str(validation.id):
             raise measure.MeasurementRefused(
                 f"dataset {ref} is the validation dataset, which the final check keeps to "
-                "itself; search on another", [{"path": f"/search/datasets/given/datasets/{i}",
+                "itself; search on another", [{"path": f"/search/datasets/held_out/search_on/{i}",
                                                 "message": "the validation dataset"}])
         row = session.get(DatasetRecord, int(ref))
         spec, _ = measure.specs(row, raw)

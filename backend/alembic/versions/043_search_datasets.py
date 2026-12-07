@@ -1,4 +1,4 @@
-"""Given search datasets (decision 38): jobs and results on a named dataset.
+"""Searching on named datasets, the validation one held out (decisions 38, 47).
 
 `jobs.dataset`: which of the workspace's search datasets a job replayed ("" or
 "validation": the validation dataset). `workspace_results.dataset`: a result
