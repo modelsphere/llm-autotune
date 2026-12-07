@@ -342,3 +342,62 @@ async def test_declaring_a_final_result_best_keeps_it_final(stack):  # noqa: F81
                     json={"as": "best"})
     after = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
     assert after["declared"] == "final", "an agent's round digest must not demote the final"
+
+
+async def test_a_catalog_hand_off_exports_the_baseline_and_the_variant_apart(
+        stack, monkeypatch):  # noqa: F811
+    """include picks what is exported; published_baseline names the start as a
+    variant the catalog has, which is then not written again."""
+    import yaml
+
+    from app.control.catalog_export import CatalogModel
+
+    http, sup, factory, configs = stack
+    wid, best = await _final(http, sup, factory, configs)
+    catalog: dict = {"model": None}
+
+    async def lookup(url, name, hf, transport=None):
+        return catalog["model"], ""
+
+    monkeypatch.setattr(catalog_route, "lookup", lookup)
+    evidence = {"workspace": {"id": wid, "result": best["id"]}}
+
+    async def hand(**to):
+        r = await http.post("/handoffs", json={
+            "config": best["config"]["id"], "evidence": evidence,
+            "to": {"catalog": {"model": "qwen3-6", "hf": "Qwen/Qwen3.6", **to}}})
+        assert r.status_code == 202, r.text
+        return r.json()
+
+    alone = await hand(include=["optimized"])
+    assert [v["role"] for v in alone["preview"]["variants"]] == ["optimized"]
+    assert alone["preview"]["variants"][0]["tuning"] == "no_baseline"
+
+    start = await hand(include=["baseline"], baseline_variant="sglang-tp2-h100-prod")
+    assert [(v["role"], v["id"]) for v in start["preview"]["variants"]] == [
+        ("baseline", "sglang-tp2-h100-prod")]
+    text = next(f["text"] for f in start["preview"]["files"] if f["kind"] == "variant")
+
+    doc = yaml.safe_load(text)
+    doc["version"] = "1.2.0"
+    catalog["model"] = CatalogModel(
+        name="qwen3-6", metadata={"apiVersion": "catalog.swiss/v2", "name": "qwen3-6"},
+        variants={"sglang-tp2-h100-prod": {"version": "1.2.0", "document": doc}})
+    over = await hand(published_baseline="sglang-tp2-h100-prod")
+    assert over["status"] == "preview", over["problems"]
+    variants = {v["role"]: v for v in over["preview"]["variants"]}
+    assert variants["baseline"]["status"] == "unchanged"
+    assert variants["baseline"]["version"] == "1.2.0"
+    files = [f["path"] for f in over["preview"]["files"] if f["kind"] == "variant"]
+    assert files == [variants["optimized"]["path"]], "the published baseline is not written"
+    meta = yaml.safe_load(next(f["text"] for f in over["preview"]["files"]
+                               if f["kind"] == "metadata"))
+    assert [t["baseline"] for t in meta["tuning"]] == ["sglang-tp2-h100-prod@1.2.0"]
+
+    unknown = await hand(published_baseline="nope")
+    assert any("nope: the catalog publishes no such variant" in e
+               for e in unknown["preview"]["errors"]), unknown["preview"]["errors"]
+    both = await hand(include=["baseline", "optimized"], published_baseline="x")
+    assert both["status"] == "failed" and "published_baseline" in both["problems"][0]["message"]
+    bad = await hand(include=["start"])
+    assert bad["status"] == "failed" and "include" in bad["problems"][0]["message"]

@@ -5,11 +5,17 @@ that measured the config. Destinations come from plugins
 (`Plugin.handoff_destinations`): the Hub's `track` makes an entry, which the
 Hub measures on the track's benchmark. The platform's own:
 
-    catalog        {model, variant?, hf?, baseline?}: the catalog variant file
-                   built from the config (the export the Hub site uses), shown
-                   as a preview; `POST /handoffs/{id}/publish` writes it to the
-                   catalog server set in Settings.
-    pull_request   {model, variant?, hf?, baseline?, base?}: the same files as
+    catalog        {model, variant?, hf?, include?, baseline_variant?,
+                   published_baseline?}: the catalog variant files built from
+                   the config (the export the Hub site uses), shown as a
+                   preview; `POST /handoffs/{id}/publish` writes them to the
+                   catalog server set in Settings. `include` picks what is
+                   exported: ["baseline", "optimized"] (the default: the
+                   workspace's start and this config), either one alone.
+                   `published_baseline`: the start is that variant the catalog
+                   already publishes; nothing is written for it, and the
+                   tuning entry names it.
+    pull_request   {…the catalog's, base?}: the same files as
                    a pull request to the model catalog's repository
                    (models/<model>/), a dry run against its base branch first;
                    publish opens the pull request (app/workspaces/catalog_pr.py).
@@ -182,6 +188,12 @@ async def _benchmark_hash(db: AsyncSession, evidence: dict[str, Any]) -> str:
             from app.workspaces import core
 
             ws = session.get(Workspace, int(evidence["workspace"]["id"]))
+            row = session.get(WorkspaceResult, int(evidence["workspace"].get("result") or 0))
+            if row is not None and row.final_check_start_job_id and row.final_check_job_id:
+                # Searched on other datasets: the final check measured this
+                # config and the start on the validation dataset, the only
+                # benchmark both ran and the gain the result claims.
+                return session.get(Job, row.final_check_job_id).benchmark_hash or ""
             return str((core.target_document(session, ws).get("benchmark") or {})
                        .get("benchmark_hash") or "")
         job = session.get(Job, int(evidence["job"]))
@@ -198,17 +210,36 @@ async def _start_of(db: AsyncSession, evidence: dict[str, Any]) -> int | None:
     return int(start) if str(start or "").isdigit() else None
 
 
+# What a catalog hand-off may export: the workspace's start, as the baseline,
+# and the handed-off config, as the optimized variant.
+ROLES = ("baseline", "optimized")
+
+
 async def _catalog_request(db: AsyncSession, config: ConfigRecord, evidence: dict[str, Any],
                            settings: dict[str, Any]):
     from app.schemas.catalog_export import CatalogExportRequest, CatalogVariantIn
 
+    published = str(settings.get("published_baseline") or "").strip()
+    include = settings.get("include", ["optimized"] if published else list(ROLES))
+    if (not isinstance(include, list) or not include
+            or any(r not in ROLES for r in include) or len(set(include)) != len(include)):
+        raise ValueError(f"include: a list of {' and '.join(ROLES)}, at least one")
+    if published and "baseline" in include:
+        raise ValueError("published_baseline: the start is that published variant, so the "
+                         "baseline is not exported again; leave baseline out of include")
     bench = await _benchmark_hash(db, evidence)
-    variants = [CatalogVariantIn(config_id=config.id, benchmark_hash=bench, role="optimized",
-                                 id=str(settings.get("variant") or ""))]
     start = await _start_of(db, evidence)
-    if settings.get("baseline", True) and start and start != config.id:
-        variants.insert(0, CatalogVariantIn(config_id=start, benchmark_hash=bench,
-                                            role="baseline"))
+    variants = []
+    if "baseline" in include or published:
+        if not start:
+            raise ValueError("a baseline is the workspace's start config: this evidence has none")
+        if start != config.id or "optimized" not in include:
+            variants.append(CatalogVariantIn(
+                config_id=start, benchmark_hash=bench, role="baseline",
+                id=str(settings.get("baseline_variant") or ""), published_as=published))
+    if "optimized" in include:
+        variants.append(CatalogVariantIn(config_id=config.id, benchmark_hash=bench,
+                                         role="optimized", id=str(settings.get("variant") or "")))
     return CatalogExportRequest(variants=variants, name=str(settings.get("model") or ""),
                                 hf=str(settings.get("hf") or ""), include_env=True)
 

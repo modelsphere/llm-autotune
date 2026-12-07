@@ -181,6 +181,9 @@ class VariantSource:
     # deploy renders is what was measured. Without one, `config` is converted
     # (the deprecated drivers' runs).
     recipe: Recipe | None = None
+    # The catalog's published variant this config is (named by the caller):
+    # exported as that variant, unchanged, so nothing is written for it.
+    published_as: str = ""
 
 
 @dataclass
@@ -995,7 +998,19 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
         status = "new"
         published = (existing.variants if existing else {}).get(doc["id"])
         twin, differs = ("", [])
-        if src.recipe is not None and existing is not None:
+        if src.published_as:
+            if existing is None or src.published_as not in existing.variants:
+                errors.append(
+                    f"{src.published_as}: the catalog publishes no such variant of {name}")
+            elif existing.variants[src.published_as].get("document") is None:
+                errors.append(f"{src.published_as}: the published variant could not be read")
+            else:
+                twin = src.published_as
+                if not _same_variant(existing.variants[twin]["document"], doc):
+                    warnings.append(
+                        f"{twin}: named as the published variant this config is, but the"
+                        " measured recipe differs from it; the export names the published one")
+        elif src.recipe is not None and existing is not None:
             twin, differs = _published_twin(doc, existing)
         if twin and not differs:
             # A published variant measured again (a recipe submitted from
@@ -1003,7 +1018,8 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
             old = existing.variants[twin]
             doc = copy.deepcopy(old["document"])
             status = "unchanged"
-            details.append(f"{twin}: the published {old.get('version')} is this recipe")
+            details.append(f"{twin}: the published {old.get('version')} is this "
+                           + ("config, as named" if src.published_as else "recipe"))
         elif twin and twin != doc["id"]:
             warnings.append(
                 f"{doc['id']}: the same as the published {twin} but for {', '.join(differs)}."
