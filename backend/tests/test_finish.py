@@ -329,3 +329,16 @@ async def test_a_pull_request_preview_says_so_when_github_is_out_of_reach(
     assert r.status_code == 202
     h = r.json()
     assert h["status"] == "failed" and "may not reach GitHub" in h["problems"][0]["message"]
+
+
+async def test_declaring_a_final_result_best_keeps_it_final(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, best = await _final(http, sup, factory, configs)
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    before = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
+    assert before["declared"] == "final"
+    await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", headers=agent,
+                    json={"as": "best"})
+    after = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
+    assert after["declared"] == "final", "an agent's round digest must not demote the final"

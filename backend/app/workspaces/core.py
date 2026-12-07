@@ -1068,6 +1068,8 @@ def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
         raise WorkspaceRefused("declare as best or final",
                                [{"path": "/as", "message": "expected best or final"}])
     if as_ == "best":
+        if row.declared == "final":
+            return  # final already, its check held: best is less, not news
         for other in session.scalars(select(WorkspaceResult).where(
             WorkspaceResult.workspace_id == ws.id, WorkspaceResult.declared == "best",
         )):
