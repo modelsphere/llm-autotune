@@ -357,3 +357,23 @@ async def test_a_target_change_is_a_new_revision(stack):  # noqa: F811
     assert first["redlines"] == []
     bad = await http.patch(f"/targets/{t['id']}", json={"model": {"hf_id": "other"}})
     assert bad.status_code == 422
+
+
+def test_a_config_with_no_served_name_is_served_under_the_weights_name():
+    """A live import drops the replica's served name (how it is reached, not
+    how it serves); its jobs launch under the name the weights' path gives."""
+    from app.control.orchestrator.jobs import plan_for
+    from app.db.models import ConfigRecord, Job
+
+    recipe = {"chart": {"name": "sglang", "version": "1.0.0"},
+              "values": {"image": {"repository": "lmsysorg/sglang", "tag": "v0.5.19"},
+                         "model": {"gpus": 1}, "extraArgs": []}}
+    job = Job(config=ConfigRecord(recipe=recipe, files={}), model_path="/mnt/models/Model-A1/",
+              machine_names=[])
+    plan = plan_for(job)
+    assert plan.served_model_name == "Model-A1"
+    assert plan.recipe["values"]["model"] == {"gpus": 1, "name": "Model-A1"}
+    assert "name" not in recipe["values"]["model"], "the config itself is not changed"
+    named = {**recipe, "values": {**recipe["values"], "model": {"gpus": 1, "name": "x"}}}
+    assert plan_for(Job(config=ConfigRecord(recipe=named, files={}), model_path="/m/y",
+                        machine_names=[])).served_model_name == "x"

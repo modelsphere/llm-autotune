@@ -60,6 +60,7 @@ from app.db.models import (
     Run,
     RunStatus,
 )
+from app.schemas.core import served_name_for
 
 logger = logging.getLogger(__name__)
 
@@ -175,9 +176,19 @@ class JobPlan:
 def plan_for(job: Job) -> JobPlan:
     record = job.config
     recipe = Recipe.model_validate(record.recipe or {})
+    values = dict(record.recipe or {})
+    if not recipe.served_name:
+        # A config that names no served model (one imported from a live
+        # replica drops it: it is how the replica is reached, not how it
+        # serves) is served under the name the platform derives from the
+        # weights' path, as for any launch where nobody chose one.
+        inner = dict(values.get("values") or {})
+        inner["model"] = {**(inner.get("model") or {}),
+                          "name": served_name_for(job.model_path or "")}
+        values["values"] = inner
     return JobPlan(
         job=job,
-        recipe=dict(record.recipe or {}),
+        recipe=values,
         files=dict(record.files or {}),
         model_path=job.model_path or "",
         machine_names=list(job.machine_names or []),
