@@ -92,13 +92,16 @@ def from_fields(
     repository, tag, digest = split_image(image)
     values: dict[str, Any] = {
         "image": {"repository": repository, "tag": tag},
-        # An empty name or context length is no value: the chart refuses an
-        # empty name, and the launch names the model when the config does not.
+        # Empty name and context length included, as every recipe built from
+        # these fields always had them: they are part of its identity
+        # (config_hash), which a run recorded when it launched. The launch
+        # names the model when the config does not (jobs.plan_for), and the
+        # catalog export leaves the name out (servedName says it).
         "model": {
-            **({"name": served_model_name} if served_model_name else {}),
+            "name": served_model_name,
             "gpus": str(per_node),
             "mountPath": MODEL_MOUNT,
-            **({"contextLength": context} if context else {}),
+            "contextLength": context,
         },
         "extraArgs": argv.render(engine, kept),
     }
