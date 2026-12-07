@@ -224,19 +224,19 @@ def _max_deployments(raw: Any) -> int | None:
 VALIDATION = "validation"
 
 
-def _given_datasets(session: Session, raw: Any) -> list[str]:
-    """The ids of `{"given": {"datasets": [...]}}`: frozen datasets, each once."""
+def _held_out_search(session: Session, raw: Any) -> list[str]:
+    """The ids of `{"held_out": {"search_on": [...]}}`: frozen datasets, each once."""
     from app.db.models import DatasetRecord
 
-    given = (raw.get("given") or {}).get("datasets") if isinstance(raw, dict) else None
+    given = (raw.get("held_out") or {}).get("search_on") if isinstance(raw, dict) else None
     if not isinstance(given, list) or not given:
-        raise WorkspaceRefused("given search datasets name at least one dataset",
-                               [{"path": "/search/datasets/given/datasets",
+        raise WorkspaceRefused("held_out names at least one dataset to search on",
+                               [{"path": "/search/datasets/held_out/search_on",
                                  "message": "expected a list of dataset ids"}])
     out: list[str] = []
     for i, ref in enumerate(given):
         row = session.get(DatasetRecord, int(str(ref))) if str(ref).isdigit() else None
-        path = f"/search/datasets/given/datasets/{i}"
+        path = f"/search/datasets/held_out/search_on/{i}"
         if row is None:
             raise WorkspaceRefused(f"no dataset {ref}", [{"path": path, "message": "unknown"}],
                                    code="not_found", status=404)
@@ -267,16 +267,17 @@ def _search(session: Session, raw: Any, *, setup: bool = False) -> dict[str, Any
     datasets = raw.get("datasets") or VALIDATION
     if datasets in (VALIDATION, {VALIDATION: {}}):
         mode, names = {VALIDATION: {}}, [VALIDATION]
-    elif isinstance(datasets, dict) and "given" in datasets:
+    elif isinstance(datasets, dict) and "held_out" in datasets:
         if not setup:
             raise WorkspaceRefused(
-                "given search datasets are locked by Setup: create the workspace with "
+                "held-out search datasets are locked by Setup: create the workspace with "
                 "target.workload and target.measurement",
                 [{"path": "/search/datasets", "message": "needs Setup"}], code="not_supported")
-        names = _given_datasets(session, datasets)
-        mode = {"given": {"datasets": names}}
+        names = _held_out_search(session, datasets)
+        mode = {"held_out": {"search_on": names}}
     else:
-        raise WorkspaceRefused("search datasets are \"validation\" or {\"given\": {\"datasets\"}}; "
+        raise WorkspaceRefused("search datasets are \"validation\" or "
+                               "{\"held_out\": {\"search_on\": [...]}}; "
                                "sampled ones come later",
                                [{"path": "/search/datasets", "message": "not supported yet"}],
                                code="not_supported")

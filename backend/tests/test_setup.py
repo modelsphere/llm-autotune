@@ -461,7 +461,7 @@ def _frozen(factory, name: str, endpoint: str, **kw) -> str:
         return str(row.id)
 
 
-async def test_given_search_datasets_hold_the_validation_dataset_out(
+async def test_held_out_search_datasets_keep_the_validation_dataset_out(
         stack, _llmbench, monkeypatch):  # noqa: F811
     from app.workspaces import setup as setup_book
 
@@ -475,20 +475,20 @@ async def test_given_search_datasets_hold_the_validation_dataset_out(
     await http.post("/agents", json={"kind": "minimal", "version": "0.1", "contract": "1",
                                      "hosting": "external"})
     body = {
-        "name": "given",
+        "name": "held out",
         "target": {"model": {"hf_id": MODEL, "served_name": SERVED}, "model_path": "/models/q",
                    "workload": {"dataset": validation},
                    "measurement": {"replay": "timed", "quality": ["gpqa_diamond"],
                                    "objective": METRIC}},
         "search": {"start": {"config": configs[0]},
-                   "datasets": {"given": {"datasets": [screen]}}},
+                   "datasets": {"held_out": {"search_on": [screen]}}},
         "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
         "agent": {"kind": "minimal"}}
     made = (await http.post("/targets", json={
         "model": {"hf_id": MODEL}, "card_type": "H100", "benchmark": "bench",
         "objective": "total_tpm_per_gpu"})).json()
     without_setup = await http.post("/workspaces", json={**body, "target": {"id": made["id"]}})
-    assert without_setup.status_code == 422, "given datasets are locked by Setup"
+    assert without_setup.status_code == 422, "held-out search datasets are locked by Setup"
     r = await http.post("/workspaces", json=body)
     assert r.status_code == 201, r.text
     wid = r.json()["id"]
@@ -497,7 +497,7 @@ async def test_given_search_datasets_hold_the_validation_dataset_out(
     assert [s["status"] for s in setup["steps"]] == ["done"] * 5, setup
     lock = {s["step"]: s for s in setup["steps"]}["lock"]
     assert list(lock["search_benchmarks"]) == [screen]
-    assert len(_llmbench) == 3, "search, final, and the given dataset's own benchmark"
+    assert len(_llmbench) == 3, "search, final, and the searched dataset's own benchmark"
     assert "search_overlaps_validation" in [c["code"] for c in setup["checks"]]
 
     await http.post(f"/workspaces/{wid}/confirm", json={})
