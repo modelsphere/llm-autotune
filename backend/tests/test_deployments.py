@@ -183,3 +183,20 @@ async def test_a_multi_node_config_is_refused_by_name(stack):  # noqa: F811
         r = await http.post(f"/workspaces/{wid}/{path}", json={"config": configs[1]},
                             headers=agent)
         assert r.status_code == 422 and r.json()["error"]["code"] == "not_supported", r.text
+
+
+async def test_a_jobs_run_reads_like_any_run(stack):  # noqa: F811
+    """GET /runs/{id} on a job's run (a Hub entry, a workspace's measurement):
+    no campaign behind it, its config record's recipe instead."""
+    http, sup, factory, configs = stack
+    wid, agent = await _running(http, sup, configs)
+    job = (await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[1]},
+                           headers=agent)).json()
+    _ticks(sup, 4)
+    with factory() as s:
+        run = s.scalars(select(Run).where(Run.job_id == int(job["id"]))).first()
+    r = await http.get(f"http://t/api/runs/{run.id}")
+    assert r.status_code == 200, r.text
+    detail = r.json()
+    assert detail["job_id"] == int(job["id"]) and detail["campaign_id"] is None
+    assert detail["image"] == "img:1" and detail["results"]
