@@ -377,3 +377,30 @@ def test_a_config_with_no_served_name_is_served_under_the_weights_name():
     named = {**recipe, "values": {**recipe["values"], "model": {"gpus": 1, "name": "x"}}}
     assert plan_for(Job(config=ConfigRecord(recipe=named, files={}), model_path="/m/y",
                         machine_names=[])).served_model_name == "x"
+
+
+async def test_a_workspace_job_serves_under_the_targets_served_name(stack):  # noqa: F811
+    from sqlalchemy import select
+
+    from app.control.orchestrator.jobs import plan_for
+    from app.db.models import ConfigRecord, Job, TargetRevision
+    from tests.test_workspaces import _workspace
+
+    http, _, factory, configs = stack
+    ws = await _workspace(http, configs)
+    with factory() as s:
+        w = s.get(Workspace, int(ws["id"]))
+        rev = s.scalars(select(TargetRevision).where(
+            TargetRevision.target_id == w.target_id)).one()
+        rev.document = {**rev.document, "model": {"hf_id": "Qwen/Qwen3.6",
+                                                  "served_name": "qwen-prod"}}
+        config = s.get(ConfigRecord, int(configs[0]))
+        recipe = dict(config.recipe or {})
+        recipe["values"] = {**(recipe.get("values") or {}), "model": {"gpus": 1}}
+        job = Job(config=ConfigRecord(recipe=recipe, files={}), model_path="/models/qwen",
+                  machine_names=[], workspace_id=w.id)
+        s.commit()
+        with s.no_autoflush:
+            s.add(job)
+            assert plan_for(job).served_model_name == "qwen-prod"
+        s.expunge(job)
