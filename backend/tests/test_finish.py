@@ -1,8 +1,8 @@
 """Watch and Hand-off (plan P5): a run that reaches its deadline still ends
 with a final result when it has a declared best; the final check runs the
 target's final benchmark and holds its quality floors; the report; and the
-platform's own hand-offs, to the catalog (preview, then publish) and to a
-deploy repository as a merge request (a dry run, then publish)."""
+platform's own hand-offs, to the catalog (preview, then publish) and to the
+catalog's repository as a pull request (a dry run, then publish)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from app.control.catalog_export import CatalogExport, CatalogFile
 from app.control.catalog_export import publish as publish_mod
 from app.core import platform_settings
 from app.db.models import Job, PlatformSetting, Target, TargetRevision, Workspace
-from app.workspaces import core, merge_request
+from app.workspaces import core
 from tests.test_workspaces import _ticks, _workspace, stack  # noqa: F401
 
 
@@ -181,57 +181,73 @@ async def test_a_catalog_hand_off_is_previewed_then_published(stack, monkeypatch
     assert again.status_code == 409, "published once"
 
 
-class FakeGitLab:
+class FakeGitHub:
+    """The catalog repository: raw reads (public) and the REST API (token)."""
+
     def __init__(self):
-        self.calls: list[tuple[str, str, dict]] = []
-        self.file = ('image:\n  repository: harbor/sglang\n  tag: "v0.5.20"  # pinned\n'
-                     'model:\n  gpus: 2\n  extraArgs:\n    - "--tp-size=2"\n  env: []\n')
+        self.calls: list[tuple[str, str]] = []
+        self.files = {"models/qwen3-6/metadata.yaml": "name: qwen3-6\n"}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        body = request.content.decode() if request.content else ""
-        self.calls.append((request.method, request.url.path, body))
-        assert request.headers["PRIVATE-TOKEN"] == "glpat"
-        if request.method == "GET" and request.url.path.endswith("/raw"):
-            return httpx.Response(200, text=self.file)
-        if request.url.path.endswith("/repository/branches"):
-            return httpx.Response(201, json={"name": request.url.params["branch"]})
-        if request.url.path.endswith("/repository/commits"):
-            return httpx.Response(201, json={"id": "c0ffee"})
-        if request.url.path.endswith("/merge_requests"):
-            return httpx.Response(201, json={"iid": 12, "web_url": "http://git/mr/12"})
+        url = str(request.url)
+        self.calls.append((request.method, url))
+        if request.url.host == "raw.githubusercontent.com":
+            path = request.url.path.split("/master/", 1)[1]
+            return (httpx.Response(200, text=self.files[path]) if path in self.files
+                    else httpx.Response(404))
+        assert request.headers["Authorization"] == "Bearer ghp", "writes carry the token"
+        if url.endswith("/git/ref/heads/master"):
+            return httpx.Response(200, json={"object": {"sha": "base0"}})
+        if url.endswith("/git/refs"):
+            return httpx.Response(201, json={})
+        if "/contents/" in url:
+            return httpx.Response(404) if request.method == "GET" else httpx.Response(
+                201, json={})
+        if url.endswith("/pulls"):
+            return httpx.Response(201, json={"number": 7, "html_url": "https://gh/pull/7"})
         return httpx.Response(404)
 
 
-async def test_a_merge_request_is_a_dry_run_until_published(stack, monkeypatch):  # noqa: F811
+async def test_a_pull_request_to_the_catalog_is_a_dry_run_until_published(
+        stack, monkeypatch):  # noqa: F811
+    from app.workspaces import catalog_pr
+
     http, sup, factory, configs = stack
     wid, best = await _final(http, sup, factory, configs)
-    gitlab = FakeGitLab()
-    monkeypatch.setattr(merge_request, "_transport",
-                        lambda: httpx.MockTransport(gitlab.handler))
-    to = {"merge_request": {"project": "infra/llm-serving-deploy",
-                            "branch": "release/qwen-h100-sglang", "path": "config/model.yaml"}}
+    github = FakeGitHub()
+    monkeypatch.setattr(catalog_pr, "_transport", lambda: httpx.MockTransport(github.handler))
+
+    async def fake_export(request, session, *, with_report=True):
+        return CatalogExport(name="qwen3-6", files=[
+            CatalogFile("models/qwen3-6/sglang-tp2-h100-optimized.yaml", "variant", "id: x\n"),
+            CatalogFile("models/qwen3-6/metadata.yaml", "metadata", "name: qwen3-6\n"),
+            CatalogFile("models/qwen3-6/_validation.txt", "validation", "ok\n")])
+
+    monkeypatch.setattr(catalog_route, "_export", fake_export)
     evidence = {"workspace": {"id": wid, "result": best["id"]}}
-    unset = await http.post("/handoffs", json={"config": best["config"]["id"],
-                                               "evidence": evidence, "to": to})
-    assert unset.json()["status"] == "failed", "no deploy repository server is set"
-    put = await http.put("http://t/api/settings", json={"deploy_git_url": "http://git",
-                                                        "deploy_git_token": "glpat"})
-    assert put.status_code == 200 and put.json()["deploy_git_has_token"]
     r = await http.post("/handoffs", json={"config": best["config"]["id"], "evidence": evidence,
-                                           "to": to})
+                                           "to": {"pull_request": {"model": "qwen3-6"}}})
     h = r.json()
     assert h["status"] == "preview", h
-    diff = h["preview"]["diff"]
-    assert '+    - "--mem-fraction-static=0.9"' in diff and '-  tag: "v0.5.20"  # pinned' in diff
-    assert '+  tag: "1"  # pinned' in diff, "the tag line keeps its comment"
-    assert [c[0] for c in gitlab.calls] == ["GET"], "a dry run writes nothing"
-    done = (await http.post(f"/handoffs/{h['id']}/publish")).json()
+    p = h["preview"]
+    assert p["repo"] == "modelsphere/model-catalog" and p["base"] == "master"
+    assert p["files"] == [{"path": "models/qwen3-6/sglang-tp2-h100-optimized.yaml",
+                           "kind": "variant", "action": "create"}], "unchanged files stay out"
+    assert "+id: x" in p["diff"] and p["branch"].startswith("autotune/qwen3-6-")
+    assert f"workspace {wid}" in p["body"]
+    assert {m for m, _ in github.calls} == {"GET"}, "a dry run writes nothing"
+
+    unset = (await http.post(f"/handoffs/{h['id']}/publish")).json()
+    assert unset["status"] == "failed" and "catalog_repo_token" in unset["problems"][0]["message"]
+    put = await http.put("http://t/api/settings", json={"catalog_repo_token": "ghp"})
+    assert put.status_code == 200 and put.json()["catalog_repo_has_token"]
+    r = await http.post("/handoffs", json={"config": best["config"]["id"], "evidence": evidence,
+                                           "to": {"pull_request": {"model": "qwen3-6"}}})
+    done = (await http.post(f"/handoffs/{r.json()['id']}/publish")).json()
     assert done["status"] == "done", done
-    assert done["outcome"]["published"]["merge_request"] == "http://git/mr/12"
-    assert [c[1].rsplit("/", 2)[-1] for c in gitlab.calls[1:]] == [
-        "branches", "commits", "merge_requests"]
-    assert "infra%2Fllm-serving-deploy" in gitlab.calls[1][1] or \
-        "infra/llm-serving-deploy" in gitlab.calls[1][1]
+    assert done["outcome"]["published"]["pull_request"] == "https://gh/pull/7"
+    writes = [u.rsplit("/", 2)[-2:] for m, u in github.calls if m in ("POST", "PUT")]
+    assert [w[-1] for w in writes] == ["refs", "sglang-tp2-h100-optimized.yaml", "pulls"]
 
 
 async def test_a_best_declared_after_the_reserve_began_is_checked_at_once(stack):  # noqa: F811

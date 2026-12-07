@@ -20,8 +20,8 @@ class SettingsOut(BaseModel):
     catalog_writable: bool = False
     reports_llm_endpoint_id: int | None = None
     # Where a hand-off opens merge requests (GitLab).
-    deploy_git_url: str = ""
-    deploy_git_has_token: bool = False
+    catalog_repo: str = ""
+    catalog_repo_has_token: bool = False
 
 
 class SettingsIn(BaseModel):
@@ -31,8 +31,8 @@ class SettingsIn(BaseModel):
     victorialogs_url: str | None = None
     catalog_url: str | None = None
     catalog_token: str | None = None
-    deploy_git_url: str | None = None
-    deploy_git_token: str | None = None
+    catalog_repo: str | None = None
+    catalog_repo_token: str | None = None
     reports_llm_endpoint_id: int | None = None
     # Set reports_llm_endpoint_id to null (no endpoint) rather than leave it.
     clear_reports_llm_endpoint: bool = False
