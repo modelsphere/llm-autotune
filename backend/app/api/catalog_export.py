@@ -234,6 +234,7 @@ def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSourc
         description=item.description,
         gpu_product=list(item.gpu_product),
         image_tag=item.image_tag.strip(),
+        published_as=item.published_as.strip(),
     )
     source.made = {k: v for k, v in made.items() if v}
     return source, plan.served_model_name
@@ -292,6 +293,7 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
         description=item.description,
         gpu_product=list(item.gpu_product),
         image_tag=item.image_tag.strip(),
+        published_as=item.published_as.strip(),
     )
     # Reuse the existing plugin overlay: the public platform never imports hub tables.
     bundle = await load_run(session, run.id)

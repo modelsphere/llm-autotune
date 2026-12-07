@@ -382,6 +382,8 @@ class Supervisor:
             from app.workspaces import hosting
 
             hosting.reconcile(session)
+            # Last: a machine an allocation reserved, once nothing holds it.
+            self._release_allocated_machines(session)
             session.commit()
 
     def _read_for_workspace(self, session: Session, ws) -> None:
@@ -869,6 +871,25 @@ class Supervisor:
         if alloc_book.held_on(session, machine):
             return
         machine.state = MachineState.AVAILABLE.value
+
+    def _release_allocated_machines(self, session: Session) -> None:
+        """RESERVED → AVAILABLE for a machine an allocation reserved, once no
+        allocation holds it. A workspace's last run tears down before its
+        allocation is released (it is released when every job has ended), so
+        the run's own release found the machine still held."""
+        reserved = session.scalars(
+            select(Machine).where(Machine.state == MachineState.RESERVED.value)
+        ).all()
+        if not reserved:
+            return
+        named = {
+            name
+            for names in session.scalars(select(Allocation.machine_names)).all()
+            for name in names or []
+        }
+        for machine in reserved:
+            if machine.name in named:
+                self._release_machine_if_idle(session, machine)
 
     def _reap_teardowns(self, session: Session) -> None:
         """Finish tearing down containers that did not go quietly.
@@ -1651,6 +1672,10 @@ class Supervisor:
                 machine = session.scalars(select(Machine).where(Machine.name == name)).first()
                 if machine is None or port_busy_reason(session, machine):
                     continue
+                if not accepts_new_work(machine) or machine.needs_attention:
+                    # Draining, away or quarantined: what runs there finishes,
+                    # nothing new starts, as on any other path.
+                    continue
                 live = self._live_runs_on(session, machine)
                 blockers = live + self._teardown_pending_on(session, machine)
                 mine = [r for r in blockers
@@ -1764,8 +1789,20 @@ class Supervisor:
         waiting: set[int] = set()
         for name in names:
             machine = machines.get(name)
+            if machine is not None and 0 < machine.gpu_count < row.cards:
+                # Never: waiting would hold every machine it names, for good,
+                # against everything queued behind it.
+                alloc_book.release_allocation(
+                    session, row,
+                    reason=f"unplaceable: {name} has {machine.gpu_count} cards, not {row.cards}")
+                return False
             if machine is None or not accepts_new_work(machine) or machine.needs_attention:
                 return False
+            if not is_node_pool(machine) and machine_has_live_session(session, machine):
+                # A policy session holds it, between launches too: the
+                # allocation waits for it, as a job does.
+                waiting.add(machine.id)
+                continue
             found = self._free_cards_for(
                 session, machine, share=bool(row.share_machine), campaign_id=None,
                 blocked=blocked, busy=waiting,

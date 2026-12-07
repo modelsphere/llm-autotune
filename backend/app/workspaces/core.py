@@ -45,6 +45,7 @@ from app.db.models import (
     Job,
     JobMode,
     JobStatus,
+    Machine,
     Result,
     Run,
     RunStatus,
@@ -414,8 +415,18 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
     if ws.status != WorkspaceStatus.READY.value:
         raise WorkspaceRefused(f"workspace is {ws.status}, not ready", code="state_conflict",
                                status=409)
-    brief_book.confirm(session, ws, body or {}, actor=actor)
     grant = ws.grant
+    small = [
+        {"path": f"/grant/cards/{i}", "message": f"{m.name} has {m.gpu_count} cards, "
+                                                 f"not {card['count']}"}
+        for i, card in enumerate(grant["cards"])
+        for m in session.scalars(select(Machine).where(Machine.name == card["machine"]))
+        if 0 < m.gpu_count < card["count"]
+    ]
+    if small:
+        raise WorkspaceRefused("the grant asks for more cards than a machine has", small,
+                               code="invalid", status=422)
+    brief_book.confirm(session, ws, body or {}, actor=actor)
     row = alloc_book.request_allocation(
         session, machine_names=[c["machine"] for c in grant["cards"]],
         cards=grant["cards"][0]["count"], minutes=max(1, int(grant["hours"] * 60)),
@@ -640,6 +651,11 @@ def _advance_one(session: Session, ws: Workspace) -> None:
             notice(session, ws, {"resumed" if resumed else "started": {
                 "deadline": ws.deadline.isoformat(), "cards": allocation.held_cards}})
             _event(session, ws, "running", cards=allocation.held_cards, resumed=resumed)
+        elif allocation is not None and allocation.status == AllocationStatus.RELEASED.value:
+            # The queue gave up on it (a machine too small for the grant).
+            ws.stop_reason = "unplaceable"
+            _event(session, ws, "unplaceable", reason=allocation.release_reason)
+            _finish(session, ws)
         return
     _follow_final_checks(session, ws)
     _ensure_results(session, ws)
@@ -706,6 +722,19 @@ def _lever(ws: Workspace, name: str) -> bool:
     return bool(((ws.search or {}).get("levers") or {}).get(name, {}).get("allowed"))
 
 
+def one_pod(config: ConfigRecord) -> None:
+    """v1 launches a workspace's config as one pod on one of its machines: a
+    multi-node or disaggregated one would wait for cards no machine has."""
+    from app.control.recipe import Recipe
+    from app.control.recipe.shape import shape
+
+    pods = shape(Recipe.model_validate(config.recipe or {})).pods
+    if pods > 1:
+        raise WorkspaceRefused(
+            f"config {config.id} launches {pods} pods; a workspace runs one-pod configs for now",
+            [{"path": "/config", "message": "multi-node"}], code="not_supported")
+
+
 def check_levers(session: Session, ws: Workspace, config: ConfigRecord) -> None:
     """What the search allows a config to change from the start: another
     image only one the target or a base names; mounted files only with the
@@ -752,6 +781,7 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; jobs run while it is running",
                                code="state_conflict", status=409)
+    one_pod(config)
     if not final:
         check_levers(session, ws, config)
     allocation = session.get(Allocation, ws.allocation_id)
@@ -797,37 +827,41 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; deployments run while it is running",
                                code="state_conflict", status=409)
+    one_pod(config)
     check_levers(session, ws, config)
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
-    job = job_book.create_job(
-        session, config=config, benchmark_slug=doc["benchmark"]["id"],
-        machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
-        max_minutes=left, origin_kind="workspace", origin_ref=f"workspace {ws.id}",
-        actor=actor, annotations=annotations, mode=JobMode.DEPLOY.value,
-    )
-    needs = job_book.cards_of(job)
-    if cards is not None and cards != needs:
-        raise WorkspaceRefused(
-            f"config {config.id} launches on {needs} card(s); a deployment takes what its "
-            "config launches on", [{"path": "/cards", "message": f"expected {needs}"}])
-    live = [d for d in deployments(session, ws, live_only=True) if d.id != job.id]
-    cap = (ws.grant or {}).get("max_deployments")
-    if cap is not None and len(live) >= cap:
-        raise WorkspaceRefused(
-            f"the grant allows {cap} deployment(s) at once; release one first",
-            [{"path": "/config", "message": "over max_deployments"}],
-            code="grant_exceeded", status=409)
-    held = _held_cards(allocation)
-    used = sum(job_book.cards_of(d) for d in live)
-    if held and used + needs > held:
-        raise WorkspaceRefused(
-            f"the deployments would take {used + needs} of the allocation's {held} card(s); "
-            "release one first",
-            [{"path": "/config", "message": f"needs {needs}, {held - used} free"}],
-            code="grant_exceeded", status=409)
-    job.workspace_id, job.allocation_id = ws.id, allocation.id
+    # The job is made to read what it launches on; a refusal takes it back
+    # with it, whatever the caller then commits.
+    with session.begin_nested():
+        job = job_book.create_job(
+            session, config=config, benchmark_slug=doc["benchmark"]["id"],
+            machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
+            max_minutes=left, origin_kind="workspace", origin_ref=f"workspace {ws.id}",
+            actor=actor, annotations=annotations, mode=JobMode.DEPLOY.value,
+        )
+        needs = job_book.cards_of(job)
+        if cards is not None and cards != needs:
+            raise WorkspaceRefused(
+                f"config {config.id} launches on {needs} card(s); a deployment takes what its "
+                "config launches on", [{"path": "/cards", "message": f"expected {needs}"}])
+        live = [d for d in deployments(session, ws, live_only=True) if d.id != job.id]
+        cap = (ws.grant or {}).get("max_deployments")
+        if cap is not None and len(live) >= cap:
+            raise WorkspaceRefused(
+                f"the grant allows {cap} deployment(s) at once; release one first",
+                [{"path": "/config", "message": "over max_deployments"}],
+                code="grant_exceeded", status=409)
+        held = _held_cards(allocation)
+        used = sum(job_book.cards_of(d) for d in live)
+        if held and used + needs > held:
+            raise WorkspaceRefused(
+                f"the deployments would take {used + needs} of the allocation's {held} card(s); "
+                "release one first",
+                [{"path": "/config", "message": f"needs {needs}, {held - used} free"}],
+                code="grant_exceeded", status=409)
+        job.workspace_id, job.allocation_id = ws.id, allocation.id
     return job
 
 

@@ -30,6 +30,11 @@ class CatalogVariantIn(BaseModel):
     nodes: int | None = None  # pods per group; 1 when empty
     # The tag to publish when the run's image was named by digest alone.
     image_tag: str = ""
+    # The catalog already publishes this config as this variant: its file is
+    # not written again, and the export names it (a tuning entry's baseline,
+    # an origin's "from") at its published version. An error when the catalog
+    # has no such variant.
+    published_as: str = ""
 
     @model_validator(mode="after")
     def _one_source(self) -> CatalogVariantIn:
