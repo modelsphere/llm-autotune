@@ -536,3 +536,5 @@ async def test_given_search_datasets_hold_the_validation_dataset_out(
     assert isinstance(check["gain"], float)
     summary = (await http.get(f"/workspaces/{wid}/summary")).json()
     assert summary["final"]["gain"] == check["gain"] and "search_gain" in summary["final"]
+    report = (await http.get(f"/workspaces/{wid}/report")).text
+    assert f"dataset {screen}" in report and "held out" in report, report

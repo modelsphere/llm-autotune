@@ -67,6 +67,14 @@ def markdown(session: Session, ws: Workspace) -> str:
         f"- **Used:** {s['usage']['hours']} h, {s['usage']['card_hours']} card-hours, "
         f"{s['usage']['llm_tokens']:,} LLM tokens",
         f"- **Agent:** {ws.agent.get('kind')} {ws.agent.get('version') or ''}".rstrip(),
+    ]
+    if core.held_out(ws):
+        benchmarks = ws.search.get("benchmarks") or {}
+        searched = ", ".join(f"dataset {d} (`{(benchmarks.get(d) or {}).get('id')}`)"
+                             for d in core.search_datasets(ws))
+        lines.append(f"- **Searched on:** {searched}; the validation dataset "
+                     f"{doc.get('validation_dataset')} was held out for the final check")
+    lines += [
         "",
         "## Outcome",
         "",
@@ -75,8 +83,11 @@ def markdown(session: Session, ws: Workspace) -> str:
     if s["final"]:
         f = s["final"]
         check = f.get("final_check") or {}
+        on = (" on the held-out validation dataset, measured beside the start; "
+              f"{_pct(f.get('search_gain'))} on the search dataset"
+              if "search_gain" in f else "")
         lines.append(f"Final result: config {f['config']}, {_pct(f.get('gain'))} over the "
-                     f"start ({_runs(f['runs'])}, CV {_cv(f.get('cv'), f['runs'])}). "
+                     f"start{on} ({_runs(f['runs'])}, CV {_cv(f.get('cv'), f['runs'])}). "
                      f"Its final check {check.get('status', 'did not run')}."
                      + _final_measured(session, ws, check, objective.get("metric") or ""))
         for p in check.get("problems") or []:
