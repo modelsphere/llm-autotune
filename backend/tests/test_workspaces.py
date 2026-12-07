@@ -257,6 +257,8 @@ async def test_stop_gives_the_agent_its_grace_then_releases_what_is_left(stack, 
     assert (done["status"], done["outcome"]) == ("stopped", "stopped")
     with factory() as s:
         assert s.get(Allocation, int(done["allocation"]["id"])).status == "released"
+        assert s.get(Machine, 1).state == MachineState.AVAILABLE.value, \
+            "the machine the allocation reserved is offered again"
 
 
 async def test_what_v1_does_not_take_is_refused_by_name(stack):
@@ -275,3 +277,70 @@ async def test_what_v1_does_not_take_is_refused_by_name(stack):
             "agent": {"kind": "minimal"}, **body})
         assert r.status_code == 422 and r.json()["error"]["code"] == code, r.text
         assert r.json()["error"]["problems"][0]["path"] == path
+
+
+async def test_a_quarantined_machine_takes_no_new_job_of_the_allocation(stack):
+    http, sup, factory, configs = stack
+    ws = await _workspace(http, configs)
+    wid = ws["id"]
+    await http.post(f"/workspaces/{wid}/confirm")
+    _ticks(sup, 1)
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    with factory() as s:
+        s.get(Machine, 1).needs_attention = True
+        s.commit()
+    job = (await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]},
+                           headers=agent)).json()
+    _ticks(sup, 2)
+    assert (await http.get(f"/jobs/{job['id']}")).json()["status"] == "queued"
+    with factory() as s:
+        s.get(Machine, 1).needs_attention = False
+        s.commit()
+    _ticks(sup, 1)
+    assert (await http.get(f"/jobs/{job['id']}")).json()["status"] != "queued"
+
+
+async def test_a_grant_larger_than_its_machine_is_refused_or_given_up(stack):
+    """Refused at confirm; a machine found smaller while waiting stops the
+    workspace instead of holding the queue for good."""
+    http, sup, factory, configs = stack
+    ws = await _workspace(http, configs)
+    wid = ws["id"]
+    with factory() as s:
+        s.get(Machine, 1).gpu_count = 2
+        s.commit()
+    r = await http.post(f"/workspaces/{wid}/confirm")
+    assert r.status_code == 422, r.text
+    assert r.json()["error"]["problems"][0]["path"] == "/grant/cards/0"
+    with factory() as s:
+        s.get(Machine, 1).gpu_count = 8
+        s.commit()
+    assert (await http.post(f"/workspaces/{wid}/confirm")).status_code < 300
+    with factory() as s:
+        s.get(Machine, 1).gpu_count = 2  # probed again while waiting
+        s.commit()
+    _ticks(sup, 2)
+    done = (await http.get(f"/workspaces/{wid}")).json()
+    assert (done["status"], done["outcome"]) == ("stopped", "unplaceable"), done
+    with factory() as s:
+        row = s.get(Allocation, int(done["allocation"]["id"]))
+        assert row.status == "released" and "node-1 has 2 cards" in row.release_reason
+
+
+async def test_an_allocation_waits_for_a_policy_session_on_its_machine(stack, monkeypatch):
+    from app.control.orchestrator import supervisor as supervisor_mod
+
+    http, sup, factory, configs = stack
+    held = {"session": True}
+    monkeypatch.setattr(supervisor_mod, "machine_has_live_session",
+                        lambda session, machine: held["session"])
+    ws = await _workspace(http, configs)
+    wid = ws["id"]
+    await http.post(f"/workspaces/{wid}/confirm")
+    _ticks(sup, 2)
+    assert (await http.get(f"/workspaces/{wid}")).json()["status"] == "waiting", \
+        "a session between launches still holds the machine"
+    held["session"] = False
+    _ticks(sup, 2)
+    assert (await http.get(f"/workspaces/{wid}")).json()["status"] == "running"

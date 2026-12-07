@@ -146,3 +146,40 @@ async def test_exec_taints_a_deployment_and_the_grant_caps_their_number(stack, m
     assert log.status_code == 200
     with factory() as s:
         assert s.scalars(select(Job).where(Job.mode == "deploy")).one().status == "serving"
+
+
+async def test_a_refused_deployment_leaves_no_job_behind(stack):  # noqa: F811
+    """The caller commits after a refusal: the job it was refused is gone."""
+    import pytest
+
+    from app.db.models import Workspace
+    from app.workspaces import core
+
+    http, sup, factory, configs = stack
+    wid, agent = await _running(http, sup, configs, max_deployments=0)
+    with factory() as s:
+        before = s.scalars(select(Job.id)).all()
+        ws = s.get(Workspace, int(wid))
+        with pytest.raises(core.WorkspaceRefused):
+            core.add_deployment(s, ws, s.get(core.ConfigRecord, int(configs[1])), actor="t")
+        s.commit()
+        assert s.scalars(select(Job.id)).all() == before
+
+
+async def test_a_multi_node_config_is_refused_by_name(stack):  # noqa: F811
+    """A workspace places each launch on one machine: a two-node config
+    would wait for cards no machine has."""
+    from app.db.models import ConfigRecord
+
+    http, sup, factory, configs = stack
+    wid, agent = await _running(http, sup, configs)
+    with factory() as s:
+        row = s.get(ConfigRecord, int(configs[1]))
+        recipe = dict(row.recipe)
+        recipe["values"] = {**recipe.get("values", {}), "lws": {"enabled": True, "size": 2}}
+        row.recipe = recipe
+        s.commit()
+    for path in ("deployments", "jobs"):
+        r = await http.post(f"/workspaces/{wid}/{path}", json={"config": configs[1]},
+                            headers=agent)
+        assert r.status_code == 422 and r.json()["error"]["code"] == "not_supported", r.text
