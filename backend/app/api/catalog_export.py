@@ -201,16 +201,39 @@ def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSourc
     recipe = Recipe.model_validate(plan.recipe)
     ws = session.get(Workspace, job.workspace_id) if job.workspace_id else None
     doc = core.target_document(session, ws) if ws is not None and ws.target_id else {}
-    objective = doc.get("objective") or {}
-    metric = str(objective.get("metric") or "")
-    value = core._reader(job, result).get(metric) if metric else None
+    overlay = None
+    if ws is not None:
+        # A workspace's job: its target says what was measured, and the
+        # workspace (its start, its agent) where the config came from.
+        objective = doc.get("objective") or {}
+        metric = str(objective.get("metric") or "")
+        value = core._reader(job, result).get(metric) if metric else None
+        start = str((ws.search or {}).get("start")) == str(config.id)
+        agent = ws.agent or {}
+        made = {"tool": "manual"} if start else {
+            "tool": "autotune", "by": job.created_by or "",
+            **({"policy": f"{agent['kind']}@{agent.get('version') or '0'}".lower()}
+               if agent.get("kind") else {})}
+    else:
+        # Any other job (a Hub entry, a one-off measurement): what the plugin
+        # that started it judges it by, as for a campaign's run; the
+        # comparison with the baseline fills the rest (_attach_comparison).
+        from app import plugins
+
+        overlay = plugins.run_overlay(session, run, None)
+        metric = str(overlay.ranking_metric or "") if overlay is not None else ""
+        objective = {**((overlay.platform.objective or {}) if overlay is not None
+                        and overlay.platform is not None else {}),
+                     **({"target_metric": metric} if metric else {})}
+        value = overlay.ranking_value if overlay is not None else None
+        if value is None:
+            value = result.objective_value
+        if value is None and metric:
+            value = (result.metrics or {}).get(metric)
+        objective = {"metric": metric, "direction": direction(objective) if objective
+                     else "maximize"}
+        made = _made_by_plugin(overlay) or {"tool": "manual"}
     card = normalize_gpu_type(config.gpu_type or doc.get("card_type") or "")
-    start = ws is not None and str((ws.search or {}).get("start")) == str(config.id)
-    agent = (ws.agent or {}) if ws is not None else {}
-    made = {"tool": "manual"} if start else {
-        "tool": "autotune", "by": job.created_by or "",
-        **({"policy": f"{agent['kind']}@{agent.get('version') or '0'}".lower()}
-           if agent.get("kind") else {})}
     source = VariantSource(
         recipe=recipe,
         config=LaunchConfig.from_recipe(recipe, model_path=job.model_path or "",
@@ -228,7 +251,8 @@ def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSourc
             "direction": objective.get("direction") or "maximize",
         },
         image_digest=_digest_of(run.env_snapshot, run.image or recipe.image),
-        origin={"kind": "workspace_job", "workspace_id": ws.id if ws is not None else None,
+        origin={"kind": "workspace_job" if ws is not None else "job",
+                "workspace_id": ws.id if ws is not None else None,
                 "job_id": job.id, "run_id": run.id},
         id=item.id,
         description=item.description,
@@ -237,6 +261,9 @@ def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSourc
         published_as=item.published_as.strip(),
     )
     source.made = {k: v for k, v in made.items() if v}
+    group = overlay.group if overlay is not None else None
+    if group is not None and group.kind == "track" and group.slug:
+        source.origin["track_slug"] = group.slug
     return source, plan.served_model_name
 
 
@@ -304,6 +331,21 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
     return source, campaign.served_model_name
 
 
+def _made_by_plugin(overlay) -> dict:
+    """Where a run's config came from, as the plugin that launched it says
+    (its overlay's catalog_tool, submitted_by and page_path); {} when none did."""
+    from app.core.config import get_settings
+
+    extra = dict(overlay.origin or {}) if overlay is not None else {}
+    if not extra.get("catalog_tool"):
+        return {}
+    ui = get_settings().public_ui_url.rstrip("/")
+    made = {"tool": str(extra["catalog_tool"]), "by": str(extra.get("submitted_by") or "")}
+    if ui and extra.get("page_path"):
+        made["url"] = ui + "/" + str(extra["page_path"]).lstrip("/")
+    return {k: v for k, v in made.items() if v}
+
+
 _POLICY_REF = re.compile(r"[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z._+-]*")
 
 
@@ -315,12 +357,9 @@ async def _made(session: AsyncSession, campaign: Campaign, candidate: Candidate,
     from app.core.config import get_settings
 
     ui = get_settings().public_ui_url.rstrip("/")
-    extra = dict(overlay.origin or {}) if overlay is not None else {}
-    if extra.get("catalog_tool"):
-        made = {"tool": str(extra["catalog_tool"]), "by": str(extra.get("submitted_by") or "")}
-        if ui and extra.get("page_path"):
-            made["url"] = ui + "/" + str(extra["page_path"]).lstrip("/")
-        return {k: v for k, v in made.items() if v}
+    by_plugin = _made_by_plugin(overlay)
+    if by_plugin:
+        return by_plugin
     if is_baseline_candidate(candidate) or not candidate.config:
         return {"tool": "manual"}
     owner = await session.get(User, campaign.owner_id) if campaign.owner_id else None
