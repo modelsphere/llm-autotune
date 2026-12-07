@@ -50,12 +50,29 @@ async def _repo(db: AsyncSession) -> tuple[str, str]:
     return resolved.catalog_repo, resolved.catalog_repo_token
 
 
-async def _current(client: httpx.AsyncClient, repo: str, base: str, path: str) -> str | None:
-    r = await client.get(f"{RAW}/{repo}/{quote(base)}/{quote(path)}")
+async def _source(db: AsyncSession, client: httpx.AsyncClient, repo: str,
+                  base: str) -> tuple[str, str]:
+    """Where the base branch's files are read: the catalog index the export
+    reads (its raw files at the commit it was built from) when it is this
+    repository's on its default branch, so the diff is against what the
+    export compared with; else the repository's raw files."""
+    url = (await platform_settings.resolve(db)).catalog_index_url
+    if url and base == "master":
+        try:
+            index = (await client.get(url, follow_redirects=True)).json()
+        except (httpx.HTTPError, ValueError):
+            index = {}
+        if str(index.get("repo") or "").rstrip("/").endswith(repo) and index.get("raw"):
+            return str(index["raw"]).rstrip("/"), str(index.get("commit") or base)
+    return f"{RAW}/{repo}", base
+
+
+async def _current(client: httpx.AsyncClient, raw: str, ref: str, path: str) -> str | None:
+    r = await client.get(f"{raw}/{quote(ref)}/{quote(path)}", follow_redirects=True)
     if r.status_code == 404:
         return None
     if r.status_code >= 400:
-        raise ValueError(f"could not read {path} from {repo}@{base}: {r.status_code}")
+        raise ValueError(f"could not read {path} at {ref}: {r.status_code}")
     return r.text
 
 
@@ -94,8 +111,14 @@ async def prepare(db: AsyncSession, catalog: dict[str, Any], evidence: dict[str,
     files = [f for f in preview["files"] if f["kind"] in _KINDS]
     out_files, diffs = [], []
     async with httpx.AsyncClient(timeout=TIMEOUT, transport=_transport()) as client:
-        for f in files:
-            before = await _current(client, repo, base, f["path"])
+        try:
+            raw, ref = await _source(db, client, repo, base)
+            current = [await _current(client, raw, ref, f["path"]) for f in files]
+        except httpx.HTTPError as exc:
+            raise ValueError(f"could not read {repo}@{base} to compare with "
+                             f"({type(exc).__name__}: {exc}); this install may not reach "
+                             "GitHub") from exc
+        for f, before in zip(files, current, strict=True):
             if before == f["text"]:
                 continue
             out_files.append({"path": f["path"], "kind": f["kind"],

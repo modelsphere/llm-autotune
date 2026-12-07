@@ -192,8 +192,13 @@ class FakeGitHub:
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.calls.append((request.method, url))
+        if request.url.host == "modelsphere.github.io":
+            return httpx.Response(200, json={
+                "repo": "https://github.com/modelsphere/model-catalog",
+                "raw": "https://raw.githubusercontent.com/modelsphere/model-catalog/",
+                "commit": "c0mmit", "models": []})
         if request.url.host == "raw.githubusercontent.com":
-            path = request.url.path.split("/master/", 1)[1]
+            path = request.url.path.split("/c0mmit/", 1)[1]
             return (httpx.Response(200, text=self.files[path]) if path in self.files
                     else httpx.Response(404))
         assert request.headers["Authorization"] == "Bearer ghp", "writes carry the token"
@@ -296,3 +301,29 @@ async def test_the_catalog_export_publishes_a_workspace_jobs_measurement(
     assert "models/qwen3-6/metadata.yaml" in paths
     variant_files = [f for f in h["preview"]["files"] if f["kind"] == "variant"]
     assert len(variant_files) == 2 and all("kind: Variant" in f["text"] for f in variant_files)
+
+
+async def test_a_pull_request_preview_says_so_when_github_is_out_of_reach(
+        stack, monkeypatch):  # noqa: F811
+    from app.workspaces import catalog_pr
+
+    http, sup, factory, configs = stack
+    wid, best = await _final(http, sup, factory, configs)
+
+    def unreachable(request):
+        raise httpx.ConnectError("no route", request=request)
+
+    monkeypatch.setattr(catalog_pr, "_transport", lambda: httpx.MockTransport(unreachable))
+
+    async def fake_export(request, session, *, with_report=True):
+        return CatalogExport(name="qwen3-6", files=[
+            CatalogFile("models/qwen3-6/metadata.yaml", "metadata", "name: qwen3-6\n")])
+
+    monkeypatch.setattr(catalog_route, "_export", fake_export)
+    r = await http.post("/handoffs", json={
+        "config": best["config"]["id"], "evidence": {"workspace": {"id": wid,
+                                                                   "result": best["id"]}},
+        "to": {"pull_request": {"model": "qwen3-6"}}})
+    assert r.status_code == 202
+    h = r.json()
+    assert h["status"] == "failed" and "may not reach GitHub" in h["problems"][0]["message"]
