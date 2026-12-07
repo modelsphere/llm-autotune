@@ -9,9 +9,10 @@ Hub measures on the track's benchmark. The platform's own:
                    built from the config (the export the Hub site uses), shown
                    as a preview; `POST /handoffs/{id}/publish` writes it to the
                    catalog server set in Settings.
-    merge_request  {project, branch, path}: the deploy repository's file with
-                   the config's arguments, a dry run first; publish opens the
-                   merge request (app/workspaces/merge_request.py).
+    pull_request   {model, variant?, hf?, baseline?, base?}: the same files as
+                   a pull request to the model catalog's repository
+                   (models/<model>/), a dry run against its base branch first;
+                   publish opens the pull request (app/workspaces/catalog_pr.py).
 """
 
 from __future__ import annotations
@@ -116,7 +117,7 @@ async def create_handoff(
     destinations = {**_destinations(), **BUILTIN}
     if name not in destinations:
         known = sorted(destinations)
-        raise ApiError(422, "not_supported" if name in ("catalog", "merge_request") else
+        raise ApiError(422, "not_supported" if name in ("catalog", "pull_request") else
                        "invalid", f"no destination {name!r}; this install hands on to: "
                        f"{', '.join(known) or 'nothing yet'}",
                        [{"path": f"/to/{name}", "message": "unknown destination"}])
@@ -232,14 +233,15 @@ async def _to_catalog(db: AsyncSession, principal: Principal, config: ConfigReco
             "problems": problems}
 
 
-async def _to_merge_request(db: AsyncSession, principal: Principal, config: ConfigRecord,
-                            evidence: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
-    from app.workspaces import merge_request
+async def _to_pull_request(db: AsyncSession, principal: Principal, config: ConfigRecord,
+                           evidence: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    from app.workspaces import catalog_pr
 
-    return await merge_request.prepare(db, config, settings)
+    catalog = await _to_catalog(db, principal, config, evidence, settings)
+    return await catalog_pr.prepare(db, catalog, evidence, settings)
 
 
-BUILTIN = {"catalog": _to_catalog, "merge_request": _to_merge_request}
+BUILTIN = {"catalog": _to_catalog, "pull_request": _to_pull_request}
 
 
 @router.post("/{handoff_id}/publish", status_code=202,
@@ -263,9 +265,9 @@ async def publish_handoff(handoff_id: int, db: AsyncSession = Depends(get_async_
         if name == "catalog":
             published = await _publish_catalog(db, principal, outcome)
         else:
-            from app.workspaces import merge_request
+            from app.workspaces import catalog_pr
 
-            published = await merge_request.publish(db, outcome, settings)
+            published = await catalog_pr.publish(db, outcome)
     except ValueError as exc:
         row.status, row.problems = "failed", [{"path": "", "message": str(exc)}]
     else:

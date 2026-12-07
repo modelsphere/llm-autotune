@@ -62,8 +62,8 @@ async def _out(db: AsyncSession) -> SettingsOut:
         catalog_has_token=bool(resolved.catalog_token),
         catalog_writable=resolved.catalog_writable,
         reports_llm_endpoint_id=resolved.reports_llm_endpoint_id,
-        deploy_git_url=resolved.deploy_git_url,
-        deploy_git_has_token=bool(resolved.deploy_git_token),
+        catalog_repo=resolved.catalog_repo,
+        catalog_repo_has_token=bool(resolved.catalog_repo_token),
     )
 
 
@@ -74,6 +74,18 @@ def _check_url(url: str) -> str:
             status.HTTP_422_UNPROCESSABLE_ENTITY, f"{url!r} is not an http(s) address"
         )
     return url
+
+
+def _check_repo(repo: str) -> str:
+    """A GitHub repository as owner/name ("" goes back to the default)."""
+    import re
+
+    repo = repo.strip().removeprefix("https://github.com/").strip("/")
+    if repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, f"{repo!r} is not a GitHub owner/name"
+        )
+    return repo
 
 
 @router.get("/settings", response_model=SettingsOut)
@@ -99,12 +111,12 @@ async def put_platform_settings(
     if body.catalog_token is not None:
         await ps.put(db, ps.CATALOG_TOKEN, body.catalog_token.strip(), admin.id)
         changed.append(ps.CATALOG_TOKEN)
-    if body.deploy_git_url is not None:
-        await ps.put(db, ps.DEPLOY_GIT_URL, _check_url(body.deploy_git_url), admin.id)
-        changed.append(ps.DEPLOY_GIT_URL)
-    if body.deploy_git_token is not None:
-        await ps.put(db, ps.DEPLOY_GIT_TOKEN, body.deploy_git_token.strip(), admin.id)
-        changed.append(ps.DEPLOY_GIT_TOKEN)
+    if body.catalog_repo is not None:
+        await ps.put(db, ps.CATALOG_REPO, _check_repo(body.catalog_repo), admin.id)
+        changed.append(ps.CATALOG_REPO)
+    if body.catalog_repo_token is not None:
+        await ps.put(db, ps.CATALOG_REPO_TOKEN, body.catalog_repo_token.strip(), admin.id)
+        changed.append(ps.CATALOG_REPO_TOKEN)
     if body.clear_reports_llm_endpoint:
         await ps.put(db, ps.REPORTS_LLM_ENDPOINT, "", admin.id)
         changed.append(ps.REPORTS_LLM_ENDPOINT)
