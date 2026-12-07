@@ -159,9 +159,13 @@ def _start_config(session: Session, ws: Workspace, step: dict[str, Any]) -> None
             elif kind in ("recipe", "command"):
                 imported = parse(str(settings.get("text") or ""))
                 recipe = imported.recipe
+                notes = list(imported.notes)
                 if kind == "command" and settings.get("image"):
                     recipe = with_image(recipe, str(settings["image"]))
-                found = ledger.Found(recipe=recipe, notes=list(imported.notes))
+                    notes = [n for n in notes if "no image in the command" not in n]
+                # The weights are the target's (model_path), not the command's.
+                notes = [n for n in notes if "weights were at" not in n]
+                found = ledger.Found(recipe=recipe, notes=notes)
             else:
                 sources = {name: source for plugin in plugins.enabled()
                            for name, source in (plugin.config_sources or {}).items()}
