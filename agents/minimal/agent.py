@@ -20,11 +20,17 @@ Run it with the workspace's token (POST /workspaces/{id}/agent/token):
         python3 agent.py
 
 `agent.params` in the workspace: `{"configs": ["<config id>", …], "repeats": 1}`.
+A config may also be a reference the platform resolves, such as the start with
+changes: `{"from": "<config id>", "changes": {"--flag": value}}` (`"from": "start"`
+names the workspace's start).
+`"final_by": "platform"` declares the best and leaves the final check to the
+platform, which runs it when the time kept for it begins.
 Standard library only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -101,9 +107,12 @@ class Agent:
                 return found
             time.sleep(10)
 
-    def measure(self, config: str, n: int) -> dict:
+    def measure(self, config, n: int) -> dict:
+        name = config if isinstance(config, str) else hashlib.sha256(
+            json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
         job = call("POST", f"/workspaces/{WS}/jobs", {"config": config},
-                   key=f"measure-{config}-{n}")
+                   key=f"measure-{name}-{n}")
+        config = job["config"]["id"]
         log(f"job {job['id']}: config {config} ({job['status']})")
 
         def done():
@@ -115,13 +124,33 @@ class Agent:
             f"{(finished.get('failure') or {}).get('message', '')}".rstrip())
         return finished
 
+    def platform_final(self, result: dict) -> None:
+        """Declare the best; the platform runs its final check when the time
+        kept for it begins (or the agent's own declare of final would)."""
+        rid = result["id"]
+        log(f"declaring config {result['config']['id']} best; the platform runs its final check")
+        call("POST", f"/workspaces/{WS}/results/{rid}/declare", {"as": "best"}, key=f"best-{rid}")
+
+        def checked():
+            now = call("GET", f"/workspaces/{WS}/results/{rid}")
+            status = (now.get("final_check") or {}).get("status")
+            return now if status in ("passed", "failed") else None
+
+        outcome = self.wait(f"waiting for the platform's final check of result {rid}", checked)
+        log(f"final check: {outcome['final_check']['status']} "
+            f"{outcome['final_check'].get('problems') or ''}; declared {outcome.get('declared')}")
+        call("POST", f"/workspaces/{WS}/stop", {}, key="agent-done")
+        log("done; asked the workspace to stop")
+
     def run(self) -> None:
         self.wait("waiting for the cards",
                   lambda: (w if (w := call("GET", f"/workspaces/{WS}"))["status"] != "waiting"
                            else None))
         params = (self.workspace.get("agent") or {}).get("params") or {}
         start = self.workspace["search"]["start"]
-        configs = [start, *[str(c) for c in params.get("configs", []) if str(c) != start]]
+        given = [({**c, "from": start} if c.get("from") == "start" else c)
+                 if isinstance(c, dict) else str(c) for c in params.get("configs", [])]
+        configs = [start, *[c for c in given if c != start]]
         for config in configs:
             for n in range(int(params.get("repeats", 1))):
                 self.measure(config, n)
@@ -130,6 +159,9 @@ class Agent:
             (r for r in results if r.get("feasible") and r.get("objective")),
             key=lambda r: (r["objective"].get("gain") or 0.0), reverse=True,
         )
+        if params.get("final_by") == "platform" and ranked:
+            self.platform_final(ranked[0])
+            return
         for result in ranked[:2]:
             log(f"declaring config {result['config']['id']} final "
                 f"(gain {result['objective'].get('gain')})")
