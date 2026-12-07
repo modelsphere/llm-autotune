@@ -142,7 +142,7 @@ def final_check_reserve(session: Session, ws: Workspace) -> timedelta:
     plus the final check's quality tasks; at most half the grant."""
     took = sorted((as_utc(j.finished_at) - as_utc(j.started_at)).total_seconds() / 60
                   for j in _jobs(session, ws)
-                  if j.mode == "measure" and j.status == JobStatus.DONE.value
+                  if j.mode in ("measure", "bench") and j.status == JobStatus.DONE.value
                   and j.started_at and j.finished_at)
     minutes = max(FINAL_RESERVE_MIN, 1.5 * took[len(took) // 2]) if took else FINAL_RESERVE_MIN
     if target_document(session, ws).get("final_benchmark"):
@@ -167,13 +167,18 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
                 "text": "the platform will run the final check on your declared best then; "
                         "declare the result you want checked (or declare one final) before"}})
         return
-    if _told(session, ws, "final_check_due"):
+    if moment >= deadline:
         return
     best = next((r for r in rows if r.declared == "best"), None)
+    told = _told(session, ws, "final_check_due")
     if best is None:
-        notice(session, ws, {"final_check_due": {
-            "result": None, "text": "no declared best: the run ends without a final result"}})
+        if not told:
+            notice(session, ws, {"final_check_due": {
+                "result": None, "text": "no declared best: the run ends without a final result "
+                                        "unless you declare one before the deadline"}})
         return
+    # A best declared after the reserve began is checked at once: late, but a
+    # final result the check may still finish in time for.
     notice(session, ws, {"final_check_due": {
         "result": str(best.id), "config": str(best.config_id),
         "text": "the deadline is near: the platform runs the final check on the declared best"}})
