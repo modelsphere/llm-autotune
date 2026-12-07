@@ -221,7 +221,35 @@ def _max_deployments(raw: Any) -> int | None:
     return raw
 
 
-def _search(session: Session, raw: Any) -> dict[str, Any]:
+VALIDATION = "validation"
+
+
+def _given_datasets(session: Session, raw: Any) -> list[str]:
+    """The ids of `{"given": {"datasets": [...]}}`: frozen datasets, each once."""
+    from app.db.models import DatasetRecord
+
+    given = (raw.get("given") or {}).get("datasets") if isinstance(raw, dict) else None
+    if not isinstance(given, list) or not given:
+        raise WorkspaceRefused("given search datasets name at least one dataset",
+                               [{"path": "/search/datasets/given/datasets",
+                                 "message": "expected a list of dataset ids"}])
+    out: list[str] = []
+    for i, ref in enumerate(given):
+        row = session.get(DatasetRecord, int(str(ref))) if str(ref).isdigit() else None
+        path = f"/search/datasets/given/datasets/{i}"
+        if row is None:
+            raise WorkspaceRefused(f"no dataset {ref}", [{"path": path, "message": "unknown"}],
+                                   code="not_found", status=404)
+        if row.status != "frozen":
+            raise WorkspaceRefused(f"dataset {ref} is {row.status}; a search dataset is frozen",
+                                   [{"path": path, "message": row.status}],
+                                   code="state_conflict", status=409)
+        if str(row.id) not in out:
+            out.append(str(row.id))
+    return out
+
+
+def _search(session: Session, raw: Any, *, setup: bool = False) -> dict[str, Any]:
     raw = raw or {}
     start = raw.get("start") or {}
     if not isinstance(start, dict) or "config" not in start:
@@ -236,22 +264,63 @@ def _search(session: Session, raw: Any) -> dict[str, Any]:
             path = "/search/start/config" if i == 0 else f"/search/bases/{i - 1}"
             raise WorkspaceRefused(f"no config {ref}", [{"path": path, "message": "unknown"}],
                                    code="not_found", status=404)
-    datasets = raw.get("datasets") or "validation"
-    if datasets not in ("validation", {"validation": {}}):
-        raise WorkspaceRefused("v1 searches on the validation dataset only",
+    datasets = raw.get("datasets") or VALIDATION
+    if datasets in (VALIDATION, {VALIDATION: {}}):
+        mode, names = {VALIDATION: {}}, [VALIDATION]
+    elif isinstance(datasets, dict) and "given" in datasets:
+        if not setup:
+            raise WorkspaceRefused(
+                "given search datasets are locked by Setup: create the workspace with "
+                "target.workload and target.measurement",
+                [{"path": "/search/datasets", "message": "needs Setup"}], code="not_supported")
+        names = _given_datasets(session, datasets)
+        mode = {"given": {"datasets": names}}
+    else:
+        raise WorkspaceRefused("search datasets are \"validation\" or {\"given\": {\"datasets\"}}; "
+                               "sampled ones come later",
                                [{"path": "/search/datasets", "message": "not supported yet"}],
                                code="not_supported")
-    return {
+    out = {
         "start": str(start["config"]),
         "bases": [str(b) for b in raw.get("bases") or []],
         "levers": {k: (v if isinstance(v, dict) else {"allowed": bool(v)})
                    for k, v in (raw.get("levers") or {}).items()},
         "stop": {"plateau_hours": (raw.get("stop") or {}).get("plateau_hours")},
         "notes": str(raw.get("notes") or ""),
-        "datasets": {"validation": {}},
-        "search_datasets": ["validation"],
+        "datasets": mode,
+        "search_datasets": names,
         "submit": raw.get("submit") or "off",
     }
+    if raw.get("benchmarks"):
+        out["benchmarks"] = dict(raw["benchmarks"])
+    return out
+
+
+def search_datasets(ws: Workspace) -> list[str]:
+    return list((ws.search or {}).get("search_datasets") or [VALIDATION])
+
+
+def held_out(ws: Workspace) -> bool:
+    """The agent searches on other datasets; the validation one is the final check's."""
+    return search_datasets(ws) != [VALIDATION]
+
+
+def search_benchmark(session: Session, ws: Workspace, dataset: Any) -> tuple[str, dict]:
+    """(dataset label, benchmark {id, benchmark_hash}) a search job replays."""
+    names = search_datasets(ws)
+    label = str(dataset) if dataset not in (None, "") else names[0]
+    if label == VALIDATION and held_out(ws):
+        raise WorkspaceRefused(
+            "the validation dataset is held out for the final check; search on "
+            f"{', '.join(names)}", [{"path": "/dataset", "message": "held out"}],
+            code="held_out", status=409)
+    if label not in names:
+        raise WorkspaceRefused(f"dataset {label} is not one of this workspace's search datasets "
+                               f"({', '.join(names)})",
+                               [{"path": "/dataset", "message": "not a search dataset"}])
+    if label == VALIDATION:
+        return label, target_document(session, ws)["benchmark"]
+    return label, (ws.search.get("benchmarks") or {})[label]
 
 
 def create(
@@ -676,7 +745,8 @@ def check_levers(session: Session, ws: Workspace, config: ConfigRecord) -> None:
 
 
 def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str,
-            final: bool = False, annotations: dict | None = None) -> Job:
+            final: bool = False, annotations: dict | None = None,
+            dataset: Any = None) -> Job:
     """Measure `config` on the workspace's allocation, on the target's benchmark."""
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; jobs run while it is running",
@@ -688,7 +758,10 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
     # The final check runs the whole benchmark (quality included) where the
     # target splits it; every other job runs the part measured every run.
-    bench = (doc.get("final_benchmark") or doc["benchmark"]) if final else doc["benchmark"]
+    if final:
+        label, bench = VALIDATION, (doc.get("final_benchmark") or doc["benchmark"])
+    else:
+        label, bench = search_benchmark(session, ws, dataset)
     job = job_book.create_job(
         session, config=config, benchmark_slug=bench["id"],
         machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
@@ -696,8 +769,9 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
         actor=actor, annotations=annotations,
     )
     job.workspace_id, job.allocation_id, job.final = ws.id, allocation.id, final
+    job.dataset = "" if label == VALIDATION else label
     if not final:
-        _result_row(session, ws, config)
+        _result_row(session, ws, config, label)
     return job
 
 
@@ -757,7 +831,7 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
 
 
 def add_benchmark(session: Session, ws: Workspace, deployment: Job, *, actor: str,
-                  annotations: dict | None = None) -> Job:
+                  annotations: dict | None = None, dataset: Any = None) -> Job:
     """Benchmark a kept deployment on the target's benchmark: a job that
     measures its config, with no launch and no release."""
     if ws.status != WorkspaceStatus.RUNNING.value:
@@ -772,16 +846,17 @@ def add_benchmark(session: Session, ws: Workspace, deployment: Job, *, actor: st
             f"deployment {deployment.id} is tainted (a command ran in its engine): what it "
             "serves may not be its config; deploy the config again to measure it",
             code="state_conflict", status=409)
-    doc = target_document(session, ws)
+    label, bench = search_benchmark(session, ws, dataset)
     job = job_book.create_job(
-        session, config=deployment.config, benchmark_slug=doc["benchmark"]["id"],
+        session, config=deployment.config, benchmark_slug=bench["id"],
         machine_names=list(deployment.machine_names or []),
         model_path=deployment.model_path, max_minutes=240, origin_kind="workspace",
         origin_ref=f"workspace {ws.id}", actor=actor, annotations=annotations,
         mode=JobMode.BENCH.value, deployment=deployment,
     )
     job.workspace_id, job.allocation_id = ws.id, deployment.allocation_id
-    _result_row(session, ws, deployment.config)
+    job.dataset = "" if label == VALIDATION else label
+    _result_row(session, ws, deployment.config, label)
     return job
 
 
@@ -844,12 +919,15 @@ def engine_run(session: Session, deployment: Job) -> Run | None:
     return run if run is not None and run.status == RunStatus.SERVING.value else None
 
 
-def _result_row(session: Session, ws: Workspace, config: ConfigRecord) -> WorkspaceResult:
+def _result_row(session: Session, ws: Workspace, config: ConfigRecord,
+                dataset: str = VALIDATION) -> WorkspaceResult:
     row = session.scalars(select(WorkspaceResult).where(
         WorkspaceResult.workspace_id == ws.id, WorkspaceResult.config_id == config.id,
+        WorkspaceResult.dataset == dataset,
     )).first()
     if row is None:
-        row = WorkspaceResult(workspace_id=ws.id, config_id=config.id, created_at=now())
+        row = WorkspaceResult(workspace_id=ws.id, config_id=config.id, dataset=dataset,
+                              created_at=now())
         session.add(row)
         session.flush()
     return row
@@ -858,7 +936,7 @@ def _result_row(session: Session, ws: Workspace, config: ConfigRecord) -> Worksp
 def _ensure_results(session: Session, ws: Workspace) -> None:
     for job in _jobs(session, ws):
         if not job.final and job.mode != JobMode.DEPLOY.value:
-            _result_row(session, ws, job.config)
+            _result_row(session, ws, job.config, job.dataset or VALIDATION)
 
 
 # -- results -------------------------------------------------------------------------
@@ -908,7 +986,7 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
     objective = doc["objective"]
     metric, better = objective["metric"], objective["direction"]
     jobs = [j for j in _jobs(session, ws) if j.config_id == row.config_id and not j.final
-            and j.mode != JobMode.DEPLOY.value]
+            and j.mode != JobMode.DEPLOY.value and (j.dataset or VALIDATION) == row.dataset]
     measured = [(j, r) for j in jobs if (r := _measured(session, j)) is not None]
     names = [metric, *[line["metric"] for line in doc.get("redlines") or []]]
     series: dict[str, list[float]] = {name: [] for name in names}
@@ -936,15 +1014,24 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
         final_check = {"status": row.final_check_status,
                        "job": str(row.final_check_job_id) if row.final_check_job_id else None,
                        "problems": list(row.final_check_problems or [])}
+        if row.final_check_start_job_id:
+            on = (row.annotations or {}).get("final_check") or {}
+            final_check.update(start_job=str(row.final_check_start_job_id),
+                               value=on.get("value"), start_value=on.get("start_value"),
+                               gain=on.get("gain"))
+    if row.dataset == VALIDATION:
+        default_hash = doc["benchmark"].get("benchmark_hash", "")
+    else:
+        default_hash = ((ws.search.get("benchmarks") or {}).get(row.dataset) or {}).get(
+            "benchmark_hash", "")
     at = [r.created_at for _, r in measured if r.created_at is not None]
     return {
         "id": str(row.id),
         "config": {"id": str(row.config_id),
                    "config_hash": session.get(ConfigRecord, row.config_id).config_hash},
-        "benchmark_hash": sorted(benchmark_hashes)[0] if benchmark_hashes else
-        doc["benchmark"].get("benchmark_hash", ""),
+        "benchmark_hash": sorted(benchmark_hashes)[0] if benchmark_hashes else default_hash,
         "target_revision": ws.target_revision,
-        "dataset": "validation",
+        "dataset": row.dataset,
         "method": "llmbench",
         "runs": len(measured),
         "objective": obj or None,
@@ -965,11 +1052,12 @@ def results(session: Session, ws: Workspace) -> list[dict[str, Any]]:
     _ensure_results(session, ws)
     rows = list(session.scalars(select(WorkspaceResult).where(
         WorkspaceResult.workspace_id == ws.id).order_by(WorkspaceResult.id)))
-    start = next((r for r in rows if str(r.config_id) == ws.search.get("start")), None)
-    start_mean = None
-    if start is not None:
-        start_mean = (result_out(session, ws, start).get("objective") or {}).get("mean")
-    return [result_out(session, ws, row, start_mean) for row in rows]
+    start_means: dict[str, float | None] = {}
+    for r in rows:
+        if str(r.config_id) == ws.search.get("start"):
+            start_means[r.dataset] = (result_out(session, ws, r).get("objective") or {}).get(
+                "mean")
+    return [result_out(session, ws, row, start_means.get(row.dataset)) for row in rows]
 
 
 def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
@@ -993,6 +1081,14 @@ def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
     job = add_job(session, ws, session.get(ConfigRecord, row.config_id), actor=actor, final=True,
                   annotations={"final_check": f"result {row.id}"})
     row.final_check_job_id = job.id
+    row.final_check_start_job_id = None
+    start = session.get(ConfigRecord, int(ws.search["start"]))
+    if held_out(ws) and start is not None and start.id != row.config_id:
+        # The search never saw the validation dataset: the start is measured
+        # on it beside the declared config, for the gain the run reports.
+        row.final_check_start_job_id = add_job(
+            session, ws, start, actor=actor, final=True,
+            annotations={"final_check": f"start, for result {row.id}"}).id
     row.final_check_status = "running"
     row.final_check_problems = []
     _event(session, ws, "final_check_started", result=row.id, job=job.id, actor=actor)
@@ -1004,6 +1100,10 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
     )):
         job = session.get(Job, row.final_check_job_id)
         if job is None or job.status not in JOB_TERMINAL:
+            continue
+        start_job = (session.get(Job, row.final_check_start_job_id)
+                     if row.final_check_start_job_id else None)
+        if start_job is not None and start_job.status not in JOB_TERMINAL:
             continue
         problems: list[dict[str, str]] = []
         result = _measured(session, job) if job.status == JobStatus.DONE.value else None
@@ -1032,6 +1132,9 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
                 elif value < float(q["floor"]):
                     problems.append({"path": metric, "message":
                                      f"{metric} {value} is below its floor {q['floor']}"})
+        if start_job is not None:
+            row.annotations = {**(row.annotations or {}),
+                               "final_check": _validation_gain(session, ws, job, start_job)}
         row.final_check_status = "failed" if problems else "passed"
         row.final_check_problems = problems
         if not problems:
@@ -1044,6 +1147,23 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
                                              "status": row.final_check_status,
                                              "problems": problems}})
         _event(session, ws, "final_check_" + row.final_check_status, result=row.id)
+
+
+def _validation_gain(session: Session, ws: Workspace, job: Job, start_job: Job) -> dict:
+    """The declared config against the start, both on the validation dataset."""
+    objective = target_document(session, ws)["objective"]
+
+    def value(j: Job) -> float | None:
+        result = _measured(session, j) if j.status == JobStatus.DONE.value else None
+        v = _reader(j, result).get(objective["metric"]) if result is not None else None
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    v, s = value(job), value(start_job)
+    gain = None
+    if v is not None and s:
+        sign = 1 if objective["direction"] == "maximize" else -1
+        gain = sign * (v - s) / abs(s) + 0.0
+    return {"value": v, "start_value": s, "gain": gain}
 
 
 # -- the agent's channel --------------------------------------------------------------
@@ -1148,17 +1268,29 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
     workspace), the best so far, the start, the directions tried, usage."""
     from app.workspaces import insights
 
-    rows = {r["config"]["id"]: r for r in results(session, ws)}
+    every = results(session, ws)
+    # The best and the start are read on the main search dataset; a final
+    # result, on whichever it was declared from.
+    main = search_datasets(ws)[0]
+    rows = {r["config"]["id"]: r for r in every if r["dataset"] == main}
     start = rows.get(str(ws.search["start"]))
 
     def brief(r: dict[str, Any] | None) -> dict[str, Any] | None:
         if r is None:
             return None
         obj = r.get("objective") or {}
-        return {"result": r["id"], "config": r["config"]["id"], "gain": obj.get("gain"),
-                "runs": r["runs"], "cv": obj.get("cv"), "mean": obj.get("mean")}
+        out = {"result": r["id"], "config": r["config"]["id"], "gain": obj.get("gain"),
+               "runs": r["runs"], "cv": obj.get("cv"), "mean": obj.get("mean"),
+               "dataset": r["dataset"]}
+        check = r.get("final_check") or {}
+        if check.get("start_job"):
+            # Searched elsewhere: the gain the run reports is the final
+            # check's, on the validation dataset, against the start measured
+            # beside it.
+            out.update(gain=check.get("gain"), search_gain=obj.get("gain"))
+        return out
 
-    final = next((r for r in rows.values() if r["declared"] == "final"), None)
+    final = next((r for r in every if r["declared"] == "final"), None)
     feasible = [r for r in rows.values() if r["feasible"] and r.get("objective")]
     declared_best = next((r for r in rows.values() if r["declared"] == "best"), None)
     leader = max(feasible, key=lambda r: r["objective"].get("gain") or 0.0, default=None)

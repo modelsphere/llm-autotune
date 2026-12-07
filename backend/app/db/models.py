@@ -1967,6 +1967,9 @@ class Job(Base):
         ForeignKey("allocations.id"), nullable=True, index=True
     )
     final: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # The workspace search dataset it replayed: "" (the validation dataset) or
+    # a dataset id.
+    dataset: Mapped[str] = mapped_column(String(32), default="", server_default="")
     mode: Mapped[str] = mapped_column(
         String(16), default=JobMode.MEASURE.value, server_default="measure"
     )
@@ -2140,17 +2143,26 @@ class WorkspaceResult(Base):
     its final check. Its numbers are read from the workspace's jobs."""
 
     __tablename__ = "workspace_results"
-    __table_args__ = (UniqueConstraint("workspace_id", "config_id"),)
+    __table_args__ = (UniqueConstraint("workspace_id", "config_id", "dataset",
+                                       name="uq_workspace_results_config_dataset"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id"), index=True)
     config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"))
+    # Which of the workspace's search datasets: "validation", or a dataset id.
+    dataset: Mapped[str] = mapped_column(String(32), default="validation",
+                                         server_default="validation")
     declared: Mapped[str] = mapped_column(String(16), default="", server_default="")
     declared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     final_check_job_id: Mapped[int | None] = mapped_column(
         ForeignKey("jobs.id"), nullable=True
     )
     final_check_status: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    # Searched on other datasets: the start measured beside it on the
+    # validation dataset, for the gain the run reports.
+    final_check_start_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("jobs.id"), nullable=True
+    )
     final_check_problems: Mapped[list] = mapped_column(JsonCol, default=list)
     annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
     created_at: Mapped[datetime] = mapped_column(

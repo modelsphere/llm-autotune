@@ -103,10 +103,30 @@ def _fewer(requests: int, minutes: float, hours: float) -> int:
     return max(50, int(requests * (hours * 60 / _RUNS_PER_GRANT) / minutes) // 50 * 50)
 
 
+def _may_share(a: DatasetRecord, b: DatasetRecord) -> bool:
+    """Whether two online samples may hold the same requests: the same
+    replica, frozen within the window either sampled."""
+    on_a, on_b = (a.origin or {}).get("online") or {}, (b.origin or {}).get("online") or {}
+    if not on_a or on_a.get("endpoint") != on_b.get("endpoint"):
+        return False
+    if a.frozen_at is None or b.frozen_at is None:
+        return True
+    hours = max(float(on_a.get("window_hours") or 24), float(on_b.get("window_hours") or 24))
+    return abs((a.frozen_at - b.frozen_at).total_seconds()) < hours * 3600
+
+
 def checks(dataset: DatasetRecord | None, measurement: dict[str, Any], *,
-           hours: float | None = None) -> list[dict[str, Any]]:
+           hours: float | None = None,
+           search: list[DatasetRecord] | tuple = ()) -> list[dict[str, Any]]:
     """What the platform says about these choices. Never a refusal."""
     out: list[dict[str, Any]] = []
+    for row in search:
+        if dataset is not None and row.id != dataset.id and _may_share(row, dataset):
+            out.append({"level": "warn", "code": "search_overlaps_validation",
+                        "message": f"Search dataset {row.id} was sampled from the same replica "
+                                   "within the validation dataset's window, so they may share "
+                                   "requests: the final check would then not be held out.",
+                        "suggest": [f"dataset:{row.id}"]})
     try:
         mode, concurrency = replay_of(measurement, dataset)
         objective = objective_of(measurement, mode)

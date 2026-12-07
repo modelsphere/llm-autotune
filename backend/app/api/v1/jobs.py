@@ -122,7 +122,7 @@ def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]
         "benchmark": job.benchmark_slug,
         "benchmark_hash": job.benchmark_hash,
         "target_revision": None,
-        "dataset": "",
+        "dataset": job.dataset or ("validation" if job.workspace_id else ""),
         "machine": job.node_group or ",".join(job.machine_names or []),
         "deployment": str(job.deployment_id) if job.deployment_id else None,
         "method": job.method,

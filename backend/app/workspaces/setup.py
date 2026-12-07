@@ -159,9 +159,13 @@ def _start_config(session: Session, ws: Workspace, step: dict[str, Any]) -> None
             elif kind in ("recipe", "command"):
                 imported = parse(str(settings.get("text") or ""))
                 recipe = imported.recipe
+                notes = list(imported.notes)
                 if kind == "command" and settings.get("image"):
                     recipe = with_image(recipe, str(settings["image"]))
-                found = ledger.Found(recipe=recipe, notes=list(imported.notes))
+                    notes = [n for n in notes if "no image in the command" not in n]
+                # The weights are the target's (model_path), not the command's.
+                notes = [n for n in notes if "weights were at" not in n]
+                found = ledger.Found(recipe=recipe, notes=notes)
             else:
                 sources = {name: source for plugin in plugins.enabled()
                            for name, source in (plugin.config_sources or {}).items()}
@@ -178,7 +182,8 @@ def _start_config(session: Session, ws: Workspace, step: dict[str, Any]) -> None
                             origin_ref=found.origin_ref, actor=f"setup:workspace {ws.id}")
         step.update(status=DONE, config=str(row.id), dropped=list(found.notes))
     try:
-        ws.search = _search(session, {**search, "start": {"config": step["config"]}})
+        ws.search = _search(session, {**search, "start": {"config": step["config"]}},
+                            setup=True)
     except WorkspaceRefused as exc:
         _fail(step, str(exc), exc.problems)
 
@@ -223,7 +228,8 @@ def _measurement(session: Session, ws: Workspace, step: dict[str, Any],
         return
     step.update(status=DONE, replay=mode, concurrency=concurrency, objective=objective,
                 quality=quality, checks=measure.checks(dataset, raw,
-                                                         hours=(ws.grant or {}).get("hours")))
+                                                         hours=(ws.grant or {}).get("hours"),
+                                                         search=_search_rows(session, ws)))
 
 
 def _card_type(session: Session, ws: Workspace) -> str:
@@ -241,6 +247,7 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
 
     target_in = ws.setup["input"]["target"]
     raw = target_in.get("measurement") or {}
+    given: dict[str, dict[str, str]] = {}
     try:
         if target_in.get("benchmark"):
             given = target_in["benchmark"]
@@ -256,6 +263,7 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
                 return
             search = lock({"spec": search_spec})
             final = lock({"spec": final_spec}) if final_spec else None
+            given = _lock_given(session, ws, dataset, raw, lock)
     except measure.MeasurementRefused as exc:
         _fail(step, str(exc), exc.problems)
         return
@@ -285,8 +293,37 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
         document["validation_dataset"] = str(dataset.id)
     target = target_book.create(session, document, actor=f"setup:workspace {ws.id}")
     ws.target_id, ws.target_revision = target.id, 1
+    if given:
+        ws.search = {**ws.search, "benchmarks": given}
     step.update(status=DONE, benchmark_hash=search["benchmark_hash"], benchmark=search["id"],
-                final_benchmark=final["id"] if final else None, target=str(target.id))
+                final_benchmark=final["id"] if final else None, target=str(target.id),
+                **({"search_benchmarks": given} if given else {}))
+
+
+def _search_rows(session: Session, ws: Workspace) -> list[DatasetRecord]:
+    names = (ws.search or {}).get("search_datasets") or []
+    return [session.get(DatasetRecord, int(d)) for d in names if str(d).isdigit()]
+
+
+def _lock_given(session: Session, ws: Workspace, validation: DatasetRecord | None,
+                raw: dict[str, Any], lock) -> dict[str, dict[str, str]]:
+    """Each given search dataset's benchmark: the search measurement, on it."""
+    from app.workspaces.core import VALIDATION
+
+    out: dict[str, dict[str, str]] = {}
+    for i, ref in enumerate(ws.search.get("search_datasets") or []):
+        if ref == VALIDATION:
+            continue
+        if validation is not None and ref == str(validation.id):
+            raise measure.MeasurementRefused(
+                f"dataset {ref} is the validation dataset, which the final check keeps to "
+                "itself; search on another", [{"path": f"/search/datasets/given/datasets/{i}",
+                                                "message": "the validation dataset"}])
+        row = session.get(DatasetRecord, int(ref))
+        spec, _ = measure.specs(row, raw)
+        locked = lock({"spec": spec})
+        out[ref] = {"id": locked["id"], "benchmark_hash": locked["benchmark_hash"]}
+    return out
 
 
 def _objective_problem(chosen: dict[str, Any], spec: dict[str, Any]) -> str | None:
