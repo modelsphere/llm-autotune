@@ -381,9 +381,6 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
                             idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
                             db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
-    if body.get("dataset") not in (None, "validation"):
-        raise ApiError(422, "not_supported", "v1 measures on the validation dataset only",
-                       [{"path": "/dataset", "message": "not supported yet"}])
 
     def _add(session: Session) -> int:
         ws = _visible(session, workspace_id, principal)
@@ -395,7 +392,8 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
         config = _config_of(session, body.get("config"), ws, principal.actor)
         try:
             job = core.add_job(session, ws, config, actor=principal.actor,
-                               annotations=body.get("annotations") or {})
+                               annotations=body.get("annotations") or {},
+                               dataset=body.get("dataset"))
         except core.WorkspaceRefused as exc:
             raise _refused(exc) from exc
         job.idempotency_key = idempotency_key
@@ -635,9 +633,6 @@ async def benchmark_deployment(workspace_id: int, deployment_id: str,
                                db: AsyncSession = Depends(get_async_session),
                                principal: Principal = Depends(get_principal)):
     body = body or {}
-    if body.get("dataset") not in (None, "validation"):
-        raise ApiError(422, "not_supported", "v1 measures on the validation dataset only",
-                       [{"path": "/dataset", "message": "not supported yet"}])
     if body.get("final"):
         raise ApiError(422, "not_supported",
                        "a final check runs on a fresh launch: declare the result final "
@@ -655,7 +650,8 @@ async def benchmark_deployment(workspace_id: int, deployment_id: str,
                 return again.id
         try:
             job = core.add_benchmark(session, ws, row, actor=principal.actor,
-                                     annotations=body.get("annotations") or {})
+                                     annotations=body.get("annotations") or {},
+                                     dataset=body.get("dataset"))
         except core.WorkspaceRefused as exc:
             raise _refused(exc) from exc
         job.idempotency_key = idempotency_key

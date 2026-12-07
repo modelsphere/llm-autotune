@@ -18,7 +18,7 @@ from app.evaluation.benchmark_spec import BenchmarkSpec
 from app.workspaces import datasets as dataset_book
 from app.workspaces import discovery, live
 from app.workspaces import measurement as measure
-from tests.test_workspaces import _ticks, stack  # noqa: F401
+from tests.test_workspaces import METRIC, _ticks, stack  # noqa: F401
 
 MODEL = "Qwen/Qwen3.6-35B-A3B"
 SERVED = "qwen3.6"
@@ -446,3 +446,90 @@ def test_a_timed_replay_that_eats_the_grant_is_called_out():
     assert long["code"] == "timed_replay_long" and "about 2 config(s)" in long["message"]
     assert long["suggest"][0] == "requests:350", "a replay of about 22 minutes"
     assert measure.checks(d, m, hours=12) == []
+
+
+def _frozen(factory, name: str, endpoint: str, **kw) -> str:
+    from app.workspaces.core import now
+
+    with factory() as s:
+        row = DatasetRecord(name=name, status="frozen", layout="timed", timing=True,
+                            frozen_name=name, requests=300, frozen_at=now(),
+                            origin={"online": {"endpoint": endpoint, "window_hours": 24}},
+                            load={"category": "moderate", "c_typ": 6}, **kw)
+        s.add(row)
+        s.commit()
+        return str(row.id)
+
+
+async def test_given_search_datasets_hold_the_validation_dataset_out(
+        stack, _llmbench, monkeypatch):  # noqa: F811
+    from app.workspaces import setup as setup_book
+
+    # The stand-in stack measures a sweep metric, which a replay never
+    # reports; that refusal has its own test.
+    monkeypatch.setattr(setup_book, "_objective_problem", lambda chosen, spec: None)
+    http, sup, factory, configs = stack
+    endpoint = discovery.EndpointRef(SERVED, ADDRESS).id
+    validation = _frozen(factory, "validation-ds", endpoint)
+    screen = _frozen(factory, "screen-ds", endpoint)
+    await http.post("/agents", json={"kind": "minimal", "version": "0.1", "contract": "1",
+                                     "hosting": "external"})
+    body = {
+        "name": "given",
+        "target": {"model": {"hf_id": MODEL, "served_name": SERVED}, "model_path": "/models/q",
+                   "workload": {"dataset": validation},
+                   "measurement": {"replay": "timed", "quality": ["gpqa_diamond"],
+                                   "objective": METRIC}},
+        "search": {"start": {"config": configs[0]},
+                   "datasets": {"given": {"datasets": [screen]}}},
+        "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
+        "agent": {"kind": "minimal"}}
+    made = (await http.post("/targets", json={
+        "model": {"hf_id": MODEL}, "card_type": "H100", "benchmark": "bench",
+        "objective": "total_tpm_per_gpu"})).json()
+    without_setup = await http.post("/workspaces", json={**body, "target": {"id": made["id"]}})
+    assert without_setup.status_code == 422, "given datasets are locked by Setup"
+    r = await http.post("/workspaces", json=body)
+    assert r.status_code == 201, r.text
+    wid = r.json()["id"]
+    _ticks(sup, 2)
+    setup = (await http.get(f"/workspaces/{wid}/setup")).json()
+    assert [s["status"] for s in setup["steps"]] == ["done"] * 5, setup
+    lock = {s["step"]: s for s in setup["steps"]}["lock"]
+    assert list(lock["search_benchmarks"]) == [screen]
+    assert len(_llmbench) == 3, "search, final, and the given dataset's own benchmark"
+    assert "search_overlaps_validation" in [c["code"] for c in setup["checks"]]
+
+    await http.post(f"/workspaces/{wid}/confirm", json={})
+    _ticks(sup, 1)
+    token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
+    agent = {"Authorization": f"Bearer {token}"}
+    held = await http.post(f"/workspaces/{wid}/jobs", headers=agent,
+                           json={"config": configs[0], "dataset": "validation"})
+    assert held.status_code == 409 and held.json()["error"]["code"] == "held_out"
+    jobs = [(await http.post(f"/workspaces/{wid}/jobs", headers=agent,
+                             json={"config": c})).json() for c in configs[:2]]
+    assert all(j["dataset"] == screen for j in jobs), jobs
+    assert jobs[0]["benchmark"] == lock["search_benchmarks"][screen]["id"]
+    _ticks(sup, 12)
+    rows = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
+    assert {r["dataset"] for r in rows} == {screen}
+    best = next(r for r in rows if r["config"]["id"] == configs[1])
+    await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", headers=agent,
+                    json={"as": "final"})
+    with factory() as s:
+        from sqlalchemy import select
+
+        from app.db.models import Job
+        finals = s.scalars(select(Job).where(Job.workspace_id == int(wid),
+                                             Job.final.is_(True))).all()
+        assert sorted(j.config_id for j in finals) == sorted(int(c) for c in configs[:2]), \
+            "the declared config and the start, both on the validation dataset"
+        assert {j.benchmark_slug for j in finals} == {lock["final_benchmark"]}
+    _ticks(sup, 10)
+    checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
+    check = checked["final_check"]
+    assert check["status"] == "passed" and check["start_job"], check
+    assert isinstance(check["gain"], float)
+    summary = (await http.get(f"/workspaces/{wid}/summary")).json()
+    assert summary["final"]["gain"] == check["gain"] and "search_gain" in summary["final"]

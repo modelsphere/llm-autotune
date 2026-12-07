@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import WorkspaceMessage, WorkspaceStatus
-from app.workspaces.core import WorkspaceRefused, _event, message_out, now
+from app.workspaces.core import WorkspaceRefused, _event, message_out, now, search_datasets
 
 DRAFTING, WAITING, SKIPPED, CONFIRMED = "drafting", "waiting_for_user", "skipped", "confirmed"
 # While the agent works on its plan, its pod runs (app/workspaces/hosting.py).
@@ -43,7 +43,7 @@ def start(session: Session, ws, *, actor: str) -> dict[str, Any]:
         return ws.brief
     status = DRAFTING if "brief" in (ws.agent.get("capabilities") or []) else SKIPPED
     ws.brief = {"status": status, "plan": "", "levers": dict(ws.search.get("levers") or {}),
-                "search_datasets": ["validation"], "started_at": now().isoformat()}
+                "search_datasets": search_datasets(ws), "started_at": now().isoformat()}
     ws.updated_at = now()
     _event(session, ws, "brief_" + status, actor=actor)
     return ws.brief
@@ -57,18 +57,22 @@ def submit(session: Session, ws, body: dict[str, Any], *, actor: str) -> dict[st
     if not isinstance(plan, str) or not plan.strip():
         raise WorkspaceRefused("a plan is markdown text",
                                [{"path": "/plan", "message": "required"}])
-    datasets = body.get("search_datasets") or ["validation"]
-    if datasets != ["validation"]:
-        raise WorkspaceRefused("v1 searches on the validation dataset only",
-                               [{"path": "/search_datasets", "message": "only validation"}],
-                               code="not_supported")
+    # The search datasets were chosen in Setup; the plan may use fewer of
+    # them, not others (sampling its own comes later).
+    allowed = search_datasets(ws)
+    datasets = [str(d) for d in body.get("search_datasets") or allowed]
+    if not datasets or any(d not in allowed for d in datasets):
+        raise WorkspaceRefused(
+            f"the plan searches on this workspace's datasets: {', '.join(allowed)}",
+            [{"path": "/search_datasets", "message": "not a search dataset of this workspace"}],
+            code="not_supported")
     levers = body.get("levers") or {}
     if not isinstance(levers, dict):
         raise WorkspaceRefused("levers is an object", [{"path": "/levers", "message": "invalid"}])
     ws.brief = {**ws.brief, "status": WAITING, "plan": plan,
                 "levers": {k: (v if isinstance(v, dict) else {"allowed": bool(v)})
                            for k, v in levers.items()},
-                "search_datasets": ["validation"], "submitted_at": now().isoformat()}
+                "search_datasets": datasets, "submitted_at": now().isoformat()}
     ws.updated_at = now()
     _event(session, ws, "brief_submitted", actor=actor)
     return ws.brief
@@ -122,6 +126,10 @@ def confirm(session: Session, ws, body: dict[str, Any], *, actor: str) -> None:
         levers = ws.brief.get("levers")
         if levers:
             ws.search = {**ws.search, "levers": levers}
+        # The search datasets are fixed here, as the plan has them.
+        chosen = [d for d in ws.brief.get("search_datasets") or [] if d in search_datasets(ws)]
+        if chosen:
+            ws.search = {**ws.search, "search_datasets": chosen}
     elif isinstance(plan, str):
         ws.brief = {"status": CONFIRMED, "plan": plan, "confirmed_at": now().isoformat(),
                     "confirmed_by": actor}
