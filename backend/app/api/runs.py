@@ -91,12 +91,15 @@ async def get_run(
     run = await session.get(Run, run_id, options=[selectinload(Run.candidate)])
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such run")
-    candidate = await session.get_one(Candidate, run.candidate_id)
     results = (
         (await session.execute(select(Result).where(Result.run_id == run_id).order_by(Result.id)))
         .scalars()
         .all()
     )
+    if run.job_id is not None:
+        return await session.run_sync(lambda sync: _job_run(sync, sync.get(Run, run_id),
+                                                            results))
+    candidate = await session.get_one(Candidate, run.candidate_id)
     campaign = await session.get_one(Campaign, run.campaign_id)
     return RunDetailOut(
         **RunOut.model_validate(run).model_dump(),
@@ -106,6 +109,22 @@ async def get_run(
         serve_command=_serve_command(run, candidate, campaign),
         image=campaign.image,
         model_path=campaign.model_path,
+    )
+
+
+def _job_run(session, run: Run, results) -> RunDetailOut:
+    """A job's run: its config record's recipe is what it launched."""
+    from app.control.orchestrator.jobs import plan_for
+    from app.db.models import Job
+
+    plan = plan_for(session.get(Job, run.job_id))
+    return RunDetailOut(
+        **RunOut.model_validate(run).model_dump(),
+        config=dict(plan.recipe),
+        env_snapshot=run.env_snapshot or {},
+        results=[ResultOut.model_validate(r) for r in results],
+        image=plan.image,
+        model_path=plan.model_path,
     )
 
 

@@ -527,8 +527,11 @@ class CampaignScheduleUpdate(BaseModel):
 class RunOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
-    campaign_id: int
-    candidate_id: int
+    # A campaign's run has these; a job's run (a Hub entry, a workspace's
+    # measurement) has job_id instead.
+    campaign_id: int | None = None
+    candidate_id: int | None = None
+    job_id: int | None = None
     machine_id: int | None
     kind: str
     # "screen" (the cheap benchmark, every candidate) or "verify" (the
