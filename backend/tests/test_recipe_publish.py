@@ -341,3 +341,15 @@ async def test_a_run_with_files_is_not_published_yet():
         await _from_run(Session(), SimpleNamespace(run_id=7))
     assert exc.value.status_code == 422
     assert "/opt/moe.json" in exc.value.detail and "not supported" in exc.value.detail
+
+
+def test_a_new_flag_named_with_its_dashes_is_added_once():
+    from app.control.recipe.convert import apply
+    from app.control.recipe.model import Recipe
+
+    r = Recipe.model_validate({"engine": "sglang", "chart": {"name": "sglang", "version": "0.8.0"},
+                               "values": {"image": {"repository": "x", "tag": "1"},
+                                          "extraArgs": ["--page-size=1"]}})
+    for key in ("--max-running-requests", "max-running-requests", "max_running_requests"):
+        assert apply(r, {key: 8}).values["extraArgs"] == ["--page-size=1",
+                                                         "--max-running-requests=8"], key

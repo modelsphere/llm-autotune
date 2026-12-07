@@ -100,6 +100,11 @@ def _llmbench(monkeypatch):
         "version": "0.5.23", "model_path": "/model", "host": "0.0.0.0", "port": 8050,
         "tp_size": 2, "mem_fraction_static": 0.85, "enable_mixed_chunk": True,
         "chunked_prefill_size": 8192, "max_running_requests": None, "last_gen_throughput": 9.1,
+        # Resolved at startup, not taken from the command: left out.
+        "cuda_graph_config": {"decode": {"max_bs": 256}}, "speculative_moe_runner_backend": "auto",
+        "load_balance_method": "round_robin", "hicache_ratio": 2.0, "mm_process_config": {},
+        # A choice the command made: kept.
+        "tool_call_parser": "qwen3_coder",
     })
     return locked
 
@@ -115,6 +120,12 @@ def _vocabulary(factory):
             {"kind": "flag", "name": "--max-running-requests", "default": None},
             {"kind": "flag", "name": "--host", "default": "127.0.0.1"},
             {"kind": "flag", "name": "--port", "default": 30000},
+            {"kind": "flag", "name": "--cuda-graph-config", "default": None},
+            {"kind": "flag", "name": "--speculative-moe-runner-backend", "default": None},
+            {"kind": "flag", "name": "--load-balance-method", "default": None},
+            {"kind": "flag", "name": "--hicache-ratio", "default": None},
+            {"kind": "flag", "name": "--mm-process-config", "default": None},
+            {"kind": "flag", "name": "--tool-call-parser", "default": None},
         ]))
         s.commit()
 
@@ -176,6 +187,11 @@ async def test_setup_builds_a_ready_workspace_from_a_replica(stack, _llmbench): 
     assert "--mem-fraction-static=0.85" in args and "chunked-prefill" not in args, \
         "defaults are not written into the config"
     assert any("port" in d for d in steps["start_config"]["dropped"])
+    assert "--tool-call-parser=qwen3_coder" in args
+    assert not any(k in args for k in ("cuda-graph", "moe-runner", "load-balance", "hicache",
+                                       "mm-process")), args
+    assert any("resolves them at startup" in d and "cuda_graph_config" in d
+               for d in steps["start_config"]["dropped"])
 
     _ticks(sup, 2)  # frozen; S3-S5
     setup = (await http.get(f"/workspaces/{wid}/setup")).json()

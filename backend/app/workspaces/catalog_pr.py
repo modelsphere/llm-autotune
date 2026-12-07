@@ -40,6 +40,13 @@ RAW = "https://raw.githubusercontent.com"
 _KINDS = ("variant", "metadata", "report")
 
 
+def index_of(repo: str) -> str:
+    """The index the repository's site publishes (GitHub Pages): what it
+    holds at the base branch's head, with the commit it was built from."""
+    owner, name = repo.split("/", 1)
+    return f"https://{owner}.github.io/{name}/index-v2.json"
+
+
 def _transport():
     """Tests swap in a fake GitHub here."""
     return None
@@ -56,8 +63,8 @@ async def _source(db: AsyncSession, client: httpx.AsyncClient, repo: str,
     reads (its raw files at the commit it was built from) when it is this
     repository's on its default branch, so the diff is against what the
     export compared with; else the repository's raw files."""
-    url = (await platform_settings.resolve(db)).catalog_index_url
-    if url and base == "master":
+    url = index_of(repo)
+    if base == "master":
         try:
             index = (await client.get(url, follow_redirects=True)).json()
         except (httpx.HTTPError, ValueError):

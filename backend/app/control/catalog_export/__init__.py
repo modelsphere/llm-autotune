@@ -565,7 +565,10 @@ def _describe(
         return text[:512]
     gain = gain_pct(src, reference)
     if gain is not None:
-        text += f" {gain:+.0f}% on the tuning benchmark vs the baseline variant."
+        ev = src.evidence or {}
+        lower = ", lower is better" if ev.get("direction") == "minimize" else ""
+        on = f" ({ev['metric']}{lower})" if ev.get("metric") else ""
+        text += f" {gain:+.1f}% on the tuning benchmark{on} vs the baseline variant."
     return text[:512]
 
 
