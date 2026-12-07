@@ -218,6 +218,10 @@ def _summary(stats: dict[str, Any]) -> dict[str, Any]:
             out[ours] = {k: part[k] for k in ("p50", "p90", "p99", "mean", "max") if k in part}
     if raw.get("prefix_share") is not None:
         out["prefix_share"] = raw["prefix_share"]
+    timed = stats.get("timed") if isinstance(stats.get("timed"), dict) else {}
+    if isinstance(timed.get("replay_s"), (int, float)):
+        # How long one timed replay of it takes: its traffic plays in real time.
+        out["replay_minutes"] = round(timed["replay_s"] / 60, 1)
     return out
 
 

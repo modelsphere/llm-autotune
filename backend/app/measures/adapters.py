@@ -298,6 +298,7 @@ REPLAY_SUPPORTS = frozenset(
         *(f"ttft_ms@{s}[{b}]" for s in ("mean", "p50", "p90") for b in PROMPT_BUCKETS),
         *(f"prompt_bucket_requests[{b}]" for b in PROMPT_BUCKETS),
         "e2e_latency_ms@p50",
+        "e2e_latency_ms@p90",
         "e2e_latency_ms@p99",
         "success_rate",
         "error_rate",
@@ -351,6 +352,7 @@ def _replay(sc: Scenario, raw: dict[str, Any], params: dict[str, Any], cards: fl
         _put(out, f"ttft_ms@mean[{bucket}]", raw.get(f"ttft_{bucket}_avg_ms"))
         _put(out, f"prompt_bucket_requests[{bucket}]", raw.get(f"ttft_{bucket}_count"))
     _put(out, "e2e_latency_ms@p50", raw.get("total_time_p50_ms"))
+    _put(out, "e2e_latency_ms@p90", raw.get("total_time_p90_ms"))
     _put(out, "e2e_latency_ms@p99", raw.get("total_time_p99_ms"))
 
     total = number(raw.get("total_requests"))

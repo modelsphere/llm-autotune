@@ -404,3 +404,29 @@ async def test_a_workspace_job_serves_under_the_targets_served_name(stack):  # n
             s.add(job)
             assert plan_for(job).served_model_name == "qwen-prod"
         s.expunge(job)
+
+
+def test_setup_refuses_an_objective_the_benchmark_never_reports():
+    """The timed default, e2e latency at p90, is one the replay reports; a
+    percentile it does not is refused at setup, before a run has nothing to
+    score."""
+    from app.workspaces.setup import _objective_problem
+
+    d = _dataset(id=1, timing=True, load={"category": "idle", "c_typ": 2})
+    search, _ = measure.specs(d, {"replay": "timed", "quality": []})
+    default = {"objective": measure.objective_of({}, "timed")}
+    assert default["objective"]["metric"] == "e2e_latency_ms@p90"
+    assert _objective_problem(default, search) is None
+    assert "never reports e2e_latency_ms@mean" in _objective_problem(
+        {"objective": {"metric": "e2e_latency_ms@mean"}}, search)
+
+
+def test_a_timed_replay_that_eats_the_grant_is_called_out():
+    d = _dataset(timing=True, requests=1412, load={"category": "idle", "c_typ": 1.5},
+                 summary={"replay_minutes": 85.0})
+    m = {"replay": "timed", "quality": []}
+    assert measure.checks(d, m) == [], "without a grant nothing to weigh it against"
+    (long,) = measure.checks(d, m, hours=3)
+    assert long["code"] == "timed_replay_long" and "about 2 config(s)" in long["message"]
+    assert long["suggest"][0] == "requests:350", "a replay of about 22 minutes"
+    assert measure.checks(d, m, hours=12) == []
