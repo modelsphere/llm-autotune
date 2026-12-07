@@ -92,11 +92,13 @@ def from_fields(
     repository, tag, digest = split_image(image)
     values: dict[str, Any] = {
         "image": {"repository": repository, "tag": tag},
+        # An empty name or context length is no value: the chart refuses an
+        # empty name, and the launch names the model when the config does not.
         "model": {
-            "name": served_model_name,
+            **({"name": served_model_name} if served_model_name else {}),
             "gpus": str(per_node),
             "mountPath": MODEL_MOUNT,
-            "contextLength": context,
+            **({"contextLength": context} if context else {}),
         },
         "extraArgs": argv.render(engine, kept),
     }

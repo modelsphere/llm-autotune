@@ -112,7 +112,7 @@ def test_a_baseline_and_its_optimized_sibling_are_two_variant_files():
     assert base["chart"] == {"name": "sglang", "version": ">=0.8.0"}, "the catalog's minimum"
     assert tuned["description"] == (
         "Tuned by LLM AutoTune: TP2 on two H100 GPUs, single node."
-        " +25% on the tuning benchmark vs the baseline variant."
+        " +25.0% on the tuning benchmark (tps) vs the baseline variant."
     )
     assert base["image"] == {
         "repository": "registry.example.com:5000/team/sglang",
@@ -880,7 +880,8 @@ async def test_preview_exports_a_baseline_run_and_a_tuned_run(stack):
         for leak in ("run 101", '"run_id": 101', "qwen3.5 h800", "/models/Qwen", "/api/agent"):
             assert leak not in f["text"], (f["path"], leak)
     tuned = yaml.safe_load(out["files"][1]["text"])
-    assert "+20% on the tuning benchmark vs the baseline variant" in tuned["description"]
+    assert ("+20.0% on the tuning benchmark (request_output_tps) vs the baseline variant"
+            in tuned["description"])
 
 
 @pytest.mark.parametrize("source", ["platform", "plugin", "saved_report"])

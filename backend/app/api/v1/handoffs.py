@@ -214,14 +214,15 @@ async def _catalog_request(db: AsyncSession, config: ConfigRecord, evidence: dic
 
 
 async def _to_catalog(db: AsyncSession, principal: Principal, config: ConfigRecord,
-                      evidence: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+                      evidence: dict[str, Any], settings: dict[str, Any], *,
+                      index_url: str | None = None) -> dict[str, Any]:
     from fastapi import HTTPException
 
     from app.api.catalog_export import _export
 
     request = await _catalog_request(db, config, evidence, settings)
     try:
-        export = await _export(request, db, with_report=False)
+        export = await _export(request, db, with_report=False, index_url=index_url)
     except HTTPException as exc:
         raise ValueError(str(exc.detail)) from exc
     preview = {"name": export.name, "valid": export.valid, "errors": list(export.errors),
@@ -237,7 +238,11 @@ async def _to_pull_request(db: AsyncSession, principal: Principal, config: Confi
                            evidence: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     from app.workspaces import catalog_pr
 
-    catalog = await _to_catalog(db, principal, config, evidence, settings)
+    # Versions and twins against the repository the pull request goes to,
+    # not the catalog this install reads.
+    repo, _ = await catalog_pr._repo(db)
+    catalog = await _to_catalog(db, principal, config, evidence, settings,
+                                index_url=catalog_pr.index_of(repo))
     return await catalog_pr.prepare(db, catalog, evidence, settings)
 
 

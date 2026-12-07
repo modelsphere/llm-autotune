@@ -108,7 +108,8 @@ def apply(base: Recipe, config: dict[str, Any]) -> Recipe:
 
 
 def _canonical_flag(base: Recipe, key: str) -> str:
-    args, _ = normalize_args(base.engine, {key: True})
+    # `--flag` and `flag` are one address: the dashes are not part of the name.
+    args, _ = normalize_args(base.engine, {key.lstrip("-"): True})
     return next(iter(args))
 
 

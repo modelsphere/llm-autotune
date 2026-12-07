@@ -364,6 +364,10 @@ async def _attach_comparison(
     tuned = [src for src in sources if src.role == "optimized"]
     if base is None or not tuned:
         return None
+    if any(s.origin.get("kind") == "workspace_job" for s in sources):
+        # A workspace's jobs carry the target's objective, measured on one
+        # benchmark: that is the comparison, not a campaign's throughput sweep.
+        return None
     base_bundle = await load_run(session, int(base.origin["run_id"]))
     attempts = []
     for src in tuned:
@@ -552,10 +556,13 @@ async def _saved_report(
 
 
 async def _export(
-    body: CatalogExportRequest, session: AsyncSession, *, with_report: bool = True
+    body: CatalogExportRequest, session: AsyncSession, *, with_report: bool = True,
+    index_url: str | None = None,
 ) -> CatalogExport:
     """The export. Without a report (with_report=False, as publishing has it:
-    the catalog server takes no report) no tuning entry is recorded."""
+    the catalog server takes no report) no tuning entry is recorded.
+    `index_url`: the catalog to compare with, when not the install's (a pull
+    request compares with the repository it goes to)."""
     sources: list[VariantSource] = []
     model_names: list[str] = []
     for item in body.variants:
@@ -569,8 +576,8 @@ async def _export(
 
     name = body.name.strip() or slug(next((n for n in model_names if n), ""))
     existing, note = (
-        await lookup((await platform_settings.resolve(session)).catalog_index_url, name,
-                     body.hf.strip())
+        await lookup(index_url or (await platform_settings.resolve(session)).catalog_index_url,
+                     name, body.hf.strip())
         if body.use_catalog
         else (None, "")
     )

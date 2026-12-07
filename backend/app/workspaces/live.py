@@ -45,6 +45,33 @@ _PLACEMENT = {
 }
 
 
+# Settings the server always resolves at startup (a transport, a balancing
+# method its launcher picks): reported, never a choice the replica's command
+# made, so never a config's.
+_RESOLVED = {
+    "load_balance_method", "encoder_transfer_backend", "mm_feature_transport",
+    "speculative_moe_runner_backend", "mm_process_config", "cuda_graph_config",
+}
+# Settings that only mean something when a feature is on: (prefix, the flag
+# that turns it on).
+_GATED = (("hicache_", "enable_hierarchical_cache"),
+          ("expert_distribution_recorder_", "enable_expert_distribution_metrics"))
+
+
+def _unset(value: Any) -> bool:
+    return value in (None, False, "", "auto") or value == {} or value == []
+
+
+def _resolved(name: str, value: Any, default: Any, info: dict[str, Any]) -> bool:
+    """Whether the server reports this because it resolved it at startup,
+    not because the command set it."""
+    if name in _RESOLVED:
+        return True
+    if default is None and isinstance(value, (dict, list)):
+        return True  # a structure computed at startup (batch sizes, a config)
+    return any(name.startswith(prefix) and not info.get(gate) for prefix, gate in _GATED)
+
+
 class LiveImportRefused(ValueError):
     def __init__(self, message: str, code: str = "invalid", status: int = 422):
         super().__init__(message)
@@ -88,7 +115,7 @@ def _vocabulary(session: Session, image: str, version: str) -> EngineVocabulary 
 
 
 def _same(value: Any, default: Any) -> bool:
-    if value == default:
+    if value == default or (_unset(value) and _unset(default)):
         return True
     if value is None or default is None:
         return value in (None, False, "", []) and default in (None, False, "", [])
@@ -130,6 +157,7 @@ def import_live(session: Session, endpoint_id: str, image: str = "") -> ledger.F
             defaults[normal_flag(entry["name"])] = entry.get("default")
     args: list[str] = []
     dropped: list[str] = []
+    resolved: list[str] = []
     model_path = str(info.get("model_path") or "")
     for key, value in sorted(info.items()):
         name = normal_flag(key)
@@ -141,6 +169,9 @@ def import_live(session: Session, endpoint_id: str, image: str = "") -> ledger.F
             continue  # state the server reports, not an argument
         if _same(value, defaults[name]) or value in (None, False):
             continue
+        if _resolved(name, value, defaults[name], {normal_flag(k): v for k, v in info.items()}):
+            resolved.append(name)
+            continue
         args += _flag_text(name, value)
     command = ["python3", "-m", "sglang.launch_server", "--model-path", model_path or "MODEL",
                *args]
@@ -150,5 +181,8 @@ def import_live(session: Session, endpoint_id: str, image: str = "") -> ledger.F
     # weights' path (the target's): neither is something dropped.
     notes = [n for n in found.notes if "no image in the command" not in n
              and "weights were at" not in n]
+    if resolved:
+        notes.append("left out, as the server resolves them at startup rather than taking them "
+                     f"from its command: {', '.join(sorted(resolved))}")
     return ledger.Found(recipe=found_recipe, notes=[*notes, *dropped],
                         model=ref.model, origin_ref=f"{ref.address} (SGLang {version})")

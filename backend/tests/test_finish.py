@@ -136,7 +136,7 @@ async def test_a_catalog_hand_off_is_previewed_then_published(stack, monkeypatch
     wid, best = await _final(http, sup, factory, configs)
     asked = []
 
-    async def fake_export(request, session, *, with_report=True):
+    async def fake_export(request, session, *, with_report=True, index_url=None):
         asked.append(request)
         return CatalogExport(name=request.name or "qwen3-6", files=[
             CatalogFile("models/qwen3-6/variants/sglang-tp2.yaml", "variant", "id: x\n")])
@@ -223,7 +223,9 @@ async def test_a_pull_request_to_the_catalog_is_a_dry_run_until_published(
     github = FakeGitHub()
     monkeypatch.setattr(catalog_pr, "_transport", lambda: httpx.MockTransport(github.handler))
 
-    async def fake_export(request, session, *, with_report=True):
+    async def fake_export(request, session, *, with_report=True, index_url=None):
+        assert index_url == "https://modelsphere.github.io/model-catalog/index-v2.json", \
+            "a pull request compares with the repository it goes to"
         return CatalogExport(name="qwen3-6", files=[
             CatalogFile("models/qwen3-6/sglang-tp2-h100-optimized.yaml", "variant", "id: x\n"),
             CatalogFile("models/qwen3-6/metadata.yaml", "metadata", "name: qwen3-6\n"),
@@ -315,7 +317,7 @@ async def test_a_pull_request_preview_says_so_when_github_is_out_of_reach(
 
     monkeypatch.setattr(catalog_pr, "_transport", lambda: httpx.MockTransport(unreachable))
 
-    async def fake_export(request, session, *, with_report=True):
+    async def fake_export(request, session, *, with_report=True, index_url=None):
         return CatalogExport(name="qwen3-6", files=[
             CatalogFile("models/qwen3-6/metadata.yaml", "metadata", "name: qwen3-6\n")])
 
