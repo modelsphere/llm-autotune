@@ -173,8 +173,78 @@ async def _run_of_config(session: AsyncSession, item: CatalogVariantIn) -> int:
     return result.run_id
 
 
+def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSource, str] | None:
+    """A run a workspace job made: the job's config is the recipe it launched
+    (with the served name it launched under), the workspace's target says what
+    was measured. None for a run no job made."""
+    from app.control.orchestrator.jobs import plan_for
+    from app.db.models import Job, Workspace
+    from app.workspaces import core
+
+    job = session.get(Job, run.job_id) if run.job_id else None
+    if job is None:
+        return None
+    config = job.config
+    if config.files:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"config {config.id} mounts files into its engine ({', '.join(sorted(config.files))}); "
+            "publishing a configuration with files is not supported yet",
+        )
+    result = session.scalars(select(Result).where(Result.run_id == run.id)
+                             .order_by(Result.id.desc()).limit(1)).first()
+    if result is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"run {run.id} has no benchmark result; nothing was measured")
+    plan = plan_for(job)
+    recipe = Recipe.model_validate(plan.recipe)
+    ws = session.get(Workspace, job.workspace_id) if job.workspace_id else None
+    doc = core.target_document(session, ws) if ws is not None and ws.target_id else {}
+    objective = doc.get("objective") or {}
+    metric = str(objective.get("metric") or "")
+    value = core._reader(job, result).get(metric) if metric else None
+    card = normalize_gpu_type(config.gpu_type or doc.get("card_type") or "")
+    start = ws is not None and str((ws.search or {}).get("start")) == str(config.id)
+    agent = (ws.agent or {}) if ws is not None else {}
+    made = {"tool": "manual"} if start else {
+        "tool": "autotune", "by": job.created_by or "",
+        **({"policy": f"{agent['kind']}@{agent.get('version') or '0'}".lower()}
+           if agent.get("kind") else {})}
+    source = VariantSource(
+        recipe=recipe,
+        config=LaunchConfig.from_recipe(recipe, model_path=job.model_path or "",
+                                        served_model_name=plan.served_model_name, gpu_type=card),
+        role=item.role,
+        label=item.label or (f"workspace {ws.id} config {config.id}" if ws is not None
+                             else f"config {config.id}"),
+        nodes=item.nodes or 1,
+        evidence={
+            "metric": metric,
+            "value": value if isinstance(value, (int, float)) else None,
+            "benchmark": job.benchmark_slug,
+            "dataset_build": (dataset_of(result.metrics or {}) or ("", ""))[0],
+            "feasible": result.feasible,
+            "direction": objective.get("direction") or "maximize",
+        },
+        image_digest=_digest_of(run.env_snapshot, run.image or recipe.image),
+        origin={"kind": "workspace_job", "workspace_id": ws.id if ws is not None else None,
+                "job_id": job.id, "run_id": run.id},
+        id=item.id,
+        description=item.description,
+        gpu_product=list(item.gpu_product),
+        image_tag=item.image_tag.strip(),
+    )
+    source.made = {k: v for k, v in made.items() if v}
+    return source, plan.served_model_name
+
+
 async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[VariantSource, str]:
     run = await session.get(Run, item.run_id)
+    if run is not None and getattr(run, "job_id", None):
+        found = await session.run_sync(lambda s: _job_source(s, s.get(Run, run.id), item))
+        if found is not None:
+            found[0].load_seconds = await _load_seconds(session, run.id)
+            return found
     campaign = await session.get(Campaign, run.campaign_id) if run is not None else None
     candidate = await session.get(Candidate, run.candidate_id) if run is not None else None
     if run is None or campaign is None or candidate is None:

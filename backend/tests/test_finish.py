@@ -271,3 +271,28 @@ async def test_a_best_declared_after_the_reserve_began_is_checked_at_once(stack)
     _ticks(sup, 8)
     checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
     assert checked["declared"] == "final" and checked["final_check"]["status"] == "passed"
+
+
+async def test_the_catalog_export_publishes_a_workspace_jobs_measurement(
+        stack, monkeypatch):  # noqa: F811
+    """No fake export: the variant files come from the jobs' own runs."""
+    http, sup, factory, configs = stack
+    wid, best = await _final(http, sup, factory, configs)
+
+    async def new_model(url, name, hf, transport=None):
+        return None, ""
+
+    monkeypatch.setattr(catalog_route, "lookup", new_model)
+    r = await http.post("/handoffs", json={
+        "config": best["config"]["id"], "evidence": {"workspace": {"id": wid,
+                                                                   "result": best["id"]}},
+        "to": {"catalog": {"model": "qwen3-6", "hf": "Qwen/Qwen3.6"}}})
+    h = r.json()
+    assert h["status"] == "preview", h
+    variants = h["preview"]["variants"]
+    assert h["preview"]["valid"] and not h["problems"], h["preview"]["errors"]
+    assert [v["role"] for v in variants] == ["baseline", "optimized"], variants
+    paths = [f["path"] for f in h["preview"]["files"]]
+    assert "models/qwen3-6/metadata.yaml" in paths
+    variant_files = [f for f in h["preview"]["files"] if f["kind"] == "variant"]
+    assert len(variant_files) == 2 and all("kind: Variant" in f["text"] for f in variant_files)
