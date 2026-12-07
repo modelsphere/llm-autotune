@@ -514,6 +514,9 @@ async def test_given_search_datasets_hold_the_validation_dataset_out(
     _ticks(sup, 12)
     rows = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
     assert {r["dataset"] for r in rows} == {screen}
+    none = (await http.get(f"/workspaces/{wid}/results", params={"dataset": "validation"},
+                           headers=agent)).json()["items"]
+    assert none == [], "nothing was searched on the held-out dataset"
     best = next(r for r in rows if r["config"]["id"] == configs[1])
     await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", headers=agent,
                     json={"as": "final"})
