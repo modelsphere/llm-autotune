@@ -538,3 +538,18 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
     assert summary["final"]["gain"] == check["gain"] and "search_gain" in summary["final"]
     report = (await http.get(f"/workspaces/{wid}/report")).text
     assert f"dataset {screen}" in report and "held out" in report, report
+
+    from app.api import catalog_export as catalog_route
+
+    async def new_model(url, name, hf, transport=None):
+        return None, ""
+
+    monkeypatch.setattr(catalog_route, "lookup", new_model)
+    r = await http.post("/handoffs", json={
+        "config": best["config"]["id"], "evidence": {"workspace": {"id": wid,
+                                                                   "result": best["id"]}},
+        "to": {"catalog": {"model": "qwen3-6", "hf": "Qwen/Qwen3.6"}}})
+    h = r.json()
+    assert h["status"] == "preview", h["problems"]
+    assert [v["role"] for v in h["preview"]["variants"]] == ["baseline", "optimized"], \
+        "both from the final check: the only benchmark the config and the start both ran"
