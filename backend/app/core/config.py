@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     jwt_secret: str = "dev-secret"
     jwt_algorithm: str = "HS256"
-    jwt_expire_minutes: int = 1440
+    jwt_expire_minutes: int = 43200  # 30 days: a browser login lasts a month
 
     llmbench_base_url: str = "http://llmbench:8000"
     # The API key of LLMBench's service account ("llmb_…", seeded by LLMBench's
