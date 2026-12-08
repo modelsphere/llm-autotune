@@ -41,3 +41,25 @@ def test_a_crash_names_the_exception_of_the_pod_that_failed_first():
     # A worker's log alone still says something.
     assert first_exception(log.split("[autotune-run-1-0-1]")[1]).startswith("RuntimeError:")
     assert first_exception("all fine\n") == ""
+
+
+def test_an_engine_refusing_its_arguments_says_which():
+    """#127: argparse prints `<prog>: error: <message>` and exits 2, with no
+    traceback; that line is the cause, and the class is bad_config."""
+    from app.control.launch.failures import classify_failure, first_exception
+
+    log = "\n".join([
+        "WARNING 12-08 [argparse_utils.py:441] Found duplicate keys --max-model-len",
+        "usage: vllm [-h] [-v]",
+        "            {chat,complete,serve,launch,bench,collect-env,run-batch} ...",
+        "vllm: error: unrecognized arguments: --tool-call-parser qwen3-coder",
+    ])
+    assert first_exception(log) == (
+        "vllm: error: unrecognized arguments: --tool-call-parser qwen3-coder")
+    assert classify_failure(log) == "bad_config"
+    sglang = ("launch_server.py: error: argument --attention-backend: invalid choice: "
+              "'fa9' (choose from 'triton', 'fa3')")
+    assert first_exception("usage: launch_server.py [-h]\n" + sglang) == sglang
+    assert classify_failure(sglang) == "bad_config"
+    # A log line that merely contains the words is not one.
+    assert first_exception("[2026-12-08 10:00:01] request failed: error: timeout\n") == ""
