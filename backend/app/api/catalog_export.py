@@ -375,10 +375,10 @@ def _public(report: AgentReport) -> AgentReport:
 def _matches_snapshot(report: AgentReport, digest: str | None) -> bool:
     if digest is None:
         return False
+    # The frozen copy is re-hashed rather than trusting the digest stored with
+    # it: that one was taken before Postgres stored the document, and JSONB
+    # does not keep every float as written (no negative zero).
     frozen = report.comparison or {}
-    stored = frozen.get("snapshot_digest")
-    if stored and stored != digest:
-        return False
     try:
         comparison = ComparisonDocument.model_validate(frozen)
     except ValidationError:
