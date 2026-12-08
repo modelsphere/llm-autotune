@@ -184,7 +184,11 @@ and the model's `metadata.yaml`.
   (`url`, when `AUTOTUNE_PUBLIC_UI_URL` is set), the search policy that found
   it (`policy`, as `<name>@<version>`), and the baseline it was tuned from
   (`from`). A plugin that launched the run can say otherwise (see
-  [plugins](../plugins.md#runs-in-the-agent-api)).
+  [plugins](../plugins.md#runs-in-the-agent-api)). Each measured version
+  also names the measurement behind it, for tools to trace it back: `source`,
+  this install's address (`AUTOTUNE_PUBLIC_UI_URL`) and the run, read at
+  `<platform>/api/runs/<run>`. It is written once the catalog's schema has it.
+  A version exported unchanged keeps the origin it was first recorded with.
   A shipped report keeps the measurements and leaves out where they were
   taken: run and campaign names, machines, host paths and links into the
   platform.

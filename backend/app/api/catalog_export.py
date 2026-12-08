@@ -209,10 +209,20 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
         source.origin["track_slug"] = group.slug
         source.highest_slo_concurrency = highest_slo_concurrency(bundle)
     source.made = await _made(session, campaign, candidate, bundle.overlay if bundle else None)
+    source.made.update(_platform())
     return source, campaign.served_model_name
 
 
 _POLICY_REF = re.compile(r"[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z._+-]*")
+
+
+def _platform() -> dict:
+    """This install's public address, which the catalog's origins name as the
+    platform their run ids belong to; {} when none is set."""
+    from app.core.config import get_settings
+
+    ui = get_settings().public_ui_url.rstrip("/")
+    return {"platform": ui} if ui else {}
 
 
 async def _made(session: AsyncSession, campaign: Campaign, candidate: Candidate, overlay) -> dict:
