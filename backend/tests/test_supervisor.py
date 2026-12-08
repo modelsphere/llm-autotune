@@ -891,3 +891,30 @@ def test_ready_timeout_defers_to_the_substrates_reason():
         assert "unschedulable" in run.error
         # Infrastructure, not the config's fault: the candidate is queued again.
         assert run.candidate.status == CandidateStatus.VALID.value
+
+
+class RefusedArgsDriver(FakeDriver):
+    """An engine that exits in argparse: usage, then `<prog>: error: ...`."""
+
+    def logs(self, handle, tail: int = 200) -> str:
+        return ("usage: vllm [-h] [-v]\n"
+                "vllm: error: unrecognized arguments: --tool-call-parser qwen3-coder\n")
+
+
+def test_a_crash_in_argument_parsing_names_the_refused_argument():
+    """#127: the run's error says what the engine refused, not "see log"."""
+    supervisor, factory = make_supervisor()
+    supervisor.driver = RefusedArgsDriver()
+    supervisor.tick()
+
+    with factory() as session:
+        run = session.scalars(select(Run)).first()
+        handle = supervisor.driver.attach(supervisor._spec_for(session, run))
+        supervisor._capture_failure(session, run, handle)
+        session.commit()
+
+    with factory() as session:
+        run = session.scalars(select(Run)).first()
+        assert run.failure_class == "bad_config"
+        assert run.error == ("container crashed: vllm: error: unrecognized arguments: "
+                             "--tool-call-parser qwen3-coder")

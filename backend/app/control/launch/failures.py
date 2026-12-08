@@ -159,6 +159,9 @@ def classify_failure(log_text: str) -> str:
 
 # The last line of a Python traceback: `SomeError: message`.
 _EXCEPTION_LINE = re.compile(r"^\s*((?:[A-Za-z_][\w.]*\.)?[A-Z]\w*(?:Error|Exception)): (\S.*)$")
+# An argparse refusal, which exits with status 2 and no traceback:
+# `vllm: error: unrecognized arguments: --tool-call-parser qwen3-coder`.
+_ARGPARSE_LINE = re.compile(r"^\s*([\w.\-/]+): error: (\S.*)$")
 # What a process reports when ANOTHER one died: a pipeline or tensor-parallel
 # peer losing the rank that failed. Never the cause when the cause is there.
 _ECHOES = (
@@ -174,9 +177,14 @@ def first_exception(log_text: str) -> str:
     """The exception that explains a crash, as `SomeError: message`: the
     first one the log raises that is not another process reporting a peer
     gone. Under a multi-pod group the pod that failed first logs the cause and
-    the rest only lose it. "" when the log raises nothing."""
+    the rest only lose it. An engine refusing its arguments raises nothing; its
+    `<prog>: error: <message>` line is the cause then, kept as it is. "" when
+    the log raises nothing."""
     echo = ""
     for line in log_text.splitlines():
+        refused = _ARGPARSE_LINE.match(line)
+        if refused:
+            return f"{refused.group(1)}: error: {refused.group(2)}".strip()[:300]
         found = _EXCEPTION_LINE.match(line)
         if not found:
             continue
