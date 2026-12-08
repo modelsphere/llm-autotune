@@ -3,8 +3,9 @@
  *  that LLMBench collects from the gateway's logs in VictoriaLogs.
  *
  *  The form asks for what a person knows: the model and, if it matters, the
- *  nodes, both offered from what the log store has seen; how many requests;
- *  and how often to take a new sample. The rest of a collection profile has
+ *  nodes, both offered from what the log store has seen; the kind (a fixed
+ *  sample size spread over the hours, or a timed slice kept whole); how many
+ *  requests; and how often to take a new sample. The rest of a collection profile has
  *  defaults that suit most traffic and waits under Advanced. While the model
  *  and filters change, the form counts what they match, so a typo shows up
  *  here as "no request matches" rather than later as an empty dataset.
@@ -31,9 +32,9 @@ const { t } = useI18n()
 const REFRESH = computed(() => [
   { value: 6, label: t('datasets.dialog.every6') },
   { value: 12, label: t('datasets.dialog.every12') },
-  { value: 24, label: t('datasets.card.everyDay') },
-  { value: 168, label: t('datasets.card.everyWeek') },
-  { value: 0, label: t('datasets.card.onlyWhenAsked') },
+  { value: 24, label: t('datasets.dialog.every24') },
+  { value: 168, label: t('datasets.dialog.every168') },
+  { value: 0, label: t('datasets.dialog.manualOnly') },
 ])
 
 function blank(): ReplayDatasetForm {
@@ -43,6 +44,7 @@ function blank(): ReplayDatasetForm {
     uris: ['/v1/chat/completions'], extra_logsql: '', max_model_len: 262144,
     min_records: 100, keep_builds: 7, subwindow_minutes: 60, max_carry_multiple: 4,
     window_timezone: 'UTC', layout: 'sampled', session_field: '', max_idle_gap_s: 5,
+    include_rejected: true,
   }
 }
 
@@ -252,7 +254,7 @@ async function save() {
         </el-radio-group>
       </el-form-item>
 
-      <div v-if="form.layout === 'timed'" class="grid-2">
+      <template v-if="form.layout === 'timed'">
         <el-form-item>
           <template #label>
             {{ t('datasets.dialog.sessionField') }}
@@ -260,14 +262,11 @@ async function save() {
           </template>
           <el-input v-model="form.session_field" placeholder="req_headers.x-session-id" class="mono" />
         </el-form-item>
-        <el-form-item>
-          <template #label>
-            {{ t('datasets.dialog.idleGap') }}
-            <InfoHint :width="320">{{ t('datasets.dialog.idleGapHint') }}</InfoHint>
-          </template>
-          <el-input-number v-model="form.max_idle_gap_s" :min="0" :max="3600" controls-position="right" />
+        <el-form-item class="rejected">
+          <el-checkbox v-model="form.include_rejected">{{ t('datasets.dialog.rejected') }}</el-checkbox>
+          <InfoHint :width="360">{{ t('datasets.dialog.rejectedHint') }}</InfoHint>
         </el-form-item>
-      </div>
+      </template>
 
       <el-form-item :label="form.layout === 'timed' ? t('datasets.dialog.sampleTimed') : t('datasets.dialog.sample')">
         <div class="inline">
@@ -283,8 +282,8 @@ async function save() {
       <div class="grid-2">
         <el-form-item>
           <template #label>
-            {{ t('datasets.dialog.newSample') }}
-            <InfoHint :width="340">{{ t('datasets.dialog.newSampleHint') }}</InfoHint>
+            {{ t('datasets.dialog.frequency') }}
+            <InfoHint :width="360">{{ t('datasets.dialog.frequencyHint') }}</InfoHint>
           </template>
           <el-select v-model="form.refresh_hours">
             <el-option v-for="o in refreshOptions" :key="o.value" :value="o.value" :label="o.label" />
@@ -367,7 +366,14 @@ async function save() {
               </template>
               <el-input-number v-model="form.min_records" :min="1" controls-position="right" />
             </el-form-item>
-            <el-form-item>
+            <el-form-item v-if="form.layout === 'timed'">
+              <template #label>
+                {{ t('datasets.dialog.idleGap') }}
+                <InfoHint :width="320">{{ t('datasets.dialog.idleGapHint') }}</InfoHint>
+              </template>
+              <el-input-number v-model="form.max_idle_gap_s" :min="0" :max="3600" controls-position="right" />
+            </el-form-item>
+            <el-form-item v-if="form.layout !== 'timed'">
               <template #label>
                 {{ t('datasets.dialog.slice') }}
                 <InfoHint :width="340">{{ t('datasets.dialog.sliceHint') }}</InfoHint>
@@ -375,7 +381,7 @@ async function save() {
               <el-input-number v-model="form.subwindow_minutes" :min="1" :max="1440"
                 controls-position="right" />
             </el-form-item>
-            <el-form-item>
+            <el-form-item v-if="form.layout !== 'timed'">
               <template #label>
                 {{ t('datasets.dialog.carry') }}
                 <InfoHint :width="340">{{ t('datasets.dialog.carryHint') }}</InfoHint>
@@ -436,4 +442,5 @@ async function save() {
 .check.bad { color: var(--el-color-danger); }
 .error-text { color: var(--el-color-danger); margin-top: 4px; line-height: 1.4; }
 .advanced { border-top: none; }
+.rejected :deep(.el-form-item__content) { gap: 6px; }
 </style>
