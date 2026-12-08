@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends
 from autotune_hub import agent, configs, legacy, recipe_rules
 from autotune_hub.api import (
     agent_tracks,
-    agent_workspace,
     contest_token,
     submissions,
     templates,
@@ -38,14 +37,11 @@ plugin = Plugin(
         old_routes,
         contest_token.router,
         agent_tracks.router,
-        agent_workspace.router,
         v1_hub.router,
     ),
     tick_steps=(check_weights, advance_hub),
     migrations=str(Path(__file__).parent / "migrations"),
     queue_waiters=queue.queue_waiters,
-    reservations=queue.reservations,
-    queue_arrival=queue.queue_arrival,
     submission_extras=submission_extras,
     run_overlay=agent.run_overlay,
     run_selector=agent.run_selector,

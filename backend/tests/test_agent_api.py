@@ -367,29 +367,6 @@ async def test_a_failed_run_answers_with_a_failure_block_and_a_running_one_says_
 # ------------------------------------------------------------------ campaigns
 
 
-async def test_the_campaign_document_names_every_run_a_comparison_can_pick(stack):
-    http, factory = stack
-    ids = await _seed_five(factory)
-    listed = (await http.get("/api/agent/v1/campaigns")).json()
-    assert [c["id"] for c in listed] == [1]
-    assert listed[0]["run_count"] == 5
-    assert listed[0]["ranking_metric"] == f"{SWEEP}.output_tpm_card_norm"
-
-    doc = (await http.get("/api/agent/v1/campaigns/1")).json()
-    assert doc["kind"] == "campaign" and doc["baseline_run_id"] == ids["A"]
-    rows = {r["run_id"]: r for r in doc["runs"]}
-    assert set(rows) == set(ids.values())
-    assert rows[ids["C"]]["engine_args"]["mem_fraction_static"] == 0.85
-    assert rows[ids["A"]]["is_baseline"] is True
-    assert rows[ids["E"]]["cards"] == 4
-    assert rows[ids["D"]]["headline"]["ranking_value"] > rows[ids["A"]]["headline"][
-        "ranking_value"
-    ]
-    # The campaign's benchmark is the frozen document, with no run attached.
-    assert doc["benchmark"]["run_id"] is None
-    assert doc["benchmark"]["modules"][0]["params"]["input_tokens"] == 8000
-
-
 # ------------------------------------------------------------------ comparison
 
 

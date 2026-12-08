@@ -150,13 +150,13 @@ def test_an_ssh_box_answers_for_itself():
 
 
 
-def test_a_campaigns_node_names_reach_the_launch():
-    from app.db.models import Campaign
+def test_a_jobs_node_names_reach_the_launch():
+    from app.db.models import Job
     from tests.test_supervisor import make_supervisor
 
     supervisor, factory = make_supervisor()
     with factory() as s:
-        s.get(Campaign, 1).node_names = ["gpu-node-c"]
+        s.get(Job, 1).node_names = ["gpu-node-c"]
         s.commit()
     seen = []
     real = supervisor.driver.launch

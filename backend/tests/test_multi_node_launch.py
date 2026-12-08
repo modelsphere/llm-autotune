@@ -17,11 +17,11 @@ from app.control.launch.base import (
     NodeAssignment,
 )
 from app.control.launch.ssh_docker import SshDockerDriver
+from app.control.orchestrator import jobs as job_book
 from app.control.orchestrator.supervisor import Supervisor
+from app.control.recipe.legacy import from_fields
 from app.db.base import Base
 from app.db.models import (
-    Campaign,
-    CampaignStatus,
     Candidate,
     LeaseState,
     Machine,
@@ -33,6 +33,7 @@ from app.db.models import (
     RunStatus,
     User,
 )
+from app.ledger import configs as ledger_configs
 from tests.fakes import StubEvaluator
 
 
@@ -233,7 +234,7 @@ def test_for_node_is_a_leaf_spec_not_a_plan():
     assert worker.nnodes == 2
 
 
-# -- a group-pinned campaign becomes a gang -----------------------------------
+# -- a job on a node group becomes a gang -----------------------------------
 
 
 def _db():
@@ -259,13 +260,18 @@ def _seed(factory, *, pinned_group: bool, tp_values: list[int]) -> None:
         session.flush()
         session.add(MachineGroupMember(group_id=1, machine_id=1, rank=0))
         session.add(MachineGroupMember(group_id=1, machine_id=2, rank=1))
-        session.add(Campaign(
-            id=1, owner_id=1, name="c", engine="sglang", image="img",
-            model_path="/models/m", served_model_name="m",
-            search_space={"grid": {"tp_size": tp_values}},
-            node_group="pair" if pinned_group else "",
-            status=CampaignStatus.ACTIVE.value,
-        ))
+        session.flush()
+        for tp in tp_values:
+            recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                                 engine_args={"tp_size": tp})
+            config = ledger_configs.record(session, recipe, {}, model="m",
+                                           origin_kind="recipe")
+            job_book.create_job(
+                session, config=config, benchmark_slug="bench",
+                node_group="pair" if pinned_group else "",
+                machine_names=[] if pinned_group else ["node-1", "node-2"],
+                model_path="/models/m", actor="u", origin_kind="api",
+            )
         session.commit()
 
 
@@ -401,32 +407,6 @@ def test_a_group_member_still_takes_single_node_work():
         assert len(nodes) == 1  # single-node
         assert run.node_group == ""
         assert run.machine_id in (1, 2)
-
-
-def test_a_config_that_does_not_divide_across_the_group_is_invalid():
-    """Rejected statically, not left pending forever: a world that cannot be
-    split is a launch error, and a campaign must be able to finish."""
-    from app.control.search.validation import ValidationContext, validate_config
-
-    error = validate_config(
-        {"tp": 3}, ValidationContext(gpu_count=16, engine="sglang", nodes=2)
-    )
-    assert error is not None and "divide across 2 nodes" in error
-
-    ok = validate_config(
-        {"tp": 16}, ValidationContext(gpu_count=16, engine="sglang", nodes=2)
-    )
-    assert ok is None
-
-
-def test_vllm_is_refused_a_group_config():
-    from app.control.search.validation import ValidationContext, validate_config
-
-    error = validate_config(
-        {"tensor_parallel_size": 16},
-        ValidationContext(gpu_count=16, engine="vllm", nodes=2),
-    )
-    assert error is not None and "not supported" in error
 
 
 def test_a_lone_handle_teardown_is_unchanged():

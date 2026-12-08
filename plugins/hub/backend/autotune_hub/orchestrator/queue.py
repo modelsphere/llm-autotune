@@ -1,43 +1,27 @@
 """Baseline Hub submissions in the platform's machine queue.
 
-The platform's queue (Supervisor._schedule) serves campaigns and policy
-sessions oldest first; these hooks put queued Hub submissions in it:
-
-- a queued submission is a waiter that arrived when it was submitted, and is
-  admitted by the Hub controller (`try_admit`) when a machine it may use is
-  free (`queue_waiters`);
-- an admitted submission's campaign holds its machine until its first
-  run is placed (`reservations`), so nobody fills the gap;
-- that campaign keeps the submission's arrival in the queue (`queue_arrival`).
+The platform's queue (Supervisor._schedule) serves jobs and allocations
+oldest first; `queue_waiters` puts queued Hub submissions in it: a queued
+submission is a waiter that arrived when it was submitted, and is admitted
+by the Hub controller (`try_admit`), which places its job, when a machine it
+may use is free.
 
 `ahead_of` and `usable_for` tell the Hub page who stands before a submission.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
-
 from app.plugin_api import (
-    Campaign,
-    CampaignStatus,
-    Candidate,
-    CandidateStatus,
     Cluster,
     Job,
     JobStatus,
     Machine,
     MachineState,
-    PolicySession,
-    PolicySessionStatus,
     QueueWaiter,
-    Reservation,
-    Run,
     as_utc,
-    campaign_key,
     cards_used,
     job_key,
     now,
-    session_key,
 )
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -48,8 +32,7 @@ from autotune_hub.models import (
     BaselineTrack,
 )
 
-# A submission was a person waiting before its campaign existed: at the same
-# instant it goes before a campaign (1) or a policy session (2).
+# At the same instant a submission goes before a job or an allocation (1).
 SUBMISSION = 0
 
 
@@ -83,51 +66,6 @@ def runs_recipes(session: Session, machine: Machine) -> bool:
     return cluster is not None and cluster.workload_kind == "llmservice"
 
 
-def _ever_placed(session: Session, campaign_id: int) -> bool:
-    return (
-        session.scalars(select(Run.id).where(Run.campaign_id == campaign_id).limit(1)).first()
-        is not None
-    )
-
-
-def reservations(session: Session, machine: Machine) -> list[Reservation]:
-    """Admitted submissions holding this machine for a run not yet placed."""
-    out = []
-    for sub in session.scalars(
-        select(BaselineSubmission)
-        .where(
-            BaselineSubmission.status == BaselineSubmissionStatus.RUNNING.value,
-            BaselineSubmission.campaign_id.is_not(None),
-        )
-        .order_by(BaselineSubmission.id)
-    ).all():
-        campaign = session.get(Campaign, sub.campaign_id)
-        if campaign is None or campaign.status != CampaignStatus.ACTIVE.value:
-            continue
-        if machine.name not in (campaign.machine_names or []):
-            continue
-        if _ever_placed(session, campaign.id):
-            continue
-        out.append(
-            Reservation(
-                campaign_id=campaign.id,
-                label=f"submission #{sub.id}",
-                cards=cards_on_machine(sub),
-                share=bool(sub.share_machine),
-            )
-        )
-    return out
-
-
-def queue_arrival(session: Session, campaign: Campaign) -> datetime | None:
-    """A submission's campaign keeps the submission's place in line."""
-    return session.scalars(
-        select(BaselineSubmission.created_at).where(
-            BaselineSubmission.campaign_id == campaign.id
-        )
-    ).first()
-
-
 def submission_key(sub: BaselineSubmission) -> tuple:
     return (as_utc(sub.created_at) or now(), SUBMISSION, sub.id)
 
@@ -148,16 +86,11 @@ def queue_waiters(supervisor, session: Session) -> list[QueueWaiter]:
     ]
 
 
-def _pinned(campaign: Campaign, machines: list[Machine]) -> set[str]:
-    names = {m.name for m in machines}
-    return names & set(campaign.machine_names) if campaign.machine_names else names
-
-
 def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine]) -> list[str]:
     """Who is ahead of this queued submission for the machines it could use,
-    oldest first — an approximation of the worker's pass that leaves out its
-    per-tick gates (dataset pins, canaries), so it may count a waiter the
-    worker would skip this tick, never miss one it would serve first."""
+    oldest first — an approximation of the worker's pass, so it may count a
+    waiter the worker would skip this tick, never miss one it would serve
+    first."""
     if not machines:
         return []
     mine = submission_key(sub)
@@ -174,23 +107,6 @@ def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine])
         if submission_key(other) < mine:
             found.append((submission_key(other), f"submission #{other.id}"))
 
-    for campaign in session.scalars(
-        select(Campaign).where(Campaign.status == CampaignStatus.ACTIVE.value)
-    ).all():
-        if not _pinned(campaign, machines):
-            continue
-        ready = session.scalars(
-            select(Candidate.id).where(
-                Candidate.campaign_id == campaign.id,
-                Candidate.status == CandidateStatus.VALID.value,
-            ).limit(1)
-        ).first()
-        if ready is None:
-            continue
-        key = campaign_key(session, campaign)
-        if key < mine:
-            found.append((key, f"campaign “{campaign.name}”"))
-
     names = {m.name for m in machines}
     for job in session.scalars(
         select(Job).where(Job.status == JobStatus.QUEUED.value,
@@ -201,18 +117,6 @@ def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine])
         key = job_key(session, job)
         if key < mine:
             found.append((key, f"job #{job.id}"))
-
-    for row in session.scalars(
-        select(PolicySession).where(
-            PolicySession.status == PolicySessionStatus.PENDING.value,
-            PolicySession.machine_id.is_(None),
-        )
-    ).all():
-        campaign = session.get(Campaign, row.campaign_id)
-        if campaign is None or not _pinned(campaign, machines):
-            continue
-        if session_key(row) < mine:
-            found.append((session_key(row), f"policy session #{row.id}"))
 
     found.sort()
     return [label for _, label in found]

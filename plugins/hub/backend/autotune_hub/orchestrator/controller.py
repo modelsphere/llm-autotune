@@ -7,8 +7,9 @@ hard (launch, health gate, benchmark, confirmed teardown). When the job is
 done, its result is frozen into a self-contained BaselineMeasurement row and
 the submission goes terminal.
 
-An entry admitted before jobs ran as a managed campaign of one config; one
-still running that way finishes that way (`_advance_campaign`).
+Entries measured before jobs ran as one-config campaigns; their
+measurements stay. One still running that way when campaigns were removed is
+aborted (`_retire_campaign_entry`): it can be submitted again.
 
 Runs at the start of the supervisor's tick; the job an admission makes is
 placed in the queue's same pass.
@@ -17,15 +18,9 @@ placed in the queue's same pass.
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
 
 from app.plugin_api import (
     JOB_TERMINAL,
-    Campaign,
-    CampaignStatus,
-    Candidate,
-    CandidateKind,
-    CandidateStatus,
     Job,
     JobRefused,
     JobStatus,
@@ -36,13 +31,10 @@ from app.plugin_api import (
     Run,
     RunStatus,
     accepts_new_work,
-    as_utc,
     busy_reason,
     cancel_job,
     cards_used,
-    config_hash,
     create_job,
-    extend_managed_campaign,
     get_settings,
     group_blockers,
     job_measurement_of,
@@ -55,9 +47,6 @@ from app.plugin_api import (
     pinning,
     record_event,
     reservations_on,
-    run_recipe,
-    sort_key,
-    stop_managed_campaign,
     summary_of,
     target_metric,
 )
@@ -74,7 +63,6 @@ from autotune_hub.models import (
 )
 from autotune_hub.orchestrator.queue import (
     _cards_per_node,
-    _ever_placed,
     cards_on_machine,
     is_gang,
     runs_recipes,
@@ -283,22 +271,6 @@ def queued_reason(db: Session, sub: BaselineSubmission) -> str:
     return "; ".join(placement_blockers(db, sub))
 
 
-def _ran(db: Session, campaign: Campaign, run: Run) -> str:
-    """The config hash of what the run ran: its campaign's recipe (or, for an
-    entry of flags, the recipe its fields make) with its config and image
-    applied, and the files it mounted."""
-    candidate = db.get(Candidate, run.candidate_id) if run.candidate_id else None
-    config = dict(candidate.config or {}) if candidate is not None else {}
-    try:
-        return config_hash(run_recipe(campaign, config, run.image or ""), dict(run.files or {}))
-    except Exception:
-        # The hash is for the record: an engine or a campaign shape the
-        # recipe rendering does not know must never cost a measurement.
-        logger.exception("could not hash what run %s ran; its measurement has no config hash",
-                         run.id)
-        return ""
-
-
 class BaselineHubController:
     def __init__(self, supervisor) -> None:
         self.sup = supervisor
@@ -328,35 +300,22 @@ class BaselineHubController:
                 return
             # Admission is not decided here: a queued submission is one more
             # waiter in the machine queue (Supervisor._schedule), which calls
-            # try_admit in arrival order alongside every campaign's next run.
+            # try_admit in arrival order alongside every other waiter.
             return
         # RUNNING
         if sub.job_id:
             self._follow_job(db, sub)
             return
-        self._advance_campaign(db, sub)
+        self._retire_campaign_entry(db, sub)
 
-    def _advance_campaign(self, db: Session, sub: BaselineSubmission) -> None:
-        """An entry admitted before jobs, still running on its campaign."""
-        campaign = db.get(Campaign, sub.campaign_id) if sub.campaign_id else None
-        if campaign is None:
-            sub.failure_class = "campaign_missing"
-            sub.error = f"campaign {sub.campaign_id} vanished"
-            self._conclude(db, sub, BaselineSubmissionStatus.FAILED)
-            return
-        if sub.abort_requested_at is not None:
-            self._enact_abort(db, sub, campaign)
-            return
-        if self._requeue_unplaceable(db, sub, campaign):
-            return
-        if campaign.status == CampaignStatus.ACTIVE.value and not self._ever_placed(db, campaign):
-            if self._hand_back_if_stranded(db, sub, campaign):
-                return
-            self._hold_window_open(db, sub, campaign)
-        if campaign.status != CampaignStatus.DONE.value:
-            self._close_if_finished(db, campaign)
-        if campaign.status == CampaignStatus.DONE.value:
-            self._harvest(db, sub, campaign)
+    def _retire_campaign_entry(self, db: Session, sub: BaselineSubmission) -> None:
+        """An entry admitted before jobs, on a campaign: campaigns are gone, so
+        nothing will measure it. Aborted, with why, so its owner can submit it
+        again as a new version."""
+        sub.failure_class = "campaigns_removed"
+        sub.error = ("this entry ran as a campaign, and campaigns were removed before it was "
+                     "measured; submit it again")
+        self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
 
     # -- admission (called by the machine queue) ------------------------------
 
@@ -583,10 +542,12 @@ class BaselineHubController:
             return
         if job.status not in JOB_TERMINAL:
             return
-        if job.status == JobStatus.DONE.value:
-            self._harvest_job(db, sub, job)
-        elif sub.abort_requested_at is not None:
+        if sub.abort_requested_at is not None:
+            # Aborted by a person, even if the benchmark finished first: an
+            # entry its owner withdrew is not ranked.
             self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
+        elif job.status == JobStatus.DONE.value:
+            self._harvest_job(db, sub, job)
         else:
             sub.failure_class = job.failure_class or "no_measurement"
             sub.error = job.error or "the job ended without a measurement"
@@ -658,174 +619,7 @@ class BaselineHubController:
         sub.error = "the job is done but has no benchmark result"
         self._conclude(db, sub, BaselineSubmissionStatus.FAILED)
 
-    # -- waiting to place -----------------------------------------------------
-
-    def _ever_placed(self, db: Session, campaign: Campaign) -> bool:
-        return _ever_placed(db, campaign.id)
-
-    def _hold_window_open(
-        self, db: Session, sub: BaselineSubmission, campaign: Campaign
-    ) -> None:
-        """Keep the whole budget ahead of a run that has not been placed yet.
-
-        The budget is `max_run_minutes` plus setup, and the scheduler only
-        starts a run while that much of the window is left — so a window
-        counted from `_start` let the run begin only in its first
-        SETUP_MARGIN_MINUTES. Anything that delayed placement longer (a dataset
-        pin, a tuning campaign that took the machine first, a teardown still
-        in progress) stranded the submission until the window shut and it
-        failed `never_started` on an idle machine. Counted from placement
-        instead: until the first run exists, the window slides with the clock.
-        """
-        end = now() + timedelta(minutes=sub.max_run_minutes + SETUP_MARGIN_MINUTES)
-        extend_managed_campaign(db, campaign, plugin=PLUGIN, until=end)
-
-    def _hand_back_if_stranded(
-        self, db: Session, sub: BaselineSubmission, campaign: Campaign
-    ) -> bool:
-        """Back to the queue when the pinned machine stopped being usable before
-        the run was placed — drained, away, quarantined, removed.
-        Waiting on it would hold the submission RUNNING with nothing to show,
-        while the queue can place it elsewhere or say what it is waiting for."""
-        names = campaign.machine_names or []
-        machines = db.scalars(select(Machine).where(Machine.name.in_(names))).all()
-        cards = _cards_per_node(sub) if is_gang(sub) else cards_on_machine(sub)
-        reason = next(
-            (
-                f"{m.name}: {why}"
-                for m in machines
-                if (why := machine_unusable(db, sub, m, cards)) is not None
-            ),
-            None,
-        )
-        if reason is None and len(machines) == len(names):
-            return False
-        reason = reason or "a pinned machine was removed"
-        stop_managed_campaign(db, campaign, plugin=PLUGIN, reason="requeued")
-        record_event(
-            db,
-            "baseline_submission_requeued",
-            plugin="hub",
-            campaign_id=campaign.id,
-            payload={"submission": sub.id, "machine": sub.machine_name, "reason": reason},
-        )
-        logger.info("baseline submission %d back to the queue: %s", sub.id, reason)
-        sub.status = BaselineSubmissionStatus.QUEUED.value
-        sub.campaign_id = None
-        sub.machine_name = ""
-        sub.started_at = None
-        return True
-
-    def _requeue_unplaceable(
-        self, db: Session, sub: BaselineSubmission, campaign: Campaign
-    ) -> bool:
-        """Back to the queue, once, when the run could not be placed on the
-        nodes the entry was limited to. Those came from where the weights were
-        last seen, and weights move: the answer is dropped, so the entry
-        starts again on a fresh one — elsewhere, on other nodes, or with the
-        reason it cannot. The campaign would otherwise try the same nodes
-        again until it gave up."""
-        if (sub.placement_retries or 0) >= _PLACEMENT_RETRIES or not sub.track_id:
-            return False
-        run = db.scalars(
-            select(Run)
-            .where(Run.campaign_id == campaign.id, Run.failure_class == "unplaceable")
-            .limit(1)
-        ).first()
-        if run is None:
-            return False
-        track = db.get(BaselineTrack, sub.track_id)
-        if track is not None:
-            weights.forget(db, track)
-        stop_managed_campaign(db, campaign, plugin=PLUGIN, reason="requeued")
-        record_event(
-            db,
-            "baseline_submission_requeued",
-            plugin="hub",
-            campaign_id=campaign.id,
-            payload={"submission": sub.id, "machine": sub.machine_name,
-                     "reason": f"run {run.id} could not be placed: {(run.error or '')[:300]}"},
-        )
-        logger.info("baseline submission %d back to the queue: run %d was unplaceable",
-                    sub.id, run.id)
-        sub.placement_retries = (sub.placement_retries or 0) + 1
-        sub.status = BaselineSubmissionStatus.QUEUED.value
-        sub.campaign_id = None
-        sub.machine_name = ""
-        sub.started_at = None
-        return True
-
     # -- finish ---------------------------------------------------------------
-
-    def _close_if_finished(self, db: Session, campaign: Campaign) -> None:
-        """Close the submission's campaign when its work is over — decided
-        HERE because the supervisor's own finish check sits behind "could
-        another run still fit the window", which is unreachable exactly when
-        the one run ends late in the submission's tight budget window (found
-        live: a 42-minute sweep left 116 minutes of a 150-minute-run window,
-        and the finished campaign sat ACTIVE until the window shut).
-
-        Two ways to be over, both requiring nothing live:
-        - nothing pending: the config ran (or was given up — a retry re-queues
-          the candidate to VALID in the same transaction as the run failing,
-          so exhausted-and-idle is never a transient state). The hub campaign
-          stages no confirmations or verification, so this is terminal.
-        - past the window: the backstop for a campaign that never got to run
-          at all (machine drained away, planner produced nothing).
-        """
-        if self._live_runs(db, campaign):
-            return
-        # Not planned yet: the machine queue admits a submission after this
-        # tick's planning, so its one candidate appears next tick. A campaign
-        # the planner has never touched has not finished — it has not begun.
-        if db.scalars(
-            select(Candidate.id).where(Candidate.campaign_id == campaign.id).limit(1)
-        ).first() is None:
-            return
-        pending = db.scalars(
-            select(Candidate)
-            .where(
-                Candidate.campaign_id == campaign.id,
-                Candidate.status.in_(
-                    [CandidateStatus.PENDING.value, CandidateStatus.VALID.value]
-                ),
-            )
-            .limit(1)
-        ).first()
-        if pending is not None:
-            end = as_utc(campaign.window_end)
-            past_window = end is not None and now() >= end + timedelta(
-                minutes=_FINISHED_MARGIN_MINUTES
-            )
-            if not past_window:
-                return
-        stop_managed_campaign(db, campaign, plugin=PLUGIN)
-
-    def _live_runs(self, db: Session, campaign: Campaign) -> list[Run]:
-        return list(
-            db.scalars(
-                select(Run).where(
-                    Run.campaign_id == campaign.id,
-                    Run.status.not_in(list(_TERMINAL_RUN)),
-                )
-            ).all()
-        )
-
-    def _harvest(self, db: Session, sub: BaselineSubmission, campaign: Campaign) -> None:
-        best = self._best_result(db, campaign, sub.objective or {})
-        if best is None:
-            self._fail_from_campaign(db, sub, campaign)
-            return
-        result, run = best
-        self._measure(
-            db, sub, result, run, campaign_id=campaign.id, job_id=None,
-            # The campaign's pin when it has one; otherwise whatever dataset
-            # the benchmark itself reported, so replay results stay comparable
-            # even without a pinning profile.
-            dataset_build_id=campaign.dataset_build_id
-            or (pinning.dataset_of(result.metrics or {}) or ("", ""))[0],
-            ran=_ran(db, campaign, run),
-        )
 
     def _measure(
         self,
@@ -915,94 +709,6 @@ class BaselineHubController:
         db.add(measurement)
         self._conclude(db, sub, BaselineSubmissionStatus.MEASURED)
         logger.info("baseline submission %d measured (run %d)", sub.id, run.id)
-
-    def _best_result(
-        self, db: Session, campaign: Campaign, objective: dict
-    ) -> tuple[Result, Run] | None:
-        """The campaign's best llmbench result as (result, its run), or None.
-
-        Screen-stage only, read from the candidate's kind — never from metric
-        names, which screen and verify stages can share. Best = passed first
-        (the benchmark's own verdict), then the objective; a result with no
-        objective value still counts by the benchmark's own score, so a
-        functionality-only benchmark measures.
-
-        A run the benchmark COMPLETED and failed on its own redlines counts
-        too: that verdict is a measurement (shown unranked on the board with
-        the exact breaches), not an infrastructure failure. Only a benchmark
-        that never finished — raw status other than "done" on a failed run —
-        is excluded, and the submission fails with the run's error instead.
-        """
-        rows = db.execute(
-            select(Result, Run)
-            .join(Run, Result.run_id == Run.id)
-            .join(Candidate, Run.candidate_id == Candidate.id)
-            .where(
-                Run.campaign_id == campaign.id,
-                Run.status.in_([RunStatus.SUCCEEDED.value, RunStatus.FAILED.value]),
-                Result.source == "llmbench",
-                Candidate.kind != CandidateKind.VERIFICATION.value,
-            )
-        ).all()
-        best: tuple[tuple, Result, Run] | None = None
-        for result, run in rows:
-            if (
-                run.status == RunStatus.FAILED.value
-                and (result.raw or {}).get("status") != "done"
-            ):
-                continue
-            summary = summary_of(result, objective)
-            value = summary.objective_value
-            if value is None:
-                value = result.score
-            if value is None:
-                # Nothing rankable, but a completed benchmark is still a
-                # measurement — order it after every scored result.
-                key = (not result.passed, not summary.feasible, 1, 0.0)
-            else:
-                key = (not result.passed, not summary.feasible, 0, *sort_key(value, objective))
-            if best is None or key < best[0]:
-                best = (key, result, run)
-        if best is None:
-            return None
-        return best[1], best[2]
-
-    def _fail_from_campaign(
-        self, db: Session, sub: BaselineSubmission, campaign: Campaign
-    ) -> None:
-        last_run = db.scalars(
-            select(Run)
-            .where(Run.campaign_id == campaign.id)
-            .order_by(Run.id.desc())
-            .limit(1)
-        ).first()
-        if last_run is not None:
-            sub.failure_class = last_run.failure_class or "no_measurement"
-            sub.error = last_run.error or "the run finished without a benchmark result"
-        else:
-            candidate = db.scalars(
-                select(Candidate).where(Candidate.campaign_id == campaign.id).limit(1)
-            ).first()
-            if candidate is not None and candidate.validation_error:
-                sub.failure_class = "invalid_config"
-                sub.error = candidate.validation_error
-            else:
-                sub.failure_class = "never_started"
-                sub.error = "no run was ever placed inside the submission's window"
-        self._conclude(db, sub, BaselineSubmissionStatus.FAILED)
-        logger.warning(
-            "baseline submission %d failed: %s (%s)", sub.id, sub.failure_class, sub.error
-        )
-
-    # -- abort ----------------------------------------------------------------
-
-    def _enact_abort(self, db: Session, sub: BaselineSubmission, campaign: Campaign) -> None:
-        """Stop the campaign: its window shuts now, the platform ends what is
-        live (later this same tick), and once nothing is, conclude. The API
-        never touches machines — the worker owns every teardown."""
-        if not stop_managed_campaign(db, campaign, plugin=PLUGIN, reason="aborted"):
-            return  # still winding down; next tick concludes
-        self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
 
     def _conclude(
         self, db: Session, sub: BaselineSubmission, status: BaselineSubmissionStatus

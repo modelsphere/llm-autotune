@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import apikeys
 from app.core.config import get_settings
 from app.db.base import get_async_session
-from app.db.models import ApiKey, Policy, User, UserRole
+from app.db.models import ApiKey, User, UserRole
 from app.db.models import PolicySession as PolicySessionModel
 
 _bearer = HTTPBearer(auto_error=False)
@@ -218,42 +218,3 @@ class PolicyCaller:
     actor: str  # "policy:<name>" in the audit trail
 
 
-async def get_policy_session(
-    api_key: str | None = Depends(_api_key_header),
-    session: AsyncSession = Depends(get_async_session),
-) -> PolicyCaller:
-    """Resolve a policy-session token, and only such a token.
-
-    401 for anything unpresentable (missing, wrong, revoked, expired, or a
-    perfectly good key that is not session-scoped), 410 once the session is
-    terminal — the distinction matters to the caller: 401 means "you are
-    nobody", 410 means "you were somebody and the night is over, exit 0".
-    """
-    if not api_key:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Policy session token required")
-    prefix = apikeys.split(api_key)
-    key = (
-        (await session.execute(select(ApiKey).where(ApiKey.prefix == prefix)))
-        .scalar_one_or_none()
-        if prefix is not None
-        else None
-    )
-    if (
-        key is None
-        or not key.active
-        or not apikeys.matches(api_key, key.key_hash)
-        or key.policy_session_id is None
-    ):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid policy session token")
-    if _expired(key.expires_at):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Policy session token expired")
-    policy_session = await session.get(PolicySessionModel, key.policy_session_id)
-    if policy_session is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid policy session token")
-    if policy_session.terminal:
-        raise HTTPException(status.HTTP_410_GONE, "Policy session has ended")
-    key.last_used_at = datetime.now(UTC)
-    await session.commit()
-    policy = await session.get(Policy, policy_session.policy_id)
-    name = policy.name if policy is not None else str(policy_session.policy_id)
-    return PolicyCaller(session=policy_session, actor=f"policy:{name}")

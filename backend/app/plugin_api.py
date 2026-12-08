@@ -9,9 +9,9 @@ enforces the boundary in the plugin's repository; docs/plugins.md shows how).
 
 Three rules come with it (docs/plugins.md, "What a plugin may touch"):
 
-- The platform's tables are read-only to a plugin. It reads campaigns, runs,
-  results and machines freely, and changes them only through the services
-  here: a campaign it needs is a managed campaign, and what it wants on the
+- The platform's tables are read-only to a plugin. It reads runs, results,
+  jobs and machines freely, and changes them only through the services here:
+  what it needs measured is a job (`create_job`), and what it wants on the
   record goes through `record_event`.
 - A plugin's own tables live on its own metadata and migrations, and point
   at the platform's only by primary key.
@@ -27,7 +27,6 @@ from app.agent.overlay import RunOverlay
 from app.agent.parts import benchmark_part, launch_part, results_part
 from app.api.v1 import ApiError
 from app.api.v1.jobs import out as job_out
-from app.campaign_rules import campaign_errors
 from app.control.engine_command import baseline_engine_args, parse_launch_command
 from app.control.engines.base import MODEL_MOUNT
 from app.control.engines.flags import (
@@ -40,17 +39,6 @@ from app.control.engines.flags import (
 from app.control.launch import DeploymentHandle, MachineInfo, get_driver, preflight
 from app.control.launch.base import LaunchSpec
 from app.control.launch_config import LaunchConfig
-from app.control.managed import (
-    ManagedCampaignRefused,
-    Owner,
-    create_managed_campaign,
-    extend_managed_campaign,
-    owners_of,
-    pin_managed_dataset,
-    record_event,
-    start_managed_campaign,
-    stop_managed_campaign,
-)
 from app.control.orchestrator.groups import group_blockers, group_lease_warnings, members_by_rank
 from app.control.orchestrator.jobs import JobRefused, cancel_job, create_job
 from app.control.orchestrator.jobs import failure_kind as job_failure_kind
@@ -65,9 +53,8 @@ from app.control.orchestrator.lifecycle import (
     machine_warnings,
     now,
 )
-from app.control.orchestrator.machine_queue import campaign_key, job_key, session_key
+from app.control.orchestrator.machine_queue import job_key
 from app.control.orchestrator.occupancy import Reservation, busy_reason, reservations_on
-from app.control.orchestrator.policy_lifecycle import settings_of as policy_settings_of
 from app.control.orchestrator.supervisor import Supervisor
 from app.control.recipe.campaign import config_hash, file_digests, run_recipe
 from app.control.recipe.check import recipe_problems, recipe_warnings
@@ -80,18 +67,7 @@ from app.control.recipe.shape import pod_gpus as recipe_pod_gpus
 from app.control.recipe.shape import shape as recipe_shape
 from app.control.run_nodes import run_ids_on_machine
 from app.control.search import CandidateConfig
-from app.control.search.space import (
-    RangeSpec,
-    axes,
-    candidate_count,
-    expand,
-    grid_values,
-    prune_inactive,
-    range_specs,
-    space_errors,
-    tied_groups,
-)
-from app.control.search.validation import cards_used, widest_cards
+from app.control.search.validation import cards_used
 from app.core.auth import (
     Principal,
     get_current_user,
@@ -108,7 +84,6 @@ from app.db.base import get_async_session, sync_session_factory
 from app.db.models import (
     JOB_TERMINAL,
     TERMINAL_RUN_STATES,
-    TERMINAL_SESSION_STATES,
     AgentReport,
     Baseline,
     Campaign,
@@ -124,9 +99,6 @@ from app.db.models import (
     Machine,
     MachineGroup,
     MachineState,
-    Policy,
-    PolicySession,
-    PolicySessionStatus,
     Result,
     Run,
     RunKind,
@@ -157,15 +129,13 @@ from app.metrics_catalog import DEFAULT_TARGET_METRIC, DEFAULT_VERIFY_TARGET_MET
 from app.objective import direction, evaluate_redlines, improvement_pct, sort_key, target_metric
 from app.plugins import (
     PLUGIN_API_VERSION,
-    CampaignCreated,
-    CampaignExtensions,
     ExportFindings,
-    ExtensionRefused,
     Plugin,
     QueueWaiter,
     SelectorRefused,
     TickStep,
     migration_env,
+    record_event,
 )
 from app.quality import resolve as resolve_relative_redlines
 from app.schemas.agent import (
@@ -176,17 +146,14 @@ from app.schemas.agent import (
     ResultsHeadline,
     RunGroup,
 )
-from app.schemas.core import CampaignCreate, MachineWarningOut, UserOut
-from app.schemas.policy import check_launch_files
+from app.schemas.core import MachineWarningOut, UserOut
+from app.schemas.launch import check_launch_files
 from app.staging import SCREEN, VERIFY
 
 __all__ = [
     # Hooks and the plugin itself
     "PLUGIN_API_VERSION",
-    "CampaignCreated",
-    "CampaignExtensions",
     "ExportFindings",
-    "ExtensionRefused",
     "Plugin",
     "QueueWaiter",
     "Reservation",
@@ -213,21 +180,11 @@ __all__ = [
     "MeasureReader",
     "evaluate_redlines",
     "resolve_relative_redlines",
-    # Managed campaigns: how a plugin runs work
-    "CampaignCreate",
-    "ManagedCampaignRefused",
-    "Owner",
-    "campaign_errors",
-    "create_managed_campaign",
-    "extend_managed_campaign",
-    "owners_of",
-    "pin_managed_dataset",
+    # The event log
     "record_event",
-    "start_managed_campaign",
-    "stop_managed_campaign",
-    # The platform's tables (read-only to plugins)
+    # The platform's tables (read-only to plugins; campaigns and candidates
+    # only as old runs' records)
     "TERMINAL_RUN_STATES",
-    "TERMINAL_SESSION_STATES",
     "AgentReport",
     "Baseline",
     "Campaign",
@@ -241,9 +198,6 @@ __all__ = [
     "Machine",
     "MachineGroup",
     "MachineState",
-    "Policy",
-    "PolicySession",
-    "PolicySessionStatus",
     "Result",
     "Run",
     "RunKind",
@@ -273,7 +227,6 @@ __all__ = [
     "accepts_new_work",
     "as_utc",
     "busy_reason",
-    "campaign_key",
     "get_driver",
     "group_blockers",
     "group_lease_warnings",
@@ -283,24 +236,12 @@ __all__ = [
     "machine_warnings",
     "members_by_rank",
     "now",
-    "policy_settings_of",
     "preflight",
     "reservations_on",
     "run_ids_on_machine",
-    "session_key",
-    # The search space
+    # A config's cards, and the identity of an old campaign's configs
     "CandidateConfig",
-    "RangeSpec",
-    "axes",
-    "candidate_count",
     "cards_used",
-    "expand",
-    "grid_values",
-    "prune_inactive",
-    "range_specs",
-    "space_errors",
-    "tied_groups",
-    "widest_cards",
     # Recipes: a configuration as the chart and the catalog read it
     "NotARecipe",
     "Recipe",

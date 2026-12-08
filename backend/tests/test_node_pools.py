@@ -12,24 +12,15 @@ from sqlalchemy import select
 
 from app.control.launch.base import DeploymentState, MachineInfo
 from app.db.models import (
-    Campaign,
-    CampaignStatus,
-    Candidate,
-    ContenderStatus,
     Event,
     Machine,
     Policy,
-    PolicyContender,
-    PolicySession,
-    PolicySessionStatus,
     Run,
-    RunKind,
     RunStatus,
 )
 from app.hardware import is_node_pool
 from tests.test_k8s_driver import FakeK8sApi, _clone, _driver
 from tests.test_lease_api import client  # noqa: F401
-from tests.test_policy_sessions import SPACE, _boot, _session_row, night  # noqa: F401
 from tests.test_supervisor import FakeDriver, PassEvaluator, make_supervisor
 
 POOL = "nvidia.com/gpu.product=NVIDIA-H800"
@@ -146,133 +137,6 @@ async def _make_pool(
         await session.commit()
 
 
-async def test_a_session_takes_a_share_of_a_pool_not_the_whole_pool(night):  # noqa: F811
-    supervisor, driver, http = night
-    await _make_pool(http, driver)
-    policy = await _boot(supervisor, driver, http)
-
-    hardware = (await policy.get("/session")).json()["hardware"]
-    # The widest config in the space is tp 4: four slots, not 24.
-    assert hardware["gpu_indices"] == [0, 1, 2, 3]
-    assert hardware["pool"] is True
-    assert hardware["node_gpu_max"] == 8
-
-
-async def test_a_policy_running_its_own_engines_stays_off_pools(night):  # noqa: F811
-    # Its engines run in its own pod, so all its cards must be on one node.
-    supervisor, driver, http = night
-    await _make_pool(http, driver, gpus_in_container=True)
-    for _ in range(3):
-        supervisor.tick()
-    row = await _session_row(http)
-    assert row.machine_id is None
-    assert not driver.workloads
-
-
-async def test_campaigns_share_a_pool_without_asking_to(night):  # noqa: F811
-    supervisor, driver, http = night
-    await _make_pool(http, driver)
-    async with http.db() as session:
-        first = await session.get(Campaign, 1)
-        first.share_machine = False  # would take a whole machine for itself
-        session.add(Campaign(
-            id=2, owner_id=1, name="second", engine="sglang", image="sglang:test",
-            model_path="/models/m", served_model_name="m", search_space=SPACE,
-            objective={"target_metric": "score_total"}, share_machine=False,
-            status=CampaignStatus.ACTIVE.value, machine_names=["gpu-1"],
-            run_baseline_canary=False, window_start=first.window_start,
-            window_end=first.window_end, policy_id=1,
-            policy_settings={"max_contenders": 1, "cards": 2},
-        ))
-        await session.commit()
-
-    for _ in range(3):
-        supervisor.tick()
-    async with http.db() as session:
-        rows = (await session.execute(select(PolicySession))).scalars().all()
-    assert {r.campaign_id for r in rows if r.machine_id == 1} == {1, 2}
-    by_campaign = {r.campaign_id: set(r.gpu_indices) for r in rows}
-    assert len(by_campaign[1]) == 4 and len(by_campaign[2]) == 2
-    assert not by_campaign[1] & by_campaign[2]
-
-
-async def test_a_launch_no_node_could_hold_is_refused(night):  # noqa: F811
-    supervisor, driver, http = night
-    await _make_pool(http, driver, node_gpu_max=2)
-    policy = await _boot(supervisor, driver, http)
-    refused = await policy.post(
-        "/launches", json={"engine_args": {"tp_size": 4}, "gpu_indices": [0, 1, 2, 3]},
-        **{"Idempotency-Key": "wide"},
-    )
-    assert refused.status_code == 422
-    assert "largest node in gpu-1 has 2" in refused.json()["detail"]
-
-
-async def test_a_launch_waiting_for_cards_reads_as_queued_with_the_reason(night):  # noqa: F811
-    supervisor, driver, http = night
-    await _make_pool(http, driver)
-    policy = await _boot(supervisor, driver, http)
-    launched = await policy.post(
-        "/launches", json={"engine_args": {"tp_size": 2}, "gpu_indices": [0, 1]},
-        **{"Idempotency-Key": "q"},
-    )
-    run_id = launched.json()["id"]
-    since = datetime.now(UTC) - timedelta(minutes=40)
-    async with http.db() as session:
-        run = await session.get(Run, run_id)
-        run.status = RunStatus.WAITING_READY.value
-        run.waiting_since = since
-        session.add(Event(actor="worker", kind="run_waiting_for_cluster", run_id=run_id,
-                          payload={"reason": "0/9 nodes are available: "
-                                             "3 Insufficient nvidia.com/gpu"}))
-        await session.commit()
-
-    status = (await policy.get(f"/launches/{run_id}")).json()
-    assert status["status"] == "queued"
-    assert "Insufficient nvidia.com/gpu" in status["waiting_reason"]
-    assert status["waiting_since"]
-
-    # Placed: launching again, with nothing left to explain.
-    async with http.db() as session:
-        (await session.get(Run, run_id)).waiting_since = None
-        await session.commit()
-    status = (await policy.get(f"/launches/{run_id}")).json()
-    assert status["status"] == "launching"
-    assert status["waiting_reason"] == ""
-
-
-async def test_a_contender_that_never_got_cards_is_skipped_not_failed(night):  # noqa: F811
-    supervisor, driver, http = night
-    await _boot(supervisor, driver, http)
-    row = await _session_row(http)
-    async with http.db() as session:
-        candidate = Candidate(campaign_id=1, config={"tp_size": 2}, config_hash="h-wait")
-        session.add(candidate)
-        await session.flush()
-        run = Run(
-            campaign_id=1, candidate_id=candidate.id, machine_id=1,
-            kind=RunKind.EXPERIMENT.value, status=RunStatus.KILLED.value,
-            waiting_since=datetime.now(UTC) - timedelta(hours=2),
-            error="the window ended",
-        )
-        session.add(run)
-        await session.flush()
-        session.add(PolicyContender(
-            session_id=row.id, campaign_id=1, rank=1, status=ContenderStatus.SERVING.value,
-            config_hash="h-wait", launch_spec={"engine_args": {"tp_size": 2}},
-            run_id=run.id, candidate_id=candidate.id,
-        ))
-        session_row = await session.get(PolicySession, row.id)
-        session_row.status = PolicySessionStatus.VALIDATING.value
-        await session.commit()
-
-    supervisor.tick()
-    async with http.db() as session:
-        contender = (await session.execute(select(PolicyContender))).scalars().one()
-    assert contender.status == ContenderStatus.SKIPPED.value
-    assert "no free cards" in contender.skip_reason
-
-
 # -- waiting is the cluster's answer, read early ------------------------------------
 
 
@@ -332,9 +196,6 @@ def test_a_run_waiting_for_cards_says_so_at_once_and_never_times_out():
         started = run.started_at.replace(tzinfo=UTC)
         assert datetime.now(UTC) - started < timedelta(minutes=1)
         assert session.scalars(select(Event).where(Event.kind == "run_placed")).first()
-        campaign = session.get(Campaign, 1)
-        # The startup sample is the time since placement, not the ten hours queued.
-        assert max((campaign.run_timing or {}).get("startup", [0])) < 1
 
 
 def test_a_run_no_node_could_hold_fails_at_once():
@@ -457,28 +318,6 @@ def test_a_machine_with_no_selector_is_the_namespace_quota():
         MachineInfo(name="ns", host="", driver="k8s", node_selector="")
     )
     assert probe["gpu_count"] == 0 and "no node selector" in probe["warnings"][0]
-
-
-def test_a_pod_must_fit_a_node_not_the_whole_launch():
-    from types import SimpleNamespace
-
-    import pytest
-    from fastapi import HTTPException
-
-    from app.api.policy_sessions import _check_fits_a_node
-    from app.control.recipe.campaign import config_cards, config_pod_cards
-    from app.control.recipe.importer import parse
-    from tests.test_recipe_publish import PD
-
-    recipe = parse(PD.read_text()).recipe
-    campaign = SimpleNamespace(recipe=recipe.model_dump(), search_space={})
-    total, widest = config_cards(campaign, {}), config_pod_cards(campaign, {})
-    assert total > widest > 0  # a pd recipe spreads over several pods
-    pool = SimpleNamespace(name="pool", driver="k8s", node_selector=POOL, node_gpu_max=widest)
-    _check_fits_a_node(pool, widest)
-    pool.node_gpu_max = widest - 1
-    with pytest.raises(HTTPException):
-        _check_fits_a_node(pool, widest)
 
 
 async def test_leasing_reads_the_machines_own_cluster(client, monkeypatch):  # noqa: F811

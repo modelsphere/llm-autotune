@@ -95,12 +95,6 @@ def is_timed(objective: dict | None) -> bool:
     return target_metric(objective).rsplit(".", 1)[-1] in TIMED_KEYS
 
 
-def baseline_repeats(objective: dict | None) -> int:
-    """How many times a stage measures production: twice for a timed replay,
-    so the repeat difference sets its noise floor; once otherwise."""
-    return 2 if is_timed(objective) else 1
-
-
 def redlines(objective: dict | None) -> list[dict]:
     """The declared redlines. Campaigns created before the rename carry them
     under "constraints"; a night that already ran must still rank the way it

@@ -42,7 +42,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, object_session
 
-from app.campaign_rules import ALLOWED_ENGINES
+from app.control.engines import ALLOWED_ENGINES
 from app.control.launch.failures import is_infrastructure
 from app.control.orchestrator.lifecycle import as_utc, now
 from app.control.recipe.model import Recipe

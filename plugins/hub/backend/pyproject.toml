@@ -41,8 +41,6 @@ known-third-party = ["app", "autotune_plugin_testing"]
 # scripts/check_plugin_boundaries.py keeps this list complete.
 "app.agent".msg = "import from app.plugin_api"
 "app.api".msg = "import from app.plugin_api"
-"app.campaign_rules".msg = "import from app.plugin_api"
-"app.campaign_spec".msg = "import from app.plugin_api"
 "app.catalog".msg = "import from app.plugin_api"
 "app.control".msg = "import from app.plugin_api"
 "app.core".msg = "import from app.plugin_api"

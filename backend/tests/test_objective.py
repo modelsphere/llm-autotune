@@ -14,7 +14,6 @@ from app.objective import (
     improvement_pct,
     target_metric,
 )
-from app.reporting import render_campaign_report
 
 SLO = {
     "target_metric": "tpm_card",
@@ -81,23 +80,6 @@ def _run(run_id, config, kind="experiment"):
         id=run_id, kind=kind, status="succeeded", failure_class="", error="",
         machine_id=1, candidate=SimpleNamespace(config=config),
     )
-
-
-def test_report_will_not_crown_a_config_that_breaches_the_slo():
-    campaign = SimpleNamespace(
-        name="tp sweep", objective=SLO, model_path="/m", engine="sglang", image="i"
-    )
-    runs = [_run(1, {"tp": 2}), _run(2, {"tp": 4})]
-    results = {
-        1: SimpleNamespace(run_id=1, metrics=TP2),
-        2: SimpleNamespace(run_id=2, metrics=TP4),
-    }
-    report = render_campaign_report(campaign, runs, results, {1: SimpleNamespace(name="node-24")})
-
-    verdict = report.split("## Results")[0]
-    assert "tp=4" in verdict, "the eligible config leads, despite the lower target value"
-    assert "crossed one of the objective's redlines" in report
-    assert "ttft_p99_ms=8692" in report  # says exactly what tp=2 breached
 
 
 def test_campaigns_written_before_the_rename_still_rank_the_same_way():

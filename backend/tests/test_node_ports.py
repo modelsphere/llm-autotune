@@ -72,7 +72,8 @@ def _cluster(s, cid, *, host="198.51.100.84", port=31080, kind="deployment",
 
 def _run(s, rid, machine, status=RunStatus.BENCHING.value, **over):
     over.setdefault("candidate_id", 1)
-    s.add(Run(id=rid, campaign_id=1, machine_id=machine, status=status, **over))
+    over.setdefault("campaign_id", 1)
+    s.add(Run(id=rid, machine_id=machine, status=status, **over))
 
 
 # -- who holds the port --------------------------------------------------------
@@ -324,7 +325,7 @@ def test_a_run_waits_while_another_registration_holds_the_port():
 
     supervisor.tick()
     with factory() as s:
-        assert s.scalars(select(Run).where(Run.campaign_id == 1)).all() == []
+        assert s.scalars(select(Run).where(Run.job_id == 1)).all() == []
     assert supervisor.driver.launched == []
 
     with factory() as s:
@@ -332,7 +333,7 @@ def test_a_run_waits_while_another_registration_holds_the_port():
         s.commit()
     supervisor.tick()
     with factory() as s:
-        run = s.scalars(select(Run).where(Run.campaign_id == 1)).one()
+        run = s.scalars(select(Run).where(Run.job_id == 1)).one()
         assert run.status == RunStatus.LAUNCHING.value
 
 
@@ -480,9 +481,8 @@ def test_the_janitor_holds_the_port_until_what_the_run_left_is_gone():
     supervisor.driver.release_leftovers = release_leftovers
     supervisor.driver.attach = lambda spec: None
     with factory() as s:
-        s.add(Candidate(id=60, campaign_id=1, config={}, config_hash="h60"))
         _run(s, 60, machine=1, status=RunStatus.FAILED.value, teardown_pending=True,
-             candidate_id=60)
+             campaign_id=None, candidate_id=None, job_id=1)
         s.commit()
     with factory() as s:
         supervisor._reap_teardowns(s)
@@ -612,9 +612,8 @@ def test_a_teardown_that_cannot_remove_the_port_service_is_confirmed_at_giveup()
     supervisor.driver.release_leftovers = lambda spec: False
     supervisor.driver.attach = lambda spec: None
     with factory() as s:
-        s.add(Candidate(id=61, campaign_id=1, config={}, config_hash="h61"))
         _run(s, 61, machine=1, status=RunStatus.FAILED.value, teardown_pending=True,
-             candidate_id=61)
+             campaign_id=None, candidate_id=None, job_id=1)
         s.commit()
     with factory() as s:
         supervisor._reap_teardowns(s)

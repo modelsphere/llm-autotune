@@ -225,7 +225,7 @@ async def test_a_workspace_token_reaches_its_own_workspace_only(stack):
     assert (await http.post("/jobs", json={}, headers=agent)).status_code == 403
     assert (await http.post(f"/workspaces/{ws['id']}/confirm",
                             headers=agent)).status_code == 403, "a person starts it"
-    for path in ("/api/campaigns", "/api/machines", "/api/auth/me"):
+    for path in ("/api/runs", "/api/machines", "/api/auth/me"):
         outside = await http.get(f"http://t{path}", headers=agent)
         assert outside.status_code in (401, 403), (path, "never the owner anywhere else")
     person = await http.post(f"/workspaces/{ws['id']}/agent/heartbeat", json={})

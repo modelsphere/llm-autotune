@@ -10,7 +10,6 @@ against what every result reports it actually replayed.
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app.control.launch import preflight as pf
 from app.control.orchestrator.supervisor import Supervisor
 from app.control.search import CandidateConfig
 from app.datasets import pinning
@@ -146,24 +145,6 @@ def _screened(session, run_id, candidate_id, config, value):
 # -- deciding which build to use ----------------------------------------------
 
 
-def test_a_campaign_asks_for_a_fresh_build_and_pins_what_it_gets():
-    profiles = FakeProfiles(current=None, ticks_to_build=1)
-    supervisor, factory = _stack(profiles=profiles)
-
-    supervisor.tick()
-    waiting = _campaign(factory)
-    assert waiting.dataset_build_row == 42, "the row to poll is remembered across ticks"
-    assert not waiting.dataset_build_id
-
-    supervisor.tick()
-    pinned = _campaign(factory)
-    assert pinned.dataset_build_id == BUILD_A["build_id"]
-    assert pinned.dataset_sha256 == BUILD_A["sha256"]
-    assert pinned.dataset_policy_applied == pinning.APPLIED_REBUILT
-    assert pinned.dataset_build_row == 0
-    assert profiles.triggered == 1, "one build asked for, not one per tick"
-
-
 def _single_stage_stack(profiles):
     """A campaign whose ONE benchmark is the replay — no separate screen. Its
     every run needs the pinned dataset, so scheduling must wait for it."""
@@ -193,162 +174,7 @@ def _single_stage_stack(profiles):
     return supervisor, factory
 
 
-def test_a_single_replay_benchmark_holds_every_run_until_the_dataset_pins():
-    profiles = FakeProfiles(current=None, ticks_to_build=1)
-    sup, factory = _single_stage_stack(profiles)
-
-    sup.tick()  # build triggered, still in flight
-    with factory() as session:
-        assert not pinning.is_pinned(session.get(Campaign, 1))
-        # The planner has proposed, but nothing may run yet: a replay against an
-        # unpinned dataset would not be comparable to the runs that follow.
-        assert session.scalars(select(Candidate)).first() is not None
-        assert session.scalars(select(Run)).first() is None
-
-    sup.tick()  # build ready -> pinned; scheduling is now free to start
-    with factory() as session:
-        assert pinning.is_pinned(session.get(Campaign, 1))
-        assert session.scalars(select(Run)).first() is not None
-
-
-def test_use_current_takes_what_is_published_without_rebuilding():
-    profiles = FakeProfiles(current=BUILD_A)
-    supervisor, factory = _stack(policy=pinning.USE_CURRENT, profiles=profiles)
-
-    supervisor.tick()
-
-    campaign = _campaign(factory)
-    assert campaign.dataset_build_id == BUILD_A["build_id"]
-    assert campaign.dataset_policy_applied == pinning.APPLIED_CURRENT
-    assert profiles.triggered == 0
-
-
-def test_use_current_still_builds_when_nothing_has_ever_been_published():
-    """A profile with no build cannot serve one, whatever the policy says —
-    and the alternative is a replay that fails at submit with "no published
-    build"."""
-    profiles = FakeProfiles(current=None)
-    supervisor, factory = _stack(policy=pinning.USE_CURRENT, profiles=profiles)
-
-    supervisor.tick()
-
-    assert profiles.triggered == 1
-
-
-def test_a_second_campaign_adopts_the_build_the_first_is_holding():
-    profiles = FakeProfiles(current=BUILD_A)
-    supervisor, factory = _stack(profiles=profiles)
-    supervisor.tick()  # asks for a fresh build
-    supervisor.tick()  # it lands, campaign 1 pins it
-
-    with factory() as session:
-        first = session.get(Campaign, 1)
-        session.add(
-            Campaign(id=2, owner_id=1, name="c2", engine="sglang", image="img",
-                     model_path="/m", served_model_name="m",
-                     search_space={"grid": {"tp": [2]}}, objective=SCREEN_OBJECTIVE,
-                     status=CampaignStatus.ACTIVE.value, run_baseline_canary=False,
-                     verify_benchmark_slug="replay-autotune-v0", verify_top_k=1,
-                     verify_objective=REPLAY_OBJECTIVE,
-                     dataset_profile=PROFILE, dataset_policy=pinning.REBUILD_AT_START)
-        )
-        session.commit()
-        held = first.dataset_build_id
-    triggered_before = profiles.triggered
-
-    supervisor.tick()
-
-    with factory() as session:
-        second = session.get(Campaign, 2)
-    assert second.dataset_build_id == held, "same instrument, so the two compare"
-    assert second.dataset_policy_applied == pinning.APPLIED_ADOPTED
-    assert profiles.triggered == triggered_before, "asked to rebuild; adopted instead"
-
-
-def test_a_finished_campaign_stops_holding_its_build():
-    profiles = FakeProfiles(current=BUILD_A, build=BUILD_B)
-    supervisor, factory = _stack(profiles=profiles)
-    supervisor.tick()
-    supervisor.tick()
-
-    with factory() as session:
-        first = session.get(Campaign, 1)
-        first.status = CampaignStatus.DONE.value
-        session.add(
-            Campaign(id=2, owner_id=1, name="c2", engine="sglang", image="img",
-                     model_path="/m", served_model_name="m",
-                     search_space={"grid": {"tp": [2]}}, objective=SCREEN_OBJECTIVE,
-                     status=CampaignStatus.ACTIVE.value, run_baseline_canary=False,
-                     verify_benchmark_slug="replay-autotune-v0", verify_top_k=1,
-                     verify_objective=REPLAY_OBJECTIVE,
-                     dataset_profile=PROFILE, dataset_policy=pinning.REBUILD_AT_START)
-        )
-        session.commit()
-
-    supervisor.tick()  # nothing holds the current build any more, so: rebuild
-    supervisor.tick()  # and pin what that produced
-
-    with factory() as session:
-        second = session.get(Campaign, 2)
-    assert second.dataset_policy_applied == pinning.APPLIED_REBUILT
-    assert second.dataset_build_id == BUILD_B["build_id"]
-
-
-def test_a_paused_campaign_still_holds_its_build():
-    """Pausing means "back later", and resuming onto a swapped dataset is the
-    silent break this whole mechanism exists to prevent."""
-    supervisor, factory = _stack(profiles=FakeProfiles(current=BUILD_A))
-    supervisor.tick()
-    supervisor.tick()
-
-    with factory() as session:
-        campaign = session.get(Campaign, 1)
-        campaign.status = CampaignStatus.PAUSED.value
-        session.commit()
-        held = campaign.dataset_build_id
-        assert held
-        assert [c.id for c in pinning.holders(session, PROFILE, held)] == [1]
-
-
-def test_a_build_already_in_flight_is_polled_rather_than_asked_for_again():
-    profiles = FakeProfiles(current=None, ticks_to_build=1)
-    profiles.in_flight = True
-    supervisor, factory = _stack(profiles=profiles)
-
-    supervisor.tick()
-
-    assert _campaign(factory).dataset_build_row == 99, "somebody else's row, now ours to watch"
-    assert profiles.triggered == 0
-
-
 # -- when the dataset does not arrive -----------------------------------------
-
-
-def test_a_refused_build_falls_back_to_whatever_is_still_published():
-    """A failed build leaves the previous one serving — older than asked for,
-    but consistent, which is the property that matters."""
-    profiles = FakeProfiles(current=BUILD_A, build_status="failed")
-    supervisor, factory = _stack(profiles=profiles)
-
-    supervisor.tick()
-    supervisor.tick()
-
-    campaign = _campaign(factory)
-    assert campaign.dataset_build_id == BUILD_A["build_id"]
-    assert campaign.dataset_policy_applied == pinning.APPLIED_CURRENT
-    assert _events(factory, "dataset_build_failed")
-
-
-def test_a_profile_that_does_not_exist_is_concluded_once_not_retried_forever():
-    supervisor, factory = _stack(profile="typo-profile-v0")
-
-    supervisor.tick()
-    supervisor.tick()
-    supervisor.tick()
-
-    campaign = _campaign(factory)
-    assert campaign.dataset_policy_applied == pinning.APPLIED_UNAVAILABLE
-    assert len(_events(factory, "dataset_unavailable")) == 1
 
 
 def test_verification_waits_for_the_pin_rather_than_finishing_the_campaign():
@@ -367,26 +193,6 @@ def test_verification_waits_for_the_pin_rather_than_finishing_the_campaign():
         ).all()
     assert campaign.status == CampaignStatus.ACTIVE.value, "not done — the pin is seconds away"
     assert queued == []
-
-
-def test_an_unavailable_dataset_verifies_unpinned_rather_than_skipping_the_stage():
-    """Falling back to what the benchmark resolves is exactly what every
-    campaign did before pinning existed — no worse, and an hour of evidence
-    beats a campaign that sat out its window waiting for a dataset that had
-    already said no. The event is what says the pin never landed."""
-    supervisor, factory = _stack(profile="typo-profile-v0")
-    with factory() as session:
-        _screened(session, 1, 1, {"tp": 2}, 68000.0)
-        session.commit()
-
-    supervisor.tick()
-
-    with factory() as session:
-        queued = session.scalars(
-            select(Candidate).where(Candidate.kind == CandidateKind.VERIFICATION.value)
-        ).all()
-    assert len(queued) == 1
-    assert _events(factory, "dataset_unavailable")
 
 
 # -- checking what actually got replayed --------------------------------------
@@ -431,37 +237,3 @@ def test_a_campaign_that_pins_nothing_flags_nothing():
 # -- the check that runs before the night is spent ----------------------------
 
 
-def test_preflight_fails_when_the_benchmark_replays_a_different_profile():
-    check = pf.dataset_check(
-        PROFILE, "replay-autotune-v0",
-        {"replay-autotune-v0": "qwen36-daily-test-0"},
-        [PROFILE, "qwen36-daily-test-0"],
-    )
-    assert check.status == pf.FAIL
-    assert "qwen36-daily-test-0" in check.detail
-
-
-def test_preflight_fails_when_the_benchmark_resolves_no_profile_at_all():
-    check = pf.dataset_check(PROFILE, "replay-autotune-v0", {"replay-autotune-v0": ""}, [PROFILE])
-    assert check.status == pf.FAIL
-    assert "changes nothing" in check.detail
-
-
-def test_preflight_warns_when_a_rolling_dataset_is_used_unpinned():
-    check = pf.dataset_check(
-        "", "rolling-replay-test-mf-v0",
-        {"rolling-replay-test-mf-v0": "qwen36-daily-test-0"}, None,
-    )
-    assert check.status == pf.WARN
-
-
-def test_preflight_passes_when_the_wiring_matches():
-    check = pf.dataset_check(
-        PROFILE, "replay-autotune-v0", {"replay-autotune-v0": PROFILE}, [PROFILE]
-    )
-    assert check.status == pf.PASS
-
-
-def test_preflight_skips_rather_than_blocking_when_llmbench_cannot_be_asked():
-    check = pf.dataset_check(PROFILE, "replay-autotune-v0", None, None)
-    assert check.status == pf.SKIP

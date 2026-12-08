@@ -26,12 +26,10 @@ from app.control.orchestrator import queue_tickets
 from app.control.orchestrator.lifecycle import now
 from app.db.models import TERMINAL_RUN_STATES as TERMINAL
 from app.db.models import (
-    Campaign,
-    CampaignStatus,
-    Candidate,
-    CandidateStatus,
     Cluster,
     Event,
+    Job,
+    JobStatus,
     Machine,
     MachineState,
     QueueTicket,
@@ -64,22 +62,34 @@ def _fixed_port_fleet(factory):
         s.commit()
 
 
+def _job(s, machine_name, *, ready_at=None, tp=2) -> int:
+    """A queued job on one machine, the machine to itself."""
+    from app.control.orchestrator import jobs as job_book
+    from app.control.recipe.legacy import from_fields
+    from app.ledger import configs as ledger_configs
+
+    recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                         engine_args={"tp_size": tp})
+    config = ledger_configs.record(s, recipe, {}, model="m", origin_kind="recipe")
+    job = job_book.create_job(
+        s, config=config, benchmark_slug="bench", machine_names=[machine_name],
+        model_path="/models/m", actor="u", origin_kind="api",
+    )
+    job.created_at = ready_at or now()
+    s.flush()
+    return job.id
+
+
 def _campaign(s, cid, machine_name, *, ready_at=None):
-    s.add(Campaign(id=cid, owner_id=1, name=f"c{cid}", engine="sglang", image="img",
-                   model_path="/models/m", served_model_name="m",
-                   search_space={"grid": {"tp_size": [2]}}, machine_names=[machine_name],
-                   share_machine=False, status=CampaignStatus.ACTIVE.value))
-    s.add(Candidate(id=cid * 100, campaign_id=cid, config={"tp_size": 2},
-                    config_hash=f"h{cid}", status=CandidateStatus.VALID.value,
-                    created_at=ready_at or now()))
+    """Job `cid` (jobs are made in id order; the fixture's is 1)."""
+    made = _job(s, machine_name, ready_at=ready_at)
+    assert made == cid, (made, cid)
 
 
 def _whole_machine_held(s, machine_id, rid):
     """Something holding a machine's cards but not the port: a measurement
     of an endpoint nobody here launched, of unknown width."""
-    s.add(Candidate(id=rid, campaign_id=1, config={}, config_hash=f"x{rid}",
-                    status=CandidateStatus.EXHAUSTED.value))
-    s.add(Run(id=rid, campaign_id=1, candidate_id=rid, machine_id=machine_id,
+    s.add(Run(id=rid, job_id=1, machine_id=machine_id,
               kind=RunKind.EXTERNAL.value, status=RunStatus.BENCHING.value))
 
 
@@ -87,7 +97,7 @@ def _supervisor():
     supervisor, factory = make_supervisor()
     supervisor._driver_for = lambda machine: supervisor.driver
     with factory() as s:
-        s.get(Campaign, 1).status = CampaignStatus.DONE.value  # its own scenario's
+        s.get(Job, 1).status = JobStatus.DONE.value  # its own scenario's
         s.commit()
     return supervisor, factory
 
@@ -105,15 +115,15 @@ def test_a_waiter_keeps_its_ticket_and_one_served_goes_to_the_back():
         s.commit()
     supervisor.tick()
     with factory() as s:
-        assert [r.campaign_id for r in s.scalars(select(Run)).all()] == [2]
-        assert _ticket(s, "campaign:2") is None, "served: its ticket is given up"
-        waiting = _ticket(s, "campaign:3")
+        assert [r.job_id for r in s.scalars(select(Run)).all()] == [2]
+        assert _ticket(s, "job:2") is None, "served: its ticket is given up"
+        waiting = _ticket(s, "job:3")
         assert waiting.position == 1 and waiting.waiting_for == WaitingFor.CARDS
         assert "gpu-01" in waiting.reason
         first_id = waiting.id
     supervisor.tick()
     with factory() as s:
-        assert _ticket(s, "campaign:3").id == first_id, "the same ticket, pass after pass"
+        assert _ticket(s, "job:3").id == first_id, "the same ticket, pass after pass"
 
 
 def test_the_port_goes_in_ticket_order_whichever_registration_asks():
@@ -131,20 +141,20 @@ def test_the_port_goes_in_ticket_order_whichever_registration_asks():
         s.commit()
     supervisor.tick()
     with factory() as s:
-        placed = {r.campaign_id for r in s.scalars(select(Run)).all() if r.id != 900}
+        placed = {r.job_id for r in s.scalars(select(Run)).all() if r.id != 900}
         assert placed == {4}, "only the other cluster's waiter goes"
-        older, newer = _ticket(s, "campaign:2"), _ticket(s, "campaign:3")
+        older, newer = _ticket(s, "job:2"), _ticket(s, "job:3")
         assert (older.position, older.waiting_for) == (1, WaitingFor.CARDS)
         assert (newer.position, newer.waiting_for) == (2, WaitingFor.NODE_PORT)
-        assert "behind campaign “c2”" in newer.reason
+        assert "behind job #2" in newer.reason
 
         s.get(Run, 900).status = RunStatus.SUCCEEDED.value
         s.commit()
     supervisor.tick()
     with factory() as s:
-        runs = {r.campaign_id: r for r in s.scalars(select(Run)).all() if r.id != 900}
+        runs = {r.job_id: r for r in s.scalars(select(Run)).all() if r.id != 900}
         assert 2 in runs and 3 not in runs, "the older one gets the cards and the port"
-        newer = _ticket(s, "campaign:3")
+        newer = _ticket(s, "job:3")
         assert newer.position == 1 and newer.waiting_for == WaitingFor.NODE_PORT
         assert f"held by run {runs[2].id}" in newer.reason
 
@@ -155,10 +165,7 @@ def test_a_finished_runs_left_over_port_service_is_released_and_the_next_run_sta
     supervisor, factory = _supervisor()
     _fixed_port_fleet(factory)
     with factory() as s:
-        s.add(Candidate(id=50, campaign_id=1, config={}, config_hash="h50",
-                        status=CandidateStatus.EXHAUSTED.value))
-        s.add(Run(id=50, campaign_id=1, candidate_id=50, machine_id=1,
-                  status=RunStatus.FAILED.value))
+        s.add(Run(id=50, job_id=1, machine_id=1, status=RunStatus.FAILED.value))
         _campaign(s, 2, "gpu-01")
         s.commit()
     orphan = {"autotune-run-50-np": 50}
@@ -179,14 +186,14 @@ def test_a_finished_runs_left_over_port_service_is_released_and_the_next_run_sta
     supervisor.driver.release_orphan_port = release
     supervisor.tick()  # placed; refused; the orphan released
     with factory() as s:
-        run = s.scalars(select(Run).where(Run.campaign_id == 2)).one()
+        run = s.scalars(select(Run).where(Run.job_id == 2)).one()
         assert run.status == RunStatus.PENDING.value
         assert run.waiting_for == WaitingFor.NODE_PORT
         kinds = [e.kind for e in s.scalars(select(Event).where(Event.run_id == run.id))]
         assert "orphan_port_released" in kinds
     supervisor.tick()
     with factory() as s:
-        run = s.scalars(select(Run).where(Run.campaign_id == 2)).one()
+        run = s.scalars(select(Run).where(Run.job_id == 2)).one()
         assert run.status != RunStatus.PENDING.value
         assert (run.waiting_for, run.waiting_since) == ("", None)
 
@@ -200,10 +207,9 @@ def test_a_port_service_that_may_still_be_in_use_is_waited_for(holder_state):
     supervisor.driver.release_orphan_port = lambda service, run_id: released.append(service)
     with factory() as s:
         _campaign(s, 2, "gpu-01")
-        s.add(Run(id=60, campaign_id=2, candidate_id=200, machine_id=1,
-                  status=RunStatus.PENDING.value))
+        s.add(Run(id=60, job_id=2, machine_id=1, status=RunStatus.PENDING.value))
         if holder_state in ("live", "tearing_down"):
-            s.add(Run(id=50, campaign_id=2, candidate_id=200, machine_id=1,
+            s.add(Run(id=50, job_id=2, machine_id=1,
                       status=(RunStatus.BENCHING.value if holder_state == "live"
                               else RunStatus.FAILED.value),
                       teardown_pending=holder_state == "tearing_down"))
@@ -215,31 +221,6 @@ def test_a_port_service_that_may_still_be_in_use_is_waited_for(holder_state):
     assert released == []
 
 
-def test_a_paused_campaign_gives_back_a_run_that_only_waits_for_the_port():
-    supervisor, factory = _supervisor()
-    _fixed_port_fleet(factory)
-    with factory() as s:
-        _campaign(s, 2, "gpu-01")
-        s.commit()
-
-    def launch(spec):
-        raise LaunchDeferred("held elsewhere", WaitingFor.NODE_PORT)
-
-    supervisor.driver.launch = launch
-    supervisor.tick()
-    with factory() as s:
-        run = s.scalars(select(Run).where(Run.campaign_id == 2)).one()
-        assert run.waiting_for == WaitingFor.NODE_PORT
-        s.get(Campaign, 2).status = CampaignStatus.PAUSED.value
-        s.commit()
-    supervisor.tick()
-    with factory() as s:
-        run = s.get(Run, run.id)
-        assert run.status == RunStatus.KILLED.value and run.failure_class == "released"
-        assert s.get(Candidate, 200).status == CandidateStatus.VALID.value
-        assert not run.teardown_pending
-
-
 def test_a_ticket_is_let_go_once_its_waiter_has_left_but_not_for_a_failed_listing():
     from app.control.orchestrator.queue_tickets import TicketBook
 
@@ -247,7 +228,7 @@ def test_a_ticket_is_let_go_once_its_waiter_has_left_but_not_for_a_failed_listin
     with factory() as s:
         book = TicketBook(s)
         old = now() - queue_tickets.GRACE - timedelta(minutes=1)
-        for waiter in ("campaign:2", "plugin:example:7"):
+        for waiter in ("job:2", "plugin:example:7"):
             book.take(waiter, (old, 1, 2), label=waiter).seen_at = old
         s.commit()
     with factory() as s:
@@ -255,7 +236,7 @@ def test_a_ticket_is_let_go_once_its_waiter_has_left_but_not_for_a_failed_listin
         book.keep("plugin:example:")
         book.sweep()
         s.commit()
-        assert _ticket(s, "campaign:2") is None
+        assert _ticket(s, "job:2") is None
         assert _ticket(s, "plugin:example:7") is not None
 
 
@@ -277,7 +258,7 @@ def test_a_waiting_run_says_what_it_waits_for_and_a_placed_one_clears_it():
     supervisor.driver.launch = launch
     supervisor.tick()
     with factory() as s:
-        run = s.scalars(select(Run).where(Run.campaign_id == 2)).one()
+        run = s.scalars(select(Run).where(Run.job_id == 2)).one()
         assert (run.waiting_for, run.waiting_reason) == ("image", "waiting: image")
     supervisor.tick()
     with factory() as s:
@@ -291,34 +272,6 @@ def test_a_waiting_run_says_what_it_waits_for_and_a_placed_one_clears_it():
         run = s.get(Run, run.id)
         assert run.status != RunStatus.PENDING.value
         assert (run.waiting_for, run.waiting_reason, run.waiting_since) == ("", "", None)
-
-
-async def test_a_campaign_reads_back_its_place_in_line():
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-    from app.api.campaigns import _queue_of
-    from app.db.base import Base
-
-    engine = create_async_engine("sqlite+aiosqlite://")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as s:
-        campaign = Campaign(id=2, owner_id=1, name="c2", engine="sglang", image="img",
-                            model_path="/m", served_model_name="m", search_space={},
-                            status=CampaignStatus.ACTIVE.value)
-        s.add(campaign)
-        t = now()
-        s.add(QueueTicket(waiter="campaign:2", label="c2", campaign_id=2, arrival=t,
-                          issued_at=t, seen_at=t, position=2, waiting_for="node_port",
-                          reason="behind campaign “c1”"))
-        await s.commit()
-        queue = await _queue_of(s, campaign)
-        assert (queue.position, queue.waiting_for) == (2, "node_port")
-        ticket = (await s.execute(select(QueueTicket))).scalars().one()
-        ticket.seen_at = t - queue_tickets.FRESH - timedelta(seconds=1)
-        await s.commit()
-        assert await _queue_of(s, campaign) is None, "a ticket no recent pass saw is stale"
 
 
 # -- everything at once ---------------------------------------------------------
@@ -430,31 +383,16 @@ def test_the_port_is_held_by_one_run_at_a_time_and_everyone_gets_it(seed):
     supervisor._driver_for = lambda machine: chaos
     t0 = now() - timedelta(minutes=30)
     with factory() as s:
-        for cid, machine in ((2, "gpu-01"), (3, "m8"), (4, "gpu-01"), (5, "m8")):
-            _campaign(s, cid, machine, ready_at=t0 + timedelta(minutes=cid))
-            s.add(Candidate(id=cid * 100 + 1, campaign_id=cid, config={"tp_size": 1},
-                            config_hash=f"h{cid}b", status=CandidateStatus.VALID.value,
-                            created_at=t0))
+        for i, machine in enumerate(("gpu-01", "m8", "gpu-01", "m8") * 2):
+            _job(s, machine, ready_at=t0 + timedelta(minutes=i), tp=1 + i // 4)
         s.commit()
 
     for tick in range(120):
         if tick < 80:
             if rng.random() < 0.05:
                 chaos.outsider = rng.randint(1, 4)
-            with factory() as s:
-                for campaign in s.scalars(select(Campaign).where(Campaign.id > 1)).all():
-                    if campaign.status == CampaignStatus.ACTIVE.value and rng.random() < 0.03:
-                        campaign.status = CampaignStatus.PAUSED.value
-                    elif campaign.status == CampaignStatus.PAUSED.value and rng.random() < 0.3:
-                        campaign.status = CampaignStatus.ACTIVE.value
-                s.commit()
         else:
             chaos.chaos = False
-            with factory() as s:
-                for campaign in s.scalars(select(Campaign).where(
-                        Campaign.status == CampaignStatus.PAUSED.value)).all():
-                    campaign.status = CampaignStatus.ACTIVE.value
-                s.commit()
         chaos.outsider = max(0, chaos.outsider - 1)
         supervisor.tick()
         with factory() as s:
@@ -463,11 +401,57 @@ def test_the_port_is_held_by_one_run_at_a_time_and_everyone_gets_it(seed):
                 f"tick {tick}: {[(r.id, r.status, r.teardown_pending) for r in holders]}")
 
     with factory() as s:
-        statuses = {c.id: c.status for c in s.scalars(select(Campaign).where(Campaign.id > 1))}
-        live = [(r.id, r.status) for r in s.scalars(select(Run)).all()
-                if r.status not in {st.value for st in TERMINAL} or r.teardown_pending]
-        assert live == [], f"seed {seed}: stuck runs {live}"
-        assert set(statuses.values()) == {CampaignStatus.DONE.value}, statuses
+        statuses = {j.id: j.status for j in s.scalars(select(Job).where(Job.id > 1))}
+        assert set(statuses.values()) <= {JobStatus.DONE.value, JobStatus.FAILED.value}, statuses
         # A Service left behind by the very last run stays until a run needs
         # the port; no engine holds it.
         assert chaos.port_owner is None
+
+
+# -- a plugin's waiters ---------------------------------------------------------
+
+
+def _with_waiter(monkeypatch, try_admit, label):
+    from datetime import UTC, datetime
+
+    from app import plugins
+    from app.plugins import PLUGIN_API_VERSION, Plugin, QueueWaiter
+
+    waiter = QueueWaiter(arrival=datetime(2020, 1, 1, tzinfo=UTC), try_admit=try_admit,
+                         label=label)
+    monkeypatch.setattr(plugins, "enabled", lambda: (
+        Plugin(name="w", api_version=PLUGIN_API_VERSION,
+               queue_waiters=lambda supervisor, session: [waiter]),
+    ))
+
+
+def test_an_older_plugin_waiter_holds_the_machine_against_younger_work(monkeypatch):
+    supervisor, factory = make_supervisor()
+    turns: list[str] = []
+
+    def try_admit(session, blocked, busy):
+        turns.append("waiter")
+        busy.add(1)  # it could use gpu-01 once it frees; nobody behind may take it
+        return False
+
+    _with_waiter(monkeypatch, try_admit, "old request")
+    for _ in range(3):
+        supervisor.tick()
+
+    assert turns, "the waiter got its turns"
+    with factory() as s:
+        assert s.scalars(select(Run)).all() == [], "the younger job waited behind it"
+
+
+def test_a_waiter_that_fails_is_contained(monkeypatch, caplog):
+    supervisor, factory = make_supervisor()
+
+    def broken(session, blocked, busy):
+        raise RuntimeError("boom")
+
+    _with_waiter(monkeypatch, broken, "broken request")
+    supervisor.tick()
+
+    assert "queue waiter broken request failed" in caplog.text
+    with factory() as s:
+        assert s.scalars(select(Run)).one().job_id == 1, "everyone else still got served"

@@ -13,12 +13,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import catalog_export as catalog_api
 from app.api import settings as settings_api
-from app.control.orchestrator.policy_session import llm_endpoint_env, redact_secrets
 from app.core import platform_settings as ps
 from app.core.auth import create_token
 from app.core.config import get_settings
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, LlmEndpoint, Policy, Result, Run, User
+from app.db.models import Campaign, Candidate, Policy, Result, Run, User
 from app.main import app
 
 _counter = count()
@@ -251,41 +250,6 @@ async def test_the_test_call_sends_the_key_and_reports_the_answer(stack, monkeyp
         lambda r: httpx.Response(401, text=f"bad key {LLM_KEY}")))
     out = (await http.post(f"/api/llm-endpoints/{endpoint['id']}/test")).json()
     assert not out["ok"] and "401" in out["message"] and LLM_KEY not in out["message"]
-
-
-async def test_a_policy_names_an_endpoint_and_its_container_gets_it(stack):
-    http, _, factory = stack
-    endpoint = (await http.post("/api/llm-endpoints", json={
-        "name": "agent", "base_url": "https://llm.example/v1/", "model": "glm-5",
-        "api_key": LLM_KEY,
-    })).json()
-    policy = {"name": "llm-agent", "image": "agent:1", "llm_endpoint_id": endpoint["id"],
-              "env": {"LLM_MODEL": "old-model", "OTHER": "1"}}
-    res = await http.post("/api/policies", json=policy)
-    assert res.status_code == 201, res.text
-    assert res.json()["llm_endpoint_id"] == endpoint["id"]
-    missing = await http.post("/api/policies", json={**policy, "name": "x", "llm_endpoint_id": 999})
-    assert missing.status_code == 422
-
-    async with factory() as s:
-        row = await s.get(Policy, res.json()["id"])
-        ep = await s.get(LlmEndpoint, endpoint["id"])
-
-    class _Db:
-        def get(self, model, key):
-            return ep if model is LlmEndpoint and key == ep.id else None
-
-    plain = llm_endpoint_env(_Db(), row, secret=False)
-    secret = llm_endpoint_env(_Db(), row, secret=True)
-    assert plain == {"LLM_BASE_URL": "https://llm.example/v1", "LLM_MODEL": "glm-5"}
-    assert secret == {"LLM_API_KEY": LLM_KEY}
-    env = {**row.env, **plain, **secret}
-    assert env["LLM_MODEL"] == "glm-5" and env["OTHER"] == "1", "the endpoint wins over env"
-    command = f"docker run -e LLM_API_KEY={LLM_KEY} agent:1"
-    assert LLM_KEY not in redact_secrets(command, "", secret)
-
-    row.llm_endpoint_id = None
-    assert llm_endpoint_env(_Db(), row, secret=False) == {}
 
 
 # -- publishing to the catalog ---------------------------------------------------------

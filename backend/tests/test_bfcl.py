@@ -1,51 +1,19 @@
 """BFCL specs and measures agree with the native LLMBench module contract."""
 import hashlib
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from app import quality
 from app.agent.comparison import best_of, deltas_between
 from app.agent.parts import best_level_of
-from app.api.campaigns import _resolve_benchmark_specs, _spec
 from app.evaluation.benchmark_spec import BenchmarkSpec, BFCLSpec, QualitySpec, document
-from app.evaluation.llmbench import LLMBenchClient, _flatten_metrics
+from app.evaluation.llmbench import _flatten_metrics
 from app.evaluation.scenarios import is_scenario, scenarios_of
 from app.measures import measures_of, problem_with, value
 from app.measures.workload import describe
 from app.mocks.llmbench_mock import _bfcl_metrics
 from app.schemas.agent import ComparisonRun, ResultsHeadline, ResultsPart, ScenarioOut
-
-
-@pytest.mark.parametrize("field", ["benchmark_spec", "verify_benchmark_spec"])
-def test_bfcl_campaign_defaults_to_total_tpm_per_gpu(field):
-    objective_field = field.replace("benchmark_spec", "objective")
-    body = SimpleNamespace(**{field: {"kind": "bfcl"}, objective_field: {}})
-    spec = _spec(body, field)
-    assert getattr(body, objective_field) == {
-        "target_metric": "bfcl_v4/total_tpm_per_gpu", "direction": "maximize",
-    }
-    assert "total_tpm" in spec.bfcl.required_metrics
-
-
-async def test_existing_bfcl_benchmark_defaults_to_total_tpm_per_gpu(monkeypatch):
-    calls = []
-
-    def get_benchmark(self, slug):
-        calls.append(slug)
-        return {"modules": [{"module_name": "bfcl_v4"}]}
-
-    monkeypatch.setattr(LLMBenchClient, "get_benchmark", get_benchmark)
-    body = SimpleNamespace(
-        benchmark_spec=None, benchmark_slug="bfcl-local", objective={},
-        verify_benchmark_spec=None, verify_benchmark_slug="bfcl-custom",
-        verify_objective={"target_metric": "bfcl_v4.accuracy"},
-    )
-    await _resolve_benchmark_specs(body)
-    assert body.objective["target_metric"] == "bfcl_v4/total_tpm_per_gpu"
-    assert body.verify_objective["target_metric"] == "bfcl_v4.accuracy"
-    assert calls == ["bfcl-local"]
 
 
 @pytest.mark.parametrize(("target", "direction", "winner", "value"), [

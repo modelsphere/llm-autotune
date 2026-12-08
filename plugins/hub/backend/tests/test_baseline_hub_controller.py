@@ -13,7 +13,6 @@ import pytest
 from app.control.orchestrator.supervisor import Supervisor
 from app.db.models import (
     Campaign,
-    CampaignOwner,
     CampaignStatus,
     Candidate,
     CandidateKind,
@@ -36,6 +35,7 @@ from autotune_plugin_testing.helpers import FakeProfiles
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from autotune_hub import configs as hub_configs
 from autotune_hub.models import (
     BaselineMeasurement,
     BaselineSubmission,
@@ -94,14 +94,18 @@ def _stack(rows):
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as s:
         s.add(User(id=1, username="u", password_hash="x"))
+        # A job given with no config runs its entry's, as the controller
+        # makes it: added once the entry is there to link.
+        unlinked = [r for r in rows if isinstance(r, Job) and r.config_id is None]
         for row in rows:
-            s.add(row)
+            if row not in unlinked:
+                s.add(row)
         s.flush()
-        # A submission's campaign is one the Hub runs, as the controller
-        # would have made it.
-        for row in rows:
-            if isinstance(row, Campaign):
-                s.add(CampaignOwner(campaign_id=row.id, plugin="hub"))
+        for job in unlinked:
+            sub = next(r for r in rows
+                       if isinstance(r, BaselineSubmission) and r.job_id == job.id)
+            job.config_id = hub_configs.link_entry(s, sub).id
+            s.add(job)
         s.commit()
     sup = Supervisor(session_factory=factory, dataset_profiles=FakeProfiles())
     sup.driver = NullDriver()
@@ -246,30 +250,26 @@ def test_whole_machine_by_default_but_sharing_when_asked():
 
 
 def _finished_campaign_rows(*, run_status=RunStatus.SUCCEEDED.value, with_result=True,
-                            extra=()):
-    """A RUNNING submission whose hidden campaign is DONE, plus its run."""
-    sub = _submission(status=BaselineSubmissionStatus.RUNNING.value, campaign_id=10,
+                            extra=(), job_status=None):
+    """A RUNNING submission whose job has ended, plus the job's run."""
+    sub = _submission(status=BaselineSubmissionStatus.RUNNING.value, job_id=40,
                       machine_name="gpu-1")
-    campaign = Campaign(
-        id=10, owner_id=1, name="baseline #1 v1 · cookbook v1", engine="sglang",
-        image="img", model_path="/m", served_model_name="glm-5",
-        search_space={"base": dict(ARGS)}, objective={"target_metric": TARGET},
-        status=CampaignStatus.DONE.value,
-    )
-    candidate = Candidate(
-        id=20, campaign_id=10, config=dict(ARGS),
-        config_hash=CandidateConfig(engine_args=dict(ARGS)).hash,
-        kind=CandidateKind.SEARCH.value, status=CandidateStatus.EXHAUSTED.value,
+    succeeded = run_status == RunStatus.SUCCEEDED.value
+    job = Job(
+        id=40, benchmark_slug="cookbook-v1", machine_names=["gpu-1"],
+        status=job_status or (JobStatus.DONE.value if succeeded else JobStatus.FAILED.value),
+        failure_class="" if succeeded else "engine_crash",
+        error="" if succeeded else "OOM on rank 0",
     )
     run = Run(
-        id=30, campaign_id=10, candidate_id=20, machine_id=1, status=run_status,
+        id=30, job_id=40, machine_id=1, status=run_status,
         launch_command="docker run img ...", llmbench_submission_id="llb-7",
         env_snapshot={"engine_version": "0.4.9", "image_digest": "sha256:abc",
                       "card_type": "A100"},
-        failure_class="" if run_status == RunStatus.SUCCEEDED.value else "engine_crash",
-        error="" if run_status == RunStatus.SUCCEEDED.value else "OOM on rank 0",
+        failure_class="" if succeeded else "engine_crash",
+        error="" if succeeded else "OOM on rank 0",
     )
-    rows = [_machine(), sub, campaign, candidate, run]
+    rows = [_machine(), sub, job, run]
     if with_result:
         rows.append(Result(run_id=30, source="llmbench", passed=True,
                            metrics={TARGET: 123.0}, score=0.9))
@@ -277,7 +277,7 @@ def _finished_campaign_rows(*, run_status=RunStatus.SUCCEEDED.value, with_result
     return rows
 
 
-def test_a_done_campaign_freezes_into_a_measurement():
+def test_a_done_job_freezes_into_a_measurement():
     ctrl, factory = _stack(_finished_campaign_rows())
     _advance(ctrl, factory)
     with factory() as s:
@@ -285,7 +285,7 @@ def test_a_done_campaign_freezes_into_a_measurement():
         assert sub.status == BaselineSubmissionStatus.MEASURED.value
         m = s.scalars(select(BaselineMeasurement)).one()
         # The frozen record answers everything with zero joins.
-        assert m.submission_id == 1 and m.campaign_id == 10 and m.run_id == 30
+        assert m.submission_id == 1 and m.job_id == 40 and m.run_id == 30
         assert m.engine_args == ARGS
         assert m.gpu_type == "A100" and m.gpu_count == 2
         assert m.machine_name == "gpu-1"
@@ -295,28 +295,6 @@ def test_a_done_campaign_freezes_into_a_measurement():
         assert m.engine_version == "0.4.9", "lifted out of the snapshot as a facet"
         assert m.launch_command.startswith("docker run")
         assert m.llmbench_submission_id == "llb-7"
-
-
-def test_a_verification_result_never_stands_in_for_the_measurement():
-    # A verify-stage result with a juicier number must not be read as the
-    # screen measurement — stage comes from the candidate's kind, not metrics.
-    verify_candidate = Candidate(
-        id=21, campaign_id=10, config=dict(ARGS),
-        config_hash=CandidateConfig(engine_args=dict(ARGS)).hash,
-        kind=CandidateKind.VERIFICATION.value, status=CandidateStatus.EXHAUSTED.value,
-    )
-    verify_run = Run(id=31, campaign_id=10, candidate_id=21, machine_id=1,
-                     status=RunStatus.SUCCEEDED.value)
-    verify_result = Result(run_id=31, source="llmbench", passed=True,
-                           metrics={TARGET: 999.0})
-    ctrl, factory = _stack(
-        _finished_campaign_rows(extra=[verify_candidate, verify_run, verify_result])
-    )
-    _advance(ctrl, factory)
-    with factory() as s:
-        m = s.scalars(select(BaselineMeasurement)).one()
-        assert m.objective_value == 123.0
-        assert m.run_id == 30
 
 
 def test_failure_propagates_with_its_class():
@@ -330,26 +308,6 @@ def test_failure_propagates_with_its_class():
         assert sub.failure_class == "engine_crash"
         assert "OOM" in sub.error
         assert not s.scalars(select(BaselineMeasurement)).all()
-
-
-def test_a_finished_run_closes_the_campaign_without_waiting_for_the_window():
-    # The supervisor's own finish check sits behind "could another run still
-    # fit the window" — unreachable when the one run ends late in the tight
-    # budget window (found live: a 42-min sweep left 116 min of a 150-min-run
-    # window and the finished campaign sat ACTIVE until the window shut). The
-    # controller closes exhausted-and-idle itself, window be damned.
-    rows = _finished_campaign_rows()
-    campaign = next(r for r in rows if isinstance(r, Campaign))
-    campaign.status = CampaignStatus.ACTIVE.value
-    campaign.window_start = datetime.now(UTC) - timedelta(minutes=45)
-    campaign.window_end = datetime.now(UTC) + timedelta(minutes=135)  # plenty left
-    ctrl, factory = _stack(rows)
-    _advance(ctrl, factory)
-    with factory() as s:
-        assert s.get(Campaign, 10).status == CampaignStatus.DONE.value
-        assert s.get(BaselineSubmission, 1).status == (
-            BaselineSubmissionStatus.MEASURED.value
-        ), "closed and harvested in the same tick"
 
 
 def _never_placed(machine_names=("gpu-1",), **campaign_over):
@@ -371,63 +329,6 @@ def _never_placed(machine_names=("gpu-1",), **campaign_over):
         kind=CandidateKind.SEARCH.value, status=CandidateStatus.VALID.value,
     )
     return sub, campaign, candidate
-
-
-def test_a_run_not_yet_placed_keeps_its_whole_budget_ahead_of_it():
-    # Three submissions once started on one machine in one tick; the
-    # first ran two hours, and the other two — budgeted 600+30 minutes from
-    # their START, placeable only while 600 were left — sat out the rest of
-    # the window on an idle machine and failed never_started at 01:48.
-    ctrl, factory = _stack([_machine(), *_never_placed()])
-    _advance(ctrl, factory)
-    with factory() as s:
-        campaign = s.get(Campaign, 10)
-        assert campaign.status == CampaignStatus.ACTIVE.value
-        assert s.get(BaselineSubmission, 1).status == BaselineSubmissionStatus.RUNNING.value
-        end = campaign.window_end.replace(tzinfo=UTC)
-        assert end >= datetime.now(UTC) + timedelta(minutes=600), "the budget slides"
-        assert campaign.override_until.replace(tzinfo=UTC) == end
-
-
-def test_once_placed_the_window_stops_sliding_and_still_closes_out():
-    sub, campaign, candidate = _never_placed()
-    # The run was placed and failed; its retry no longer fits the window.
-    failed = Run(id=30, campaign_id=10, candidate_id=20, machine_id=1,
-                 status=RunStatus.FAILED.value, failure_class="engine_crash",
-                 error="OOM on rank 0")
-    ctrl, factory = _stack([_machine(), sub, campaign, candidate, failed])
-    _advance(ctrl, factory)
-    _advance(ctrl, factory)
-    with factory() as s:
-        assert s.get(Campaign, 10).status == CampaignStatus.DONE.value
-        refreshed = s.get(BaselineSubmission, 1)
-        assert refreshed.status == BaselineSubmissionStatus.FAILED.value
-        assert refreshed.failure_class == "engine_crash"
-
-
-def test_a_pinned_machine_that_goes_away_hands_the_submission_back_to_the_queue():
-    away = _machine(state=MachineState.AWAY.value)
-    ctrl, factory = _stack([away, *_never_placed()])
-    _advance(ctrl, factory)
-    with factory() as s:
-        refreshed = s.get(BaselineSubmission, 1)
-        assert refreshed.status == BaselineSubmissionStatus.QUEUED.value
-        assert refreshed.campaign_id is None and refreshed.machine_name == ""
-        assert s.get(Campaign, 10).status == CampaignStatus.DONE.value
-        assert "away" in queued_reason(s, refreshed)
-
-
-def test_a_gang_is_not_handed_back_for_holding_only_its_slice():
-    # gpu_count is the WORLD (16) on a 2 × 8-card gang; each member holds 8.
-    sub, campaign, candidate = _never_placed(machine_names=("nv-a", "nv-b"),
-                                             node_group="nv-a-nv-b")
-    sub.engine_args, sub.gpu_count, sub.machine_count = {"tp": 8, "pp": 2}, 16, 2
-    candidate.config = {"tp": 8, "pp": 2}
-    ctrl, factory = _stack([_machine(id=1, name="nv-a"), _machine(id=2, name="nv-b"),
-                            sub, campaign, candidate])
-    _advance(ctrl, factory)
-    with factory() as s:
-        assert s.get(BaselineSubmission, 1).status == BaselineSubmissionStatus.RUNNING.value
 
 
 def test_two_queued_submissions_never_start_together_on_one_machine():
@@ -551,28 +452,6 @@ def test_an_older_submission_goes_before_a_younger_tuning_run():
     )
 
 
-def test_a_younger_submission_waits_for_an_older_tuning_run():
-    younger = _submission(id=1, created_at=datetime.now(UTC) - timedelta(minutes=5))
-    ctrl, factory = _stack([_machine(), younger,
-                            *_tuning(50, configs=[{"tp": 2}], created_ago_min=30)])
-    _place(ctrl, factory)
-    with factory() as s:
-        assert s.get(BaselineSubmission, 1).status == BaselineSubmissionStatus.QUEUED.value
-        assert "a run is using it" in queued_reason(s, s.get(BaselineSubmission, 1))
-    assert _runs(factory) == [(50, [0, 1])]
-
-
-def test_sharing_campaigns_alternate_run_by_run_in_arrival_order():
-    rows = [_machine(),
-            *_tuning(50, configs=[{"tp": 2}] * 3, created_ago_min=30, share=True),
-            *_tuning(60, configs=[{"tp": 2}] * 3, created_ago_min=20, share=True)]
-    ctrl, factory = _stack(rows)
-    _place(ctrl, factory)
-    assert [c for c, _ in _runs(factory)] == [50, 60, 50, 60], (
-        "not 50, 50, 50, 60 — a campaign's next run queues behind the others"
-    )
-
-
 def test_no_queue_jumping_past_a_wide_waiter():
     # A 4-card run holds half the box. An older tp=8 ask waits for the whole
     # machine; a younger tp=2 that would fit the free half must not take it.
@@ -590,19 +469,6 @@ def test_no_queue_jumping_past_a_wide_waiter():
     assert [c for c, _ in _runs(factory)] == [70], "the tp=2 did not slip in front"
 
 
-def test_a_tuning_campaign_respects_a_submissions_hold():
-    sub, campaign, candidate = _never_placed()
-    campaign.window_end = datetime.now(UTC) + timedelta(hours=11)
-    campaign.override_until = campaign.window_end
-    ctrl, factory = _stack([_machine(), sub, campaign, candidate,
-                            *_tuning(50, configs=[{"tp": 2}], created_ago_min=600)])
-    _place(ctrl, factory)
-    assert [c for c, _ in _runs(factory)] == [10], (
-        "the submission's own run is placed; the older tuning campaign does not "
-        "take the machine the submission was admitted to"
-    )
-
-
 def test_a_sharing_submission_waits_beside_a_run_that_does_not_share():
     blocker = Run(id=900, campaign_id=70, candidate_id=7000, machine_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3])
@@ -618,43 +484,6 @@ def test_a_sharing_submission_waits_beside_a_run_that_does_not_share():
         refreshed = s.get(BaselineSubmission, 1)
         assert refreshed.status == BaselineSubmissionStatus.QUEUED.value
         assert "does not share" in queued_reason(s, refreshed)
-
-
-def test_abort_pulls_the_window_then_concludes():
-    moment = datetime.now(UTC)
-    sub = _submission(status=BaselineSubmissionStatus.RUNNING.value, campaign_id=10,
-                      abort_requested_at=moment)
-    campaign = Campaign(
-        id=10, owner_id=1, name="baseline #1", engine="sglang", image="img",
-        model_path="/m", served_model_name="glm-5",
-        search_space={"base": dict(ARGS)}, status=CampaignStatus.ACTIVE.value,
-        window_start=moment,
-        window_end=moment + timedelta(hours=2),
-        override_until=moment + timedelta(hours=2),
-    )
-    live = Run(id=30, campaign_id=10, candidate_id=20, machine_id=1,
-               status=RunStatus.BENCHING.value, gpu_indices=[0, 1])
-    ctrl, factory = _stack([_machine(), sub, campaign, live])
-
-    _advance(ctrl, factory)
-    with factory() as s:
-        pulled = s.get(Campaign, 10)
-        assert pulled.window_end <= datetime.now(UTC).replace(tzinfo=None) or (
-            pulled.window_end.tzinfo and pulled.window_end <= datetime.now(UTC)
-        ), "the window is pulled shut so _enforce_windows kills the run"
-        assert s.get(BaselineSubmission, 1).status == (
-            BaselineSubmissionStatus.RUNNING.value
-        ), "still winding down while the run is live"
-        # The run ends (as _enforce_windows would make it).
-        s.get(Run, 30).status = RunStatus.KILLED.value
-        s.commit()
-
-    _advance(ctrl, factory)
-    with factory() as s:
-        assert s.get(BaselineSubmission, 1).status == (
-            BaselineSubmissionStatus.ABORTED.value
-        )
-        assert s.get(Campaign, 10).status == CampaignStatus.DONE.value
 
 
 def test_a_queued_abort_needs_no_campaign_at_all():
@@ -692,7 +521,7 @@ def test_a_completed_but_not_passed_benchmark_is_still_a_measurement():
                     metrics={TARGET: 123.0}, score=55.0, raw=_RAW_NOT_PASSED)
     ctrl, factory = _stack(
         _finished_campaign_rows(run_status=RunStatus.FAILED.value, with_result=False,
-                                extra=[result])
+                                extra=[result], job_status=JobStatus.DONE.value)
     )
     _advance(ctrl, factory)
     with factory() as s:
@@ -864,11 +693,11 @@ def test_a_queued_submission_knows_who_is_ahead_of_it_in_line():
     _ctrl, factory = _stack(rows)
     with factory() as s:
         second = s.get(BaselineSubmission, 2)
-        assert ahead_of(s, second, usable_for(s, second)) == [
-            "campaign “tuning 50”", "submission #1",
-        ], "oldest first; a younger campaign and another card type are not ahead"
+        assert ahead_of(s, second, usable_for(s, second)) == ["submission #1"], (
+            "oldest first; old campaigns queue no work, another card type is not ahead"
+        )
         first = s.get(BaselineSubmission, 1)
-        assert ahead_of(s, first, usable_for(s, first)) == ["campaign “tuning 50”"]
+        assert ahead_of(s, first, usable_for(s, first)) == []
 
 
 def test_a_config_the_platform_refuses_fails_the_entry_with_the_reason():

@@ -46,17 +46,21 @@ def _seed(factory, *, pinned: list[str]) -> None:
                     state=MachineState.AVAILABLE.value, gpu_count=8,
                 )
             )
-        session.add(
-            Campaign(
-                id=1, owner_id=1, name="single", engine="sglang", image="img",
-                model_path="/models/m", served_model_name="m",
-                search_space={"grid": {"tp_size": [2]}},
-                machine_names=pinned,
-                status=CampaignStatus.ACTIVE.value,
-            )
+        session.flush()
+        from app.control.orchestrator import jobs as job_book
+        from app.control.recipe.legacy import from_fields
+        from app.ledger import configs as ledger_configs
+
+        recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                             engine_args={"tp_size": 2})
+        config = ledger_configs.record(session, recipe, {}, model="m", origin_kind="recipe")
+        job_book.create_job(
+            session, config=config, benchmark_slug="bench",
+            machine_names=pinned or ["gpu-01", "gpu-02"],
+            model_path="/models/m", actor="u", origin_kind="api", share_machine=True,
         )
-        # A second campaign carries the gang run; DRAFT so the tick does not
-        # plan any work for it. Its run is what occupies the machines.
+        # An old campaign carries the gang run: its run is what occupies the
+        # machines.
         session.add(
             Campaign(
                 id=2, owner_id=1, name="gang-owner", engine="sglang", image="img",
@@ -206,16 +210,13 @@ def test_a_live_gang_occupies_every_member_and_a_finished_one_does_not():
 
 def test_a_member_of_a_live_gang_takes_no_single_node_work():
     factory = _db()
-    _seed(factory, pinned=["gpu-02"])  # the campaign wants the WORKER machine
+    _seed(factory, pinned=["gpu-02"])  # the job wants the WORKER machine
     _gang(factory)
     supervisor = _supervisor(factory)
 
-    with factory() as session:
-        assert supervisor._startable_slots(session, session.get(Campaign, 1)) == 0
-
     supervisor.tick()
     with factory() as session:
-        placed = session.scalars(select(Run).where(Run.campaign_id == 1)).all()
+        placed = session.scalars(select(Run).where(Run.job_id == 1)).all()
         assert placed == [], "nothing may be placed on a machine a gang is using"
 
 
@@ -227,16 +228,13 @@ def test_a_member_is_an_ordinary_machine_when_no_gang_is_live():
     run_id = _gang(factory, status=RunStatus.SUCCEEDED.value)
     supervisor = _supervisor(factory)
 
-    with factory() as session:
-        assert supervisor._startable_slots(session, session.get(Campaign, 1)) == 8
-
     supervisor.tick()
     with factory() as session:
         placed = session.scalars(
-            select(Run).where(Run.campaign_id == 1, Run.id != run_id)
+            select(Run).where(Run.job_id == 1, Run.id != run_id)
         ).all()
         assert len(placed) == 1
-        assert placed[0].machine_id == 2  # the member the campaign pinned
+        assert placed[0].machine_id == 2  # the member the job named
 
 
 def test_benching_a_gang_is_still_live():

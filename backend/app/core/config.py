@@ -18,14 +18,6 @@ class Settings(BaseSettings):
     # page. Off: an admin adds users on the Account page.
     allow_signup: bool = True
 
-    # Campaigns, policies, search spaces and objectives: deprecated, replaced
-    # by workspaces and jobs (/api/v1). On (this release's default), they work
-    # as before and their routes say they are deprecated. Off: their routes
-    # are not served, the worker never plans, schedules or advances a
-    # campaign or a policy session, and the UI leaves their pages out. What
-    # they recorded (runs, results, old Hub entries) stays readable either way.
-    legacy_campaigns: bool = True
-
     # Installed plugins to enable, comma-separated entry-point names
     # (app/plugins.py, docs/plugins.md). Installed but unlisted ones stay off.
     plugins: str = ""
@@ -76,8 +68,6 @@ class Settings(BaseSettings):
     # The window a drafted campaign runs in when its author names none
     # (POST /campaigns/draft). Empty = no clock: the draft starts when started.
     default_daily_start: str = ""
-    default_daily_end: str = ""
-    default_schedule_timezone: str = ""
     # Run LLMBench's own endpoint probe before submitting (near-free, and it
     # tests reachability from the benchmark platform's network position).
     llmbench_preflight: bool = True
@@ -108,11 +98,6 @@ class Settings(BaseSettings):
     # point back at what produced it. Empty means no link is sent.
     public_ui_url: str = ""
 
-    # Below this, a difference from the baseline is not distinguishable from
-    # run-to-run variance. Measured on node-24 with the long benchmark: four runs
-    # of the same config spanned 0.24%, so 1% is ~4x the observed noise.
-    # Raise it for shorter/noisier benchmarks.
-    report_noise_threshold_pct: float = 1.0
     # The agent API (/api/agent/v1) and the Reports pages. Off by default: not
     # yet proven on tuning campaigns.
     agent_api_enabled: bool = False
@@ -152,22 +137,6 @@ class Settings(BaseSettings):
     # of {name, image, version?, description?, repoUrl?, gpusInContainer?,
     # needsModel?}. The chart's `defaultPolicies` writes it.
     default_policies: str = ""
-    policy_heartbeat_interval_seconds: int = 30
-    policy_heartbeat_timeout_seconds: int = 180
-    # A wedged policy (silent but container alive) is failed at 2x the timeout;
-    # a dead container is failed as soon as the driver reports it gone.
-    policy_finalize_grace_seconds: int = 300
-    # Productivity watchdog default when a campaign does not set its own
-    # search_idle_timeout_s: how long a SEARCHING session may sit with nothing
-    # running and no delegated request before earning an idle strike.
-    policy_search_idle_seconds: int = 300
-    # A session's token lasts until its window's end plus this grace (and
-    # follows the window when it moves), then dies; once the session ends, the
-    # grace counts from then. The max applies only to a session with no
-    # window to bound it.
-    policy_token_grace_hours: int = 1
-    policy_token_max_hours: int = 48
-    policy_state_max_bytes: int = 16 * 1024 * 1024
     # Two clocks for a run that is coming up, because pulling a cold multi-GB
     # engine image is not the same failure as a wedged model load:
     #
@@ -187,10 +156,6 @@ class Settings(BaseSettings):
     # Substrates that cannot distinguish the two phases (ssh_docker) fall back to
     # the campaign's single ready timeout, unchanged.
     image_pull_timeout_minutes: int = 45
-    # How long a launched policy container may take to send its first
-    # heartbeat. A small image with no model in it: minutes, not the hours an
-    # engine may need.
-    policy_start_timeout_minutes: int = 30
     # The engine vocabulary (control/engines/vocabulary_store.py): how long the
     # job that reads an image's flags and env vars may take (it imports the
     # engine, torch included), and where the engine's docs are fetched from to
@@ -458,7 +423,6 @@ class Settings(BaseSettings):
     # nodes reach what the policy calls, such as an agent policy's LLM
     # endpoint. A self-serving policy follows its machine's selector instead.
     k8s_policy_node_selector: str = ""
-
 
 @lru_cache
 def get_settings() -> Settings:

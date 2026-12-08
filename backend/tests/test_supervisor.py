@@ -4,7 +4,6 @@ Verifies the supervisor drives a run pending → … → succeeded, releases the
 machine, records results, and that a crashing container is classified."""
 
 import time
-from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -17,16 +16,12 @@ from app.control.launch.base import (
 )
 from app.control.orchestrator.container_logs import GAP_MARK, with_head
 from app.control.orchestrator.supervisor import Supervisor
-from app.control.search import CandidateConfig
 from app.db.base import Base
 from app.db.models import (
     TERMINAL_RUN_STATES,
-    Campaign,
-    CampaignStatus,
-    Candidate,
-    CandidateStatus,
     Event,
-    LeaseState,
+    Job,
+    JobStatus,
     Machine,
     MachineState,
     Result,
@@ -142,6 +137,12 @@ class BenchFailedEvaluator(Evaluator):
 
 
 def make_supervisor(crash: bool = False, instant_ready: bool = False, bench=None):
+    """A platform with one 8-card machine and one queued job on it: tp 2 of
+    model m on sglang, measured on the benchmark "bench"."""
+    from app.control.orchestrator import jobs as job_book
+    from app.control.recipe.legacy import from_fields
+    from app.ledger import configs as ledger_configs
+
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
@@ -153,13 +154,13 @@ def make_supervisor(crash: bool = False, instant_ready: bool = False, bench=None
                 state=MachineState.AVAILABLE.value, gpu_count=8,
             )
         )
-        session.add(
-            Campaign(
-                id=1, owner_id=1, name="c", engine="sglang", image="img",
-                model_path="/models/m", served_model_name="m",
-                search_space={"grid": {"tp_size": [2]}},
-                status=CampaignStatus.ACTIVE.value,
-            )
+        session.flush()
+        recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                             engine_args={"tp_size": 2})
+        config = ledger_configs.record(session, recipe, {}, model="m", origin_kind="recipe")
+        job_book.create_job(
+            session, config=config, benchmark_slug="bench", machine_names=["gpu-01"],
+            model_path="/models/m", actor="u", origin_kind="api",
         )
         session.commit()
     supervisor = Supervisor(
@@ -170,6 +171,11 @@ def make_supervisor(crash: bool = False, instant_ready: bool = False, bench=None
     )
     supervisor.driver = FakeDriver(crash=crash, instant_ready=instant_ready)
     return supervisor, factory
+
+
+def _job_status(factory) -> str:
+    with factory() as session:
+        return session.get(Job, 1).status
 
 
 def _run_status(factory) -> str | None:
@@ -205,29 +211,7 @@ def test_happy_path_to_succeeded():
         assert machine.state == MachineState.AVAILABLE.value
         results = session.scalars(select(Result)).all()
         assert {r.source for r in results} == {"health", "llmbench"}
-        campaign = session.get(Campaign, 1)
-        # single-point grid exhausted and no live runs -> campaign done
-        supervisor.tick()
-        session.refresh(campaign)
-        assert campaign.status == CampaignStatus.DONE.value
-
-
-def test_a_campaign_activated_mid_tick_is_planned_not_finished(monkeypatch):
-    """The API can make a campaign active after a tick's _plan has run and
-    before its _schedule does. Regression: _schedule then saw no candidates and
-    marked it DONE without ever running it (the demo's campaign, force-started
-    the moment the worker came up)."""
-    supervisor, factory = make_supervisor()
-    real_plan = supervisor._plan
-    monkeypatch.setattr(supervisor, "_plan", lambda session: None)  # not active yet at _plan
-
-    supervisor.tick()
-    with factory() as session:
-        assert session.get(Campaign, 1).status == CampaignStatus.ACTIVE.value
-
-    monkeypatch.setattr(supervisor, "_plan", real_plan)
-    supervisor.tick()
-    assert _run_status(factory) == RunStatus.LAUNCHING.value
+        assert session.get(Job, 1).status == JobStatus.DONE.value
 
 
 def test_instantly_ready_service_skips_waiting_state():
@@ -307,28 +291,6 @@ def test_a_launch_whose_output_is_garbage_fails_as_such():
         assert run.failure_class == "garbage_output" and "1 of 10" in run.error
 
 
-def test_a_paused_campaign_freezes_its_expired_lease():
-    """Seen live: an operator hit Pause meaning to end a lease.
-    The lease kept its own clock, expired, and auto-drained. Paused means
-    frozen: an overdue lease held only by a paused campaign is left untouched."""
-    supervisor, factory = make_supervisor()
-    with factory() as session:
-        session.get(Campaign, 1).status = CampaignStatus.PAUSED.value
-        machine = session.get(Machine, 1)
-        machine.lease_state = LeaseState.ACTIVE.value
-        machine.lease_due_at = datetime.now(UTC) - timedelta(minutes=1)  # overdue
-        session.commit()
-
-    supervisor.tick()
-
-    with factory() as session:
-        machine = session.get(Machine, 1)
-        assert machine.lease_state == LeaseState.ACTIVE.value, "a frozen lease must not drain"
-        assert not session.scalars(
-            select(Event).where(Event.kind == "lease_end_requested")
-        ).first(), "no auto hand-back while frozen"
-
-
 def test_infrastructure_failures_give_the_candidate_another_chance():
     """An ssh timeout says nothing about the config. Losing a candidate to one
     means the night silently tests less than it was asked to."""
@@ -344,11 +306,7 @@ def test_infrastructure_failures_give_the_candidate_another_chance():
         run = session.scalars(select(Run)).first()
         assert run.status == RunStatus.FAILED.value
         assert run.failure_class == "ssh_timeout"
-        candidate = session.get(Candidate, run.candidate_id)
-        assert candidate.status == CandidateStatus.VALID.value, "must be retryable"
-        assert session.scalars(
-            select(Event).where(Event.kind == "candidate_requeued")
-        ).first() is not None
+        assert session.get(Job, 1).status == JobStatus.QUEUED.value, "must be retryable"
 
 
 def test_a_supervisor_crash_explains_itself_on_the_run():
@@ -385,9 +343,9 @@ def test_our_own_crashes_are_not_retried():
     with factory() as session:
         run = session.scalars(select(Run)).first()
         assert run.failure_class == "supervisor_error"
-        assert session.get(Candidate, run.candidate_id).status == (
-            CandidateStatus.EXHAUSTED.value
-        ), "a deterministic crash must not consume the night in retries"
+        assert session.get(Job, 1).status == JobStatus.FAILED.value, (
+            "a deterministic crash must not be retried"
+        )
 
 
 def test_a_configs_own_failure_is_not_retried():
@@ -399,8 +357,7 @@ def test_a_configs_own_failure_is_not_retried():
     with factory() as session:
         run = session.scalars(select(Run)).first()
         assert run.failure_class == "oom"
-        candidate = session.get(Candidate, run.candidate_id)
-        assert candidate.status == CandidateStatus.EXHAUSTED.value
+        assert session.get(Job, 1).status == JobStatus.FAILED.value
 
 
 def test_retries_are_bounded():
@@ -414,13 +371,11 @@ def test_retries_are_bounded():
     with factory() as session:
         runs = session.scalars(select(Run)).all()
         assert len(runs) == 3, f"bounded at 3 attempts, got {len(runs)}"
-        assert session.scalars(
-            select(Event).where(Event.kind == "candidate_given_up")
-        ).first() is not None
+        assert session.get(Job, 1).status == JobStatus.FAILED.value
 
 
-def test_campaign_only_uses_its_pinned_machines():
-    """Regression: a GPU campaign was scheduled onto an unrelated free box."""
+def test_a_job_only_uses_its_named_machines():
+    """Regression: work was scheduled onto an unrelated free box."""
     supervisor, factory = make_supervisor()
     with factory() as session:
         session.add(
@@ -429,7 +384,7 @@ def test_campaign_only_uses_its_pinned_machines():
                 state=MachineState.AVAILABLE.value, gpu_count=8,
             )
         )
-        session.get(Campaign, 1).machine_names = ["other-box"]
+        session.get(Job, 1).machine_names = ["other-box"]
         session.commit()
 
     supervisor.tick()
@@ -439,16 +394,11 @@ def test_campaign_only_uses_its_pinned_machines():
         assert session.get(Machine, 1).state == MachineState.AVAILABLE.value
 
 
-def test_a_campaign_that_wants_the_machine_to_itself_waits_for_it():
+def test_a_job_that_wants_the_machine_to_itself_waits_for_it():
     """Busy is a live run, not a flag: `reserved` now only means "someone is
     here", which with sharing no longer implies "full"."""
     supervisor, factory = make_supervisor()
-    with factory() as session:
-        campaign = session.get(Campaign, 1)
-        campaign.machine_names = ["gpu-01"]
-        campaign.share_machine = False
-        campaign.search_space = {"grid": {"tp_size": [2, 4]}}
-        session.commit()
+    _grid(factory, [2, 4], share=False)
 
     supervisor.tick()  # one run starts and takes the machine
     supervisor.tick()  # the second must not join it
@@ -663,31 +613,6 @@ def test_user_stop_request_kills_run_and_releases_machine():
     assert supervisor.driver.torn_down == ["autotune-run-1"]
 
 
-def test_a_campaign_stop_gives_the_cut_off_configs_back():
-    """Stop, then Start, used to finish the campaign with the stopped configs
-    never measured. A campaign-level stop queues them again; a Stop on one run
-    stays final."""
-    supervisor, factory = make_supervisor()
-
-    supervisor.tick()  # launch
-    with factory() as session:
-        # What POST /campaigns/{id}/force-stop records: a pause, and a stop
-        # request per live run.
-        session.get(Campaign, 1).status = CampaignStatus.PAUSED.value
-        run = session.scalars(select(Run)).first()
-        session.add(Event(actor="alice", kind="stop_requested", run_id=run.id,
-                          payload={"reason": "force stop"}))
-        session.commit()
-    supervisor.tick()
-
-    with factory() as session:
-        assert len(session.scalars(select(Run)).all()) == 1, "paused: nothing relaunched"
-        run = session.scalars(select(Run)).first()
-        assert run.status == RunStatus.KILLED.value
-        assert run.failure_class == "released"
-        assert run.candidate.status == CandidateStatus.VALID.value
-
-
 def test_stopping_one_run_is_final_for_that_config():
     supervisor, factory = make_supervisor()
 
@@ -701,7 +626,7 @@ def test_stopping_one_run_is_final_for_that_config():
     with factory() as session:
         run = session.scalars(select(Run)).first()
         assert run.status == RunStatus.KILLED.value
-        assert run.candidate.status != CandidateStatus.VALID.value
+        assert session.get(Job, 1).status != JobStatus.QUEUED.value
 
 
 def _request_stop(factory):
@@ -713,31 +638,30 @@ def _request_stop(factory):
 
 
 def _grid(factory, values, gpu_count=8, share=True):
-    """Replace the fixture's candidates with one per value, widest first."""
+    """Replace the fixture's job with one queued job per tp value, in order."""
+    from app.control.orchestrator import jobs as job_book
+    from app.control.recipe.legacy import from_fields
+    from app.ledger import configs as ledger_configs
+
     with factory() as session:
-        campaign = session.get(Campaign, 1)
-        campaign.search_space = {"grid": {"tp_size": values}}
-        campaign.share_machine = share
+        session.delete(session.get(Job, 1))
         session.get(Machine, 1).gpu_count = gpu_count
-        for row in session.scalars(select(Candidate)).all():
-            session.delete(row)
         session.flush()
         for tp in values:
-            config = {"tp_size": tp}
-            session.add(
-                Candidate(
-                    campaign_id=campaign.id,
-                    config=config,
-                    config_hash=CandidateConfig(engine_args=config).hash,
-                    status=CandidateStatus.VALID.value,
-                )
+            recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                                 engine_args={"tp_size": tp})
+            config = ledger_configs.record(session, recipe, {}, model="m",
+                                           origin_kind="recipe")
+            job_book.create_job(
+                session, config=config, benchmark_slug="bench", machine_names=["gpu-01"],
+                model_path="/models/m", actor="u", origin_kind="api", share_machine=share,
             )
         session.commit()
 
 
-def test_a_mixed_width_grid_fills_the_machine_in_one_tick():
-    """8 cards running one tp=2 config wastes six of them all night. Widest
-    first: tp=4 takes 0-3, then the two tp=2s take 4-5 and 6-7."""
+def test_jobs_of_mixed_widths_fill_the_machine_in_one_tick():
+    """Each job takes the lowest free cards, in arrival order: tp=4 takes
+    0-3, then the two tp=2s take 4-5 and 6-7."""
     supervisor, factory = make_supervisor()
     _grid(factory, [4, 2, 2])
 
@@ -747,26 +671,24 @@ def test_a_mixed_width_grid_fills_the_machine_in_one_tick():
         runs = session.scalars(select(Run).order_by(Run.id)).all()
         assert len(runs) == 3
         cards = [r.gpu_indices for r in runs]
-        assert cards[0] == [0, 1, 2, 3], "the widest candidate is placed first"
+        assert cards[0] == [0, 1, 2, 3], "the first job is placed first"
         assert sorted(sum(cards, [])) == list(range(8)), "every card used exactly once"
         ports = [r.service_port for r in runs]
         assert len(set(ports)) == 3, "co-tenants share a host network namespace"
         assert session.get(Machine, 1).state == MachineState.RESERVED.value
 
 
-def test_a_candidate_too_wide_for_the_remaining_cards_waits():
+def test_a_job_too_wide_for_the_remaining_cards_waits():
     supervisor, factory = make_supervisor()
-    _grid(factory, [4, 4, 2], gpu_count=8)
+    _grid(factory, [4, 4, 2, 2], gpu_count=6)
 
     supervisor.tick()
 
     with factory() as session:
         runs = session.scalars(select(Run).order_by(Run.id)).all()
-        assert [r.gpu_indices for r in runs] == [[0, 1, 2, 3], [4, 5, 6, 7]]
-        waiting = session.scalars(
-            select(Candidate).where(Candidate.status == CandidateStatus.VALID.value)
-        ).all()
-        assert len(waiting) == 1, "the tp=2 waits rather than being squeezed in"
+        assert [r.gpu_indices for r in runs] == [[0, 1, 2, 3]], (
+            "the second tp=4 waits for its cards, and nothing behind it jumps the queue"
+        )
 
 
 def test_sharing_off_means_one_run_owns_the_whole_machine():
@@ -780,7 +702,7 @@ def test_sharing_off_means_one_run_owns_the_whole_machine():
         assert len(runs) == 1
         # Still pinned to exactly the cards the config asks for: the rest sit
         # idle because that is what turning sharing off means.
-        assert runs[0].gpu_indices == [0, 1, 2, 3]
+        assert runs[0].gpu_indices == [0, 1]
 
 
 def test_the_machine_is_released_only_when_the_last_co_tenant_leaves():
@@ -837,22 +759,6 @@ def test_a_run_holding_unrecorded_cards_blocks_co_tenants():
         assert len(live) == 1, "nothing may join a run whose cards are unknown"
 
 
-def test_a_pre_sharing_run_still_owns_its_campaign_port():
-    """Run 47 failed with port_conflict: the co-tenant recorded port 0, so the
-    scheduler handed the same 28200 to the next run."""
-    supervisor, factory = make_supervisor()
-    _grid(factory, [2, 2])
-    supervisor.tick()
-
-    with factory() as session:
-        first = session.scalars(select(Run).order_by(Run.id)).first()
-        first.service_port = 0  # pre-sharing run, listening on the campaign port
-        session.commit()
-        campaign = session.get(Campaign, 1)
-        live = [session.scalars(select(Run).order_by(Run.id)).first()]
-        assert supervisor._free_port(campaign, live) != campaign.service_port
-
-
 class WedgedPodDriver(FakeDriver):
     """A workload that never starts and leaves no log — but whose substrate
     knows exactly why (a pod Pending on a cordoned node)."""
@@ -889,8 +795,9 @@ def test_ready_timeout_defers_to_the_substrates_reason():
         assert run.status == RunStatus.FAILED.value
         assert run.failure_class == "unschedulable"
         assert "unschedulable" in run.error
-        # Infrastructure, not the config's fault: the candidate is queued again.
-        assert run.candidate.status == CandidateStatus.VALID.value
+        # Infrastructure, not the config's fault: the job is queued again.
+        supervisor.tick()
+    assert _job_status(factory) == JobStatus.QUEUED.value
 
 
 class RefusedArgsDriver(FakeDriver):

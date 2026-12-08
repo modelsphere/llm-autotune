@@ -191,38 +191,6 @@ def test_teardown_deletes_the_job_not_the_engine_object():
 # -- self-served benchmarks need an address -----------------------------------
 
 
-def test_a_cluster_machine_refuses_a_self_served_benchmark():
-    """POST /benchmarks measures something the POLICY serves itself, from
-    `http://{machine.host}:{port}`. On k8s `host` is blank (placement is the
-    scheduler's job) and a policy pod has no Service, so the URL would come out
-    as `http://:28200` and fail hours later inside LLMBench. Say so up front."""
-    from fastapi import HTTPException
-
-    from app.api.policy_sessions import _require_self_serving_is_reachable
-
-    class _M:
-        name = "pool-a"
-        host = ""
-
-    try:
-        _require_self_serving_is_reachable(_M())
-    except HTTPException as exc:
-        assert exc.status_code == 409
-        assert "POST /launches" in exc.detail   # points at the path that works
-    else:
-        raise AssertionError("a hostless machine must not be accepted")
-
-
-def test_an_ssh_machine_is_unaffected():
-    from app.api.policy_sessions import _require_self_serving_is_reachable
-
-    class _M:
-        name = "gpu-01"
-        host = "10.0.0.9"
-
-    _require_self_serving_is_reachable(_M())  # no raise
-
-
 def test_a_delegated_policy_takes_only_the_declared_tolerations():
     pod = render_policy_job(_spec(), _clone(k8s_tolerations="dedicated=ml:NoSchedule"))
     tolerations = pod["spec"]["template"]["spec"]["tolerations"]

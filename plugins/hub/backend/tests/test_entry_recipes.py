@@ -197,7 +197,7 @@ def test_a_measured_recipe_entry_freezes_its_recipe():
     rows = _finished_campaign_rows()
     sub = _recipe_submission()
     sub.status = BaselineSubmissionStatus.RUNNING.value
-    sub.campaign_id, sub.machine_name = 10, "gpu-1"
+    sub.job_id, sub.machine_name = 40, "gpu-1"
     rows[1] = sub
     ctrl, factory = _stack(rows)
     _advance(ctrl, factory)
@@ -227,7 +227,7 @@ def test_a_measurement_records_what_its_run_ran_and_where_the_entry_came_from():
     rows = _finished_campaign_rows()
     sub = _recipe_submission()
     sub.status = BaselineSubmissionStatus.RUNNING.value
-    sub.campaign_id, sub.machine_name = 10, "gpu-1"
+    sub.job_id, sub.machine_name = 40, "gpu-1"
     sub.files = {"/opt/a.json": "1"}
     sub.source = {"kind": "tuning_agent", "workspace": "ws_1", "benchmark_hash": "aaaa1111"}
     rows[1] = sub
@@ -314,21 +314,3 @@ async def test_an_ascend_script_recipe_enters_as_written(stack):  # noqa: F811
     assert entry["engine"] == "vllm", "vLLM over two nodes: the chart's LWS spreads it"
 
 
-async def test_a_run_whose_recipe_cannot_be_rendered_is_still_measured(monkeypatch):
-    """The config hash is for the record: a run the recipe rendering does not
-    know keeps its measurement, with no hash."""
-    from autotune_hub.orchestrator import controller
-
-    def broken(*_a, **_k):
-        raise ValueError("no recipe shape for engine mindie")
-
-    monkeypatch.setattr(controller, "run_recipe", broken)
-
-    class _Db:
-        def get(self, *_a):
-            return None
-
-    class _Run:
-        id, candidate_id, image, files = 7, None, "x:y", {}
-
-    assert controller._ran(_Db(), object(), _Run()) == ""

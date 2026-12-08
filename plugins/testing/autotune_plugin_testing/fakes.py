@@ -17,7 +17,6 @@ from app.control.launch.base import (
 from app.evaluation.base import EvalOutcome, EvalStatus, Evaluator
 
 
-
 class NullDriver(DeploymentDriver):
     """Accepts launches and stays STARTING forever.
 
@@ -142,43 +141,3 @@ class StubEvaluator(Evaluator):
 
 
 
-def seed_candidates(session, campaign, space: dict | None = None, id_start: int = 900) -> list:
-    """Materialize a campaign's search space as candidate rows.
-
-    Search lives in an external policy container, so the platform proposes
-    nothing on its own: candidates normally arrive over the policy session
-    API. A test about EXECUTION — launching, sharing, retrying, tearing down
-    — should not have to run a policy to get something to execute, so this
-    enumerates the declared space the same way `coverage` does and inserts
-    the points directly. It is the platform's own expansion, not a fixture's
-    idea of one.
-
-    Ids start high so a test that also inserts candidates at explicit low ids
-    does not collide with these.
-    """
-    from app.control.search import CandidateConfig
-    from app.control.search.space import expand
-    from app.db.models import Candidate, CandidateStatus
-    from sqlalchemy import select
-
-    existing = session.scalars(
-        select(Candidate).where(Candidate.campaign_id == campaign.id)
-    ).all()
-    if existing:
-        return list(existing)  # the test built its own; leave them alone
-
-    rows = []
-    for offset, config in enumerate(
-        expand(space if space is not None else (campaign.search_space or {}))
-    ):
-        row = Candidate(
-            id=id_start + offset,
-            campaign_id=campaign.id,
-            config=config,
-            config_hash=CandidateConfig(engine_args=config).hash,
-            status=CandidateStatus.VALID.value,
-        )
-        session.add(row)
-        rows.append(row)
-    session.flush()
-    return rows

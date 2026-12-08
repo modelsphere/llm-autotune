@@ -61,10 +61,10 @@ from app.schemas.agent import (
     ResultsHeadline,
     ResultsPart,
     ScenarioLevel,
+    ScenarioMeasures,
     ScenarioOut,
     VerdictOut,
 )
-from app.schemas.policy import ScenarioMeasures
 
 logger = logging.getLogger(__name__)
 

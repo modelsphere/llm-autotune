@@ -401,18 +401,6 @@ def test_the_gate_reads_measure_redlines():
     assert (gate.ttft_ms, gate.ttft_percentile, gate.min_request_output_tps) == (3000, "p90", 20)
 
 
-def test_an_objective_naming_a_malformed_measure_is_refused_when_saved():
-    from fastapi import HTTPException
-
-    from app.api.objectives import _validate
-    from app.schemas.core import ObjectiveCreate
-
-    with pytest.raises(HTTPException, match="no statistic 'p95'"):
-        _validate(ObjectiveCreate(name="x", target_metric="ttft_ms@p95"))
-    _validate(ObjectiveCreate(name="y", target_metric="output_tpm_per_gpu"))
-    _validate(ObjectiveCreate(name="z", target_metric="replay.output_tpm_card_norm"))
-
-
 def test_the_editor_lists_every_measure_and_statistic_as_a_valid_reference():
     from app.measures.catalog import options
 

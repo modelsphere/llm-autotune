@@ -1,6 +1,6 @@
 import os
 
-from fastapi import Depends, FastAPI, Response
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -12,7 +12,6 @@ from app.api import (
     auth,
     baselines,
     benchmarks,
-    campaigns,
     catalog,
     catalog_export,
     clusters,
@@ -20,11 +19,7 @@ from app.api import (
     leases,
     machine_groups,
     machines,
-    objectives,
-    policies,
-    policy_sessions,
     runs,
-    search_spaces,
     settings,
     v1,
 )
@@ -48,11 +43,6 @@ Measures and tunes LLM serving (sglang, vLLM) on GPU cards the platform holds.
   benchmarks, runs, catalog export, settings.
 * **Plugins** add their own routes, e.g. the Baseline Hub under
   `/api/baseline-hub` (moving to `/api/v1/hub`).
-
-Campaigns, policies, search spaces and objectives are deprecated. They are
-listed here only while the install keeps them on
-(`AUTOTUNE_LEGACY_CAMPAIGNS`, on by default), and answer with a `Deprecation`
-header.
 
 ### Authentication
 
@@ -125,16 +115,6 @@ TAGS = [
 ]
 
 
-# The deprecated routes' tags, only while they are served.
-if get_settings().legacy_campaigns:
-    TAGS += [
-        {"name": "campaigns", "description": "Deprecated (workspaces replace them): search "
-         "runs, their schedule, candidates, results and reports."},
-        {"name": "search-spaces", "description": "Deprecated: reusable parameter grids."},
-        {"name": "objectives", "description": "Deprecated: what 'better' means, a target "
-         "metric plus redlines."},
-    ]
-
 
 class SpaStaticFiles(StaticFiles):
     """StaticFiles with SPA history-mode fallback: unknown paths (a hard
@@ -189,18 +169,6 @@ app.include_router(agent.router, prefix=api_prefix)
 app.include_router(settings.router, prefix=api_prefix)
 
 
-def _deprecated(response: Response) -> None:
-    """Campaigns, policies, search spaces and objectives are deprecated:
-    workspaces and jobs (/api/v1) replace them (RFC 9745's header)."""
-    response.headers["Deprecation"] = "true"
-    response.headers["Link"] = '</api/v1/workspaces>; rel="successor-version"'
-
-
-# Served only while the install keeps them on (Settings.legacy_campaigns).
-if get_settings().legacy_campaigns:
-    for _router in (campaigns.router, search_spaces.router, objectives.router,
-                    policies.router, policy_sessions.router):
-        app.include_router(_router, prefix=api_prefix, dependencies=[Depends(_deprecated)])
 # The product API (docs/rework/openapi.yaml), with its own error shape.
 v1.install(app)
 app.include_router(v1_setup.router, prefix=v1.V1_PREFIX)

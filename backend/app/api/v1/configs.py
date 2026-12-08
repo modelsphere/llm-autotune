@@ -254,8 +254,7 @@ def check(session: Session, ref: Any, cards: int | None = None) -> dict[str, Any
     storing it. Never refuses: the answer is the point."""
     from fnmatch import fnmatch
 
-    from app.campaign_rules import ALLOWED_ENGINES
-    from app.control.engines import rules
+    from app.control.engines import ALLOWED_ENGINES, rules
     from app.control.engines import vocabulary as vocab_mod
     from app.control.recipe.render import chart_commands
     from app.control.recipe.shape import shape

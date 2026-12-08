@@ -19,7 +19,7 @@ from app.control.recipe.campaign import config_cards, recipe_for, widest_cards
 from app.control.recipe.importer import NotARecipe, parse
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, User
+from app.db.models import User
 from app.main import app
 
 VARIANTS = Path(__file__).parent / "data" / "catalog_variants"
@@ -191,85 +191,6 @@ def _body(**extra):
     return {"name": "c", "model_path": "/data/qwen", "search_space": {}, **extra}
 
 
-@pytest.mark.asyncio
-async def test_a_campaign_from_a_variant_takes_its_engine_image_and_name(client):
-    resp = await client.post(
-        "/api/campaigns",
-        json=_body(
-            recipe_text=QWEN.read_text(),
-            search_space={"grid": {"mem_fraction_static": [0.8, 0.85], "prefill.page_size": [64]}},
-        ),
-    )
-    # prefill.* addresses a pd role; this recipe has none, but the address is valid.
-    assert resp.status_code == 200, resp.text
-    out = resp.json()
-    assert out["engine"] == "sglang"
-    assert out["image"] == "lmsysorg/sglang:v0.5.18-cu129"
-    assert out["served_model_name"] == "qwen"
-    assert out["recipe"]["values"]["extraArgs"][0] == "--tp-size=2"
-    async with client.db() as session:
-        campaign = await session.get(Campaign, out["id"])
-        assert Recipe.model_validate(campaign.recipe).flags()["tp"] == 2
-
-
-@pytest.mark.asyncio
-async def test_a_recipe_campaign_refuses_what_is_not_an_address(client):
-    resp = await client.post(
-        "/api/campaigns",
-        json=_body(
-            recipe_text=QWEN.read_text(),
-            search_space={"grid": {"values.nodeSelector.zone": ["a"], "pd.prefill.replicas": [1]}},
-        ),
-    )
-    assert resp.status_code == 422
-    assert "nodeSelector" in resp.text or "not an address" in resp.text
-
-
-@pytest.mark.asyncio
-async def test_env_and_volumes_live_in_the_recipe(client):
-    resp = await client.post(
-        "/api/campaigns",
-        json=_body(
-            recipe_text=QWEN.read_text(),
-            extra_env={"A": "1"},
-        ),
-    )
-    assert resp.status_code == 422 and "values.env" in resp.text
-
-
-@pytest.mark.asyncio
-async def test_a_campaign_without_a_recipe_still_needs_an_image(client):
-    resp = await client.post("/api/campaigns", json=_body(engine="sglang"))
-    assert resp.status_code == 422 and "image" in resp.text
-
-
-@pytest.mark.asyncio
-async def test_reading_a_recipe_says_what_it_would_launch(client):
-    resp = await client.post("/api/campaigns/recipe", json={"text": QWEN.read_text()})
-    assert resp.status_code == 200, resp.text
-    out = resp.json()
-    assert out["source"] == "variant" and out["engine"] == "sglang"
-    assert out["problems"] == [] and out["shape"]["total_gpus"] == 2
-    assert out["commands"]["engine"][:2] == ["sglang", "serve"]
-    assert "extraArgs" in out["yaml"]
-    bad = await client.post("/api/campaigns/recipe", json={"text": "hello: world"})
-    assert bad.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_a_range_is_pinned_later_and_an_exact_version_now(client):
-    ranged = await client.post("/api/campaigns", json=_body(recipe_text=QWEN.read_text()))
-    assert ranged.status_code == 200, ranged.text
-    assert ranged.json()["chart_version"] == ""
-    exact = QWEN.read_text().replace("version: '>=0.7.1'", "version: 0.9.26")
-    pinned = await client.post("/api/campaigns", json=_body(recipe_text=exact))
-    assert pinned.json()["chart_version"] == "0.9.26"
-    chosen = await client.post(
-        "/api/campaigns", json=_body(recipe_text=QWEN.read_text(), chart_version="0.9.20")
-    )
-    assert chosen.json()["chart_version"] == "0.9.20"
-
-
 def test_the_first_run_pins_what_the_operator_installed():
     from app.control.orchestrator.supervisor import Supervisor
 
@@ -311,31 +232,6 @@ def _catalog_transport():
         return httpx.Response(404)
 
     return httpx.MockTransport(handle)
-
-
-@pytest.mark.asyncio
-async def test_a_campaign_starts_from_a_catalog_variant_as_published(client, monkeypatch):
-    from app.control.catalog_export import catalog_index
-
-    transport = _catalog_transport()
-    models, variant = catalog_index.models, catalog_index.variant
-    monkeypatch.setattr(catalog_index, "models", lambda url: models(url, transport))
-    monkeypatch.setattr(
-        catalog_index, "variant", lambda url, n, v: variant(url, n, v, transport)
-    )
-    listed = (await client.get("/api/catalog/models")).json()["models"]
-    assert listed[0]["variants"] == [{"id": "sglang-tp2-h100", "version": "1.1.0"}]
-    got = (await client.get("/api/catalog/models/qwen3.6-35b-a3b/variants/sglang-tp2-h100")).json()
-    # The file as the catalog serves it, read at the variant's own commit.
-    assert got["text"] == QWEN.read_text()
-    assert got["source"] == "https://raw.example/abc123/models/qwen3.6-35b-a3b/sglang-tp2-h100.yaml"
-    resp = await client.post(
-        "/api/campaigns", json=_body(recipe_text=got["text"], recipe_source=got["ref"])
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["recipe_source"] == "qwen3.6-35b-a3b/sglang-tp2-h100@1.1.0"
-    missing = await client.get("/api/catalog/models/qwen3.6-35b-a3b/variants/nope")
-    assert missing.status_code == 404
 
 
 @pytest.mark.asyncio

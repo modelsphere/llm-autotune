@@ -12,7 +12,6 @@ job, not preflight's — a check that cannot be trusted is worse than no check,
 because people stop reading the ones next to it.
 """
 
-import json
 import logging
 import shlex
 from dataclasses import dataclass, field
@@ -460,33 +459,6 @@ def inspect_group(
     return out
 
 
-def parity_check(missing: list[dict], recorded: bool = True) -> Check:
-    """Flags production sets that this campaign does not.
-
-    A warning, never a failure: running with engine defaults is a legitimate
-    thing to test, and sometimes the point. But it is also how a config fails a
-    benchmark check production passes, so it should be a decision rather than
-    a discovery.
-    """
-    if not recorded:
-        return Check("parity", "Matches production", SKIP,
-                     "no production config recorded for this model on Baselines")
-    if not missing:
-        return Check("parity", "Matches production", PASS,
-                     "every flag production sets is set here too")
-    flags = ", ".join(
-        f"{m['flag']}={m['production']}" if m["production"] is not True else m["flag"]
-        for m in missing[:8]
-    )
-    more = f" (+{len(missing) - 8} more)" if len(missing) > 8 else ""
-    return Check(
-        "parity", "Matches production", WARN,
-        f"{len(missing)} flag(s) production sets that this campaign does not: {flags}{more}",
-        "Every candidate inherits the engine default for these. That is fine if it is "
-        "deliberate — and is how a config fails a check production passes if it is not.",
-    )
-
-
 def benchmark_check(
     key: str,
     label: str,
@@ -542,79 +514,8 @@ def benchmark_check(
     return Check(key, label, PASS, f"{slug} runs {', '.join(sorted(set(modules))) or 'nothing'}")
 
 
-def dataset_check(
-    profile: str,
-    verify_slug: str,
-    wired: dict[str, str] | None,
-    known_profiles: list[str] | None,
-) -> Check:
-    """Will the replay stage actually measure against the pinned dataset?
-
-    Two ways to configure this into silence, both of which look fine until the
-    morning. Pinning a profile the verify benchmark does not resolve means
-    every run replays something else — the pin holds, nothing obeys it. And a
-    benchmark that resolves a rolling profile with no pin at all is the
-    original problem: a campaign spanning two nights can be measured with two
-    different instruments and rank one against the other.
-    """
-    key, label = "dataset", "Replay dataset"
-    if not verify_slug:
-        return Check(key, label, PASS, "no replay stage")
-    if wired is None:
-        return Check(key, label, SKIP, "could not reach the benchmark platform to check")
-
-    resolves = wired.get(verify_slug, "")
-    if not profile:
-        if resolves:
-            return Check(
-                key, label, WARN,
-                f"{verify_slug} replays {resolves}, whichever build is current when each "
-                "run submits",
-                "A campaign spanning more than one night can be measured on two different "
-                "builds. Pin the profile to hold one for its whole life.",
-            )
-        return Check(key, label, PASS, "no dataset profile to pin")
-
-    if known_profiles is not None and profile not in known_profiles:
-        near = get_close_matches(profile, sorted(known_profiles), n=3, cutoff=0.5)
-        return Check(
-            key, label, FAIL, f"no collection profile named {profile}",
-            f"Did you mean {', '.join(near)}?" if near
-            else f"{len(known_profiles)} profile(s) exist on the platform.",
-        )
-    if not resolves:
-        return Check(
-            key, label, FAIL,
-            f"{verify_slug} does not resolve a collection profile, so pinning {profile} "
-            "changes nothing",
-            "Its replay module needs dataset_source: auto and dataset_profile set to "
-            f"{profile}.",
-        )
-    if resolves != profile:
-        return Check(
-            key, label, FAIL,
-            f"{verify_slug} replays {resolves}, not the pinned {profile}",
-            "Every run would be measured against a dataset the campaign is not holding, "
-            "and every result would be flagged as not comparable.",
-        )
-    return Check(key, label, PASS, f"{verify_slug} replays {profile}, pinned for this campaign")
-
-
-def space_check(candidate_count: int, errors: list[str]) -> Check:
-    if errors:
-        return Check("space", "Search space", FAIL, "; ".join(errors))
-    if candidate_count == 0:
-        return Check("space", "Search space", FAIL, "expands to no candidates")
-    return Check("space", "Search space", PASS,
-                 f"{candidate_count} candidate(s) to try")
-
-
 def summarize(machine_name: str, checks: list[Check]) -> dict:
     return Preflight(machine=machine_name, checks=checks).as_dict()
-
-
-def as_json(checks: list[Check]) -> str:
-    return json.dumps([c.as_dict() for c in checks], indent=2)
 
 
 # -- what LLMBench and the space say, shared with plugins' own preflights ------
@@ -629,47 +530,6 @@ def benchmark_catalog(client: Any) -> dict[str, list[str]] | None:
     except Exception as exc:  # unreachable, unauthorized, shape changed
         logger.info("preflight could not list benchmarks: %s", exc)
         return None
-
-
-def dataset_wiring(client: Any) -> tuple[dict[str, str] | None, list[str] | None]:
-    """Which profile each benchmark replays, and which profiles exist.
-
-    Both None when LLMBench could not be asked — same rule as the benchmark
-    catalog: a fact about the platform right now is never a verdict on a
-    campaign, so the check degrades to SKIP rather than blocking a night.
-    """
-    try:
-        wired = client.dataset_profiles_by_benchmark()
-    except Exception as exc:
-        logger.info("preflight could not read benchmark datasets: %s", exc)
-        return None, None
-    try:
-        from app.datasets.profiles import DatasetProfileClient
-
-        profiles = DatasetProfileClient(client).names()
-    except Exception as exc:
-        # The wiring check still works without the list; only the "does this
-        # profile exist" half is lost.
-        logger.info("preflight could not list dataset profiles: %s", exc)
-        profiles = None
-    return wired, profiles
-
-
-def widest_candidate(search_space: dict, recipe: dict | None = None) -> int:
-    """Cards the largest configuration in this space would occupy, on the
-    recipe when the campaign has one."""
-    try:
-        from types import SimpleNamespace
-
-        from app.control.recipe.campaign import widest_cards
-        from app.control.search.space import expand
-        from app.control.search.validation import cards_used
-
-        if recipe:
-            return widest_cards(SimpleNamespace(recipe=recipe, search_space=search_space or {}))
-        return max((cards_used(c) for c in expand(search_space or {})), default=0)
-    except Exception:
-        return 0
 
 
 def lease_check(warning: dict) -> Check:

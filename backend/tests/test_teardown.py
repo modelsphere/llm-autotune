@@ -15,10 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from app.control.orchestrator.supervisor import Supervisor
 from app.db.base import Base
 from app.db.models import (
-    Campaign,
-    CampaignStatus,
-    Candidate,
-    CandidateStatus,
+    Job,
     Machine,
     MachineState,
     Run,
@@ -112,12 +109,16 @@ def test_a_container_that_never_dies_quarantines_the_machine():
         run = session.scalars(select(Run)).first()
         assert run.teardown_pending is False  # stopped retrying
         # A quarantined machine is no longer offered to scheduling.
-        assert sup._usable_machines(session, session.get(Campaign, 1)) == []
+        assert sup._job_machines(session, session.get(Job, 1)) == []
 
 
 def _occupancy_env():
     """A machine with one finished-but-not-yet-torn-down run on cards [0, 1],
-    and a fresh candidate waiting — the exact A→B collision setup."""
+    and a job waiting — the exact A→B collision setup."""
+    from app.control.orchestrator import jobs as job_book
+    from app.control.recipe.legacy import from_fields
+    from app.ledger import configs as ledger_configs
+
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
@@ -129,36 +130,24 @@ def _occupancy_env():
                 state=MachineState.RESERVED.value,
             )
         )
-        session.add(
-            Campaign(
-                id=1, owner_id=1, name="c", engine="sglang", image="img",
-                model_path="/m", served_model_name="m",
-                search_space={"grid": {"tp_size": [2]}},
-                status=CampaignStatus.ACTIVE.value,
-            )
-        )
         # The dying run: terminal, but its container is not confirmed gone, so
         # it still owns cards 0 and 1.
         session.add(
             Run(
-                id=1, campaign_id=1, candidate_id=1, machine_id=1,
+                id=1, machine_id=1,
                 kind=RunKind.EXPERIMENT.value, status=RunStatus.SUCCEEDED.value,
                 gpu_indices=[0, 1], service_port=28200,
                 container_name="autotune-run-1", teardown_pending=True,
             )
         )
-        session.add(
-            Candidate(
-                id=1, campaign_id=1, config={"tp_size": 2}, config_hash="h1",
-                status=CandidateStatus.EXHAUSTED.value,
-            )
-        )
+        session.flush()
         # The next config, ready to place.
-        session.add(
-            Candidate(
-                id=2, campaign_id=1, config={"tp_size": 2}, config_hash="h2",
-                status=CandidateStatus.VALID.value,
-            )
+        recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                             engine_args={"tp_size": 2})
+        config = ledger_configs.record(session, recipe, {}, model="m", origin_kind="recipe")
+        job_book.create_job(
+            session, config=config, benchmark_slug="bench", machine_names=["gpu-01"],
+            model_path="/m", actor="u", origin_kind="api", share_machine=True,
         )
         session.commit()
     sup = Supervisor(
@@ -172,13 +161,11 @@ def _occupancy_env():
 def test_a_draining_run_keeps_its_cards_reserved_for_the_next_placement():
     sup, factory = _occupancy_env()
     with factory() as session:
-        placed = sup._start_one(session, session.get(Campaign, 1))
+        placed = sup.place_job(session, session.get(Job, 1))
         session.commit()
     assert placed is True
     with factory() as session:
-        new_run = session.scalars(
-            select(Run).where(Run.candidate_id == 2)
-        ).first()
+        new_run = session.scalars(select(Run).where(Run.job_id == 1)).first()
         # It must NOT reuse the dying run's cards; the packer skips [0, 1].
         assert new_run is not None
         assert new_run.gpu_indices == [2, 3]

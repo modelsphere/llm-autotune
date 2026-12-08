@@ -147,7 +147,7 @@ def test_tick_steps_run_before_the_platforms_own_work(monkeypatch):
     supervisor, _ = _supervisor()
     order: list[str] = []
     monkeypatch.setattr(
-        supervisor, "_advance_campaign_schedules", lambda session: order.append("platform")
+        supervisor, "_advance_leases", lambda session: order.append("platform")
     )
     plugin = Plugin(
         name="first",

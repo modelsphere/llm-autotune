@@ -44,15 +44,6 @@ PROBE = "probe"
 DEFAULT_VERIFY_MAX_RUN_MINUTES = 180
 
 
-def is_staged(campaign: Campaign) -> bool:
-    """Does this campaign have a second, expensive stage at all?
-
-    Both halves are required: a slug with no top-k would verify nothing, and a
-    top-k with no slug would re-run the cheap benchmark and call it proof.
-    """
-    return bool(campaign.verify_benchmark_slug) and campaign.verify_top_k > 0
-
-
 def stage_of(candidate: Candidate | None) -> str:
     """Which stage a candidate — and so the run carrying it — belongs to."""
     if candidate is not None and candidate.kind == CandidateKind.VERIFICATION.value:
@@ -70,11 +61,6 @@ def is_probe(run: Run) -> bool:
     if getattr(run, "job_id", None) is not None:
         return False
     return bool(getattr(run, "benchmark_slug", "") or "")
-
-
-def suite_of_run(run: Run) -> str:
-    """What a policy's benchmark answers as its suite."""
-    return PROBE if is_probe(run) else stage_of_run(run)
 
 
 def benchmark_slug(campaign: Campaign, stage: str) -> str:
@@ -106,10 +92,6 @@ def objective(campaign: Campaign, stage: str) -> dict[str, Any]:
     # again) ran the campaign's own benchmark, so the campaign's objective
     # judges it.
     return campaign.objective or {}
-
-
-def objective_of_run(run: Run) -> dict[str, Any]:
-    return objective(run.campaign, stage_of_run(run))
 
 
 def max_run_minutes(campaign: Campaign, stage: str, default: int) -> int:

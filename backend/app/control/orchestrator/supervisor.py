@@ -19,8 +19,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import plugins, quality
-from app.control.baseline import resolve_baseline
+from app import plugins
 from app.control.engines.env_keys import split_env
 from app.control.launch import (
     DeploymentDriver,
@@ -43,10 +42,8 @@ from app.control.launch.failures import (
     is_transient_placement,
     restart_kind,
 )
-from app.control.managed import stop_reason
 from app.control.orchestrator import allocations as alloc_book
 from app.control.orchestrator import jobs as job_book
-from app.control.orchestrator import schedule as sched
 from app.control.orchestrator import timing
 from app.control.orchestrator.container_logs import (
     Snapshots,
@@ -61,17 +58,12 @@ from app.control.orchestrator.jobs import config_of, plan_of
 from app.control.orchestrator.lifecycle import (
     USER_STOP_ERROR,
     accepts_new_work,
-    campaigns_using,
-    campaigns_waiting_on,
     drain_kills_running,
     frozen_by_pause,
-    has_valid_candidates,
     lease_expired,
     live_runs_on,
     machine_has_live_session,
     teardown_pending_on,
-    window_allows_new_run,
-    window_allows_run_of,
 )
 from app.control.orchestrator.lifecycle import (
     as_utc as _as_utc,
@@ -81,33 +73,21 @@ from app.control.orchestrator.lifecycle import (
 )
 from app.control.orchestrator.machine_queue import (
     allocation_key,
-    campaign_key,
     job_key,
-    session_key,
     waiter_key,
 )
 from app.control.orchestrator.node_ports import port_busy_reason, port_siblings
 from app.control.orchestrator.occupancy import busy_reason, holds, reservations_on
-from app.control.orchestrator.packing import Placement, choose_next, free_indices
+from app.control.orchestrator.packing import free_indices
 from app.control.orchestrator.queue_tickets import Entry, TicketBook, place_in_line
 from app.control.orchestrator.states import can_transition
 from app.control.recipe.campaign import base_recipe, config_cards, run_recipe, split_flat
 from app.control.recipe.check import CONTEXT_FLAGS
 from app.control.run_nodes import machine_hosts_live_gang, nodes_of, run_ids_on_machine
-from app.control.search import CandidateConfig
-from app.control.search.space import expand
-from app.control.search.validation import (
-    ValidationContext,
-    validate_config,
-)
-from app.control.search.validation import (
-    cards_used as _cards_used,
-)
 from app.core.config import get_settings
 from app.datasets import pinning, refresh
 from app.datasets.profiles import (
     BuildInFlight,
-    DatasetBuild,
     DatasetProfileClient,
     DatasetProfileError,
 )
@@ -115,14 +95,10 @@ from app.db.models import (
     HELD_KINDS,
     JOB_TERMINAL,
     TERMINAL_RUN_STATES,
-    TERMINAL_SESSION_STATES,
     Allocation,
     AllocationStatus,
-    Baseline,
     Campaign,
-    CampaignStatus,
     Candidate,
-    CandidateKind,
     CandidateStatus,
     Event,
     Job,
@@ -133,8 +109,6 @@ from app.db.models import (
     Machine,
     MachineGroup,
     MachineState,
-    PolicySession,
-    PolicyTrial,
     ReplayDataset,
     Result,
     Run,
@@ -142,8 +116,6 @@ from app.db.models import (
     RunNode,
     RunStatus,
     User,
-    is_baseline_candidate,
-    is_in_place_baseline,
 )
 from app.evaluation import (
     EvalOutcome,
@@ -154,28 +126,15 @@ from app.evaluation import (
     HealthEvaluator,
     LLMBenchEvaluator,
 )
-from app.evaluation.aggregate import summary_of
 from app.hardware import is_node_pool, record_capacity
 from app.ledger import configs as ledger_configs
-from app.measures import reader_for
-from app.objective import baseline_repeats, sort_key
 from app.staging import (
-    PROBE,
-    SCREEN,
     VERIFY,
     is_probe,
-    is_staged,
-    stage_of,
     stage_of_run,
 )
 from app.staging import (
     benchmark_slug as _benchmark_slug,
-)
-from app.staging import (
-    max_run_minutes as _stage_max_run_minutes,
-)
-from app.staging import (
-    objective as _stage_objective,
 )
 
 logger = logging.getLogger(__name__)
@@ -331,37 +290,18 @@ class Supervisor:
 
     def tick(self) -> None:
         with self.session_factory() as session:
-            # Plugins' steps before everything else: a campaign a step starts
-            # is planned, scheduled and advanced by the rest of this same tick.
+            # Plugins' steps before everything else: whatever a step queues is
+            # placed and advanced by the rest of this same tick.
             self._run_plugin_steps(session)
-            legacy = self.settings.legacy_campaigns
-            # Then the clocks. Both of these decide whether work may start at all
-            # this tick — a campaign whose window just opened, a machine whose
-            # lease just ended — and running them after planning would spend a
-            # tick placing runs the very next step tears down.
-            if legacy:
-                self._advance_campaign_schedules(session)
+            # Then the lease clock: a machine whose lease just ended takes no
+            # new work this tick.
             self._advance_leases(session)
 
             self._process_stop_requests(session)
-            # Before planning: a paused campaign stops queueing for cluster
-            # cards, and the candidates it gives back are pending again in time
-            # for this same tick to consider them if it is resumed.
-            if legacy:
-                self._release_queued_while_paused(session)
-                self._advance_dataset_pins(session)
             self._refresh_k8s_capacity(session)
-            # After the pins: a campaign that pinned this tick holds its build.
             self._refresh_datasets(session)
             # Cards held past their deadline come back before the queue runs.
             alloc_book.expire(session)
-            if legacy:
-                self._plan(session)
-            # After the baseline lifecycle (a session needs a CLEARED machine),
-            # before scheduling (its machine must be reserved before _schedule
-            # could offer it to a classic campaign).
-            if legacy:
-                self._advance_policy_sessions(session)
             self._schedule(session)
             self._advance_runs(session)
             self._enforce_windows(session)
@@ -452,109 +392,7 @@ class Supervisor:
 
     # ------------------------------------------------------- campaign clocks
 
-    def _advance_campaign_schedules(self, session: Session) -> None:
-        """Wake and stand down campaigns that carry a nightly window.
-
-        The campaign's own status is the only thing that changes here; the
-        window it is currently serving is written onto `window_start/end` so
-        every other part of the loop keeps reading two plain datetimes and
-        never learns that a schedule exists.
-
-        PAUSED is untouched on purpose. A human holding a campaign outranks the
-        clock — otherwise pausing at 23:30 would be undone on the next tick,
-        and there would be no way to stop a nightly job short of deleting it.
-        """
-        campaigns = session.scalars(
-            select(Campaign).where(
-                Campaign.status.in_(
-                    [CampaignStatus.SCHEDULED.value, CampaignStatus.ACTIVE.value]
-                )
-            )
-        ).all()
-        for campaign in campaigns:
-            # A live override outranks the clock in both directions: it keeps a
-            # force-started campaign awake outside its window, and it is what
-            # makes Force start stick at all — without it the very next tick
-            # would see no open window and put the campaign straight back to
-            # sleep.
-            override = _as_utc(campaign.override_until)
-            if override is not None:
-                if _now() < override:
-                    continue
-                campaign.override_until = None
-                self._event(session, "campaign_override_expired", campaign_id=campaign.id)
-
-            schedule = sched.from_campaign(campaign)
-            if schedule is None:
-                continue  # a one-off window, or none; nothing to advance
-            window = sched.current_window(_now(), schedule)
-
-            if window is not None:
-                start, end = window
-                # Rewritten every tick, not just at the transition: editing the
-                # schedule of a running campaign has to take effect tonight,
-                # and the occurrence is cheap to recompute.
-                campaign.window_start, campaign.window_end = start, end
-                if campaign.status != CampaignStatus.ACTIVE.value:
-                    campaign.status = CampaignStatus.ACTIVE.value
-                    self._event(
-                        session, "campaign_window_opened", campaign_id=campaign.id,
-                        payload={"window_start": start.isoformat(),
-                                 "window_end": end.isoformat()},
-                    )
-                    logger.info("campaign %d woke for its window", campaign.id)
-                continue
-
-            if campaign.status != CampaignStatus.ACTIVE.value:
-                continue  # already standing by
-
-            # The window closed. Live runs are cut by _enforce_windows against
-            # the same window_end, so nothing is left holding a machine.
-            if sched.is_finished(_now(), schedule):
-                campaign.status = CampaignStatus.DONE.value
-                self._event(session, "campaign_schedule_finished", campaign_id=campaign.id)
-                logger.info("campaign %d has no windows left; done", campaign.id)
-            else:
-                campaign.status = CampaignStatus.SCHEDULED.value
-                self._event(session, "campaign_window_closed", campaign_id=campaign.id)
-                logger.info("campaign %d stood down until its next window", campaign.id)
-
     # ------------------------------------------------------- dataset pinning
-
-    def _advance_dataset_pins(self, session: Session) -> None:
-        """Settle which dataset build each active campaign will be measured on.
-
-        Deliberately early, and deliberately not where it is needed. Screening
-        48 candidates takes hours and never touches the dataset, so a build
-        asked for when the window opens is published long before the first
-        verification run wants it. Nothing here blocks a tick: a build in
-        flight is a row id to poll next time round.
-
-        Only campaigns that have not pinned yet and have not already concluded
-        the profile cannot produce one — otherwise a refused build would be
-        re-requested every tick for the rest of the night.
-        """
-        campaigns = session.scalars(
-            select(Campaign).where(
-                Campaign.status == CampaignStatus.ACTIVE.value,
-                Campaign.dataset_profile != "",
-                Campaign.dataset_build_id == "",
-                Campaign.dataset_policy_applied == "",
-            )
-        ).all()
-        for campaign in campaigns:
-            try:
-                if campaign.dataset_build_row:
-                    self._poll_dataset_build(session, campaign)
-                else:
-                    self._choose_dataset_build(session, campaign)
-            except DatasetProfileError as exc:
-                # The platform is unreachable or unhappy. Not fatal and not
-                # concluded: screening carries on and the next tick asks again.
-                logger.warning(
-                    "campaign %d: dataset profile %s: %s",
-                    campaign.id, campaign.dataset_profile, exc,
-                )
 
     def _refresh_k8s_capacity(self, session: Session) -> None:
         """Read each leased k8s machine's nodes again (hardware.record_capacity),
@@ -615,137 +453,6 @@ class Supervisor:
             logger.info("asked %s for its %d-hourly sample (build %d)",
                         row.name, row.refresh_hours, build_row)
 
-    def _choose_dataset_build(self, session: Session, campaign: Campaign) -> None:
-        profile = self.datasets.find(campaign.dataset_profile)
-        if profile is None:
-            self._conclude_no_dataset(
-                session, campaign, f"no profile named '{campaign.dataset_profile}'"
-            )
-            return
-
-        current = self.datasets.current(profile)
-        held = (
-            pinning.holders(session, campaign.dataset_profile, current.build_id)
-            if current
-            else []
-        )
-        # This campaign is in the query because it has no pin, so it cannot be
-        # holding anything; no need to exclude itself from `held`.
-        decision = pinning.decide(pinning.policy_of(campaign), current, held)
-
-        if decision == pinning.DECIDE_ADOPT:
-            self._pin_dataset(
-                session, campaign, current, pinning.APPLIED_ADOPTED,
-                held_by=[c.id for c in held],
-            )
-            return
-        if decision == pinning.DECIDE_TAKE_CURRENT:
-            self._pin_dataset(session, campaign, current, pinning.APPLIED_CURRENT)
-            return
-
-        try:
-            row = self.datasets.trigger_build(int(profile["id"]))
-        except BuildInFlight:
-            # Someone asked first. Poll THEIR row rather than asking again
-            # every tick and then triggering a second build the moment the
-            # first one publishes.
-            row = self.datasets.latest_build_row(int(profile["id"]))
-            if not row:
-                return  # next tick; nothing recorded, nothing concluded
-        campaign.dataset_build_row = row
-        self._event(
-            session, "dataset_build_requested", campaign_id=campaign.id,
-            payload={"profile": campaign.dataset_profile, "build_row": row},
-        )
-        logger.info(
-            "campaign %d asked %s for a fresh build (row %d)",
-            campaign.id, campaign.dataset_profile, row,
-        )
-
-    def _poll_dataset_build(self, session: Session, campaign: Campaign) -> None:
-        build = self.datasets.build(campaign.dataset_build_row)
-        status = build.get("status") or ""
-        if status in ("pending", "running"):
-            return
-
-        row = campaign.dataset_build_row
-        campaign.dataset_build_row = 0
-        if status == "ready":
-            published = DatasetBuild.from_api(build)
-            if published is not None:
-                self._pin_dataset(session, campaign, published, pinning.APPLIED_REBUILT)
-                return
-
-        # A failed build leaves the previous one serving, so there may still be
-        # something to measure against — older than asked for, but consistent,
-        # which is the property that actually matters.
-        self._event(
-            session, "dataset_build_failed", campaign_id=campaign.id,
-            payload={"build_row": row, "status": status, "error": build.get("error") or ""},
-        )
-        logger.warning(
-            "campaign %d: build %d ended %s (%s)",
-            campaign.id, row, status, build.get("error") or "no reason given",
-        )
-        profile = self.datasets.find(campaign.dataset_profile)
-        current = self.datasets.current(profile) if profile else None
-        if current is not None:
-            self._pin_dataset(session, campaign, current, pinning.APPLIED_CURRENT)
-            return
-        self._conclude_no_dataset(
-            session, campaign, build.get("error") or f"build {row} {status}"
-        )
-
-    def _pin_dataset(
-        self,
-        session: Session,
-        campaign: Campaign,
-        build: DatasetBuild,
-        applied: str,
-        held_by: list[int] | None = None,
-    ) -> None:
-        campaign.dataset_build_id = build.build_id
-        campaign.dataset_sha256 = build.sha256
-        campaign.dataset_pinned_at = _now()
-        campaign.dataset_policy_applied = applied
-        campaign.dataset_build_row = 0
-        self._event(
-            session, "dataset_pinned", campaign_id=campaign.id,
-            payload={
-                "profile": campaign.dataset_profile,
-                "build_id": build.build_id,
-                "sha256": build.sha256,
-                "records": build.records,
-                "window": [build.window_start, build.window_end],
-                "requested": pinning.policy_of(campaign),
-                "applied": applied,
-                "held_by": held_by or [],
-            },
-        )
-        logger.info(
-            "campaign %d pinned %s/%s (%d records, %s)",
-            campaign.id, campaign.dataset_profile, build.build_id, build.records, applied,
-        )
-
-    def _conclude_no_dataset(self, session: Session, campaign: Campaign, reason: str) -> None:
-        """Stop asking. The campaign finishes on its screening evidence.
-
-        Recorded rather than retried: the failures that reach here are refusals
-        with a reason — a profile that does not exist, a collector that will
-        not build from too few records — and none of them resolve by asking
-        again in thirty seconds.
-        """
-        campaign.dataset_policy_applied = pinning.APPLIED_UNAVAILABLE
-        campaign.dataset_build_row = 0
-        self._event(
-            session, "dataset_unavailable", campaign_id=campaign.id,
-            payload={"profile": campaign.dataset_profile, "reason": reason},
-        )
-        logger.error(
-            "campaign %d: no dataset from %s (%s); verification will be skipped",
-            campaign.id, campaign.dataset_profile, reason,
-        )
-
     # -------------------------------------------------------- machine leases
 
     def _advance_leases(self, session: Session) -> None:
@@ -783,34 +490,6 @@ class Supervisor:
         logger.info("lease on %s is ending (%s, %s)", machine.name, mode, reason or actor)
 
     def _advance_drain(self, session: Session, machine: Machine) -> None:
-        # A live policy session drains like a run does: polite = tell it to
-        # finalize (its contenders still get validated inside what remains of
-        # the clock), eager/deadline = abort it now. Either way the machine is
-        # not released while the container stands.
-        live_session = session.scalars(
-            select(PolicySession).where(
-                PolicySession.machine_id == machine.id,
-                PolicySession.status.not_in([s.value for s in TERMINAL_SESSION_STATES]),
-            )
-        ).first()
-        if live_session is not None:
-            if drain_kills_running(machine):
-                if live_session.abort_requested_at is None:
-                    live_session.abort_requested_at = _now()
-                    self._event(
-                        session, "policy_session_abort_requested",
-                        campaign_id=live_session.campaign_id,
-                        payload={"session_id": live_session.id, "reason": "lease ended"},
-                    )
-            elif live_session.finalize_requested_at is None:
-                live_session.finalize_requested_at = _now()
-                self._event(
-                    session, "policy_session_finalize_requested",
-                    campaign_id=live_session.campaign_id,
-                    payload={"session_id": live_session.id, "reason": "lease draining"},
-                )
-            return
-
         live = session.scalars(
             select(Run).where(
                 # Any node of a run, not just the master: draining a machine
@@ -839,26 +518,7 @@ class Supervisor:
         )
         logger.info("lease on %s released; machine handed back", machine.name)
 
-    def _campaigns_waiting_on(self, session: Session, machine: Machine) -> list[Campaign]:
-        """Campaigns that would start work on this machine right now."""
-        return campaigns_waiting_on(session, machine, self.settings.default_max_run_minutes)
-
-    def _has_valid_candidates(self, session: Session, campaign: Campaign) -> bool:
-        return has_valid_candidates(session, campaign)
-
-    def _campaigns_using(self, session: Session, machine: Machine) -> list[Campaign]:
-        return campaigns_using(session, machine)
-
     # ------------------------------------------------------- policy sessions
-
-    def _advance_policy_sessions(self, session: Session) -> None:
-        """One step of every live policy session (see orchestrator/policy_session.py).
-
-        Imported lazily and held on the instance: the engine shares this
-        supervisor's drivers and evaluators, and constructing it per tick
-        would re-resolve both every 10 seconds.
-        """
-        self._sessions().advance_all(session)
 
     def _release_machine_if_idle(self, session: Session, machine: Machine) -> None:
         """RESERVED → AVAILABLE, but only when nothing is left holding the box:
@@ -1064,26 +724,17 @@ class Supervisor:
         ).all()
         for event in stop_events:
             run = live_runs.pop(event.run_id, None)
-            # Already ended earlier in this loop: stopping a policy's launch
-            # stops the benchmarks on it, which have stop requests of their own.
+            # Already ended earlier in this loop: stopping a deployment stops
+            # the benchmarks on it, which have stop requests of their own.
             if run is None or run.status in {s.value for s in TERMINAL_RUN_STATES}:
                 continue
             if run.llmbench_submission_id:
                 self.bench.cancel(run.llmbench_submission_id)
+            # A person stopping a job's run means the job: it is cancelled,
+            # not queued again as if the platform had cut it off.
+            if run.job is not None and run.job.cancel_requested_at is None:
+                run.job.cancel_requested_at = _now()
             self._finish(session, run, RunStatus.KILLED, error=USER_STOP_ERROR)
-            # Stop on the campaign ends what is running, not the search: the
-            # configs it cut off were never measured, so they are queued again
-            # for the next start, charged nothing, as a pause would give them
-            # back. A Stop on one run is a choice about that config and stays
-            # final. A policy's own runs are the policy's to retry.
-            if (
-                (event.payload or {}).get("reason") == "force stop"
-                and run.kind not in (RunKind.POLICY_LAUNCH.value, RunKind.EXTERNAL.value)
-                and run.candidate is not None
-            ):
-                run.failure_class = RELEASED
-                run.error = "stopped with the campaign; measured again when it starts"
-                run.candidate.status = CandidateStatus.VALID.value
 
     def reconcile(self) -> None:
         """On worker startup: re-attach to whatever was in flight."""
@@ -1118,82 +769,15 @@ class Supervisor:
 
     # ------------------------------------------------------------------ plan
 
-    def _plan(self, session: Session) -> None:
-        """Turn a campaign's declared search space into candidate rows.
-
-        By default this is enumeration, not search: every point the space
-        declares, once, in the order the space declares it. Enumerating is
-        worth doing in-process: it is the same expansion `coverage` and the
-        UI's candidate count already use, so what the platform runs and what
-        it told you it would run cannot drift.
-
-        A campaign that wants to be clever about WHICH points to spend the
-        night on names a policy container instead, and then its candidates
-        arrive over the policy session API and this step does nothing
-        (`api/policy_sessions.py`).
-        """
-        campaigns = session.scalars(
-            select(Campaign).where(
-                Campaign.status == CampaignStatus.ACTIVE.value,
-                Campaign.policy_id.is_(None),
-            )
-        ).all()
-        for campaign in campaigns:
-            if not (campaign.search_space or {}):
-                # Nothing declared at all. Not the same as a space whose only
-                # content is a `base`, which is one deliberate configuration —
-                # this is a campaign whose configs arrive some other way.
-                continue
-            points = [CandidateConfig(engine_args=c) for c in expand(campaign.search_space)]
-            existing_hashes = set(
-                session.scalars(
-                    select(Candidate.config_hash).where(Candidate.campaign_id == campaign.id)
-                ).all()
-            )
-            gpu_count = self._validation_gpu_count(session, campaign)
-            for point in points or ():
-                config = point.engine_args
-                if point.hash in existing_hashes:
-                    continue
-                existing_hashes.add(point.hash)
-                error = validate_config(
-                    config,
-                    ValidationContext(
-                        gpu_count=gpu_count,
-                        engine=campaign.engine,
-                        nodes=self._campaign_nodes(session, campaign),
-                    ),
-                )
-                session.add(
-                    Candidate(
-                        campaign_id=campaign.id,
-                        config=config,
-                        config_hash=point.hash,
-                        status=(
-                            CandidateStatus.INVALID.value if error else CandidateStatus.VALID.value
-                        ),
-                        validation_error=error or "",
-                    )
-                )
-                self._event(
-                    session,
-                    "candidate_created" if not error else "candidate_rejected_static",
-                    campaign_id=campaign.id,
-                    payload={"config": config, "error": error or ""},
-                )
-
     # -------------------------------------------------------------- schedule
 
     def _schedule(self, session: Session) -> None:
         """The machine queue: everything waiting to run, in ticket order, one
         run per turn (orchestrator/queue_tickets.py).
 
-        Waiters are every ACTIVE campaign with a run ready to place, every
-        pending policy session without a machine, and whatever enabled plugins
-        add (`Plugin.queue_waiters`). Each keeps a ticket while it waits. A
-        campaign that places a run gives its ticket up and goes to the back,
-        so two campaigns on one machine alternate run by run in arrival order
-        rather than whichever the database lists first draining the queue.
+        Waiters are every queued job outside an allocation, every waiting
+        allocation, and whatever enabled plugins add (`Plugin.queue_waiters`).
+        Each keeps a ticket while it waits.
 
         No queue-jumping: a waiter that cannot be served on a machine it could
         use (busy, or not enough free cards) holds that machine for the rest of
@@ -1208,37 +792,6 @@ class Supervisor:
         self._place_allocation_jobs(session)
         book = TicketBook(session)
         entries: list[Entry] = []
-        legacy = self.settings.legacy_campaigns
-        campaigns = session.scalars(
-            select(Campaign).where(Campaign.status == CampaignStatus.ACTIVE.value)
-        ).all() if legacy else []
-        for campaign in campaigns:
-            if not self._window_allows_new_run(campaign):
-                continue
-
-            # A single-benchmark campaign whose one benchmark is a replay must
-            # not start ANY run — canary, baseline or candidate — until its
-            # dataset build settles, or the first run measures a different slice
-            # of traffic than the last. A staged campaign screens on the cheap
-            # benchmark while the replay dataset builds, so it is NOT held here;
-            # its verify stage waits in _maybe_finish_campaign instead.
-            if not is_staged(campaign) and self._waiting_on_dataset(campaign):
-                continue
-
-            # A policy campaign's runs come from its session; a relaunch
-            # baseline here would eat the session's cards for a whole benchmark.
-            if campaign.policy_id:
-                continue
-
-            # Measure the production reference by launching it, as one more
-            # config the pipeline screens (and later verifies).
-            self._ensure_relaunch_baseline(session, campaign)
-            ticket = book.take(
-                f"campaign:{campaign.id}", campaign_key(session, campaign),
-                label=f"campaign “{campaign.name}”", campaign_id=campaign.id,
-            )
-            entries.append(Entry(ticket, "campaign", campaign))
-
         for plugin in plugins.enabled():
             if plugin.queue_waiters is None:
                 continue
@@ -1269,14 +822,6 @@ class Supervisor:
             )
             # An allocation holds cards; what it launches takes the port later.
             entries.append(Entry(ticket, "allocation", row, needs_port=False))
-        engine = self._sessions()
-        for row in (engine.waiting(session) if legacy else []):
-            ticket = book.take(
-                f"session:{row.id}", session_key(row),
-                label=f"policy session #{row.id}", campaign_id=row.campaign_id,
-            )
-            entries.append(Entry(ticket, "session", row, needs_port=False))
-
         ordered = book.order(entries)
         queue = deque(ordered)
         blocked: set[int] = set()
@@ -1294,10 +839,6 @@ class Supervisor:
                 except Exception:
                     logger.exception("queue waiter %s failed", entry.item.label)
                     admitted = False
-            elif entry.kind == "session":
-                # Reserved = the session holds its machine and cards; the
-                # pending step launches its container next tick.
-                admitted = engine.try_reserve(session, entry.item, blocked, busy)
             elif entry.kind == "job":
                 admitted = self.place_job(session, entry.item, blocked=blocked, busy=busy)
             elif entry.kind == "allocation":
@@ -1305,13 +846,9 @@ class Supervisor:
                     session, entry.item, blocked=blocked, busy=busy,
                 )
             else:
-                admitted = self._start_one(session, entry.item, blocked=blocked, busy=busy)
+                admitted = False
             if admitted:
                 book.served(entry)
-                if entry.kind == "campaign":
-                    # Keep placing until the machines are full — but its next
-                    # run waits behind everyone already waiting.
-                    queue.append(entry)
                 continue
             held = set(busy)
             if entry.needs_port:
@@ -1403,104 +940,6 @@ class Supervisor:
             session, machine, cards=cards, share=bool(campaign.share_machine),
             campaign_id=campaign_id,
         )
-
-    def _sessions(self):
-        if self._policy_engine is None:
-            from app.control.orchestrator.policy_session import PolicySessionEngine
-
-            self._policy_engine = PolicySessionEngine(self)
-        return self._policy_engine
-
-
-    def _start_one(
-        self,
-        session: Session,
-        campaign: Campaign,
-        *,
-        blocked: set[int] | frozenset[int] = frozenset(),
-        busy: set[int] | None = None,
-    ) -> bool:
-        """Place one candidate on one machine, if anything fits. True if it did.
-
-        `blocked` are machines an older waiter is holding; `busy` collects the
-        machines this campaign could use but found occupied, so the queue can
-        hold them for it against everyone behind."""
-        busy = set() if busy is None else busy
-        pending = session.scalars(
-            select(Candidate)
-            .where(
-                Candidate.campaign_id == campaign.id,
-                Candidate.status == CandidateStatus.VALID.value,
-            )
-            .order_by(Candidate.id)
-        ).all()
-        # An IN-PLACE baseline rides a Candidate row to reuse the run machinery,
-        # but its run measures the deployed service and never launches. If one
-        # reaches this queue — "Retry failed" re-validating a failed canary, or a
-        # legacy `--__baseline__ <container>` sentinel config — launching it would
-        # render an un-launchable config after a full model load. Retired, not
-        # skipped, so it also cannot keep the campaign out of DONE.
-        #
-        # A RELAUNCH baseline is the deliberate inverse: it carries production's
-        # real engine args and is MEANT to launch — that is how the reference is
-        # measured when production does not already serve it — so it passes
-        # through untouched.
-        for candidate in [c for c in pending if is_in_place_baseline(c)]:
-            candidate.status = CandidateStatus.EXHAUSTED.value
-            pending.remove(candidate)
-            self._event(
-                session, "baseline_candidate_retired", campaign_id=campaign.id,
-                payload={"candidate": candidate.id, "config": candidate.config},
-            )
-            logger.info(
-                "retired in-place baseline candidate %d; it is measured in place, "
-                "not launched", candidate.id,
-            )
-
-        # A verification run takes several times as long as a screening one.
-        # The window check at the top of `_schedule` reserved the screening
-        # figure, which is why this is asked again per candidate: starting an
-        # hour-long replay ninety minutes before the hand-back means killing it
-        # at the cutoff with nothing to show and the slot spent.
-        pending = [c for c in pending if self._window_allows_stage(campaign, stage_of(c))]
-
-        if not pending:
-            self._maybe_finish_campaign(session, campaign)
-            return False
-        by_id = {c.id: c for c in pending}
-        placements = [Placement(c.id, config_cards(campaign, c.config)) for c in pending]
-
-        # A group campaign places a GANG, not a run on one machine: the group is
-        # the unit, and the single-machine packer below would put a 2-node config
-        # on one box (or refuse it) — the exact deployment the operator did not
-        # ask for. Handled entirely separately so the two paths cannot half-apply.
-        if campaign.node_group:
-            return self._start_gang(session, campaign, pending, by_id, blocked=blocked, busy=busy)
-
-        for machine in self._usable_machines(session, campaign):
-            found = self._free_cards_for(
-                session, machine, share=bool(campaign.share_machine),
-                campaign_id=campaign.id, blocked=blocked, busy=busy,
-            )
-            if found is None:
-                continue
-            free, blockers = found
-            if machine.gpu_count <= 0:
-                chosen, cards = by_id[placements[0].candidate_id], []
-            else:
-                placement = choose_next(len(free), placements)
-                if placement is None:
-                    # Wait for it only if something pending fits the machine
-                    # at all; a config wider than the box is not a waiter here.
-                    if choose_next(machine.gpu_count, placements) is not None:
-                        busy.add(machine.id)
-                    continue  # nothing pending fits in what is left
-                chosen = by_id[placement.candidate_id]
-                cards = free[: placement.cards]
-
-            self._create_run(session, campaign, machine, chosen, cards, blockers)
-            return True
-        return False
 
     def _free_cards_for(
         self,
@@ -1750,7 +1189,7 @@ class Supervisor:
         blocked: set[int] | frozenset[int],
         busy: set[int],
     ) -> bool:
-        """A job across its whole node group, or not at all (_start_gang)."""
+        """A job across its whole node group, or not at all."""
         group = session.scalars(
             select(MachineGroup).where(MachineGroup.name == job.node_group)
         ).first()
@@ -1874,66 +1313,6 @@ class Supervisor:
             )
             return None
         return members
-
-    def _start_gang(
-        self,
-        session: Session,
-        campaign: Campaign,
-        pending: list[Candidate],
-        by_id: dict[int, Candidate],
-        *,
-        blocked: set[int] | frozenset[int] = frozenset(),
-        busy: set[int] | None = None,
-    ) -> bool:
-        """Place one candidate across the WHOLE node group, or nothing at all.
-
-        A gang is not packed into whatever is free: it takes every member at once
-        and exclusively. Its ranks share an interconnect and a host, so a
-        co-tenant engine would contend for both — which is exactly the skew the
-        measurement cannot afford — and a gang on half its members is not a
-        smaller version of the deployment, it is a broken one.
-
-        Waits, rather than falls back: if any member is busy, unleased or not
-        handed over, the campaign simply does not start this tick. The members
-        stay in the single-node fleet the rest of the time, so waiting for them
-        to be free costs the night nothing.
-        """
-        group = self._group_for_campaign(session, campaign)
-        if group is None:
-            return False
-        members = self._gang_members(session, group, campaign.id, blocked, busy)
-        if members is None:
-            return False
-        nodes = len(members)
-        per_node_capacity = min(machine.gpu_count for machine in members)
-
-        fitting: list[tuple[Candidate, int]] = []
-        for candidate in pending:
-            world = _cards_used(candidate.config)
-            # The world must split evenly and fit on every member; a candidate
-            # that cannot is invalid, not merely unplaceable, and the validator
-            # has already rejected it. Skipping here is the belt to that braces.
-            if world < nodes or world % nodes:
-                continue
-            if world // nodes > per_node_capacity:
-                continue
-            fitting.append((candidate, world // nodes))
-        if not fitting:
-            return False
-        # Widest per-node first, ties by id: the same rule the single-node packer
-        # uses, so a campaign's order is reproducible from the database.
-        candidate, per_node = min(fitting, key=lambda pair: (-pair[1], pair[0].id))
-
-        plan = [(machine, list(range(per_node))) for machine in members]
-        port = self._free_port_across(session, campaign, members)
-        master = members[0]
-        dist_port = self._free_dist_port(session, master, exclude={port})
-        self._create_run(
-            session, campaign, master, candidate, plan[0][1], [],
-            node_plan=plan, service_port=port, dist_port=dist_port,
-            node_group=group.name,
-        )
-        return True
 
     def _free_port_across(
         self, session: Session, campaign: Campaign, machines: list[Machine]
@@ -2073,96 +1452,6 @@ class Supervisor:
             },
         )
 
-    def _release_queued_while_paused(self, session: Session) -> None:
-        """A paused campaign gives back its place in the cluster's queue.
-
-        On a shared GPU cluster an unplaced run is pure demand: a pod sitting in
-        the scheduler's queue, competing with production for the next card that
-        frees. Pausing is how a human says "prod needs the cluster back", so
-        holding that queue slot is the one thing a paused campaign should not do.
-        The run is withdrawn, its candidate goes back to the pool, and resuming
-        re-submits it — nothing is lost, because an unplaced pod has done no
-        work and holds no hardware.
-
-        Two deliberate limits:
-
-        - Only the UNPLACED. A pod the scheduler has already bound to a node is
-          not competing for cards any more, it won them — killing it would throw
-          away a model load that may be minutes from ready. `placement()`
-          answers this per substrate, and answers "placed" for anything it
-          cannot tell, so an unreadable cluster costs us nothing.
-        - Only what a scheduler can queue. ssh_docker has no queue to leave, and
-          "pause means frozen" is a hard-earned rule there (node-85, 2026-08-19):
-          a pause must leave the box exactly as it is. The default `placement()`
-          says "placed", so those machines are untouched without naming them.
-        """
-        paused = session.scalars(
-            select(Campaign).where(Campaign.status == CampaignStatus.PAUSED.value)
-        ).all()
-        for campaign in paused:
-            runs = session.scalars(
-                select(Run).where(
-                    Run.campaign_id == campaign.id,
-                    Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
-                )
-            ).all()
-            for run in runs:
-                if run.kind in (RunKind.BASELINE.value, RunKind.EXTERNAL.value):
-                    continue  # not ours to withdraw
-                if (
-                    run.status == RunStatus.PENDING.value
-                    and run.waiting_for == WaitingFor.NODE_PORT
-                    and run.kind != RunKind.POLICY_LAUNCH.value
-                ):
-                    # Placed, never launched, waiting for the cluster's port:
-                    # it holds the port and its cards for a campaign a human
-                    # has stopped. Nothing was started, so nothing is lost.
-                    self._release_to_queue(session, run)
-                    continue
-                try:
-                    spec = self._spec_for(session, run)
-                    driver = self._driver_for(spec.machine)
-                    # Ask whether this substrate HAS a queue before touching it:
-                    # attach() is an ssh round-trip on a bare-metal box, and a
-                    # paused campaign would otherwise pay one per run per tick
-                    # to be told the same thing forever. A driver that never
-                    # overrode placement() cannot queue, by construction.
-                    if type(driver).placement is DeploymentDriver.placement:
-                        continue
-                    handle = driver.attach(spec)
-                    if handle is None or driver.placement(handle) != "queued":
-                        continue
-                except Exception:
-                    logger.exception("placement check for run %d failed", run.id)
-                    continue
-                self._release_to_queue(session, run)
-
-    def _release_to_queue(self, session: Session, run: Run) -> None:
-        """Withdraw a run and put its candidate back, charging it nothing.
-
-        Distinct from a failure in the one way that matters: `_requeue_if_
-        infrastructure` counts a candidate's past runs to bound its retries, and
-        a run WE took back says nothing about whether the config can work. Left
-        uncounted, pausing three times would otherwise exhaust a candidate that
-        has never once been tried.
-        """
-        run.failure_class = RELEASED
-        self._finish(
-            session, run, RunStatus.KILLED,
-            error="withdrawn while the campaign was paused; the cluster queue slot "
-                  "was given back and this candidate will be submitted again on resume",
-        )
-        run.candidate.status = CandidateStatus.VALID.value
-        self._event(
-            session, "run_released_to_queue",
-            campaign_id=run.campaign_id, run_id=run.id,
-            payload={"candidate_id": run.candidate_id, "reason": "campaign_paused"},
-        )
-        logger.info(
-            "withdrew queued run %d (candidate %d) — campaign paused",
-            run.id, run.candidate_id,
-        )
-
     def _live_runs_on(self, session: Session, machine: Machine) -> list[Run]:
         """Runs occupying this machine, whether as master or as a worker.
 
@@ -2251,92 +1540,6 @@ class Supervisor:
                 return port
             port += 1
         return campaign.service_port  # give up; the driver's pre-check will refuse
-
-    def _campaign_baseline(
-        self, session: Session, campaign: Campaign, machine: Machine | None = None
-    ) -> Baseline | None:
-        """The production reference for what this campaign tunes, resolved by
-        card type."""
-        return resolve_baseline(
-            session, campaign.served_model_name, campaign.engine,
-            self._campaign_card_type(session, campaign, machine),
-        )
-
-    def _campaign_card_type(
-        self, session: Session, campaign: Campaign, machine: Machine | None = None
-    ) -> str:
-        """A machine pins the card type; without one, the first usable
-        machine's does — a campaign's machines are one card type in practice."""
-        if machine is not None and machine.gpu_type:
-            return machine.gpu_type
-        return next(
-            (m.gpu_type for m in self._usable_machines(session, campaign) if m.gpu_type), ""
-        )
-
-    def _has_baseline_candidate(
-        self, session: Session, campaign: Campaign, stage: str
-    ) -> bool:
-        """Has this campaign already got every baseline for `stage` — measured
-        in place or relaunched, run or still pending? Created once per stage
-        (twice for a latency campaign: `baseline_repeats`)."""
-        return self._baseline_count(session, campaign, stage) >= baseline_repeats(
-            _stage_objective(campaign, stage))
-
-    def _baseline_count(self, session: Session, campaign: Campaign, stage: str) -> int:
-        candidates = session.scalars(
-            select(Candidate).where(Candidate.campaign_id == campaign.id)
-        ).all()
-        return sum(1 for c in candidates if is_baseline_candidate(c) and stage_of(c) == stage)
-
-    def _add_baselines(
-        self, session: Session, campaign: Campaign, baseline: Baseline, kind: str, stage: str
-    ) -> int:
-        """Add the baselines `stage` still lacks; returns how many."""
-        have = self._baseline_count(session, campaign, stage)
-        want = baseline_repeats(_stage_objective(campaign, stage))
-        for repeat in range(have + 1, want + 1):
-            self._add_baseline_candidate(session, campaign, baseline, kind, repeat=repeat)
-        return max(0, want - have)
-
-    def _add_baseline_candidate(
-        self, session: Session, campaign: Campaign, baseline: Baseline, kind: str,
-        repeat: int = 1,
-    ) -> Candidate:
-        """A baseline the pipeline launches and measures itself, at one stage.
-
-        `is_baseline` is what keeps it out of the search's own ranking (it is the
-        reference, not a competitor) while the leaderboard reads it as that
-        stage's anchor. `kind` places the stage: SEARCH screens, VERIFICATION
-        verifies."""
-        candidate = Candidate(
-            campaign_id=campaign.id,
-            config=dict(baseline.engine_args or {}),
-            config_hash=f"baseline-{kind}-{baseline.id}" + (f"-{repeat}" if repeat > 1 else ""),
-            kind=kind,
-            is_baseline=True,
-            status=CandidateStatus.VALID.value,
-        )
-        session.add(candidate)
-        session.flush()
-        self._event(
-            session, "baseline_relaunch_scheduled", campaign_id=campaign.id,
-            payload={"baseline_id": baseline.id, "stage": stage_of(candidate),
-                     "config": candidate.config, "repeat": repeat},
-        )
-        return candidate
-
-    def _ensure_relaunch_baseline(self, session: Session, campaign: Campaign) -> None:
-        """Measure the baseline by relaunching it. One screen baseline now; the
-        verify baseline is added with the shortlist in `_schedule_verification`,
-        once there is a dataset to pin."""
-        if not campaign.run_baseline_canary:
-            return
-        if self._has_baseline_candidate(session, campaign, SCREEN):
-            return
-        baseline = self._campaign_baseline(session, campaign)
-        if baseline is None:
-            return
-        self._add_baselines(session, campaign, baseline, CandidateKind.SEARCH.value, SCREEN)
 
     # --------------------------------------------------------------- advance
 
@@ -2628,28 +1831,15 @@ class Supervisor:
     # --------------------------------------------------------------- enforce
 
     def _enforce_windows(self, session: Session) -> None:
+        """Each live job run against its job's deadline and cancel."""
         live_runs = session.scalars(
-            select(Run).where(Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]))
+            select(Run).where(
+                Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
+                Run.job_id.is_not(None),
+            )
         ).all()
-        why: dict[int, str] = {}
         for run in live_runs:
-            if run.job_id is not None:
-                self._enforce_job(session, run)
-                continue
-            if run.campaign is None:
-                continue
-            window_end = _as_utc(run.campaign.window_end)
-            if window_end is not None and _now() >= window_end:
-                if run.llmbench_submission_id:
-                    self.bench.cancel(run.llmbench_submission_id)
-                timing.record_cut(session, run, stage_of_run(run), _now())
-                # A window a plugin shut to stop the campaign (a Hub abort) is
-                # a stop, not the clock: say which.
-                if run.campaign_id not in why:
-                    why[run.campaign_id] = (
-                        stop_reason(session, run.campaign) or "window cutoff"
-                    )
-                self._finish(session, run, RunStatus.KILLED, error=why[run.campaign_id])
+            self._enforce_job(session, run)
 
     def _enforce_job(self, session: Session, run: Run) -> None:
         """Stop a job's run at its job's deadline, or when the job is
@@ -3231,7 +2421,7 @@ class Supervisor:
         return driver.logs(handle, tail=self.settings.log_lines) or ""
 
     def _snapshot_logs(self, session: Session) -> None:
-        """Save the end of each live engine's and policy's log, every
+        """Save the end of each live engine's log, every
         `log_snapshot_seconds` and a few per tick, so a container that vanishes
         before its final read still leaves its last lines."""
         interval = self.settings.log_snapshot_seconds
@@ -3246,16 +2436,11 @@ class Supervisor:
                 Run.kind.not_in([RunKind.BASELINE.value, RunKind.EXTERNAL.value]),
             )
         ).all()
-        live: dict[tuple[str, int], object] = {("run", r.id): r for r in runs}
-        for policy_session in self._sessions().with_container(session):
-            live[("policy", policy_session.id)] = policy_session
+        live: dict[tuple[str, int], Run] = {("run", r.id): r for r in runs}
         for key in self._log_snapshots.due(list(live), interval):
             self._log_snapshots.mark(key)
             try:
-                if key[0] == "run":
-                    self._save_run_log(live[key], self._read_engine_log(session, live[key]))
-                else:
-                    self._sessions().snapshot_log(session, live[key])
+                self._save_run_log(live[key], self._read_engine_log(session, live[key]))
             except Exception:
                 logger.exception("saving the log of %s %d failed", *key)
 
@@ -3408,13 +2593,6 @@ class Supervisor:
         return (False, "", "")
 
     def _record_result(self, session: Session, run: Run, source: str, outcome) -> None:
-        if source == "llmbench" and is_probe(run):
-            # A probe measured a workload of the policy's choosing. Its result
-            # is kept under its own source and goes back to the policy as it
-            # is: not judged by the campaign's objective, not a trial, not
-            # held to the campaign's dataset, and no reason to judge the
-            # campaign's results again.
-            source = PROBE
         result = Result(
             run_id=run.id,
             source=source,
@@ -3423,208 +2601,17 @@ class Supervisor:
             metrics=outcome.metrics,
             raw=outcome.raw,
         )
-        if source in ("llmbench", PROBE):
+        if source == "llmbench":
             # A benchmark result is a measurement of the config the run ran,
-            # on the benchmark LLMBench stamped it with (app/ledger).
+            # on the benchmark LLMBench stamped it with (app/ledger). It is
+            # judged by whoever asked for it (a Hub track, an agent), against
+            # its own objective, not here.
             config = ledger_configs.of_run(session, run)
             result.config_id = config.id if config is not None else None
             result.benchmark_hash = str((outcome.raw or {}).get("benchmark_config_hash") or "")[:16]
             result.method = "llmbench"
-        # Resolve the objective now, against the objective this campaign had
-        # when the run was measured. Only the benchmark reports the metrics an
-        # objective names; a health probe has nothing to score.
-        #
-        # Which objective depends on the STAGE: a verification run submits to a
-        # different benchmark, whose metric names the screening objective does
-        # not contain. Scoring it against the campaign's own objective yields
-        # None, which every reader downstream takes to mean "this run measured
-        # nothing" — the expensive stage would produce no usable evidence at all.
-        if source == "llmbench" and run.campaign is None:
-            # A job's measurement: judged by whoever asked for it (a Hub
-            # track, an agent), against its own objective, not here.
             result.feasible = result.passed
-        elif source == "llmbench":
-            # Through a Reader, so an objective may name measures
-            # (output_tpm_per_gpu, ttft_ms@p99) as well as raw LLMBench keys.
-            reader = reader_for(
-                outcome.metrics, outcome.raw, run.candidate.config if run.candidate else None,
-                run.campaign,
-            )
-            # A quality floor relative to production is resolved against
-            # production's score so far (app/quality.py).
-            objective = _stage_objective(run.campaign, stage_of_run(run))
-            stored = quality.judge(session, run.campaign, objective, reader).as_dict()
-            result.objective_value = stored["objective_value"]
-            result.feasible = stored["feasible"]
-            result.constraints = stored["constraints"]
-            result.breaches = stored["breaches"]
-            self._check_dataset(session, run, outcome.metrics)
-            if run.policy_session_id is not None:
-                self._record_policy_trial(session, run, stored, outcome.metrics)
         session.add(result)
-        if run.campaign is None:
-            return
-        if source == "llmbench" and quality.is_production(run.candidate, run.campaign) and any(
-            quality.relative_redlines(_stage_objective(run.campaign, stage))
-            for stage in (SCREEN, VERIFY)
-        ):
-            # Production's score moved: every result held to it is judged again.
-            session.flush()
-            quality.rescore(
-                session, run.campaign,
-                lambda r: _stage_objective(r.campaign, stage_of_run(r)),
-            )
-
-    def _record_policy_trial(
-        self, session: Session, run: Run, stored: dict, metrics: dict
-    ) -> None:
-        """A platform-measured benchmark becomes a trial with `source:
-        "platform"` — the observability stream the UI shows live and the
-        cross-night history a policy warm-starts from (docs/api/policy-contract
-        .md). The policy self-reports only its OWN benchmarks; these it does not,
-        so if the platform does not record them the trial ledger stays empty.
-
-        Idempotent on the run: `_record_result` runs once per completion, but a
-        redelivery must not double-count."""
-        key = f"platform-run-{run.id}"
-        already = session.execute(
-            select(PolicyTrial.id).where(PolicyTrial.idempotency_key == key)
-        ).first()
-        if already is not None:
-            return
-        candidate = session.get(Candidate, run.candidate_id) if run.candidate_id else None
-        seq = session.execute(
-            select(func.count(PolicyTrial.id)).where(
-                PolicyTrial.session_id == run.policy_session_id
-            )
-        ).scalar_one()
-        session.add(
-            PolicyTrial(
-                session_id=run.policy_session_id,
-                campaign_id=run.campaign_id,
-                seq=seq + 1,
-                config=(candidate.config if candidate else {}),
-                config_hash=(candidate.config_hash if candidate else ""),
-                source="platform",
-                run_id=run.id,
-                reported_metrics=metrics,
-                reported_objective_value=stored["objective_value"],
-                reported_feasible=stored["feasible"],
-                idempotency_key=key,
-            )
-        )
-
-    def _check_dataset(self, session: Session, run: Run, metrics: dict) -> None:
-        """Verify the run replayed the dataset its campaign pinned.
-
-        Owning the profile is what makes the pin hold; reading it back off
-        every result is what makes it provable — and it is the only check that
-        survives a mistake on either side, including a benchmark quietly
-        pointed at a different profile.
-
-        A mismatch does not fail the run. The measurement is real and stays in
-        the store; it simply cannot be ranked against numbers taken with a
-        different instrument, which is a question for whoever reads the
-        leaderboard, not a reason to throw an hour of GPU time away.
-        """
-        found = pinning.mismatch(run.campaign, metrics)
-        if found is None:
-            return
-        build_id, sha = found
-        self._event(
-            session, "dataset_mismatch", campaign_id=run.campaign_id, run_id=run.id,
-            payload={
-                "profile": run.campaign.dataset_profile,
-                "pinned": run.campaign.dataset_build_id,
-                "replayed": build_id,
-                "replayed_sha256": sha,
-            },
-        )
-        logger.warning(
-            "run %d replayed %s but campaign %d pinned %s — not comparable",
-            run.id, build_id or sha, run.campaign_id, run.campaign.dataset_build_id,
-        )
-    def _usable_machines(self, session: Session, campaign: Campaign) -> list[Machine]:
-        """Machines this campaign is allowed to place work on.
-
-        Campaigns pin machines by name because they are tied to a model, an
-        image and a GPU layout — running one on an arbitrary free box (as
-        happened live: an sglang campaign landed on the CPU-only platform host)
-        wastes a slot at best.
-
-        RESERVED is included: it means "some run is live here", which with
-        machine sharing no longer implies the machine is full. AWAY does mean
-        hands off — it has not been handed over to the platform.
-
-        A DRAINING machine is excluded even though it is still ours: its lease
-        holder has been told no further work will start, and a placement made
-        after that promise is a placement that has to be killed to keep it. A
-        quarantined machine (needs_attention) is excluded too: the platform
-        could not confirm it clean, so it is held for a human rather than handed
-        to the next run on top of whatever is still stuck on it.
-        """
-        query = select(Machine).where(
-            Machine.state != MachineState.AWAY.value,
-            Machine.needs_attention.is_(False),
-        )
-        allowed = campaign.machine_names or []
-        if allowed:
-            query = query.where(Machine.name.in_(allowed))
-        machines = session.scalars(query.order_by(Machine.id)).all()
-        # A machine hosting a live policy session is that session's exclusively
-        # for the night — accepts_new_work cannot see this (it has no DB
-        # session), so it is asked here. The session's own campaign gets the
-        # machine back through the session engine, not through this list.
-        # The exception is a policy campaign that shares: its session takes a
-        # card slice next to the tenants already there, and the session engine
-        # (`_allocation_on`) decides whether there is room. Classic campaigns
-        # keep the exclusion — the classic scheduler only sees a session's RUNS,
-        # not the idle cards it has reserved, and would place on top of them.
-        joins = bool(campaign.share_machine and campaign.policy_id is not None)
-        return [
-            m
-            for m in machines
-            if accepts_new_work(m)
-            and (joins or is_node_pool(m) or not machine_has_live_session(session, m))
-        ]
-    def _startable_slots(self, session: Session, campaign: Campaign) -> int:
-        """Upper bound on runs this campaign could start on the next tick.
-
-        One slot per free card — the most a tp=1 candidate could occupy. Cards
-        are the only capacity signal available before a config exists, and
-        over-estimating here just means a slightly deeper queue, never an
-        overcommitted machine: placement is still decided by the packer.
-        """
-        group = self._group_for_campaign(session, campaign)
-        if group is not None:
-            # A gang runs on the whole group or not at all, so the group's idle
-            # capacity is the answer — and it is 0 while any member is busy,
-            # which is exactly what `_start_gang` will find.
-            if not self._group_is_idle(session, group):
-                return 0
-            return sum(m.gpu_count for _, m in members_by_rank(session, group) if m.gpu_count > 0)
-        slots = 0
-        for machine in self._usable_machines(session, campaign):
-            # A member of a live gang contributes no single-node slots while the
-            # gang runs — the same closure `_start_one` applies, so the proposal
-            # budget and the packer agree on the capacity.
-            if machine_hosts_live_gang(session, machine.id):
-                continue
-            live = self._live_runs_on(session, machine)
-            if live and not self._may_share(
-                session, bool(campaign.share_machine), live, machine
-            ):
-                continue
-            if machine.gpu_count <= 0:
-                slots += 0 if live else 1  # CPU-only box hosts exactly one run
-                continue
-            taken = {
-                index
-                for node in self._live_nodes_on(session, machine)
-                for index in (node.gpu_indices or [])
-            }
-            slots += len(free_indices(machine.gpu_count, taken))
-        return slots
 
     def _group_is_idle(self, session: Session, group: MachineGroup) -> bool:
         """Could this group host a gang RIGHT NOW?
@@ -3646,341 +2633,9 @@ class Supervisor:
                 return False
         return True
 
-    def _campaign_nodes(self, session: Session, campaign: Campaign) -> int:
-        """How many machines this campaign's runs span. 1 unless it pins a group."""
-        group = self._group_for_campaign(session, campaign)
-        if group is None:
-            return 1
-        return max(1, len(members_by_rank(session, group)))
-
-    def _group_for_campaign(self, session: Session, campaign: Campaign) -> MachineGroup | None:
-        if not campaign.node_group:
-            return None
-        return session.scalars(
-            select(MachineGroup).where(MachineGroup.name == campaign.node_group)
-        ).first()
-
-    def _validation_gpu_count(self, session: Session, campaign: Campaign) -> int:
-        """The GPUs one candidate may ask for and still be placeable.
-
-        Validating against the whole fleet is wrong the moment the fleet is
-        heterogeneous: a campaign pinned to a 4-card box would accept a tp=8
-        candidate because some OTHER machine has eight cards. The candidate is
-        then marked valid, never fits anywhere the campaign is allowed to run,
-        and the scheduler retries it forever — the campaign cannot even finish,
-        because a pending candidate keeps it out of DONE.
-
-        For a node group this is the group's TOTAL: `tp=16` across two 8-card
-        boxes is exactly the deployment the group exists for, and judging it
-        against one box would reject it. The per-node split is then checked
-        separately (`_check_multi_node_shape`), because "fits in total" and
-        "divides evenly" are different questions.
-        """
-        group = self._group_for_campaign(session, campaign)
-        if group is not None:
-            counts = [m.gpu_count for _, m in members_by_rank(session, group) if m.gpu_count > 0]
-            if counts:
-                return min(counts) * len(counts)
-            return 0
-        machines = self._usable_machines(session, campaign)
-        counts = [m.gpu_count for m in machines if m.gpu_count > 0]
-        if counts:
-            return max(counts)
-        # No pinned machine reports any cards (a CPU-only test host, or a fleet
-        # not described yet). validate_config treats <= 0 as "capacity unknown"
-        # and skips the fit check rather than rejecting everything.
-        return 0 if machines else 8
-
-    def _window_allows_new_run(self, campaign: Campaign) -> bool:
-        return window_allows_new_run(campaign, self.settings.default_max_run_minutes)
-
-    def _window_allows_stage(self, campaign: Campaign, stage: str) -> bool:
-        return window_allows_run_of(
-            campaign,
-            timing.window_minutes(
-                campaign, stage,
-                _stage_max_run_minutes(campaign, stage, self.settings.default_max_run_minutes),
-                self.settings.default_max_run_minutes,
-            ),
-        )
-
-    def _not_planned_yet(self, session: Session, campaign: Campaign) -> bool:
-        """A campaign _plan will enumerate that has no candidate at all yet."""
-        if campaign.policy_id is not None or not (campaign.search_space or {}):
-            return False
-        if next(iter(expand(campaign.search_space)), None) is None:
-            return False
-        return session.scalars(
-            select(Candidate.id).where(Candidate.campaign_id == campaign.id).limit(1)
-        ).first() is None
-
-    def _maybe_finish_campaign(self, session: Session, campaign: Campaign) -> None:
-        pending = session.scalars(
-            select(Candidate).where(
-                Candidate.campaign_id == campaign.id,
-                Candidate.status.in_(
-                    [CandidateStatus.PENDING.value, CandidateStatus.VALID.value]
-                ),
-            ).limit(1)
-        ).first()
-        live = session.scalars(
-            select(Run).where(
-                Run.campaign_id == campaign.id,
-                Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
-            ).limit(1)
-        ).first()
-        if pending is None and live is None and self._not_planned_yet(session, campaign):
-            # It became active after this tick's _plan ran (the API commits
-            # between the two steps): nothing is pending because nothing has
-            # been enumerated yet, not because the search is over. The next
-            # tick plans it. Finishing it here ended a campaign that had never
-            # run anything.
-            return
-        if pending is None and live is None:
-            # The search is out of ideas — but the leader may only be leading
-            # by noise. Queue repeats of the best candidates before calling it.
-            if self._schedule_confirmations(session, campaign):
-                return
-            # A campaign that pins its dataset has nothing to verify against
-            # until the pin lands. Holding here rather than finishing is the
-            # point: the build is seconds to minutes away, and calling the
-            # campaign done would throw away the expensive stage entirely.
-            if self._waiting_on_dataset(campaign):
-                return
-            # Cheap evidence is in and settled; now spend the expensive
-            # benchmark on the few candidates that earned it. Deliberately
-            # after confirmation: a config leading on one lucky sample would
-            # otherwise consume a slot that costs an hour rather than minutes.
-            if self._schedule_verification(session, campaign):
-                return
-            campaign.status = CampaignStatus.DONE.value
-            self._event(session, "campaign_done", campaign_id=campaign.id)
-
-    def _waiting_on_dataset(self, campaign: Campaign) -> bool:
-        """Is a stage that will replay still waiting to learn what it replays?
-
-        Not staged-only any more: when the single benchmark IS the replay, the
-        primary stage waits here too, so its first run does not measure a
-        different slice of traffic than its last. True while the build is in
-        flight; False once it has pinned (to the fresh build, or an older one
-        when the build failed) or concluded no build is coming — a campaign must
-        not sit out its window waiting for a dataset that has already said no.
-        """
-        if not pinning.uses_pinning(campaign):
-            return False
-        if pinning.is_pinned(campaign):
-            return False
-        return campaign.dataset_policy_applied != pinning.APPLIED_UNAVAILABLE
-
     # --------------------------------------------------------- confirmation
 
-    def _ranked_screen_configs(
-        self, session: Session, campaign: Campaign
-    ) -> list[tuple[str, list[Run], float]]:
-        """Configurations this campaign has screened, best first.
-
-        Screening runs only. A verification run measures the same config
-        against a different benchmark, so its objective value is on another
-        scale entirely — averaging the two would produce a number that means
-        nothing, and comparing configs by it would rank whichever ones happened
-        to reach the second stage.
-        """
-        runs = [
-            run
-            for run in session.scalars(
-                select(Run).where(
-                    Run.campaign_id == campaign.id,
-                    Run.kind == RunKind.EXPERIMENT.value,
-                )
-            ).all()
-            # The baseline is measured on the same benchmark but is not a search
-            # point: it must not take a shortlist slot, nor be ranked against the
-            # configs it exists to be the reference for.
-            if stage_of(run.candidate) == SCREEN and not is_baseline_candidate(run.candidate)
-        ]
-        if not runs:
-            return []
-        results = {
-            result.run_id: result
-            for result in session.scalars(
-                select(Result)
-                .where(
-                    Result.run_id.in_([r.id for r in runs]),
-                    Result.source == "llmbench",
-                )
-                .order_by(Result.id)
-            ).all()
-        }
-
-        by_config: dict[str, list[Run]] = {}
-        for run in runs:
-            by_config.setdefault(run.candidate.config_hash, []).append(run)
-
-        ranked: list[tuple[str, list[Run], float]] = []
-        for config_hash, group in by_config.items():
-            values = [
-                summary.objective_value
-                for summary in (
-                    summary_of(results.get(run.id), campaign.objective)
-                    for run in group
-                    if run.status == RunStatus.SUCCEEDED.value
-                )
-                if summary.feasible and summary.objective_value is not None
-            ]
-            if values:
-                # Rank on the mean of what we have. A config leading on one
-                # lucky sample is exactly what this exists to catch, so it must
-                # not be ranked on its best sample.
-                ranked.append((config_hash, group, sum(values) / len(values)))
-        ranked.sort(key=lambda row: sort_key(row[2], campaign.objective))
-        return ranked
-
-    def _schedule_confirmations(self, session: Session, campaign: Campaign) -> bool:
-        """Re-run the best candidates so a winner is a measurement, not a draw.
-
-        One benchmark per config is the weakest part of a night's evidence.
-        Measurement noise on this rig is ~0.25%, which is small — but node-24
-        also produced a config that passed every functional check on one run
-        and regressed on another at the same settings. A single sample cannot
-        tell "fastest" from "fastest that night", and promoting the second is
-        how a tuner loses trust.
-
-        Returns True when it queued work, which keeps the campaign ACTIVE for
-        another pass. Bounded by construction: attempts are counted from runs
-        that already exist, so once a config has `confirm_repeats` of them
-        nothing further is created and the campaign finishes.
-        """
-        if campaign.confirm_top_k <= 0:
-            return False
-        target = max(1, campaign.confirm_repeats)
-        ranked = self._ranked_screen_configs(session, campaign)
-        if not ranked:
-            return False
-
-        created = 0
-        for config_hash, group, value in ranked[: campaign.confirm_top_k]:
-            # Every attempt counts, not just the successful ones: a config
-            # whose repeats keep failing must stop being retried, and the
-            # infrastructure retry path already covers blameless failures.
-            missing = target - len(group)
-            if missing <= 0:
-                continue
-            root = min(run.candidate_id for run in group)
-            source = session.get(Candidate, root)
-            for _ in range(missing):
-                session.add(
-                    Candidate(
-                        campaign_id=campaign.id,
-                        config=source.config,
-                        # Same hash on purpose: this is the same point, so a
-                        # search must keep reading it as already explored.
-                        config_hash=config_hash,
-                        status=CandidateStatus.VALID.value,
-                        kind=CandidateKind.CONFIRMATION.value,
-                        repeat_of=root,
-                    )
-                )
-                created += 1
-            self._event(
-                session,
-                "confirmation_scheduled",
-                campaign_id=campaign.id,
-                payload={
-                    "config": source.config,
-                    "repeats": missing,
-                    "measured_so_far": len(group),
-                    "mean_objective": value,
-                },
-            )
-        if created:
-            logger.info(
-                "queued %d confirmation run(s) for campaign %d", created, campaign.id
-            )
-        return created > 0
-
     # --------------------------------------------------------- verification
-
-    def _schedule_verification(self, session: Session, campaign: Campaign) -> bool:
-        """Send the best screened configs to the expensive benchmark.
-
-        A synthetic sweep with random tokens cannot see prefix cache reuse, and
-        real traffic is 16-64K-token prompts against a service whose cache hit
-        rate decides most of its throughput. So the sweep's ranking is a
-        shortlist, not an answer: this re-measures the top of it against
-        replayed production requests, and that measurement is what the report
-        crowns.
-
-        One verification per config, ever. Not because one measurement is
-        enough — it is the same single-sample weakness confirmation exists to
-        fix — but because a repeat costs the better part of an hour, and a
-        campaign that silently spent a second night on it would be worse than
-        one that says plainly what it measured. Anyone wanting more raises
-        `verify_top_k` and reads the spread across configs.
-        """
-        if not is_staged(campaign):
-            return False
-        if self._waiting_on_dataset(campaign):
-            return False
-        ranked = self._ranked_screen_configs(session, campaign)
-        if not ranked:
-            return False
-
-        already = set(
-            session.scalars(
-                select(Candidate.config_hash).where(
-                    Candidate.campaign_id == campaign.id,
-                    Candidate.kind == CandidateKind.VERIFICATION.value,
-                )
-            ).all()
-        )
-        created = 0
-        for config_hash, group, value in ranked[: campaign.verify_top_k]:
-            if config_hash in already:
-                continue
-            root = min(run.candidate_id for run in group)
-            source = session.get(Candidate, root)
-            session.add(
-                Candidate(
-                    campaign_id=campaign.id,
-                    config=source.config,
-                    # Same hash as the point it verifies, for the same reason a
-                    # confirmation carries it: this is not new territory.
-                    config_hash=config_hash,
-                    status=CandidateStatus.VALID.value,
-                    kind=CandidateKind.VERIFICATION.value,
-                    repeat_of=root,
-                )
-            )
-            created += 1
-            self._event(
-                session,
-                "verification_scheduled",
-                campaign_id=campaign.id,
-                payload={
-                    "config": source.config,
-                    "benchmark": campaign.verify_benchmark_slug,
-                    "screened_over": len(group),
-                    "mean_screen_objective": value,
-                },
-            )
-        # And the baseline is verified too — always, not as part of the
-        # shortlist but as the reference the verify stage is ranked against.
-        # Without it the expensive stage has no drift-robust anchor, which is
-        # the whole reason a second stage measures real traffic at all.
-        if campaign.run_baseline_canary and not self._has_baseline_candidate(
-            session, campaign, VERIFY
-        ):
-            baseline = self._campaign_baseline(session, campaign)
-            if baseline is not None:
-                created += self._add_baselines(
-                    session, campaign, baseline, CandidateKind.VERIFICATION.value, VERIFY
-                )
-        if created:
-            logger.info(
-                "queued %d verification run(s) for campaign %d against %s",
-                created, campaign.id, campaign.verify_benchmark_slug,
-            )
-        return created > 0
 
     def _event(self, session: Session, kind: str, **kwargs) -> None:
         payload = kwargs.pop("payload", {})

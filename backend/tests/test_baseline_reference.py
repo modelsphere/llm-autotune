@@ -6,7 +6,7 @@ launching it like any config, and it spans BOTH stages, so the verify stage
 has a drift-robust reference to rank against.
 """
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.control.baseline import resolve_baseline, same_config
@@ -24,13 +24,12 @@ from app.db.models import (
     MachineState,
     Result,
     Run,
-    RunKind,
     RunStatus,
     User,
     is_baseline_candidate,
     is_in_place_baseline,
 )
-from app.staging import SCREEN, VERIFY, stage_of
+from app.staging import VERIFY, stage_of
 from tests.fakes import NullDriver
 
 
@@ -112,52 +111,6 @@ def test_resolve_and_compare():
 # -- the verify gap is closed -------------------------------------------------
 
 
-def test_the_verify_stage_gets_a_relaunched_baseline():
-    """A staged campaign with a defined baseline verifies it too — not in the
-    shortlist, but as the reference the verify stage is ranked against."""
-    supervisor, factory = _platform(baseline_args={"tp": "8"})
-    with factory() as session:
-        # Screening is complete: a real candidate and the screen baseline are
-        # both measured, so the campaign is ready to verify.
-        _screened(session, 1, 1, {"tp": 2}, 68000.0)
-        _screened(session, 90, 90, {"tp": "8"}, 40000.0, is_baseline=True)
-        session.commit()
-
-    supervisor.tick()
-
-    with factory() as session:
-        verify_baselines = [
-            c for c in session.scalars(select(Candidate)).all()
-            if is_baseline_candidate(c) and stage_of(c) == VERIFY
-        ]
-        assert len(verify_baselines) == 1
-        assert verify_baselines[0].config == {"tp": "8"}, "production's config, relaunched"
-        assert verify_baselines[0].status == CandidateStatus.VALID.value, "it will launch"
-
-
 # -- measured by launching it ------------------------------------------------
 
 
-def test_the_baseline_is_launched_and_screened_like_any_config():
-    """The platform never measures production in place: the recorded baseline
-    config is launched as one more config the pipeline screens."""
-    supervisor, factory = _platform(baseline_args={"tp": "4", "enable_dp_attention": True})
-
-    supervisor.tick()
-
-    with factory() as session:
-        # A relaunch screen baseline was created (launchable, real engine args)…
-        relaunch = [
-            c for c in session.scalars(select(Candidate)).all()
-            if is_baseline_candidate(c) and stage_of(c) == SCREEN
-            and not is_in_place_baseline(c)
-        ]
-        assert len(relaunch) == 1
-        assert relaunch[0].config == {"tp": "4", "enable_dp_attention": True}
-        # …and it was LAUNCHED, on the leased machine, like any candidate.
-        its_runs = [r for r in session.scalars(select(Run)).all()
-                    if r.candidate_id == relaunch[0].id]
-        assert its_runs and its_runs[0].kind == RunKind.EXPERIMENT.value
-        # Nothing measured in place.
-        assert not [r for r in session.scalars(select(Run)).all()
-                    if r.kind == RunKind.BASELINE.value]
