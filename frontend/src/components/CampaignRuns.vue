@@ -45,7 +45,7 @@ async function load() {
     return
   }
   try {
-    const data = (await api.get(`/campaigns/${id}/runs`)).data
+    const data = (await api.get("/runs", { params: { campaign_id: id } })).data
     // The campaign changed while this was in flight: its answer is stale.
     if (id === props.campaignId) runs.value = data
   } catch {

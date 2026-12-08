@@ -134,9 +134,7 @@ onBeforeUnmount(cleanup)
         <span v-if="report" class="muted tiny meta">
           <template v-if="report.campaign_id">
             {{ t('reports.campaign') }}:
-            <router-link :to="`/campaigns/${report.campaign_id}`">
-              #{{ report.campaign_id }}
-            </router-link>
+            #{{ report.campaign_id }}
             ·
           </template>
           <template v-if="report.group">

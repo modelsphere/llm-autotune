@@ -49,9 +49,7 @@ onMounted(first.run)
       </el-table-column>
       <el-table-column :label="t('reports.campaign')" min-width="140">
         <template #default="{ row }">
-          <router-link v-if="row.campaign_id" :to="`/campaigns/${row.campaign_id}`">
-            #{{ row.campaign_id }}
-          </router-link>
+          <span v-if="row.campaign_id">#{{ row.campaign_id }}</span>
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>

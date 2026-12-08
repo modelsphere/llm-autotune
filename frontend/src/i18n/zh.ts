@@ -227,6 +227,8 @@ const zh: typeof en = {
 
 
   runs: {
+    of: '所属',
+    job: 'Job #{id}',
     serveTab: 'Serve 命令',
     serveNote: '在自己的机器上运行这个配置：真实的权重路径，每行一个 flag。',
     engineArgsTab: 'Engine 参数',

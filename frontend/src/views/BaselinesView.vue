@@ -2,16 +2,12 @@
 import { apiErrorText } from '../utils/apiError'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
 import { api, type Baseline } from '../api/client'
 import InfoHint from '../components/InfoHint.vue'
-import { useI18n } from '../i18n'
 import { useFirstLoad } from '../utils/load'
 import { exactTime, relativeTime } from '../utils/time'
 import { fromYaml, toYaml } from '../utils/yaml'
 
-const { t } = useI18n()
-const router = useRouter()
 
 const baselines = ref<Baseline[]>([])
 const editorOpen = ref(false)
@@ -176,15 +172,6 @@ async function remove(b: Baseline) {
   }
 }
 
-/** Start a campaign from this config: the knobs become the search space's
- *  base, the rest the campaign's fixed fields. Hands the New campaign page
- *  the same YAML its Import button takes. */
-/** The wizard drafts the campaign server-side: this baseline's launch, a grid
- *  sized to the fleet, and where each value came from. */
-function tuneFromThis(b: Baseline) {
-  router.push({ path: '/campaigns/new', query: { baseline: String(b.id) } })
-}
-
 const capturedNote = computed(
   () => 'Recorded here by hand, or from a pasted command.',
 )
@@ -264,7 +251,6 @@ onMounted(() => {
       </el-table-column>
       <el-table-column label="" width="270">
         <template #default="{ row }">
-          <el-button size="small" @click="tuneFromThis(row)">{{ t('baselines.tuneFromThis') }}</el-button>
           <el-button size="small" @click="openEdit(row)">Edit</el-button>
           <el-button size="small" type="danger" plain @click="remove(row)">Delete</el-button>
         </template>

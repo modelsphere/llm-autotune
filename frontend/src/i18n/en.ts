@@ -234,6 +234,8 @@ export default {
 
 
   runs: {
+    of: 'Of',
+    job: 'Job #{id}',
     serveTab: 'Serve command',
     serveNote: 'Serve this config on your own box: the real weights path, one flag per line.',
     engineArgsTab: 'Engine args',

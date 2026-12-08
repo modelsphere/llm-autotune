@@ -13,7 +13,6 @@ import SmokeTestDialog from '../components/SmokeTestDialog.vue'
 import { Lock, Warning } from '@element-plus/icons-vue'
 import { readKubeconfig } from '../utils/kubeconfig'
 import PageLoading from '../components/PageLoading.vue'
-import LinkButton from '../components/LinkButton.vue'
 import { useI18n } from '../i18n'
 import { useAuthStore } from '../stores/auth'
 import { all, useFirstLoad } from '../utils/load'
@@ -1105,14 +1104,6 @@ onMounted(() => {
             <br /><br /><b>{{ t('resources.onHandBack') }}</b> {{ stageOf(m)!.hand_back.summary }}
           </template>
         </InfoHint>
-      </div>
-
-      <div v-if="stageOf(m)?.campaigns?.length" class="for">
-        <span class="muted tiny">{{ t('resources.for') }}</span>
-        <LinkButton v-for="c in stageOf(m)!.campaigns" :key="c.id" link type="primary"
-          size="small" :to="`/campaigns/${c.id}`">
-          {{ c.name || t('resources.campaignN', { id: c.id }) }}
-        </LinkButton>
       </div>
 
     </div>

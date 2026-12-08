@@ -538,7 +538,7 @@ onMounted(async () => {
         <div v-if="sub.machine_name"><span class="muted">{{ t('baselineHub.detail.machine') }}</span>
           <span>{{ sub.machine_name }}</span></div>
         <div v-if="sub.campaign_id"><span class="muted">{{ t('baselineHub.detail.campaign') }}</span>
-          <router-link class="link nav-link" :to="`/campaigns/${sub.campaign_id}`">#{{ sub.campaign_id }}</router-link>
+          <span>#{{ sub.campaign_id }}</span>
           <span v-if="sub.campaign_status" class="muted"> · {{ sub.campaign_status }}</span></div>
       </div>
       <FlagChips class="args-block" :args="sub.engine_args"

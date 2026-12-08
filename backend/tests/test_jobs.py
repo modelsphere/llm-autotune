@@ -18,6 +18,7 @@ from app.db.base import Base
 from app.db.models import (
     Allocation,
     AllocationStatus,
+    ConfigRecord,
     Event,
     Job,
     JobStatus,
@@ -435,3 +436,25 @@ def test_a_flag_driver_gets_the_context_length_the_chart_would_render():
         run = s.scalars(select(Run)).one()
         args = sup._spec_for(s, run).engine_args
         assert args["context_length"] == "32768" and args["tp"] == 2
+
+
+async def test_the_runs_list_shows_job_runs_with_who_asked(http):
+    client, factory, config_id = http
+
+    def seed(s):
+        job = job_book.create_job(
+            s, config=s.get(ConfigRecord, config_id), benchmark_slug="b",
+            machine_names=["node-1"], actor="alice", origin_kind="api",
+        )
+        s.add(Run(id=77, status=RunStatus.SUCCEEDED.value))
+        s.add(Run(id=78, job_id=job.id, status=RunStatus.SUCCEEDED.value))
+        return job.id
+
+    async with factory() as session:
+        job_id = await session.run_sync(seed)
+        await session.commit()
+    rows = (await client.get("/api/runs")).json()
+    assert [r["id"] for r in rows] == [78, 77]
+    assert rows[0]["owner_name"] == "alice" and rows[0]["job_id"] == job_id
+    only = (await client.get("/api/runs", params={"job_id": job_id})).json()
+    assert [r["id"] for r in only] == [78]

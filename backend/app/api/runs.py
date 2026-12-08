@@ -15,6 +15,7 @@ from app.db.models import (
     Campaign,
     Candidate,
     Event,
+    Job,
     Result,
     Run,
     RunStatus,
@@ -39,12 +40,12 @@ async def list_runs(
         description="Run statuses to keep; `live` stands for every state a run is still in "
         "while it runs. Repeat the parameter for several.",
     ),
-    campaign_id: list[int] | None = Query(None, description="Repeat for several campaigns."),
-    owner: list[str] | None = Query(
-        None, description="Usernames of the campaign owners. Repeat for several."
+    campaign_id: list[int] | None = Query(
+        None, description="An old run's campaign. Repeat for several."
     ),
+    job_id: list[int] | None = Query(None, description="Repeat for several jobs."),
 ):
-    query = select(Run).join(Campaign, Campaign.id == Run.campaign_id)
+    query = select(Run)
     if status_in:
         wanted = set(status_in)
         if "live" in wanted:
@@ -53,8 +54,8 @@ async def list_runs(
         query = query.where(Run.status.in_(wanted))
     if campaign_id:
         query = query.where(Run.campaign_id.in_(campaign_id))
-    if owner:
-        query = query.join(User, User.id == Campaign.owner_id).where(User.username.in_(owner))
+    if job_id:
+        query = query.where(Run.job_id.in_(job_id))
     # The candidate comes along because RunOut reports which stage the run
     # belongs to, and that is read off it. Lazy-loading it during serialization
     # raises MissingGreenlet under the async session rather than fetching.
@@ -63,7 +64,11 @@ async def list_runs(
             query.options(selectinload(Run.candidate)).order_by(Run.id.desc()).limit(limit)
         )
     ).scalars().all()
-    ids = {run.campaign_id for run in runs}
+    ids = {run.campaign_id for run in runs if run.campaign_id is not None}
+    job_ids = {run.job_id for run in runs if run.job_id is not None}
+    makers = dict((
+        await session.execute(select(Job.id, Job.created_by).where(Job.id.in_(job_ids)))
+    ).all()) if job_ids else {}
     names = {
         row.id: (row.name, row.username or "")
         for row in (
@@ -78,6 +83,8 @@ async def list_runs(
     for run in runs:
         row = RunOut.model_validate(run)
         row.campaign_name, row.owner_name = names.get(run.campaign_id, ("", ""))
+        if run.job_id is not None:
+            row.owner_name = makers.get(run.job_id) or ""
         out.append(row)
     return out
 

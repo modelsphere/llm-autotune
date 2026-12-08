@@ -2,41 +2,26 @@
 import { apiErrorText } from '../utils/apiError'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
-import { api, type Campaign, type Run } from '../api/client'
+import { api, type Run } from '../api/client'
 import ListFilters from '../components/ListFilters.vue'
 import { useI18n } from '../i18n'
-import { useRowLink } from '../utils/nav'
 import { useFirstLoad } from '../utils/load'
 import { usePoll } from '../utils/poll'
-import { countOptions, useQueryFilters } from '../utils/queryFilters'
+import { useQueryFilters } from '../utils/queryFilters'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
-import { features } from '../features'
 
 const { t } = useI18n()
 const runs = ref<Run[]>([])
-const campaigns = ref<Campaign[]>([])
-const runRows = useRowLink((row: Run) => `/campaigns/${row.campaign_id}?run=${row.id}`)
 
 // The server filters: the list is the newest 200 runs, and a filter has to
 // reach past them to the runs it asks for.
-const { selected } = useQueryFilters(['status', 'campaign', 'owner'])
+const { selected } = useQueryFilters(['status'])
 
 async function load() {
   const params = new URLSearchParams()
   for (const s of selected.value.status ?? []) params.append('status', s)
-  for (const c of selected.value.campaign ?? []) params.append('campaign_id', c)
-  for (const o of selected.value.owner ?? []) params.append('owner', o)
   runs.value = (await api.get('/runs', { params })).data
-}
-
-async function loadCampaigns() {
-  if (!features.campaigns) return
-  try {
-    campaigns.value = (await api.get('/campaigns')).data
-  } catch {
-    campaigns.value = []
-  }
 }
 
 const first = useFirstLoad(load)
@@ -54,15 +39,6 @@ const filterFields = computed(() => [
     options: STATUSES.map((s) => ({
       value: s, label: s === 'live' ? t('filters.live') : runLabel(s),
     })),
-  },
-  {
-    key: 'campaign', label: t('filters.campaign'), width: 220,
-    options: campaigns.value.map((c) => ({ value: String(c.id), label: `${c.name} (#${c.id})` })),
-  },
-  {
-    key: 'owner', label: t('filters.owner'),
-    options: countOptions(campaigns.value, (c) => c.owner_name ?? '')
-      .map(({ value, label }) => ({ value, label })),
   },
 ])
 
@@ -92,7 +68,6 @@ async function stopRun(run: Run) {
 const poll = usePoll(load, 10000)
 onMounted(() => {
   void first.run()
-  void loadCampaigns()
   poll.start()
 })
 </script>
@@ -101,13 +76,13 @@ onMounted(() => {
   <div class="page">
     <h1 class="page-title">{{ t('runs.title') }}</h1>
     <ListFilters v-model="selected" :fields="filterFields" />
-    <el-table :data="pageRows" v-bind="runRows" style="cursor: pointer"
+    <el-table :data="pageRows"
       v-loading="first.loading" :empty-text="first.emptyText()">
       <el-table-column prop="id" :label="t('common.id')" width="70" />
-      <el-table-column :label="t('runs.campaign')" min-width="200">
+      <el-table-column :label="t('runs.of')" min-width="200">
         <template #default="{ row }">
-          <router-link :to="`/campaigns/${row.campaign_id}`" class="nav-link">
-            {{ row.campaign_name || row.campaign_id }}</router-link>
+          <span v-if="row.job_id">{{ t('runs.job', { id: row.job_id }) }}</span>
+          <span v-else class="muted">{{ row.campaign_name || '—' }}</span>
         </template>
       </el-table-column>
       <el-table-column :label="t('common.status')" width="130">

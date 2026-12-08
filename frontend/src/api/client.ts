@@ -536,8 +536,10 @@ export interface PreflightResult {
 
 export interface Run {
   id: number
-  campaign_id: number
-  candidate_id: number
+  /** The job it measured; an old run has a campaign instead. */
+  job_id?: number | null
+  campaign_id: number | null
+  candidate_id: number | null
   machine_id: number | null
   kind: string // experiment | policy_launch | external (| baseline, before 0.2.0)
   /** screen = the cheap benchmark every candidate gets; verify = the expensive
@@ -1216,15 +1218,6 @@ export interface PolicySessionDetail {
   trials: unknown[]
   contenders: { id: number; status?: string }[]
   waiting: string
-}
-
-/** What the platform did for a campaign, one line per recorded step. */
-export async function fetchCampaignActivity(campaignId: number): Promise<string> {
-  return (await api.get(`/campaigns/${campaignId}/activity`, { responseType: 'text' })).data
-}
-
-export async function fetchPolicySessionLog(sessionId: number): Promise<string> {
-  return (await api.get(`/policy-sessions/${sessionId}/log`, { responseType: 'text' })).data
 }
 
 /** Hand the browser a text file to download (log export). */

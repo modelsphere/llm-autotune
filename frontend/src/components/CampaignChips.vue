@@ -34,13 +34,13 @@ const hidden = computed(() => sorted.value.length - shown.value.length)
 
 <template>
   <div class="chips">
-    <router-link v-for="c in shown" :key="c.id" :to="`/campaigns/${c.id}`" class="chip"
+    <span v-for="c in shown" :key="c.id" class="chip"
       :class="{ holding: holding.includes(c.id) }"
       :title="`${c.name} — ${c.status}${holding.includes(c.id) ? t('datasets.chips.measuring') : ''}`">
       <el-icon v-if="holding.includes(c.id)" class="lock"><Lock /></el-icon>
       <span v-else class="dot" :class="`s-${c.status}`" />
       <span class="name">{{ c.name }}</span>
-    </router-link>
+    </span>
     <button v-if="hidden > 0" type="button" class="more" @click="all = true">{{ t('datasets.chips.more', { n: hidden }) }}</button>
     <button v-else-if="all && sorted.length > max" type="button" class="more" @click="all = false">{{ t('datasets.chips.fewer') }}</button>
   </div>

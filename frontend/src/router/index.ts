@@ -1,6 +1,5 @@
 import { ref } from 'vue'
 import { createRouter, createWebHistory, type RouteLocationNormalized } from 'vue-router'
-import { home, isLegacyPage, features } from '../features'
 import { pluginRoutes } from '../plugins'
 import { useAuthStore } from '../stores/auth'
 
@@ -10,14 +9,8 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/login', component: () => import('../views/LoginView.vue') },
-    { path: '/', redirect: () => home() },
-    { path: '/campaigns', component: () => import('../views/CampaignsView.vue') },
-    { path: '/campaigns/new', component: () => import('../views/CampaignNewView.vue') },
-    { path: '/campaigns/:id', component: () => import('../views/CampaignDetailView.vue') },
-    { path: '/search-spaces', component: () => import('../views/SearchSpacesView.vue') },
-    { path: '/objectives', component: () => import('../views/ObjectivesView.vue') },
+    { path: '/', redirect: '/runs' },
     { path: '/datasets', component: () => import('../views/DatasetsView.vue') },
-    { path: '/policies', component: () => import('../views/PoliciesView.vue') },
     { path: '/baselines', component: () => import('../views/BaselinesView.vue') },
     { path: '/runs', component: () => import('../views/RunsView.vue') },
     { path: '/resources', component: () => import('../views/ResourcesView.vue') },
@@ -43,13 +36,12 @@ router.beforeEach((to) => {
   const auth = useAuthStore()
   // Keep the page they were after: links into the app arrive from outside
   // (a benchmark submission pointing back at its run), and dropping the path
-  // at the login door strands them on the campaigns list.
+  // at the login door strands them on the runs list.
   if (to.path !== '/login' && !auth.isAuthenticated) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
-  if (to.path === '/login' && auth.isAuthenticated) return home()
-  // Switched off on the server: their pages would only show errors.
-  if (!features.campaigns && isLegacyPage(to.path)) return home()
+  if (to.path === '/login' && auth.isAuthenticated) return '/runs'
+
 })
 
 // -- feedback while a page is on its way -------------------------------------

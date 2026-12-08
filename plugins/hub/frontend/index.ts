@@ -22,7 +22,6 @@ import zh from './messages/zh'
 // Slot components load when a page shows them, not with the app: each pulls in
 // the plugin API, and on a slow link that delayed every page's first paint.
 const ContestTokenCard = defineAsyncComponent(() => import('./components/ContestTokenCard.vue'))
-const EnterWinnerInTrack = defineAsyncComponent(() => import('./components/EnterWinnerInTrack.vue'))
 
 const plugin: FrontendPlugin = {
   name: 'hub',
@@ -35,7 +34,6 @@ const plugin: FrontendPlugin = {
   messages: { en, zh },
   slots: {
     'account.cards': ContestTokenCard,
-    'campaign-detail.sections': EnterWinnerInTrack,
   },
 }
 

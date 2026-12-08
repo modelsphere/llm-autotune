@@ -2,7 +2,6 @@
 /** What a cluster still runs: shown when an edit is refused because of it, so
  *  a person can tell work in progress from work stuck tearing down. */
 import { Loading, WarningFilled } from '@element-plus/icons-vue'
-import LinkButton from './LinkButton.vue'
 import { useI18n } from '../i18n'
 import { relativeTime } from '../utils/time'
 
@@ -33,9 +32,7 @@ const { t } = useI18n()
         <el-icon v-if="row.teardown_pending" class="state warn" :size="16"><WarningFilled /></el-icon>
         <el-icon v-else class="state live is-loading" :size="16"><Loading /></el-icon>
         <span class="what">{{ group.label }} {{ row.id }}</span>
-        <LinkButton link type="primary" size="small" :to="`/campaigns/${row.campaign_id}`">
-          {{ row.campaign }}
-        </LinkButton>
+        <span class="small">{{ row.campaign }}</span>
         <span class="spacer" />
         <span class="muted mono tiny">{{ row.machine }}</span>
         <el-tag size="small" :type="row.teardown_pending ? 'warning' : 'info'" effect="plain">

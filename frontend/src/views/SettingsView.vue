@@ -343,10 +343,6 @@ function usedBy(row: LlmEndpoint): string {
             </el-select>
             <span class="muted small hint">{{ t('settings.llm.reportsHint') }}</span>
           </el-form-item>
-          <el-form-item :label="t('settings.llm.policies')">
-            <span class="muted small">{{ t('settings.llm.policiesHint') }}
-              <router-link to="/policies">{{ t('nav.policies') }}</router-link></span>
-          </el-form-item>
         </el-form>
       </el-card>
     </template>
