@@ -43,6 +43,7 @@ settings most clusters do not need:
 | **Default node selector**, **Policy node selector** | Where engine pods, and the pods of policies the platform runs for you, may go. |
 | **Chart repository**, **Image mirror** | LLMService only: where the operator pulls charts and images from. |
 | **Request cards as**, **Scheduler** | LLMService only, for a cluster whose device plugin has a scheduler of its own (volcano, HAMi). Such a plugin hands cards out under its own resource name, and only to pods its scheduler placed. **Request cards as** is the name engine pods ask for (`volcano.sh/Ascend910B4-1`), when it is not the **GPU resource** the nodes are counted by; **Scheduler** is the `schedulerName` they carry (`volcano`). Both empty: the GPU resource and the cluster's default scheduler. |
+| **Pod labels**, **Pod annotations** | LLMService only: keys every engine pod carries, `key=value` one per line, for a scheduler that places pods by keys on the pod (a HAMi resource pool reads `hami.io/resource-pool`). A run's own labels are kept. Annotations need an engine chart that takes `podAnnotations`; on one that does not, every run fails to render. |
 
 After **Connect**, a row of checks shows what the platform can do there: reach
 the API, read nodes, find llm-operator. Then it lists the cluster's GPU nodes

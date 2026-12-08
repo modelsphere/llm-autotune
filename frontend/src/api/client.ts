@@ -144,6 +144,10 @@ export interface Cluster {
   scheduler_name: string
   /** The resource engine pods request their cards as; empty = gpu_resource. LLMService runs. */
   gpu_request_resource: string
+  /** "key=value" per line, on every engine pod (a scheduler that places pods by
+   *  keys on the pod, e.g. a HAMi resource pool). LLMService runs. */
+  pod_labels: string
+  pod_annotations: string
   /** Host LLMBench is given for a run's NodePort endpoint. Empty = derive from
    *  a node InternalIP, which needs the cluster-scoped `nodes` read. */
   node_host: string
@@ -199,6 +203,8 @@ export interface ClusterInput {
   site_values?: string
   scheduler_name?: string
   gpu_request_resource?: string
+  pod_labels?: string
+  pod_annotations?: string
   node_host?: string
   gpu_resource?: string
   gpu_product_label?: string
