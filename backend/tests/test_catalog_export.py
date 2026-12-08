@@ -1253,3 +1253,49 @@ def test_an_export_replaces_its_own_variant_s_recorded_origin_and_keeps_the_othe
             "from": "sglang-tp2-h100-baseline@1.0.0",
         },
     ]
+
+
+def test_a_rounded_delta_is_never_negative_zero():
+    import math
+
+    from app.agent.comparison import delta
+
+    out = delta(0.9900000000000001, 0.99, "uptime")
+    assert out is not None and out.pct == 0.0
+    assert math.copysign(1.0, out.pct) == 1.0
+
+
+async def test_a_saved_report_survives_postgres_dropping_negative_zero(stack):
+    """JSONB has no negative zero: a report saved from a comparison with a
+    -0.0 reads back with 0.0 and must still match the comparison now."""
+    from app.agent.comparison import comparison_digest, finalized_comparison
+    from app.agent.loader import load_run
+    from app.api.catalog_export import _matches_snapshot
+    from app.db.models import AgentReport
+    from app.schemas.agent import ComparisonDocument
+
+    def set_pcts(node, value):
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key == "pct" and isinstance(child, float | int | None):
+                    node[key] = value
+                else:
+                    set_pcts(child, value)
+        elif isinstance(node, list):
+            for child in node:
+                set_pcts(child, value)
+
+    _, factory = stack
+    await _seed(factory)
+    async with factory() as s:
+        comparison = finalized_comparison(await load_run(s, 101), [await load_run(s, 102)])
+    dumped = comparison.model_dump(mode="json")
+    set_pcts(dumped, -0.0)
+    assert '"pct": -0.0' in __import__("json").dumps(dumped)
+    as_built = ComparisonDocument.model_validate(dumped)
+    as_built.snapshot_digest = comparison_digest(as_built)
+    read_back = as_built.model_dump(mode="json")
+    set_pcts(read_back, 0.0)
+    report = AgentReport(id=9, title="r", lang="en", baseline_run_id=101,
+                         attempt_run_ids=[102], markdown="# r", comparison=read_back)
+    assert _matches_snapshot(report, comparison_digest(as_built))

@@ -130,7 +130,9 @@ def delta(baseline: Any, attempt: Any, metric: str, *, better: str | None = None
     improved = None
     if b is not None and a is not None:
         if b != 0:
-            pct = round((a - b) / abs(b) * 100.0, 2)
+            # + 0.0 turns a rounded -0.0 into 0.0: Postgres JSONB has no
+            # negative zero, so a saved report would read back as 0.0.
+            pct = round((a - b) / abs(b) * 100.0, 2) + 0.0
         if a != b and not any(h in metric for h in _NEUTRAL_HINTS):
             improved = (a > b) if better == "higher" else (a < b)
     return Delta(baseline=b, attempt=a, pct=pct, better=better, improved=improved)
@@ -615,7 +617,20 @@ def finalized_comparison(
     return doc
 
 
+def _canonical(value: Any) -> Any:
+    """What a value reads back as from Postgres JSONB, which has no negative
+    zero: hashing this keeps a saved report's frozen copy matching the
+    comparison it was saved from."""
+    if isinstance(value, float):
+        return value + 0.0
+    if isinstance(value, dict):
+        return {k: _canonical(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_canonical(v) for v in value]
+    return value
+
+
 def comparison_digest(doc: ComparisonDocument) -> str:
-    snapshot = doc.model_dump(mode="json", exclude={"snapshot_digest", "rendered"})
+    snapshot = _canonical(doc.model_dump(mode="json", exclude={"snapshot_digest", "rendered"}))
     payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
