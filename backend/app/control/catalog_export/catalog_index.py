@@ -159,3 +159,53 @@ async def variant(
         "ref": f"{name}/{variant_id}@{entry.get('version') or ''}",
         "text": text,
     }
+
+
+class RevisionNotConfirmed(Exception):
+    """The catalog does not have that revision of the variant; the message
+    says what it has instead."""
+
+
+async def confirm_revision(
+    index_url: str, model: str, variant_id: str, version: str, digest: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """That the catalog at `index_url` has published `version` of a model's
+    variant at `digest` (the sha256 of the file's bytes, as the catalog server
+    computes it): the current revision, or an earlier one in the variant's
+    history. Returns the catalog's address (its `site` when the index names
+    one). Raises RevisionNotConfirmed when it has no such revision, and
+    httpx.HTTPError or ValueError when the catalog cannot be read."""
+    base = index_url.rsplit("/", 1)[0]
+    async with httpx.AsyncClient(timeout=TIMEOUT, transport=transport) as client:
+        index = (await _get(client, index_url)).json()
+        site = str(index.get("site") or base).rstrip("/")
+        entry = next((m for m in index.get("models") or [] if m.get("name") == model), None)
+        if entry is None:
+            raise RevisionNotConfirmed(f"the catalog has no model {model!r}")
+        found = next(
+            (v for v in entry.get("variants") or [] if str(v.get("id")) == variant_id), None
+        )
+        if found is None:
+            raise RevisionNotConfirmed(f"the catalog's {model} has no variant {variant_id!r}")
+        revisions = [{"version": str(found.get("version") or ""),
+                      "digest": str(found.get("digest") or "")}]
+        if revisions[0] != {"version": version, "digest": digest} and found.get("history"):
+            history = (await _get(client, f"{base}/{found['history']}")).json()
+            revisions += [
+                {"version": str(r.get("version") or ""), "digest": str(r.get("digest") or "")}
+                for r in history.get("revisions") or []
+            ]
+    same = [r for r in revisions if r["version"] == version]
+    if not same:
+        known = ", ".join(dict.fromkeys(r["version"] for r in revisions if r["version"]))
+        raise RevisionNotConfirmed(
+            f"{model}/{variant_id} has no version {version} in the catalog "
+            f"(it has {known or 'none'})"
+        )
+    if not any(r["digest"] == digest for r in same):
+        raise RevisionNotConfirmed(
+            f"{model}/{variant_id} {version} is at {same[0]['digest'] or 'no digest'} "
+            f"in the catalog, not {digest}"
+        )
+    return site

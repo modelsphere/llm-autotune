@@ -233,6 +233,29 @@ hash of each variant file's content (formatting does not change it). Catalog
 CI can use it to route new optimized variants back to the tracks they were
 measured on; the catalog's files and schema are unchanged by it.
 
+### Recording a recipe saved elsewhere
+
+A recipe saved to the catalog by another tool (such as a console that writes
+through its own catalog client) can be recorded against the campaign and run it
+came from, so the campaign keeps saying which revision came from it after newer
+versions are published:
+
+- `POST /api/catalog-export/recipe-outputs` with `campaign_id`, `run_id`,
+  `catalog` (the catalog's name to the caller), `model`, `variant`, `version`
+  and `digest` (`sha256:<hex>` of the variant file's bytes, as the catalog
+  server serves it). The run must belong to the campaign, have a benchmark
+  result and mount no files. The revision is confirmed with the catalog set in
+  Settings: that `version` was published at `digest`, now or earlier in the
+  variant's history. Registering the same revision again returns the record
+  already kept. A missing campaign or run is `404`; a run of another campaign,
+  or a revision the catalog does not have, is `422` with what it has instead; a
+  catalog that cannot be read is `503`, to retry.
+- `GET /api/campaigns/{id}/recipe-outputs` lists them, oldest first (`[]` when
+  none, `404` for an unknown campaign).
+
+The registration is also in the campaign's activity as a `catalog_published`
+event, its payload's `recipe_output` naming the revision.
+
 ---
 
 ← [Running a campaign](running-campaigns.md) · [User guide](README.md) · Next: [Baselines](baselines.md) →
