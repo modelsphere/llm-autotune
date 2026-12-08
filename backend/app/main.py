@@ -37,34 +37,41 @@ from app.api.v1 import workspaces as v1_workspaces
 from app.core.config import get_settings
 
 DESCRIPTION = """
-Automated parameter search for LLM inference engines (sglang, vLLM).
+Measures and tunes LLM serving (sglang, vLLM) on GPU cards the platform holds.
 
-A **campaign** searches a **search space** against an **objective**, on machines
-the platform has been **leased**. Each point becomes a **run**: a container is
-launched with those engine arguments, benchmarked by LLMBench, and scored.
+* **Product API, `/api/v1`**: the contract for clients and agents. A
+  **workspace** is one tuning run: Setup turns a model and a workload into a
+  locked benchmark, an agent launches **deployments** on the workspace's cards
+  and measures configs with **jobs**, the platform checks the best one and
+  **hands it off**. Its errors are `{"error": {"code", "message", "problems"}}`.
+* **Platform routes, `/api/...`**: machines and their leases, clusters, datasets,
+  benchmarks, runs, catalog export, settings.
+* **Plugins** add their own routes, e.g. the Baseline Hub under
+  `/api/baseline-hub` (moving to `/api/v1/hub`).
+
+Campaigns, policies, search spaces and objectives are deprecated. They are
+listed here only while the install keeps them on
+(`AUTOTUNE_LEGACY_CAMPAIGNS`, on by default), and answer with a `Deprecation`
+header.
 
 ### Authentication
 
-Two credentials, both accepted on the lease endpoints:
-
-* **`Authorization: Bearer <jwt>`** — for people. `POST /api/auth/login`.
-* **`X-API-Key: atk_…`** — for services. Minted at `POST /api/api-keys`, shown
-  once. Everything else takes the bearer token only.
+* **`Authorization: Bearer <jwt>`**, for people: `POST /api/auth/login`.
+* **An API key `atk_...`**, for services: minted at `POST /api/api-keys`, shown
+  once, sent as `X-API-Key` or as `Authorization: Bearer atk_...`.
 
 ### Integrating a fleet manager
 
-The **machine leases** section is the surface built for external callers. The
-short version:
+The **machine leases** section is the surface built for external callers:
 
 ```
-POST /api/machines/lease           {"name": "node-24", "host": "…", "due_at": …}
+POST /api/machines/lease           {"name": "node-24", "host": "...", "due_at": ...}
 GET  /api/machines/node-24/lease     -> readiness: busy | idle | returnable
 POST /api/machines/node-24/lease/end {"mode": "polite"}
 ```
 
 Ending a lease is asynchronous. The machine is yours when `readiness` reads
-`returnable` — by which point the production service we found on it has been
-put back and verified.
+`returnable`: nothing the platform started is left on it.
 """
 
 def _cors_origins() -> list[str]:
@@ -88,10 +95,7 @@ TAGS = [
         "leasing is idempotent, and both credential types are accepted.",
     },
     {"name": "api keys", "description": "Mint and revoke service credentials."},
-    {"name": "campaigns", "description": "Search runs: schedule, candidates, results, reports."},
     {"name": "machines", "description": "Fleet inventory and the production-baseline lifecycle."},
-    {"name": "search spaces", "description": "Reusable parameter grids."},
-    {"name": "objectives", "description": "What 'better' means: a target metric plus redlines."},
     {
         "name": "datasets",
         "description": "Replay datasets: samples of production traffic, collected by LLMBench "
@@ -103,6 +107,15 @@ TAGS = [
         "description": "Measured runs as model-catalog files (catalog.swiss/v2), to publish "
         "by pull request.",
     },
+    {"name": "Setup", "description": "Product API: what a tuning run is built from (models, "
+     "endpoints, machines, pools, datasets, benchmarks, targets) and a workspace's setup "
+     "and brief."},
+    {"name": "Workspaces", "description": "Product API: tuning runs, their agent, "
+     "deployments, results, messages, events and report."},
+    {"name": "Ledger", "description": "Product API: configs, jobs (one measurement each) and "
+     "the engine vocabulary."},
+    {"name": "Hand-off", "description": "Product API: a checked config sent to a Hub track, "
+     "the model catalog or a pull request."},
     {"name": "auth", "description": "Login and the current user."},
     {
         "name": "agent",
@@ -110,6 +123,17 @@ TAGS = [
         "comparisons, saved reports. Contract: docs/api/agent-api.md.",
     },
 ]
+
+
+# The deprecated routes' tags, only while they are served.
+if get_settings().legacy_campaigns:
+    TAGS += [
+        {"name": "campaigns", "description": "Deprecated (workspaces replace them): search "
+         "runs, their schedule, candidates, results and reports."},
+        {"name": "search-spaces", "description": "Deprecated: reusable parameter grids."},
+        {"name": "objectives", "description": "Deprecated: what 'better' means, a target "
+         "metric plus redlines."},
+    ]
 
 
 class SpaStaticFiles(StaticFiles):
