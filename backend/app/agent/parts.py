@@ -461,6 +461,38 @@ def _meets(level: dict[str, Any], gate: Gate | None, pct: str) -> bool:
     return not (gate.min_request_output_tps and (tps is None or tps < gate.min_request_output_tps))
 
 
+def highest_slo_concurrency(b: RunBundle) -> int | None:
+    """The largest measured request concurrency that passed a sweep's SLO."""
+    gate = _gate(b)
+    if gate is not None and not (gate.ttft_ms or gate.min_request_output_tps):
+        gate = None
+    pct = (gate.ttft_percentile if gate else "") or "p50"
+    passing: list[int] = []
+    for scenario in results_part(b).scenarios:
+        if scenario.kind == "bfcl":
+            # BFCL scans concurrent cases. The router limits HTTP requests.
+            for level in scenario.levels:
+                if level.error or level.metrics.get("eligible") != 1:
+                    continue
+                peak = _number(level.metrics.get("active_http_peak"))
+                if peak is not None and peak > 0 and peak.is_integer():
+                    passing.append(int(peak))
+            continue
+        if scenario.kind != "sweep":
+            continue
+        reported = _number(scenario.summary.get("concurrency"))
+        if (
+            scenario.summary.get("meets_gate") is True
+            and reported is not None and reported > 0 and reported.is_integer()
+        ):
+            passing.append(int(reported))
+        passing.extend(
+            level.concurrency for level in scenario.levels
+            if level.concurrency > 0 and not level.error and _meets(level.metrics, gate, pct)
+        )
+    return max(passing, default=None)
+
+
 # The machine every throughput is normalized to: LLMBench's card-norm metrics
 # are "as if on 8 cards" (a replay's tpm_card_norm / 480 = per GPU per second),
 # and a report compares configs on one such machine, whatever cards each used.
