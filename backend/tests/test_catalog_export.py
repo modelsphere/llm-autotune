@@ -1348,3 +1348,67 @@ async def test_a_config_needs_one_source_and_a_measurement(stack):
         "variants": [{"config_id": 5}], "hf": HF, "use_catalog": False})
     assert both.status_code == 422
     assert unmeasured.status_code == 409 and "has no measurement" in unmeasured.json()["detail"]
+def _with_source(monkeypatch):
+    """Our copy of the catalog's schema, as it reads once the catalog's origin
+    has `source` (model-catalog#127)."""
+    import copy
+
+    from app.control import catalog_export as ce
+
+    meta = copy.deepcopy(ce.schema("metadata.v2"))
+    meta["$defs"]["origin"]["properties"]["source"] = {
+        "type": "object", "additionalProperties": False, "required": ["platform", "run"],
+        "properties": {"platform": {"type": "string"}, "run": {"type": "string"}},
+    }
+    monkeypatch.setitem(ce._SCHEMAS, "metadata.v2", meta)
+
+
+def test_an_origin_names_the_run_that_measured_it_once_the_catalog_takes_it(monkeypatch):
+    """source: the platform and the run behind each measured version, manual
+    ones included; written only once the catalog's schema has it, so an export
+    never fails the catalog's validation for it."""
+    base, tuned = _pair()
+    base.made = {"tool": "manual", "platform": "http://autotune.example"}
+    tuned.made = {"tool": "autotune", "by": "alice", "platform": "http://autotune.example"}
+    base.origin, tuned.origin = {"run_id": 101}, {"run_id": 102}
+
+    before = build_catalog_entry([base, tuned], _opts()).metadata["origins"]
+    assert all("source" not in o for o in before)
+    assert validate(build_catalog_entry([base, tuned], _opts()).metadata, "metadata.v2") == []
+
+    _with_source(monkeypatch)
+    out = build_catalog_entry([base, tuned], _opts())
+    assert [o.get("source") for o in out.metadata["origins"]] == [
+        {"platform": "http://autotune.example", "run": "101"},
+        {"platform": "http://autotune.example", "run": "102"},
+    ]
+    assert validate(out.metadata, "metadata.v2") == []
+    # No address set for this install: nothing a reader could resolve.
+    base.made = {"tool": "manual"}
+    assert "source" not in build_catalog_entry([base, tuned], _opts()).metadata["origins"][0]
+
+
+def test_a_version_exported_unchanged_keeps_the_origin_it_was_recorded_with(monkeypatch):
+    """Measured again, a published version is still the revision its recorded
+    origin describes: a later run does not take its place."""
+    _with_source(monkeypatch)
+    base, tuned = _pair()
+    base.made = tuned.made = {"tool": "manual", "platform": "http://autotune.example"}
+    base.origin, tuned.origin = {"run_id": 101}, {"run_id": 102}
+    first = build_catalog_entry([base, tuned], _opts())
+    recorded = [
+        {"variant": "sglang-tp2-h100-baseline@1.0.0", "tool": "manual",
+         "source": {"platform": "http://autotune.example", "run": "7"}},
+    ]
+    existing = CatalogModel(
+        name="q",
+        metadata={**first.metadata, "origins": recorded},
+        variants={v.id: {"version": v.version, "document": v.document} for v in first.variants},
+    )
+    base.origin, tuned.origin = {"run_id": 201}, {"run_id": 202}
+    again = build_catalog_entry([base, tuned], _opts(existing=existing))
+    assert [v.status for v in again.variants] == ["unchanged", "unchanged"]
+    origins = {o["variant"]: o.get("source", {}).get("run") for o in again.metadata["origins"]}
+    # The recorded one is kept; the one never recorded is written from this run.
+    assert origins == {"sglang-tp2-h100-baseline@1.0.0": "7",
+                       "sglang-tp2-h100-optimized@1.0.0": "202"}

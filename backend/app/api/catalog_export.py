@@ -260,7 +260,11 @@ def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSourc
         image_tag=item.image_tag.strip(),
         published_as=item.published_as.strip(),
     )
-    source.made = {k: v for k, v in made.items() if v}
+    if ws is not None and made.get("tool") == "autotune":
+        ui = _platform().get("platform")
+        if ui:
+            made["url"] = f"{ui}/workspaces/{ws.id}"
+    source.made = {k: v for k, v in {**made, **_platform()}.items() if v}
     group = overlay.group if overlay is not None else None
     if group is not None and group.kind == "track" and group.slug:
         source.origin["track_slug"] = group.slug
@@ -328,6 +332,7 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
     if group is not None and group.kind == "track" and group.slug:
         source.origin["track_slug"] = group.slug
     source.made = await _made(session, campaign, candidate, bundle.overlay if bundle else None)
+    source.made.update(_platform())
     return source, campaign.served_model_name
 
 
@@ -347,6 +352,15 @@ def _made_by_plugin(overlay) -> dict:
 
 
 _POLICY_REF = re.compile(r"[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z._+-]*")
+
+
+def _platform() -> dict:
+    """This install's public address, which the catalog's origins name as the
+    platform their run ids belong to; {} when none is set."""
+    from app.core.config import get_settings
+
+    ui = get_settings().public_ui_url.rstrip("/")
+    return {"platform": ui} if ui else {}
 
 
 async def _made(session: AsyncSession, campaign: Campaign, candidate: Candidate, overlay) -> dict:

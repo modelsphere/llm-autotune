@@ -1282,6 +1282,11 @@ def _metadata(
         recorded = [t for t in meta.get("tuning") or [] if t not in tuning]
         meta["tuning"] = recorded + tuning
     made = _origins(sources, exported)
+    # A version published already, exported unchanged, keeps the origin it was
+    # recorded with: what made that revision, not a later measurement of it.
+    recorded = {o.get("variant") for o in meta.get("origins") or []}
+    unchanged = {f"{v.id}@{v.version}" for v in exported if v.status == "unchanged"}
+    made = [o for o in made if not (o["variant"] in unchanged and o["variant"] in recorded)]
     if made:
         # One origin per variant version: this export's replaces a recorded one.
         ours = {o["variant"] for o in made}
@@ -1398,7 +1403,8 @@ CATALOG_METRIC = re.compile(
 def _origins(sources: list[VariantSource], exported: list[ExportedVariant]) -> list[dict[str, Any]]:
     """metadata.yaml's origins: where each exported variant version came from,
     when the source says (VariantSource.made). A tuned one names the baseline
-    exported with it as what it was made from."""
+    exported with it as what it was made from, and a measured one the platform
+    and run that measured it (`source`, once the catalog's schema has it)."""
     pairs = list(zip(exported, sources, strict=True))
     base = next((v for v, _ in pairs if v.role == "baseline"), None)
     out = []
@@ -1414,8 +1420,19 @@ def _origins(sources: list[VariantSource], exported: list[ExportedVariant]) -> l
             entry["policy"] = made["policy"]
         if v.role == "optimized" and base is not None and base is not v:
             entry["from"] = f"{base.id}@{base.version}"
+        run = src.origin.get("run_id")
+        if made.get("platform") and run and origin_takes_source():
+            # The measurement behind this version, for a tool to trace it back.
+            entry["source"] = {"platform": str(made["platform"]), "run": str(run)}
         out.append(entry)
     return out
+
+
+def origin_takes_source() -> bool:
+    """Whether the catalog's schema (our copy of it) has an origin's `source`:
+    until it does, writing one would fail the catalog's validation."""
+    origin = (schema("metadata.v2").get("$defs") or {}).get("origin") or {}
+    return "source" in (origin.get("properties") or {})
 
 
 def round_pct(pct: float) -> float:
