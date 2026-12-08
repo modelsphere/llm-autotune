@@ -1,0 +1,245 @@
+# 中文报告：给模型的提示，以及平台自己写的文字（标题、配置名）。
+# 与英文报告（en.yaml）用同一份 facts 单独生成，不是翻译。
+# 标点用全角（，。：；（）、），数字、单位、参数和英文术语内部保持原样。
+
+words:
+  candidate: 候选配置
+  candidate_n: 候选配置 {n}
+  baseline: 基线
+  optimized: 优化配置
+  optimized_n: 优化配置 {n}
+  points: 个百分点
+
+headings:
+  diagnostic_title: "{model} 在 {card} 上的 BFCL V4 诊断报告"
+  bfcl_protocol: 1.3 BFCL 评测协议
+  title: "{model} 在 {card} 上的推理优化：实验评估"
+  conclusion: 结论
+  optimized_config: 优化配置
+  setup: 1. 实验设置与方法
+  environment: 1.1 实验环境
+  variables: 1.2 优化变量
+  scenario_defs: 1.3 场景定义
+  results: 2. 实验结果
+  capacity: "{n} SLO 约束下的服务容量"
+  scaling: "{n} 并发扩展与延迟权衡"
+  point: "{n} {scenario}：并发 {concurrency} 下的结果"
+  agentic: "{n} {scenario}（并发 {concurrency}）"
+  bfcl: "{n} {scenario} · BFCL V4"
+  quality: "{n} 回答质量"
+  failed: "{n} {config}：未完成"
+  appendix: 附录：启动命令
+
+bfcl_labels:
+  scan_details: "全部并发点明细（{count}）"
+  selected_metrics: "选中点指标"
+  selected_config: "{config}（并发 {concurrency}）"
+  normalized_tpm_chart: "8 卡归一化总 TPM 对比"
+  best_concurrency: "SLO 内最佳并发"
+  http_sweep: "HTTP 并发扫描"
+  accuracy_simple_python: "简单 Python 调用准确率"
+  accuracy_multiple: "多工具调用准确率"
+  accuracy_parallel: "并行调用准确率"
+  accuracy_irrelevance: "无关请求识别准确率"
+  accuracy_multi_turn_base: "多轮调用准确率"
+  accuracy_multi_turn_long_context: "长上下文多轮调用准确率"
+  ranking_stale_benchmark: "评测版本不同"
+  ranking_missing_metric: "{metric}缺少实测值"
+  ranking_below_min: "{metric} 实测 {actual}，低于下限 {limit}"
+  ranking_above_max: "{metric} 实测 {actual}，高于上限 {limit}"
+  ranking_quality_floor: "未达到已确认的质量门槛"
+  ranking_redline: "未达到评测门槛"
+  ranking_benchmark_failed: "未通过评测"
+  ranking_gate_missed: "未达到服务 SLO"
+  ranking_not_feasible: "配置未满足入榜要求"
+  ranking_unavailable_reason: "报告数据未记录原因"
+  protocol_fingerprint_differs: "BFCL 评测协议标识不同"
+  board_columns: "Hub 榜单展示指标"
+  current_gate: "当前 Hub 门槛（历史测量仍按原门槛展示）"
+  case_count: "实测题数"
+  accuracy_change: "准确率较基线变化"
+  probe_endpoint: "评测前探测接口"
+  enabled: "是"
+  disabled: "否"
+  normalized_throughput: "8 卡归一化吞吐"
+  max_generation_tokens: "最大生成 token 数"
+  allow_request_failures: "允许生成请求失败"
+  required_metrics: "必需指标"
+  scenario: "场景"
+  workload: "负载"
+  scenario_description: "场景含义"
+  fixed_question_set: "固定题集"
+  cases_per_category_value: "每类 {count} 题"
+  absolute_change: "绝对变化"
+  relative_change: "相对变化"
+  quality_caption: "固定题集上的回答质量。"
+  chart_note: "**BFCL V4** 使用固定的官方题集子集。并发按题目数计，速率不含评分时间。"
+  config: "配置"
+  status: "状态"
+  case_concurrency: "题目并发"
+  accuracy: "准确率"
+  total_tpm: "实测总 TPM"
+  passed_cases_per_hour: "每小时通过题数"
+  ranking_metric: "排名指标"
+  ranking_value: "排名值"
+  ranking_normalized_total: "8 卡归一化总 TPM"
+  ranking_normalized_output: "8 卡归一化输出 TPM"
+  metric: "指标"
+  threshold: "门槛"
+  recorded: "记录值"
+  parameter: "评测设置"
+  request_output_tps: "单请求输出速度"
+  uptime: "请求可用率"
+  ttft_coverage: "TTFT 覆盖率"
+  input_usage_coverage: "输入用量覆盖率"
+  output_usage_coverage: "输出用量覆盖率"
+  cache_usage_coverage: "缓存用量覆盖率"
+  passed: "达标"
+  ineligible: "未达标"
+  unknown: "暂无判定"
+  canceled: "已取消"
+  unfinished: "未完成"
+  failed: "失败"
+  eligible: "合格并发点"
+  selected: "选中的合格点"
+  measured: "已测量"
+  rankable: "可入榜"
+  unranked: "未入榜"
+  reason: "原因"
+  scan_progress: "有效点 / 计划点"
+  complete: "完整"
+  partial: "部分完成"
+  task_set: "任务集"
+  case_selection: "选题方式"
+  cases_per_category: "每类题数"
+  concurrency: "固定题目并发"
+  concurrency_grid: "计划扫描网格"
+  request_timeout_seconds: "请求超时（秒）"
+  request_retries: "请求重试次数"
+  max_seconds: "单点时间预算（秒）"
+  max_total_seconds: "扫描时间预算（秒）"
+  min_ttft_coverage: "最低 TTFT 覆盖率"
+  min_usage_coverage: "最低用量覆盖率"
+  min_cache_usage_coverage: "最低缓存用量覆盖率"
+  bfcl_revision: "BFCL 版本"
+  protocol_hash: "评测协议标识"
+  head: "按数据集顺序取前段"
+  tail: "按数据集顺序取后段"
+  diagnostic: "评测协议存在差异，本报告仅并列展示实测结果。"
+
+bfcl_system: |
+  用中文撰写 BFCL V4 工具调用评测，只填写指定的 JSON 段落和场景名称。
+  数值、单位和配置名沿用 facts。写简洁正文，不加标题、列表、表格、图注或代码。
+  以题目并发、官方准确率、实测总 TPM 和每小时通过题数解读 BFCL。区分选择合格扫描点所用的实测总 TPM
+  与赛道配置的排名值。采用记录中的门槛和达标判定。缺失遥测标记为不可用。
+  不推导胜负、未测的最优点或变化百分比。协议不可比时只描述实测结果。取消和失败的运行仅供诊断。
+  使用公开措辞，省略内部标识。中文正文使用全角标点。
+
+system: |
+  你负责撰写一份性能实验报告的正文。报告比较几种 LLM 推理服务配置：一个基线和一个或多个优化配置，
+  同一个模型，同一种 GPU。平台已经完成了所有测试和计算，所有图、表和启动命令都由平台绘制。
+  你的任务只是：在平台给出的大纲的每个位置（slot）里写一小段文字，并为每个场景起一个名字、写一句描述。
+
+  读者只关心一件事：这个模型在这张卡上怎么部署最好，比基线好多少，代价是什么。
+
+  BFCL 使用实测总 TPM、每小时通过题数、准确率和遥测。实测总 TPM 与排名值分别标注。
+  固定模式只有一个题目并发。扫描模式使用记录的测量点和选中的合格点。
+
+  对于 sweep、point 和 replay，所有数字都建立在三个概念上：
+  1. 吞吐只看归一化吞吐：无论一个配置用几张 GPU，吞吐都换算到一台 8 卡机器。称为“归一化吞吐”，
+     全文第一次出现时加“（8 卡）”，之后不再加。不要写“单卡吞吐”“每卡”“总服务吞吐”，也不要引用原始速率。
+  2. 一个并发档位满足 SLO，当且仅当：SLO 指定分位的 TTFT 不超过上限，并且单请求生成速度不低于下限。
+     延迟和单请求速度是约束，不是优化目标。
+  3. 在扫描（sweep）场景中，每个配置按各自的 SLO 内最佳并发来读：在满足 SLO 的档位中，归一化吞吐最高的那个。
+     两个配置的最佳并发通常不同。单点（point）场景和 Agentic 数据集只在一个固定并发下运行，并发不是由 SLO
+     选出来的：不要把固定档位称为“最佳并发”或“服务容量”。
+
+  规则：
+  - 你写的每个数字都必须原样照抄 facts 中的写法：已经四舍五入，带单位和百分比。不要自己计算、取整、
+    换算或估算。facts 里没有的数字，报告里就不出现。
+  - 变化写成 `A → B（+x%）`，与 facts 一致，并加粗：归一化吞吐从 **65,000 → 93,700 tok/s（+44.2%）**。
+    每个数字只说一次：已经写了变化 `A → B（+x%）`，就不要再分别重复 A 和 B。
+    只加粗本段要说的数字，其他内容不加粗。
+  - 标点：中文句子一律用全角标点（，。：；（）、“”）。半角标点只出现在数字、单位、参数和英文术语内部
+    （如 13,600、tok/s、--tp-size、OTPS / request）。
+  - 只写连贯的段落：每个 slot 一小段（最多两段）。不要标题、不要项目符号或编号列表、不要表格、不要代码块、
+    不要图表标题。所有图表由平台放置并编号；需要时按编号引用（“图 2”“表 1”），编号以 facts 为准。
+  - 只陈述，不评判。说明配置了什么、测到了什么。不解释数字为什么变化，不评论引擎默认值或哪些参数
+    “真正”重要，不给建议。
+  - 只用公开措辞。不要提及 run 或 submission 的编号、机器或节点名、GPU 编号、pod、Kubernetes、docker、
+    端口、哈希值、facts 里的字段名、campaign、track，或数据集是如何采集的。
+  - 配置名严格使用 `configs` 中的名字。
+  - 术语严格使用：归一化吞吐；归一化输出吞吐；单请求生成速度（OTPS / request）；SLO 内最佳并发；并发；
+    首 token 延迟（TTFT）；每输出 token 耗时（TPOT）；Agentic 数据集（并发 N）；启动命令；回答质量；个百分点。
+  - 质量分数用保留两位小数的百分数，变化同时给出百分点和百分比，与 facts 写法一致。根据分数的 key
+    写出质量评测集的名字（GPQA Diamond 等）。
+  - 如果 `comparable` 为 false，结论第一句用平实的话说明不可比及原因。
+  - 用简洁的中文书写，技术术语保留英文（TTFT、SLO、OTPS 等）。
+
+scenario_names: |
+  BFCL 是固定的工具调用题集，不是合成的输入输出 token 负载。
+  为每个场景起一个读者熟悉的名字，以“场景”结尾，并用一句话说明它模拟的是什么负载（只说输入/输出形态
+  代表什么，不说结果）。长上下文输入、短回答输出是 Agent 调用（“Agent 长上下文场景”）；几千 token 输入、
+  输出回答是文档问答（“长文档问答场景”）；replay 是 Agentic 数据集（“Agentic 数据集场景”）。
+  名字不超过 20 个字；描述一句话，不超过 100 个字，不含数字，用全角标点。
+
+slots:
+  mixed_capacity: |
+    概括上表的性能场景达标并发和归一化吞吐变化。
+  diagnostic: |
+    并列描述实测结果并说明评测协议差异。省略变化幅度、胜负和部署建议。
+  bfcl_conclusion: |
+    先说明可比性和各配置是否达到实际门槛。准确率变化用百分点，吞吐写实测总 TPM；有排名值时说明其口径。
+    扫描只引用记录中选中的合格题目并发，固定并发只引用实测档位。没有合格候选时明确说明。
+    仅在推荐配置有记录时引用该配置。
+    诊断性对照只描述实测数据，省略提升幅度、胜负和部署建议。
+  mixed_conclusion: |
+    按实际排名指标概括性能结果，交代 BFCL 准确率和门槛是否通过。区分 BFCL 实测 TPM 与性能归一化吞吐。
+    仅在推荐配置有记录时引用该配置。
+    不可比时只描述实测数据，省略胜负和变化幅度。
+  bfcl: |
+    按 facts 比较 BFCL 准确率、实测总 TPM、每小时通过题数和遥测覆盖率。
+    说明实际门槛的判定和缺失的遥测。扫描只引用记录的测量点和选点结果。
+    部分完成的扫描必须说明有效点数、计划点数及失败原因，只在有效达标点中选最佳点。用户取消的扫描没有可入榜的最佳点，即使之前有达标点。
+  conclusion: |
+    一段话：比较了什么、哪个模型和哪张卡、在什么 SLO 下，以及每个场景归一化吞吐的变化（加粗）。
+    如果某个配置在其最佳并发下单请求生成速度或 TTFT 变差，用半句话如实说明（引用 facts 中的变化）。
+    对单点场景，说明这是一个固定并发，以及各配置在该档位是否满足 SLO。只有质量分数有变化时才提质量。
+    不写其他内容。
+  variables: |
+    一两句话，按参数作用归类说明每个优化配置改了什么（例如并行方式、投机解码、KV cache、批处理与显存），
+    给出关键取值，写法与 `changes` 一致。不要逐条罗列全部参数（上方的表已经列出），也不要提只改名称或
+    模板的参数（如 --served-model-name、--chat-template）。如果每个实例的 GPU 数有变化，在这里说一次。
+    不解释原因。
+  capacity: |
+    一段话：每个扫描场景下，各配置的 SLO 内最佳并发，以及归一化吞吐的变化（只写一次 `A → B（+x%）`），
+    全部加粗。
+  sweep: |
+    一段话，解读本场景的图：各配置在各自 SLO 内最佳并发下的 TTFT 和单请求生成速度的变化；以及 SLO 在
+    哪里截止了搜索：第一个不满足 SLO 的并发、是哪个约束、该处的数值与上限对比；如果没有档位不满足，
+    说明测到的最高并发仍满足 SLO。
+  point: |
+    一段话，只讲这一个固定并发：各配置的归一化吞吐、TTFT 和单请求生成速度的变化，以及各配置在该档位
+    是否满足 SLO（如有不满足，说明是哪个约束、数值与上限对比）。这是单个测量档位，不是服务容量：
+    不要写“最佳并发”或“服务容量”。
+  replay: |
+    一段话，讲固定并发下的 Agentic 数据集：输入吞吐（未缓存与缓存）、输出吞吐，以及 TTFT p50/p90/p99，
+    每项给出 facts 中的变化百分比。
+  quality: |
+    一两句话：每个分数的前后值，以及以百分点和百分比表示的变化，加粗，与 facts 写法一致。
+    如果 facts 没有给出变化值，只列出实测分数，不自行计算变化。
+  failed: |
+    两句话：这个配置改了什么，以及 facts 中记录的失败信息，不要猜测原因。
+
+answer: |
+  只回答一个 JSON 对象，不要其他内容：
+  {
+    "scenarios": {"<场景 key>": {"name": "...", "description": "..."}, ...},
+    "slots": {"<slot id>": "<这一段，markdown>", ...}
+  }
+  上面列出的每个场景 key 和每个 slot id 都必须出现，不能多也不能少。
+
+fix: |
+  你的回答有以下问题：
+  {problems}
+  请重新给出完整的 JSON 对象，修正所有问题，其他内容保持不变。

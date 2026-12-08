@@ -1,0 +1,2171 @@
+name: sweep-replay-bfcl-v1
+slug: sweep-replay-bfcl-v1
+description: Performance workload plus BFCL V4 tool-use accuracy. Calibrate the placeholder
+  accuracy floor from the confirmed baseline.
+version: '1'
+status: active
+modules:
+- module_name: perf_guidellm_sweep
+  weight: 1.0
+  order_index: 0
+  params:
+    fixed_level: null
+    max_seconds: 1800
+    search_mode: auto
+    dataset_path: null
+    input_tokens: 50000
+    report_level: slo_best
+    concurrencies: 1,2,4,8,16
+    output_tokens: 1500
+    probe_seconds: 1800
+    processor_path: null
+    warmup_seconds: 0
+    request_timeout: 600
+    slo_max_ttft_ms: 60000
+    max_total_seconds: 21600
+    search_granularity: 0
+    slo_max_ttft_p99_ms: null
+    slo_ttft_percentile: p50
+    search_max_concurrency: 256
+    requests_per_concurrency: 20
+    slo_min_request_output_tps: 15
+    warmup_fraction: 0.1
+    probe_warmup_fraction: 0.2
+    probe_requests_per_concurrency: 10
+  metric_configs:
+  - key: input_tps
+    role: display
+    one_at: null
+    weight: 0.5
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: 5000
+    clip_low: null
+    clip_high: null
+  - key: output_tps
+    role: score
+    one_at: null
+    weight: 1
+    formula: passthrough
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: 200
+    clip_low: null
+    clip_high: null
+  - key: ttft_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 60000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: uptime
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 0.99
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_tps_mean
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: request_output_tps
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 15
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: reported_concurrency
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: reported_level_meets_slo
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_concurrency
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_input_tps
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_output_tps
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_total_tps
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: search_probes
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: search_converged
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: search_research_rounds
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: slo_fail_concurrency
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_200
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_400
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_401
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_403
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_404
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_408
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_429
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_500
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_502
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_503
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_504
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: duration_seconds
+    role: display
+  - key: measured_requests
+    role: display
+  - key: input_tpm_card_norm
+    role: display
+  - key: output_tpm_card_norm
+    role: display
+  - key: total_tpm_card_norm
+    role: display
+  - key: duration_cap_seconds
+    role: display
+  skip_if_prev_failed: false
+- module_name: perf_guidellm_sweep
+  weight: 1.0
+  order_index: 1
+  params:
+    fixed_level: null
+    max_seconds: 1800
+    search_mode: auto
+    dataset_path: null
+    input_tokens: 8000
+    report_level: slo_best
+    concurrencies: 1,2,4,8,16
+    output_tokens: 1000
+    probe_seconds: 1800
+    processor_path: null
+    warmup_seconds: 0
+    request_timeout: 600
+    slo_max_ttft_ms: 60000
+    max_total_seconds: 21600
+    search_granularity: 0
+    slo_max_ttft_p99_ms: null
+    slo_ttft_percentile: p50
+    search_max_concurrency: 256
+    requests_per_concurrency: 20
+    slo_min_request_output_tps: 15
+    warmup_fraction: 0.1
+    probe_warmup_fraction: 0.2
+    probe_requests_per_concurrency: 10
+  metric_configs:
+  - key: input_tps
+    role: display
+    one_at: null
+    weight: 0.5
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: 5000
+    clip_low: null
+    clip_high: null
+  - key: output_tps
+    role: score
+    one_at: null
+    weight: 1
+    formula: passthrough
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: 200
+    clip_low: null
+    clip_high: null
+  - key: ttft_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 60000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: uptime
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 0.99
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tpot_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: itl_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_tps_mean
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: request_output_tps
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 15
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: reported_concurrency
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: reported_level_meets_slo
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_concurrency
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_input_tps
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_output_tps
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: peak_total_tps
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: search_probes
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: search_converged
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: search_research_rounds
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: slo_fail_concurrency
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_200
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_400
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_401
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_403
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_404
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_408
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_429
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_500
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_502
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_503
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_status_504
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: duration_seconds
+    role: display
+  - key: measured_requests
+    role: display
+  - key: input_tpm_card_norm
+    role: display
+  - key: output_tpm_card_norm
+    role: display
+  - key: total_tpm_card_norm
+    role: display
+  - key: duration_cap_seconds
+    role: display
+  skip_if_prev_failed: false
+- module_name: replay
+  weight: 1.0
+  order_index: 2
+  params:
+    clean: true
+    judge_seed: 42
+    concurrency: 8
+    judge_model: Kimi-K2.5
+    max_retries: 0
+    max_samples: 200
+    max_seconds: 18000
+    dataset_path: ''
+    force_stream: false
+    judge_enable: false
+    judge_prompt: ''
+    judge_api_key: ''
+    judge_api_url: ''
+    dataset_source: auto
+    save_responses: false
+    dataset_profile: qwen36-autotune-triggered
+    request_timeout: 3600
+    judge_max_tokens: 16384
+    judge_concurrency: 8
+    judge_max_retries: 5
+    judge_max_samples: 1000
+    judge_sample_rate: 0.5
+    dataset_max_age_hours: 48
+    max_generation_tokens: 65536
+    judge_disable_thinking: true
+    save_responses_max_bytes: 65536
+  metric_configs:
+  - key: uncached_input_tpm
+    role: score
+    one_at: null
+    weight: 1.8
+    formula: passthrough_scaled
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: cached_tpm
+    role: score
+    one_at: null
+    weight: 0.36
+    formula: passthrough_scaled
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tpm
+    role: score
+    one_at: null
+    weight: 10.8
+    formula: passthrough_scaled
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: uptime
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 0.99
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 10000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_time_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 120000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: unfinished_rate
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 0.05
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: uptime
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_time_p99_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_mean_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_input_unknown_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: wall_time_s
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: dataset_id
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: dataset_sha256
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: uncached_input_tpm
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: cached_tpm
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tpm
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: input_tpm
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_requests
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: attempted_requests
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: not_started_requests
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: http_200_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tool_requests_total
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tool_call_4xx_errors
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: image_requests_total
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: image_4xx_errors
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: multi_system_requests
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: multi_system_4xx_errors
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: system_normalized_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: error_rate
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: unfinished_requests
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: avg_prompt_tokens
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: avg_completion_tokens
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tps_avg
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tps_mean
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 15
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tps_p10
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tps_p50
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tps_p90
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: input_tps_mean
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: 15
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: input_tps_p10
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: input_tps_p50
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: input_tps_p90
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_input_tokens
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_output_tokens
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_cached_tokens
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: total_uncached_input_tokens
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: cache_hit_rate
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: tokens_after_finish_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: repetitive_token_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: generation_capped_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: finish_reason_length_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: finish_reason_stop_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_ge_256k_p90_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_ge_256k_p50_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_ge_256k_avg_ms
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_ge_256k_count
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_p90_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 5000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 2000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_lt_6k_avg_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 2000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_p90_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 5000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 2500
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_6k_16k_avg_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 4000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_p90_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 8000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 4000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_16k_32k_avg_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 6000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_p90_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 15000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 8000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_32k_64k_avg_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 8000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_p90_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 35000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 15000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_64k_128k_avg_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 15000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_p90_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 70000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_p50_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 30000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: ttft_128k_256k_avg_ms
+    role: redline
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: 30000
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: input_tpm_card_norm
+    role: display
+  - key: output_tpm_card_norm
+    role: display
+  - key: cached_tpm_card_norm
+    role: display
+  - key: total_tpm_card_norm
+    role: display
+  - key: input_tps_mean
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: cache_hit_rate
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  - key: output_tps_mean
+    role: display
+    one_at: null
+    weight: 1
+    formula: ratio
+    max_val: null
+    min_val: null
+    zero_at: null
+    baseline: null
+    clip_low: null
+    clip_high: null
+  skip_if_prev_failed: false
+- order_index: 3
+  module_name: bfcl_v4
+  weight: 0.0
+  params:
+    task_set: bfcl-v4-tool-use-v1
+    cases_per_category: 20
+    concurrency: 2
+    request_timeout_seconds: 120
+    max_seconds: 1800
+    required_metrics:
+    - accuracy
+    - passed_cases_per_hour
+    - ttft_p90_ms
+    - total_tpm
+    min_ttft_coverage: 1.0
+    request_retries: 0
+    min_usage_coverage: 1.0
+  metric_configs:
+  - key: accuracy
+    role: redline
+    formula: passthrough
+    min_val: 0.6
+  - key: accuracy_simple_python
+    role: display
+  - key: accuracy_multi_turn_base
+    role: display
+  - key: passed_cases_per_hour
+    role: display
+  - key: ttft_p90_ms
+    role: display
+  - key: input_tpm
+    role: display
+  - key: output_tpm
+    role: display
+  - key: total_tpm
+    role: display
+  - key: cache_hit_rate
+    role: display
+  - key: cache_usage_coverage
+    role: display
+  - key: ttft_p50_ms
+    role: display
+  - key: ttft_p99_ms
+    role: display
+  - key: ttft_coverage
+    role: display
+  - key: input_usage_coverage
+    role: display
+  - key: output_usage_coverage
+    role: display
+  - key: case_count
+    role: display
+  - key: accuracy_multiple
+    role: display
+  - key: accuracy_parallel
+    role: display
+  - key: accuracy_irrelevance
+    role: display
+  - key: accuracy_multi_turn_long_context
+    role: display
+  - key: request_e2e_p90_ms
+    role: display

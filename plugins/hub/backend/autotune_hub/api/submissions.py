@@ -1,0 +1,1018 @@
+"""Baseline Hub: submitted baseline configs, run once by the platform, measured
+by LLMBench, and ranked per model.
+
+The router owns intake and reads; the worker-side controller
+(orchestrator/baseline_hub.py) owns everything that touches a machine. A
+submission's engine config is ONE normalized snake_case dict — entered field by
+field, or compiled from a pasted `sglang serve`/`vllm serve` command — and
+flags the platform has never heard of ride along as ordinary keys, so a new
+engine version needs no schema change here.
+
+Auth is `get_principal`, not `get_current_user`: submissions are expected from
+service keys (an LLM agent evolving baselines) as much as from the browser.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import anyio
+from app.plugin_api import (
+    Baseline,
+    Campaign,
+    Job,
+    LLMBenchClient,
+    Machine,
+    MachineGroup,
+    MachineInfo,
+    Principal,
+    Run,
+    baseline_engine_args,
+    cards_used,
+    catalog_payload,
+    config_hash,
+    file_digests,
+    get_async_session,
+    get_driver,
+    get_principal,
+    get_settings,
+    group_blockers,
+    group_lease_warnings,
+    known_flags,
+    machine_warnings,
+    members_by_rank,
+    normalize_args,
+    parse_launch_command,
+    record_event,
+    require_admin_principal,
+    sort_key,
+)
+from app.plugin_api import preflight as pf
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from autotune_hub import configs as hub_configs
+from autotune_hub import recipe_rules, recipes
+from autotune_hub.api.contest_token import token_enc_of
+from autotune_hub.images import match_image, suggest_image
+from autotune_hub.launch import launch_config_of
+from autotune_hub.models import (
+    TERMINAL_SUBMISSION_STATES,
+    BaselineMeasurement,
+    BaselineSubmission,
+    BaselineSubmissionStatus,
+    BaselineTrack,
+    BaselineTrackStatus,
+)
+from autotune_hub.schemas import (
+    BaselineLeaderboardRow,
+    BaselineMeasurementOut,
+    BaselineResubmit,
+    BaselineSubmissionCreate,
+    BaselineSubmissionDetailOut,
+    BaselineSubmissionOut,
+)
+
+router = APIRouter(prefix="/baseline-hub", tags=["baseline hub"])
+
+_ALLOWED_ENGINES = {"sglang", "vllm"}
+_TERMINAL = {s.value for s in TERMINAL_SUBMISSION_STATES}
+
+
+# ------------------------------------------------------------------- intake
+
+
+def _resolved_args(engine: str, engine_args: dict, command: str) -> dict:
+    """The one normalized dict: an explicit dict wins, else the pasted command
+    is compiled. Placement flags (model path, port, cards…) are stripped — they
+    are separate submission fields, not tuning knobs. Either way the keys are
+    canonicalized (alias spellings fold, --no-x parse artifacts become
+    x: false), so a hand-typed `tensor_parallel_size` and a pasted `--tp`
+    store as the same config."""
+    if engine_args:
+        args = dict(engine_args)
+    elif command:
+        args = baseline_engine_args(command)
+    else:
+        return {}
+    return normalize_args(engine, args)[0]
+
+
+def _require_cards_match(engine_args: dict, gpu_count: int, machine_count: int = 1) -> None:
+    """The config's world size must equal the hardware ask.
+
+    `gpu_count` is PER MACHINE: a single-node ask is the whole world, and a
+    gang's ask is `gpu_count × machine_count` — the one relation the launch holds
+    the ask to.
+    """
+    world = cards_used(engine_args)
+    nodes = max(1, machine_count)
+    expected = gpu_count * nodes
+    if world != expected:
+        across = "card(s)" if nodes == 1 else f"card(s) across {nodes} machines"
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"the config occupies {world} {across} (tp×dp×pp) but the hardware "
+            f"ask says {gpu_count} per machine × {nodes} = {expected} — make them "
+            "agree, the launch will hold the ask to what the config actually uses",
+        )
+
+
+def _require_engine_supports_nodes(engine: str, machine_count: int) -> None:
+    """vLLM multi-node is a different bootstrap (a Ray head plus workers, or
+    external_launcher) the platform does not have; refuse it statically rather
+    than spend a window discovering the gap at launch."""
+    if max(1, machine_count) > 1 and engine != "sglang":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{engine} multi-node deployment is not supported yet; use sglang "
+            "for a node group",
+        )
+
+
+def _benchmark_catalog() -> dict[str, list[str]] | None:
+    return pf.benchmark_catalog(LLMBenchClient())
+
+
+async def _require_benchmark_can_report(slug: str, target_metric: str) -> None:
+    """422 when the chosen benchmark can never report the ranking metric —
+    otherwise every run completes, scores None, and the morning reads
+    "nothing measured" with no error anywhere. Skipped (never a blocker) when
+    the benchmark platform cannot be asked right now."""
+    if not slug and not target_metric:
+        return
+    catalog = await anyio.to_thread.run_sync(_benchmark_catalog)
+    if catalog is None:
+        return
+    check = pf.benchmark_check("benchmark", "Benchmark", slug, catalog, target_metric)
+    if check.status == pf.FAIL:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{check.detail}. {check.hint}".strip(),
+        )
+
+
+def _objective_of(target_metric: str) -> dict:
+    """Resolved once at submit so the existing pipeline scores the result. No
+    target metric declared = an empty objective: the run is then ranked by the
+    benchmark's own score, which is the honest fallback for a benchmark whose
+    modules we do not second-guess. Deliberately no redlines: those live on
+    the benchmark itself, and the measurement freezes the benchmark's own
+    thresholds and verdicts (module_reports)."""
+    return {"target_metric": target_metric} if target_metric else {}
+
+
+@router.post("/parse")
+async def parse_command(
+    body: dict,
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Compile a pasted deployment — a whole `docker run` line or a bare serve
+    command — into the submission's structured fields, for a live preview.
+
+    The docker layer is never stored: env and volumes become the fields every
+    substrate understands, platform-set flags (--gpus, --network, --ipc, …)
+    are reported as dropped, and anything that could not carry over lands in
+    `warnings` — pasted config must never silently fail to transfer. Unknown
+    ENGINE flags come through as ordinary keys, split known/unknown for the
+    editor's badges. No row is written."""
+    parsed = parse_launch_command(str(body.get("command") or ""))
+    track_report = None
+    track_slug = str(body.get("track") or "").strip()
+    if track_slug:
+        track = (
+            await session.execute(select(BaselineTrack).where(BaselineTrack.slug == track_slug))
+        ).scalar_one_or_none()
+        if track is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no track {track_slug!r}")
+        track_report = _apply_track(parsed, track)
+    catalog = known_flags(parsed["engine"])
+    keys = sorted(parsed["engine_args"])
+    return {
+        **parsed,
+        "cards": cards_used(parsed["engine_args"]),
+        "known_keys": [k for k in keys if k in catalog],
+        "unknown_keys": [k for k in keys if k not in catalog],
+        "track": track_report,
+    }
+
+
+def _apply_track(parsed: dict, track: BaselineTrack) -> dict:
+    """Track mode for the preview: what the track fixes overrides the paste,
+    and the report says so. The image is matched against the verified list
+    (exact) with at most a suggestion for a near miss — the submitter picks;
+    the platform never swaps a registry on its own."""
+    replaced = []
+    if parsed["model_path"] and parsed["model_path"] != track.model_path:
+        replaced.append(
+            f"model path {parsed['model_path']} → {track.model_path} (fixed by the track)"
+        )
+    parsed["model_path"] = track.model_path
+    if parsed["served_model_name"] and parsed["served_model_name"] != track.served_model_name:
+        replaced.append(
+            f"served model name {parsed['served_model_name']} → {track.served_model_name} "
+            "(fixed by the track)"
+        )
+    parsed["served_model_name"] = track.served_model_name
+    verified = match_image(track.images or [], parsed["image"])
+    suggestion = None if verified else suggest_image(track.images or [], parsed["image"])
+    if verified:
+        parsed["engine"] = str(verified["engine"])
+    parsed["warnings"] = [
+        w for w in parsed["warnings"]
+        # the track's path is a host path, so the "no -v mounts it" question is moot
+        if not w.startswith("model path ")
+    ]
+    return {
+        "slug": track.slug,
+        "image_verified": verified is not None,
+        "image_suggestion": str(suggestion["image"]) if suggestion else "",
+        "verified_images": list(track.images or []),
+        "replaced": replaced,
+    }
+
+
+@router.get("/flag-catalog")
+async def flag_catalog(_: Principal = Depends(get_principal)):
+    """The advisory flag catalog per engine — each flag's canonical key, kind
+    (value vs switch), accepted aliases and CLI spelling — for the editor's
+    badges, alias folding and toggle rendering. Unknown is a badge, never a
+    rejection."""
+    return {"engines": catalog_payload()}
+
+
+@router.post("/submissions", response_model=BaselineSubmissionOut)
+async def create_submission(
+    body: BaselineSubmissionCreate,
+    principal: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """The free-form path: any image, any weights path, any benchmark. Admin
+    only since tracks exist — everyone else enters a track
+    (POST /baseline-hub/tracks/{slug}/submissions), where those are fixed.
+    Kept for operations and the GPU-free mock end-to-end."""
+    if body.engine not in _ALLOWED_ENGINES:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "engine must be sglang|vllm"
+        )
+    engine_args = _resolved_args(body.engine, body.engine_args, body.command)
+    if not engine_args:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "give engine_args, or a command to parse them from",
+        )
+    _require_engine_supports_nodes(body.engine, body.machine_count)
+    _require_cards_match(engine_args, body.gpu_count, body.machine_count)
+    await _require_benchmark_can_report(body.benchmark_slug, body.target_metric)
+
+    submission = BaselineSubmission(
+        name=body.name,
+        served_model_name=body.served_model_name,
+        model_path=body.model_path,
+        engine=body.engine,
+        image=body.image,
+        engine_args=engine_args,
+        extra_env=dict(body.extra_env),
+        extra_volumes=dict(body.extra_volumes),
+        service_port=body.service_port,
+        precision=body.precision,
+        gpu_type=body.gpu_type,
+        gpu_count=body.gpu_count,
+        machine_count=body.machine_count,
+        share_machine=body.share_machine,
+        benchmark_slug=body.benchmark_slug,
+        objective=_objective_of(body.target_metric),
+        max_run_minutes=body.max_run_minutes,
+        notes=body.notes,
+        created_by=principal.user.id,
+        created_by_name=principal.actor,
+    )
+    session.add(submission)
+    record_event(
+        session,
+        "baseline_submission_created",
+        plugin="hub",
+        actor=principal.actor,
+        payload={"model": body.served_model_name, "hardware":
+                     f"{body.gpu_count}x{body.gpu_type or 'any'}"
+                     + (f" ×{body.machine_count} nodes" if body.machine_count > 1 else "")},
+    )
+    await session.flush()
+    await session.run_sync(lambda sync: hub_configs.link_entry(sync, submission))
+    await session.commit()
+    await session.refresh(submission)
+    reasons = await _queued_reasons(session, [submission])
+    return _out(submission, **reasons.get(submission.id, {}))
+
+
+# -------------------------------------------------------------------- reads
+
+
+def _llmbench_url(submission_id: str) -> str:
+    """The benchmark platform's own page for a submission — the API base with
+    its /api suffix dropped is the web UI. Empty when there is nothing to link
+    (no id recorded, or no base configured)."""
+    if not submission_id:
+        return ""
+    base = (get_settings().llmbench_base_url or "").rstrip("/")
+    if not base:
+        return ""
+    base = base.removesuffix("/api")
+    return f"{base}/submissions/{submission_id}"
+
+
+def _measurement_out(m: BaselineMeasurement) -> BaselineMeasurementOut:
+    return BaselineMeasurementOut.model_validate(m).model_copy(
+        update={"llmbench_url": _llmbench_url(m.llmbench_submission_id)}
+    )
+
+
+def file_digests_out(files: dict[str, str] | None) -> dict[str, dict[str, Any]]:
+    """An entry's files as a reader compares them: by path, digest and size."""
+    return {
+        path: {"sha256": digest, "bytes": len((files or {})[path].encode("utf-8"))}
+        for path, digest in file_digests(files).items()
+    }
+
+
+def _out(
+    sub: BaselineSubmission,
+    runner_status: str = "",
+    run: Run | None = None,
+    measurement: BaselineMeasurement | None = None,
+    track_slug: str = "",
+    queued_reason: str = "",
+    queue_ahead: list[str] | None = None,
+    warnings: list[str] | None = None,
+) -> BaselineSubmissionOut:
+    return BaselineSubmissionOut.model_validate(sub).model_copy(
+        update={
+            "files": file_digests_out(sub.files),
+            "warnings": list(warnings or []),
+            "cards": cards_used(sub.engine_args or {}),
+            "track_slug": track_slug,
+            # What measures it: its job, or (from before jobs) its campaign.
+            "job_status": runner_status if sub.job_id else "",
+            "campaign_status": runner_status if not sub.job_id else "",
+            "run_id": run.id if run is not None else None,
+            "run_status": run.status if run is not None else "",
+            "queued_reason": queued_reason,
+            "queue_ahead": list(queue_ahead or []),
+            "latest_measurement": (
+                _measurement_out(measurement) if measurement is not None else None
+            ),
+        }
+    )
+
+
+async def _queued_reasons(
+    session: AsyncSession, subs: list
+) -> dict[int, dict]:
+    """`submission_id -> {queued_reason, queue_ahead}`, for the QUEUED ones only:
+    why it is not placed, and who the machine queue serves before it.
+
+    Only queued submissions are asked: a running or terminal one has no
+    question to answer, and the gates are the same ones the worker applies, so
+    asking about all of them would be doing the worker's job on the API path
+    for nothing.
+    """
+    from autotune_hub.orchestrator import controller as bh
+    from autotune_hub.orchestrator import queue as mq
+
+    queued = [
+        s for s in subs if s.status == BaselineSubmissionStatus.QUEUED.value
+    ]
+    if not queued:
+        return {}
+
+    def reasons(sync_session) -> dict[int, dict]:
+        return {
+            s.id: {
+                "queued_reason": bh.queued_reason(sync_session, s),
+                "queue_ahead": mq.ahead_of(sync_session, s, mq.usable_for(sync_session, s)),
+            }
+            for s in queued
+        }
+
+    return await session.run_sync(reasons)
+
+
+async def _runner_statuses(session: AsyncSession, subs: list) -> dict[int, str]:
+    """`submission_id -> status` of what measures it: its job, or (an entry
+    from before jobs) its hidden campaign."""
+    jobs = {s.job_id: s.id for s in subs if s.job_id}
+    campaigns = {s.campaign_id: s.id for s in subs if s.campaign_id and not s.job_id}
+    out: dict[int, str] = {}
+    if jobs:
+        rows = (await session.execute(
+            select(Job.id, Job.status).where(Job.id.in_(list(jobs)))
+        )).all()
+        out.update({jobs[job_id]: status for job_id, status in rows})
+    if campaigns:
+        rows = (await session.execute(
+            select(Campaign.id, Campaign.status).where(Campaign.id.in_(list(campaigns)))
+        )).all()
+        out.update({campaigns[campaign_id]: status for campaign_id, status in rows})
+    return out
+
+
+async def _track_slugs(session: AsyncSession, subs: list) -> dict[int, str]:
+    ids = {s.track_id for s in subs if s.track_id}
+    if not ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(BaselineTrack.id, BaselineTrack.slug).where(BaselineTrack.id.in_(ids))
+        )
+    ).all()
+    return dict(rows)
+
+
+@router.get("/submissions", response_model=list[BaselineSubmissionOut])
+async def list_submissions(
+    served_model_name: str = "",
+    status_filter: str = "",
+    track_id: int | None = None,
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    query = select(BaselineSubmission).order_by(BaselineSubmission.id.desc())
+    if served_model_name:
+        query = query.where(BaselineSubmission.served_model_name == served_model_name)
+    if status_filter:
+        query = query.where(BaselineSubmission.status == status_filter)
+    if track_id is not None:
+        query = query.where(BaselineSubmission.track_id == track_id)
+    subs = (await session.execute(query)).scalars().all()
+    statuses = await _runner_statuses(session, list(subs))
+    slugs = await _track_slugs(session, list(subs))
+    reasons = await _queued_reasons(session, list(subs))
+    measurements = {
+        m.submission_id: m
+        for m in (
+            await session.execute(
+                select(BaselineMeasurement)
+                .where(BaselineMeasurement.submission_id.in_([s.id for s in subs] or [0]))
+                .order_by(BaselineMeasurement.id)
+            )
+        ).scalars()
+    }
+    return [
+        _out(s, statuses.get(s.id, ""), None, measurements.get(s.id),
+             track_slug=slugs.get(s.track_id or 0, ""),
+             **reasons.get(s.id, {}))
+        for s in subs
+    ]
+
+
+@router.get("/submissions/{submission_id}", response_model=BaselineSubmissionDetailOut)
+async def get_submission(
+    submission_id: int,
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    sub = await session.get(BaselineSubmission, submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
+    runner_status = (await _runner_statuses(session, [sub])).get(sub.id, "")
+    run = None
+    if sub.job_id or sub.campaign_id:
+        owner = (Run.job_id == sub.job_id) if sub.job_id else (
+            Run.campaign_id == sub.campaign_id)
+        run = (
+            await session.execute(select(Run).where(owner).order_by(Run.id.desc()).limit(1))
+        ).scalar_one_or_none()
+    measurements = (
+        (
+            await session.execute(
+                select(BaselineMeasurement)
+                .where(BaselineMeasurement.submission_id == sub.id)
+                .order_by(BaselineMeasurement.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    latest = measurements[-1] if measurements else None
+    slugs = await _track_slugs(session, [sub])
+    reasons = await _queued_reasons(session, [sub])
+    base = _out(sub, runner_status, run, latest, track_slug=slugs.get(sub.track_id or 0, ""),
+                **reasons.get(sub.id, {}))
+    return BaselineSubmissionDetailOut(
+        **base.model_dump(),
+        measurements=[_measurement_out(m) for m in measurements],
+    )
+
+
+# ------------------------------------------------------------ state changes
+
+
+@router.post("/submissions/{submission_id}/abort", response_model=BaselineSubmissionOut)
+async def abort_submission(
+    submission_id: int,
+    principal: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    sub = await session.get(BaselineSubmission, submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
+    if sub.status in _TERMINAL:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"already {sub.status}")
+    sub.abort_requested_at = datetime.now(UTC)
+    if sub.status == BaselineSubmissionStatus.QUEUED.value:
+        # Nothing is running yet, so conclude right here. If the worker races
+        # us and starts it this very tick, the abort request stands and the
+        # controller winds it down on the next one.
+        sub.status = BaselineSubmissionStatus.ABORTED.value
+        sub.finished_at = datetime.now(UTC)
+    record_event(
+        session,
+        "baseline_submission_abort_requested",
+        plugin="hub",
+        actor=principal.actor,
+        payload={"submission": sub.id},
+    )
+    await session.commit()
+    await session.refresh(sub)
+    return _out(sub)
+
+
+@router.post("/submissions/{submission_id}/resubmit", response_model=BaselineSubmissionOut)
+async def resubmit(
+    submission_id: int,
+    body: BaselineResubmit,
+    principal: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Evolve a baseline: clone with overrides as the next version. The old
+    submission and its measurement stay exactly as they were — versions are
+    how a baseline changes, rows are never edited."""
+    old = await session.get(BaselineSubmission, submission_id)
+    if old is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
+    track = await _track_for_resubmit(session, old, body)
+
+    def pick(override, current):
+        return current if override is None else override
+
+    entry_recipe = _resubmitted_recipe(old, body)
+    rule_warnings = (
+        await recipe_rules.enforce(session, entry_recipe.recipe) if entry_recipe is not None
+        else []
+    )
+    if (entry_recipe is not None and track is not None
+            and match_image(track.images or [], entry_recipe.image) is None):
+        options = ", ".join(str(i.get("image")) for i in track.images or [])
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{entry_recipe.image} is not a verified image for track {track.slug} "
+            f"(verified: {options})",
+        )
+    if entry_recipe is not None:
+        engine_args = entry_recipe.engine_args
+        gpu_count, machine_count = entry_recipe.gpus_per_node, entry_recipe.nodes
+    else:
+        engine_args = _resolved_args(
+            old.engine, body.engine_args or {}, body.command or ""
+        ) or dict(old.engine_args or {})
+        gpu_count = pick(body.gpu_count, old.gpu_count)
+        machine_count = pick(body.machine_count, old.machine_count)
+        _require_engine_supports_nodes(old.engine, machine_count)
+        _require_cards_match(engine_args, gpu_count, machine_count)
+    benchmark_slug = pick(body.benchmark_slug, old.benchmark_slug)
+    target = pick(body.target_metric, (old.objective or {}).get("target_metric", ""))
+    await _require_benchmark_can_report(benchmark_slug, target)
+
+    scan = dict(old.bfcl_sweep or {})
+    if "bfcl_sweep" in body.model_fields_set or scan:
+        from autotune_hub.api.tracks import bfcl_sweep_snapshot
+        from autotune_hub.schemas import BFCLSweepPlan
+        if old.track_id is None:
+            raise HTTPException(422, "BFCL scans require a standalone BFCL track")
+        track = await session.get(BaselineTrack, old.track_id)
+        plan = body.bfcl_sweep if "bfcl_sweep" in body.model_fields_set else BFCLSweepPlan(
+            **{k: scan[k] for k in ("mode", "min", "max", "points")})
+        scan = await bfcl_sweep_snapshot(plan, track, session)
+
+    sub = BaselineSubmission(
+        name=pick(body.name, old.name),
+        bfcl_sweep=scan,
+        is_baseline=pick(body.is_baseline, old.is_baseline),
+        served_model_name=(
+            entry_recipe.served_name if entry_recipe is not None else old.served_model_name
+        ),
+        model_path=pick(body.model_path, old.model_path),
+        engine=entry_recipe.engine if entry_recipe is not None else old.engine,
+        image=entry_recipe.image if entry_recipe is not None else pick(body.image, old.image),
+        engine_args=engine_args,
+        extra_env=(
+            entry_recipe.extra_env if entry_recipe is not None
+            else pick(body.extra_env, dict(old.extra_env or {}))
+        ),
+        extra_volumes=(
+            {} if entry_recipe is not None
+            else pick(body.extra_volumes, dict(old.extra_volumes or {}))
+        ),
+        recipe=entry_recipe.recipe.model_dump() if entry_recipe is not None else {},
+        recipe_source=(
+            ("" if body.recipe_text else old.recipe_source) if entry_recipe is not None else ""
+        ),
+        # The files mounted into the engine go with the entry, as on submit:
+        # without them the next version would not be the config it evolves.
+        files=dict(old.files or {}),
+        config_hash=(
+            config_hash(entry_recipe.recipe, dict(old.files or {}))
+            if entry_recipe is not None else ""
+        ),
+        service_port=pick(body.service_port, old.service_port),
+        precision=pick(body.precision, old.precision),
+        gpu_type=pick(body.gpu_type, old.gpu_type),
+        gpu_count=gpu_count,
+        machine_count=machine_count,
+        share_machine=pick(body.share_machine, old.share_machine),
+        benchmark_slug=benchmark_slug,
+        objective=_objective_of(target),
+        max_run_minutes=pick(body.max_run_minutes, old.max_run_minutes),
+        notes=pick(body.notes, old.notes),
+        track_id=old.track_id,
+        # A new version is the same entrant entering again, so it inherits the
+        # contest token the previous version carried — otherwise a resubmission
+        # would silently stop being forwarded. Whoever resubmits uses their own
+        # saved token when they have one, since the entry is posted as them.
+        contest_api_token_enc=(
+            await token_enc_of(session, principal.user.id) or old.contest_api_token_enc or ""
+        ),
+        # Whoever resubmits publishes it, so their saved name wins; the previous
+        # version's name is the fallback so a resubmission never loses one.
+        contributor=(
+            (principal.user.contributor or "").strip()
+            or old.contributor
+            or principal.user.username
+        ),
+        supersedes_id=old.id,
+        version=old.version + 1,
+        created_by=principal.user.id,
+        created_by_name=principal.actor,
+    )
+    session.add(sub)
+    record_event(
+        session,
+        "baseline_submission_resubmitted",
+        plugin="hub",
+        actor=principal.actor,
+        payload={"supersedes": old.id, "model": old.served_model_name},
+    )
+    await session.flush()
+    await session.run_sync(lambda sync: hub_configs.link_entry(sync, sub))
+    await session.commit()
+    await session.refresh(sub)
+    reasons = await _queued_reasons(session, [sub])
+    return _out(sub, track_slug=track.slug if track else "", warnings=rule_warnings,
+                **reasons.get(sub.id, {}))
+
+
+def _resubmitted_recipe(old: BaselineSubmission, body: BaselineResubmit):
+    """The next version's recipe: a new document, or the old one with only its
+    image changed. None for an entry of flags, env and volumes that stays one."""
+    if not (body.recipe_text or "").strip() and not old.recipe:
+        return None
+    flat = [
+        f for f in ("engine_args", "command", "extra_env", "extra_volumes",
+                    "gpu_count", "machine_count")
+        if getattr(body, f) not in (None, "", {})
+    ]
+    if flat:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{', '.join(flat)}: a recipe entry changes by its recipe (recipe_text)",
+        )
+    source = body.recipe_text if (body.recipe_text or "").strip() else dict(old.recipe)
+    return recipes.read(source, image=body.image or "", served_name=old.served_model_name)
+
+
+async def _track_for_resubmit(
+    session: AsyncSession, old: BaselineSubmission, body: BaselineResubmit
+) -> BaselineTrack | None:
+    """A version of a track entry stays inside the track: the fixed fields
+    cannot be overridden, the image must be verified, and a retired track
+    takes no new versions. A free-form submission carries no track."""
+    if not old.track_id:
+        return None
+    track = await session.get(BaselineTrack, old.track_id)
+    if track is None or track.status != BaselineTrackStatus.OPEN.value:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"this entry's track is {track.status if track else 'gone'}; it takes no new versions",
+        )
+    fixed = [
+        f for f in ("model_path", "gpu_type", "benchmark_slug", "target_metric",
+                    "precision", "max_run_minutes")
+        if getattr(body, f) is not None
+    ]
+    if fixed:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{', '.join(fixed)}: fixed by track {track.slug}",
+        )
+    if body.image is not None and match_image(track.images or [], body.image) is None:
+        options = ", ".join(str(i.get("image")) for i in track.images or [])
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"{body.image} is not a verified image for track {track.slug} (verified: {options})",
+        )
+    return track
+
+
+@router.post("/submissions/{submission_id}/set-reference")
+async def set_reference(
+    submission_id: int,
+    principal: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Designate this measured baseline as THE reference for its
+    (model, engine, card type) — the anchor campaigns rank against.
+
+    A one-way sync into the legacy `baselines` table, which stays the shim
+    `resolve_baseline` reads until the hub replaces it. Deliberately explicit,
+    never automatic: the reference means "production's config", and a cookbook
+    experiment must not become the campaign anchor just by being measured.
+    """
+    sub = await session.get(BaselineSubmission, submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
+    if sub.status != BaselineSubmissionStatus.MEASURED.value:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"only a measured submission can become the reference (this one is {sub.status})",
+        )
+    existing = (
+        await session.execute(
+            select(Baseline).where(
+                Baseline.served_model_name == sub.served_model_name,
+                Baseline.engine == sub.engine,
+                Baseline.card_type == sub.gpu_type,
+            )
+        )
+    ).scalar_one_or_none()
+    source = f"baseline_hub:{sub.id}"
+    # The whole LaunchConfig crosses, not just the knobs: the reference is
+    # what "tune from this" and a merge request read too.
+    config = launch_config_of(sub)
+    if existing is None:
+        existing = Baseline(
+            served_model_name=sub.served_model_name,
+            engine=sub.engine,
+            card_type=sub.gpu_type,
+            source=source,
+            notes=f"set from baseline hub submission #{sub.id} ({sub.name} v{sub.version})",
+            created_by=principal.user.id,
+        )
+        session.add(existing)
+    else:
+        existing.source = source
+        existing.notes = (
+            f"set from baseline hub submission #{sub.id} ({sub.name} v{sub.version})"
+        )
+    config.apply_to_baseline(existing)
+    record_event(
+        session,
+        "baseline_reference_set",
+        plugin="hub",
+        actor=principal.actor,
+        payload={"submission": sub.id, "model": sub.served_model_name,
+                     "card_type": sub.gpu_type},
+    )
+    await session.commit()
+    return {"ok": True, "baseline_id": existing.id, "source": source}
+
+
+# --------------------------------------------------------------- leaderboard
+
+
+def _partition_key(m: BaselineMeasurement) -> tuple:
+    # Never rank across these: card-count normalization is not card-type
+    # normalization, and two benchmarks' numbers share no scale.
+    return (m.served_model_name, m.gpu_type, m.gpu_count, m.benchmark_slug, m.target_metric)
+
+
+@router.get("/leaderboard", response_model=list[BaselineLeaderboardRow])
+async def leaderboard(
+    served_model_name: str = "",
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    query = select(BaselineMeasurement)
+    if served_model_name:
+        query = query.where(BaselineMeasurement.served_model_name == served_model_name)
+    measurements = (await session.execute(query)).scalars().all()
+
+    partitions: dict[tuple, list[BaselineMeasurement]] = {}
+    for m in measurements:
+        partitions.setdefault(_partition_key(m), []).append(m)
+
+    rows: list[BaselineLeaderboardRow] = []
+    for key in sorted(partitions):
+        rows.extend(_ranked_partition(partitions[key], target=key[4]))
+    return rows
+
+
+def _rankable_value(m: BaselineMeasurement) -> float | None:
+    """What this measurement ranks by: the objective when it scored, else the
+    benchmark's own score — the honest fallback for a benchmark whose modules
+    the hub does not second-guess."""
+    return m.objective_value if m.objective_value is not None else m.score
+
+
+def _ranked_partition(
+    members: list[BaselineMeasurement], target: str
+) -> list[BaselineLeaderboardRow]:
+    objective = {"target_metric": target} if target else {}
+    rankable = [
+        m for m in members if _rankable_value(m) is not None and m.feasible is not False
+    ]
+    unrankable = sorted(
+        (m for m in members if m not in rankable), key=lambda m: m.id, reverse=True
+    )
+    rankable.sort(key=lambda m: sort_key(_rankable_value(m), objective))
+    rows = [_row(m, rank=position) for position, m in enumerate(rankable, start=1)]
+    rows.extend(_row(m, rank=None) for m in unrankable)
+    return rows
+
+
+def _row(m: BaselineMeasurement, rank: int | None) -> BaselineLeaderboardRow:
+    return BaselineLeaderboardRow(
+        measurement_id=m.id,
+        submission_id=m.submission_id,
+        name=m.name,
+        version=m.version,
+        served_model_name=m.served_model_name,
+        engine=m.engine,
+        engine_version=m.engine_version,
+        precision=m.precision,
+        gpu_type=m.gpu_type,
+        gpu_count=m.gpu_count,
+        benchmark_slug=m.benchmark_slug,
+        bfcl_sweep=dict(m.bfcl_sweep or {}),
+        target_metric=m.target_metric,
+        value=m.objective_value if m.objective_value is not None else None,
+        score=m.score,
+        feasible=m.feasible,
+        passed=m.passed,
+        rank=rank,
+        measured_at=m.measured_at,
+    )
+
+
+# ----------------------------------------------------------------- preflight
+
+
+@router.post("/submissions/{submission_id}/preflight")
+async def submission_preflight(
+    submission_id: int,
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Probe the machines this submission could land on: lease, image
+    present, model path, GPU fit, ports — plus whether the benchmark can
+    report the ranking metric. Same checks the controller's gates apply, made
+    loud before a submission sits queued with no error anywhere."""
+    sub = await session.get(BaselineSubmission, submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
+    nodes = max(1, sub.machine_count or 1)
+    catalog = await anyio.to_thread.run_sync(_benchmark_catalog)
+    if nodes > 1:
+        def load_groups(sync_session):
+            out = []
+            for group in sync_session.scalars(
+                select(MachineGroup).order_by(MachineGroup.id)
+            ).all():
+                ranked = members_by_rank(sync_session, group)
+                if len(ranked) != nodes:
+                    continue
+                if sub.gpu_type and any(m.gpu_type != sub.gpu_type for _, m in ranked):
+                    continue
+                out.append({
+                    "group": group,
+                    "ranked": [(rank, MachineInfo.of(machine)) for rank, machine in ranked],
+                    "blockers": group_blockers(sync_session, group),
+                    "warnings": group_lease_warnings(sync_session, group),
+                })
+            return out
+
+        entries = await session.run_sync(load_groups)
+
+        def probe_groups() -> dict:
+            shared = [
+                pf.benchmark_check(
+                    "benchmark", "Benchmark", sub.benchmark_slug or "", catalog,
+                    (sub.objective or {}).get("target_metric", ""),
+                )
+            ]
+            machine_rows: list[dict] = []
+            group_rows: list[dict] = []
+            for entry in entries:
+                group = entry["group"]
+                group_rows.append({
+                    "group": group.name,
+                    "members": [machine.name for _, machine in entry["ranked"]],
+                    "master": entry["ranked"][0][1].name,
+                    "blockers": entry["blockers"],
+                    "warnings": entry["warnings"],
+                })
+                driver = get_driver("ssh_docker")
+                rows = pf.inspect_group(
+                    driver, entry["ranked"], image=sub.image, model_path=sub.model_path,
+                    volumes=sub.extra_volumes or {}, service_port=sub.service_port,
+                    nccl_env=group.nccl_env or {},
+                )
+                for row in rows:
+                    row["group"] = group.name
+                    row["checks"].extend(shared)
+                    row["checks"].extend(
+                        pf.Check("group_blocker", "Node group ready", pf.FAIL, blocker).as_dict()
+                        for blocker in entry["blockers"]
+                    )
+                    row["failed"] = sum(
+                        1 for c in row["checks"] if c["status"] == pf.FAIL
+                    )
+                    row["warnings"] = sum(
+                        1 for c in row["checks"] if c["status"] == pf.WARN
+                    )
+                    row["ok"] = row["failed"] == 0
+                    machine_rows.append(row)
+            return {
+                "machines": machine_rows,
+                "groups": group_rows,
+                "ok": bool(entries)
+                and not any(entry["blockers"] for entry in entries)
+                and all(r["ok"] for r in machine_rows),
+                "note": "" if entries else (
+                    f"no node group has exactly {nodes} members of type "
+                    f"{sub.gpu_type or 'any'} — create one on the Resources page"
+                ),
+            }
+
+        return await anyio.to_thread.run_sync(probe_groups)
+
+    machines = (
+        (await session.execute(select(Machine).order_by(Machine.id))).scalars().all()
+    )
+    candidates = [
+        m
+        for m in machines
+        if (not sub.gpu_type or m.gpu_type == sub.gpu_type)
+        and m.gpu_count >= sub.gpu_count
+    ]
+    finish_by = datetime.now(UTC) + timedelta(minutes=sub.max_run_minutes)
+
+    def probe() -> dict:
+        shared = [
+            pf.benchmark_check(
+                "benchmark", "Benchmark", sub.benchmark_slug or "", catalog,
+                (sub.objective or {}).get("target_metric", ""),
+            )
+        ]
+        names = [m.name for m in candidates]
+        by_warn = {
+            w["machine"]: w
+            for w in machine_warnings(candidates, names, finish_by=finish_by)
+        }
+        out = []
+        for machine in candidates:
+            warning = by_warn.get(machine.name)
+            lease = pf.lease_check(warning) if warning else None
+            # A machine we do not hold is already the finding; an ssh probe of
+            # it would only make the answer slow.
+            if lease is not None and lease.status == pf.FAIL:
+                out.append(pf.summarize(machine.name, [lease, *shared]))
+                continue
+            checks = [lease] if lease else []
+            driver = get_driver(machine.driver or "ssh_docker")
+            if not hasattr(driver, "_ssh"):
+                checks.append(pf.Check(
+                    "substrate", "Deployment substrate", pf.SKIP,
+                    f"{machine.name} runs on the {driver.name} substrate; readiness "
+                    "is decided cluster-side",
+                ))
+            else:
+                info = MachineInfo.of(machine)
+                checks.extend(pf.inspect(
+                    driver, info, image=sub.image, model_path=sub.model_path,
+                    volumes=sub.extra_volumes or {}, port=sub.service_port,
+                    widest_candidate_cards=sub.gpu_count,
+                ))
+            checks.extend(shared)
+            out.append(pf.summarize(machine.name, checks))
+        return {
+            "machines": out,
+            "ok": bool(out) and all(r["ok"] for r in out),
+            "note": "" if candidates else (
+                f"no registered machine matches {sub.gpu_count}x{sub.gpu_type or 'any'}"
+            ),
+        }
+
+    return await anyio.to_thread.run_sync(probe)

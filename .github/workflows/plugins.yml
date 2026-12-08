@@ -1,0 +1,58 @@
+name: plugins
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    # The plugins under plugins/ against the platform beside them. Each suite
+    # enables only its own plugin (and what it requires), so a plugin that
+    # leans on another without saying so fails here; then all together, and
+    # the platform's own tests with every plugin installed but none enabled.
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}/backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+      - name: Environment
+        run: |
+          (cd backend && uv sync --extra dev)
+          uv pip install --python backend/.venv/bin/python --no-deps \
+            -e plugins/testing -e plugins/hub/backend -e plugins/pricing/backend \
+            -e plugins/autoreport/backend
+      - name: Import boundary lists are complete
+        run: backend/.venv/bin/python scripts/check_plugin_boundaries.py
+      - name: Lint (including the import boundary)
+        run: |
+          for p in hub pricing autoreport; do
+            (cd plugins/$p/backend && ../../../backend/.venv/bin/ruff check .) || exit 1
+          done
+      - name: Plugin tests, each on its own
+        run: |
+          for p in hub pricing autoreport; do
+            (cd plugins/$p/backend && ../../../backend/.venv/bin/python -m pytest -q) || exit 1
+          done
+      - name: Plugin tests, all enabled together
+        env:
+          AUTOTUNE_PLUGINS: hub,pricing,autoreport
+        run: |
+          for p in hub pricing autoreport; do
+            (cd plugins/$p/backend && ../../../backend/.venv/bin/python -m pytest -q) || exit 1
+          done
+      - name: Platform tests, plugins installed but not enabled
+        working-directory: backend
+        run: .venv/bin/python -m pytest -q

@@ -1,0 +1,313 @@
+# The platform's one price list: what a model's tokens sell for, per 1M.
+#
+# Prices belong to the MODEL, not to the card it runs on — a Baseline Hub track
+# fixes both, so a price per track meant pricing the same model once per card
+# type, and the copies drifted. The list is platform-level for the same reason:
+# anything that knows how many tokens a minute a configuration sustains can ask
+# what they are worth, and gets the same answer.
+#
+# Seeded, not enforced: the seeder only inserts rows that are MISSING, so an
+# admin's edit is never overwritten and a row deleted on purpose stays gone.
+# Edit prices in the UI (Model Pricing, in the main nav), not here — this file
+# is the starting point, and the row records where its number came from.
+#
+# Captured 2026-09-09 from OpenRouter's per-endpoint pricing API
+# (https://openrouter.ai/api/v1/models/<id>/endpoints), taking the FIRST-PARTY
+# endpoint wherever the lab sells its own model — z.ai for GLM, moonshotai for
+# Kimi, alibaba for Qwen, deepseek, minimax, mistralai — so the number is the
+# vendor's list price rather than a reseller's discount. Where the lab sells no
+# tokens itself (gpt-oss, Llama, and the older weights their labs have stopped
+# hosting), the row carries the MEDIAN list price across the providers serving
+# it, and says so in its notes.
+#
+# USD only: the Chinese vendors' CNY list prices are their own numbers, not an
+# exchange rate away from these, so they are left empty rather than converted.
+# An admin fills them in per model, once, for every track at once.
+
+- model_key: glm-4.5
+  display_name: 'GLM-4.5'
+  provider: z.ai
+  usd: {input: 0.6, cached_input: 0.11, output: 2.2}
+  aliases: ['z-ai/glm-4.5', 'zai-org/GLM-4.5']
+  source: https://openrouter.ai/z-ai/glm-4.5
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-4.5-air
+  display_name: 'GLM-4.5-Air'
+  provider: z.ai
+  usd: {input: 0.2, cached_input: 0.03, output: 1.1}
+  aliases: ['z-ai/glm-4.5-air', 'zai-org/GLM-4.5-Air']
+  source: https://openrouter.ai/z-ai/glm-4.5-air
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-4.6
+  display_name: 'GLM-4.6'
+  provider: z.ai
+  usd: {input: 0.6, cached_input: 0.11, output: 2.2}
+  aliases: ['z-ai/glm-4.6', 'zai-org/GLM-4.6']
+  source: https://openrouter.ai/z-ai/glm-4.6
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-4.7
+  display_name: 'GLM-4.7'
+  provider: z.ai
+  usd: {input: 0.6, cached_input: 0.11, output: 2.2}
+  aliases: ['z-ai/glm-4.7']
+  source: https://openrouter.ai/z-ai/glm-4.7
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-4.7-flash
+  display_name: 'GLM-4.7-Flash'
+  provider: cloudflare
+  usd: {input: 0.0605, cached_input: 0, output: 0.4}
+  aliases: ['z-ai/glm-4.7-flash']
+  source: https://openrouter.ai/z-ai/glm-4.7-flash
+  notes: 'no first-party endpoint — median list price of 4 providers (Cloudflare)'
+- model_key: glm-5
+  display_name: 'GLM-5'
+  provider: z.ai
+  usd: {input: 1, cached_input: 0.2, output: 3.2}
+  aliases: ['z-ai/glm-5']
+  source: https://openrouter.ai/z-ai/glm-5
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-5.2
+  display_name: 'GLM-5.2'
+  provider: z.ai
+  usd: {input: 1.4, cached_input: 0.26, output: 4.4}
+  aliases: ['z-ai/glm-5.2']
+  source: https://openrouter.ai/z-ai/glm-5.2
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-5.3
+  display_name: 'GLM-5.3'
+  provider: z.ai
+  usd: {input: 1.4, cached_input: 0.26, output: 4.4}
+  aliases: ['z-ai/glm-5.3']
+  source: https://openrouter.ai/z-ai/glm-5.3
+  notes: 'official list price, first-party endpoint'
+- model_key: glm-5.3-flash
+  display_name: 'GLM-5.3-Flash'
+  provider: z.ai
+  usd: {input: 0.075, cached_input: 0.015, output: 0.25}
+  aliases: ['z-ai/glm-5.3-flash']
+  source: https://openrouter.ai/z-ai/glm-5.3-flash
+  notes: 'official list price, first-party endpoint'
+- model_key: kimi-k2-0905
+  display_name: 'Kimi K2 0905'
+  provider: novita
+  usd: {input: 0.6, cached_input: 0, output: 2.5}
+  aliases: ['moonshotai/kimi-k2-0905', 'Kimi-K2-Instruct-0905']
+  source: https://openrouter.ai/moonshotai/kimi-k2-0905
+  notes: 'no first-party endpoint — median list price of 1 providers (Novita)'
+- model_key: kimi-k2-thinking
+  display_name: 'Kimi K2 Thinking'
+  provider: novita
+  usd: {input: 0.6, cached_input: 0.15, output: 2.5}
+  aliases: ['moonshotai/kimi-k2-thinking', 'Kimi-K2-Thinking']
+  source: https://openrouter.ai/moonshotai/kimi-k2-thinking
+  notes: 'no first-party endpoint — median list price of 2 providers (Novita)'
+- model_key: kimi-k2.5
+  display_name: 'Kimi K2.5'
+  provider: amazon-bedrock
+  usd: {input: 0.6, cached_input: 0, output: 3}
+  aliases: ['moonshotai/kimi-k2.5']
+  source: https://openrouter.ai/moonshotai/kimi-k2.5
+  notes: 'no first-party endpoint — median list price of 6 providers (Amazon Bedrock)'
+- model_key: kimi-k2.6
+  display_name: 'Kimi K2.6'
+  provider: moonshotai
+  usd: {input: 0.95, cached_input: 0.16, output: 4}
+  aliases: ['moonshotai/kimi-k2.6']
+  source: https://openrouter.ai/moonshotai/kimi-k2.6
+  notes: 'official list price, first-party endpoint'
+- model_key: kimi-k2.7-code
+  display_name: 'Kimi K2.7 Code'
+  provider: moonshotai
+  usd: {input: 0.95, cached_input: 0.19, output: 4}
+  aliases: ['moonshotai/kimi-k2.7-code']
+  source: https://openrouter.ai/moonshotai/kimi-k2.7-code
+  notes: 'official list price, first-party endpoint'
+- model_key: kimi-k3
+  display_name: 'Kimi K3'
+  provider: moonshotai
+  usd: {input: 3, cached_input: 0.3, output: 15}
+  aliases: ['moonshotai/kimi-k3']
+  source: https://openrouter.ai/moonshotai/kimi-k3
+  notes: 'official list price, first-party endpoint'
+- model_key: qwen3-32b
+  display_name: 'Qwen3-32B'
+  provider: siliconflow
+  usd: {input: 0.14, cached_input: 0, output: 0.57}
+  aliases: ['qwen/qwen3-32b']
+  source: https://openrouter.ai/qwen/qwen3-32b
+  notes: 'no first-party endpoint — median list price of 2 providers (SiliconFlow)'
+- model_key: qwen3-235b-a22b-2507
+  display_name: 'Qwen3-235B-A22B-Instruct-2507'
+  provider: alibaba
+  usd: {input: 0.1495, cached_input: 0, output: 0.598}
+  aliases: ['qwen/qwen3-235b-a22b-2507', 'Qwen/Qwen3-235B-A22B-Instruct-2507', 'qwen3-235b-a22b-instruct-2507']
+  source: https://openrouter.ai/qwen/qwen3-235b-a22b-2507
+  notes: 'official list price, first-party endpoint'
+- model_key: qwen3-coder-480b-a35b
+  display_name: 'Qwen3-Coder-480B-A35B'
+  provider: alibaba
+  usd: {input: 0.975, cached_input: 0, output: 4.875}
+  aliases: ['qwen/qwen3-coder', 'Qwen/Qwen3-Coder-480B-A35B-Instruct', 'qwen3-coder']
+  source: https://openrouter.ai/qwen/qwen3-coder
+  notes: 'official list price, first-party endpoint'
+- model_key: qwen3-next-80b-a3b-instruct
+  display_name: 'Qwen3-Next-80B-A3B-Instruct'
+  provider: alibaba
+  usd: {input: 0.0975, cached_input: 0, output: 0.78}
+  aliases: ['qwen/qwen3-next-80b-a3b-instruct']
+  source: https://openrouter.ai/qwen/qwen3-next-80b-a3b-instruct
+  notes: 'official list price, first-party endpoint'
+- model_key: qwen3.5-397b-a17b
+  display_name: 'Qwen3.5-397B-A17B'
+  provider: alibaba
+  usd: {input: 0.39, cached_input: 0, output: 2.34}
+  aliases: ['qwen/qwen3.5-397b-a17b']
+  source: https://openrouter.ai/qwen/qwen3.5-397b-a17b
+  notes: 'official list price, first-party endpoint'
+- model_key: qwen3.6-35b-a3b
+  display_name: 'Qwen3.6-35B-A3B'
+  provider: parasail
+  usd: {input: 0.15, cached_input: 0.05, output: 1}
+  aliases: ['qwen/qwen3.6-35b-a3b']
+  source: https://openrouter.ai/qwen/qwen3.6-35b-a3b
+  notes: 'no first-party endpoint — median list price of 10 providers (Parasail)'
+- model_key: qwen3.8-27b
+  display_name: 'Qwen3.8-27B'
+  provider: alibaba
+  usd: {input: 0.425, cached_input: 0.085, output: 2.55}
+  aliases: ['qwen/qwen3.8-27b']
+  source: https://openrouter.ai/qwen/qwen3.8-27b
+  notes: 'official list price, first-party endpoint'
+- model_key: qwen3.8-2.4t-a95b
+  display_name: 'Qwen3.8-2.4T-A95B'
+  provider: alibaba
+  usd: {input: 2, cached_input: 0.25, output: 6}
+  aliases: ['qwen/qwen3.8-2.4t-a95b']
+  source: https://openrouter.ai/qwen/qwen3.8-2.4t-a95b
+  notes: 'official list price, first-party endpoint'
+- model_key: deepseek-r1-0528
+  display_name: 'DeepSeek-R1-0528'
+  provider: streamlake
+  usd: {input: 0.571, cached_input: 0, output: 2.286}
+  aliases: ['deepseek/deepseek-r1-0528', 'deepseek-ai/DeepSeek-R1-0528']
+  source: https://openrouter.ai/deepseek/deepseek-r1-0528
+  notes: 'no first-party endpoint — median list price of 4 providers (StreamLake)'
+- model_key: deepseek-v3.1-terminus
+  display_name: 'DeepSeek-V3.1-Terminus'
+  provider: novita
+  usd: {input: 0.27, cached_input: 0.135, output: 1}
+  aliases: ['deepseek/deepseek-v3.1-terminus', 'deepseek-ai/DeepSeek-V3.1-Terminus']
+  source: https://openrouter.ai/deepseek/deepseek-v3.1-terminus
+  notes: 'no first-party endpoint — median list price of 4 providers (Novita)'
+- model_key: deepseek-v3.2
+  display_name: 'DeepSeek-V3.2'
+  provider: venice
+  usd: {input: 0.33, cached_input: 0.16, output: 0.48}
+  aliases: ['deepseek/deepseek-v3.2', 'deepseek-v3.2-exp']
+  source: https://openrouter.ai/deepseek/deepseek-v3.2
+  notes: 'no first-party endpoint — median list price of 15 providers (Venice)'
+- model_key: deepseek-v4-flash-0731
+  display_name: 'DeepSeek-V4-Flash-0731'
+  provider: deepseek
+  usd: {input: 0.44, cached_input: 0.014, output: 1.32}
+  aliases: ['deepseek/deepseek-v4-flash-0731', 'deepseek-v4-flash']
+  source: https://openrouter.ai/deepseek/deepseek-v4-flash-0731
+  notes: 'official list price, first-party endpoint'
+- model_key: deepseek-v4-pro-0813
+  display_name: 'DeepSeek-V4-Pro-0813'
+  provider: deepseek
+  usd: {input: 1.32, cached_input: 0.044, output: 3.96}
+  aliases: ['deepseek/deepseek-v4-pro-0813', 'deepseek-v4-pro']
+  source: https://openrouter.ai/deepseek/deepseek-v4-pro-0813
+  notes: 'official list price, first-party endpoint'
+- model_key: minimax-m2
+  display_name: 'MiniMax-M2'
+  provider: minimax
+  usd: {input: 0.255, cached_input: 0, output: 1.02}
+  aliases: ['minimax/minimax-m2', 'MiniMaxAI/MiniMax-M2']
+  source: https://openrouter.ai/minimax/minimax-m2
+  notes: 'official list price, first-party endpoint'
+- model_key: minimax-m2.5
+  display_name: 'MiniMax-M2.5'
+  provider: minimax
+  usd: {input: 0.3, cached_input: 0.03, output: 1.2}
+  aliases: ['minimax/minimax-m2.5']
+  source: https://openrouter.ai/minimax/minimax-m2.5
+  notes: 'official list price, first-party endpoint'
+- model_key: minimax-m3
+  display_name: 'MiniMax-M3'
+  provider: minimax
+  usd: {input: 0.3, cached_input: 0.06, output: 1.2}
+  aliases: ['minimax/minimax-m3']
+  source: https://openrouter.ai/minimax/minimax-m3
+  notes: 'official list price, first-party endpoint'
+- model_key: gpt-oss-120b
+  display_name: 'gpt-oss-120b'
+  provider: nebius
+  usd: {input: 0.15, cached_input: 0, output: 0.6}
+  aliases: ['openai/gpt-oss-120b']
+  source: https://openrouter.ai/openai/gpt-oss-120b
+  notes: 'no first-party endpoint — median list price of 22 providers (Nebius)'
+- model_key: gpt-oss-20b
+  display_name: 'gpt-oss-20b'
+  provider: novita
+  usd: {input: 0.04, cached_input: 0, output: 0.15}
+  aliases: ['openai/gpt-oss-20b']
+  source: https://openrouter.ai/openai/gpt-oss-20b
+  notes: 'no first-party endpoint — median list price of 13 providers (Novita)'
+- model_key: llama-3.3-70b-instruct
+  display_name: 'Llama-3.3-70B-Instruct'
+  provider: sambanova
+  usd: {input: 0.45, cached_input: 0, output: 0.9}
+  aliases: ['meta-llama/llama-3.3-70b-instruct']
+  source: https://openrouter.ai/meta-llama/llama-3.3-70b-instruct
+  notes: 'no first-party endpoint — median list price of 13 providers (SambaNova)'
+- model_key: llama-4-maverick
+  display_name: 'Llama-4-Maverick'
+  provider: novita
+  usd: {input: 0.27, cached_input: 0, output: 0.85}
+  aliases: ['meta-llama/llama-4-maverick', 'meta-llama/Llama-4-Maverick-17B-128E-Instruct', 'llama-4-maverick-17b-128e-instruct']
+  source: https://openrouter.ai/meta-llama/llama-4-maverick
+  notes: 'no first-party endpoint — median list price of 5 providers (Novita)'
+- model_key: llama-4-scout
+  display_name: 'Llama-4-Scout'
+  provider: novita
+  usd: {input: 0.18, cached_input: 0, output: 0.59}
+  aliases: ['meta-llama/llama-4-scout', 'meta-llama/Llama-4-Scout-17B-16E-Instruct', 'llama-4-scout-17b-16e-instruct']
+  source: https://openrouter.ai/meta-llama/llama-4-scout
+  notes: 'no first-party endpoint — median list price of 3 providers (Novita)'
+- model_key: mistral-small-3.2-24b-instruct
+  display_name: 'Mistral-Small-3.2-24B-Instruct'
+  provider: parasail
+  usd: {input: 0.09, cached_input: 0.05, output: 0.3}
+  aliases: ['mistralai/mistral-small-3.2-24b-instruct', 'mistralai/Mistral-Small-3.2-24B-Instruct-2506']
+  source: https://openrouter.ai/mistralai/mistral-small-3.2-24b-instruct
+  notes: 'no first-party endpoint — median list price of 2 providers (Parasail)'
+- model_key: devstral-2512
+  display_name: 'Devstral 2 2512'
+  provider: mistralai
+  usd: {input: 0.4, cached_input: 0.04, output: 2}
+  aliases: ['mistralai/devstral-2512']
+  source: https://openrouter.ai/mistralai/devstral-2512
+  notes: 'official list price, first-party endpoint'
+- model_key: mistral-large-2512
+  display_name: 'Mistral-Large-3-2512'
+  provider: mistralai
+  usd: {input: 0.5, cached_input: 0.05, output: 1.5}
+  aliases: ['mistralai/mistral-large-2512']
+  source: https://openrouter.ai/mistralai/mistral-large-2512
+  notes: 'official list price, first-party endpoint'
+- model_key: hunyuan-a13b-instruct
+  display_name: 'Hunyuan-A13B-Instruct'
+  provider: siliconflow
+  usd: {input: 0.14, cached_input: 0, output: 0.57}
+  aliases: ['tencent/hunyuan-a13b-instruct']
+  source: https://openrouter.ai/tencent/hunyuan-a13b-instruct
+  notes: 'no first-party endpoint — median list price of 1 providers (SiliconFlow)'
+- model_key: ling-3.0-flash
+  display_name: 'Ling-3.0-Flash'
+  provider: deepinfra
+  usd: {input: 0.06, cached_input: 0.012, output: 0.18}
+  aliases: ['inclusionai/ling-3.0-flash']
+  source: https://openrouter.ai/inclusionai/ling-3.0-flash
+  notes: 'no first-party endpoint — median list price of 2 providers (DeepInfra)'

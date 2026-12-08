@@ -1,0 +1,71 @@
+[project]
+name = "autotune-autoreport"
+version = "0.1.0"
+description = "Writes performance reports with an LLM, with no agent harness: the platform plans each report's outline and checks every sentence, as a plugin of LLM AutoTune."
+requires-python = ">=3.12"
+# Installed into the platform's own environment (its image), where `app` and
+# everything it depends on (httpx, pyyaml) already are.
+dependencies = []
+
+[project.entry-points."llm_autotune.plugins"]
+autoreport = "autotune_autoreport:plugin"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["autotune_autoreport"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "TID"]
+# B008: FastAPI's `Depends(...)` in parameter defaults is idiomatic.
+ignore = ["B008"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["autotune_autoreport"]
+known-third-party = ["app", "autotune_plugin_testing"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests set up the platform the way a deployment runs it (app.main, the
+# database), which a plugin's own code never does.
+"tests/**" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# The plugin imports from the platform only through app.plugin_api, and reads
+# reports' data through the platform's agent API, as any report writer does.
+# scripts/check_plugin_boundaries.py keeps this list complete.
+"app.agent".msg = "import from app.plugin_api"
+"app.api".msg = "import from app.plugin_api"
+"app.campaign_rules".msg = "import from app.plugin_api"
+"app.campaign_spec".msg = "import from app.plugin_api"
+"app.catalog".msg = "import from app.plugin_api"
+"app.control".msg = "import from app.plugin_api"
+"app.core".msg = "import from app.plugin_api"
+"app.datasets".msg = "import from app.plugin_api"
+"app.db".msg = "import from app.plugin_api"
+"app.evaluation".msg = "import from app.plugin_api"
+"app.hardware".msg = "import from app.plugin_api"
+"app.ledger".msg = "import from app.plugin_api"
+"app.main".msg = "import from app.plugin_api"
+"app.measures".msg = "import from app.plugin_api"
+"app.metrics_catalog".msg = "import from app.plugin_api"
+"app.mocks".msg = "import from app.plugin_api"
+"app.objective".msg = "import from app.plugin_api"
+"app.plugins".msg = "import from app.plugin_api"
+"app.quality".msg = "import from app.plugin_api"
+"app.reporting".msg = "import from app.plugin_api"
+"app.schemas".msg = "import from app.plugin_api"
+"app.staging".msg = "import from app.plugin_api"
+"app.worker".msg = "import from app.plugin_api"
+"autotune_hub".msg = "autoreport reads Hub tracks through the agent API"
+"autotune_pricing".msg = "autoreport does not build on pricing"
+"autotune_competitions".msg = "autoreport does not build on competitions"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

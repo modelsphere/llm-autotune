@@ -1,0 +1,263 @@
+"""/api/v1/hub: what the new Hub frontend reads and writes — show a track,
+submit an entry, follow its job, read the board — with nothing else."""
+
+from __future__ import annotations
+
+from app.plugin_api import ConfigRecord, create_job
+from sqlalchemy import select
+
+from autotune_hub.models import BaselineMeasurement, BaselineSubmission
+from tests.test_baseline_tracks_api import IMAGE, _open_track, stack  # noqa: F401
+from tests.test_entry_recipes import BASE, _variant
+
+V1 = "/api/v1/hub/tracks"
+
+
+async def _known_config(http) -> str:
+    """A config the platform already has: the one an earlier entry declared."""
+    first = await http.post(BASE, json={"name": "first", "image": IMAGE,
+                                        "recipe_text": _variant()})
+    assert first.status_code == 201, first.text
+    return str(first.json()["config_id"])
+
+
+async def test_a_track_reads_as_its_target(stack):  # noqa: F811
+    http, _, _ = stack
+    await _open_track(http)
+    listed = (await http.get(V1, params={"card_type": "A100"})).json()
+    assert [t["slug"] for t in listed["items"]] == ["qwen-a100"]
+    assert listed["next_cursor"] is None
+    track = (await http.get(f"{V1}/qwen-a100")).json()
+    target = track["target"]
+    assert target["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and target["card_type"] == "A100"
+    assert target["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}
+    assert target["objective"]["metric"] == "perf_guidellm_sweep.total_tpm_card_norm"
+    assert {r["metric"] for r in target["redlines"]} == {"ttft_ms@p50", "request_output_tps"}
+    assert target["images"][0]["tag"] == IMAGE
+    missing = await http.get(f"{V1}/nope")
+    assert missing.status_code == 404 and missing.json()["error"]["code"] == "not_found"
+
+
+async def test_an_entry_is_submitted_by_config_and_followed_through_its_job(stack):  # noqa: F811
+    http, factory, _ = stack
+    await _open_track(http)
+    config_id = await _known_config(http)
+    body = {"config": config_id, "note": "same config, again", "annotations": {"by": "ui"}}
+    made = await http.post(f"{V1}/qwen-a100/entries", json=body,
+                           headers={"Idempotency-Key": "e1"})
+    assert made.status_code == 202, made.text
+    entry = made.json()
+    assert entry["status"] == "queued" and entry["config"]["id"] == config_id
+    assert entry["annotations"] == {"by": "ui"} and entry["job"] is None
+    again = await http.post(f"{V1}/qwen-a100/entries", json=body,
+                            headers={"Idempotency-Key": "e1"})
+    assert again.json()["id"] == entry["id"], "a retried POST gets the entry it made"
+
+    not_yet = await http.get(f"{V1}/qwen-a100/entries/{entry['id']}/job")
+    assert not_yet.status_code == 404 and "no job yet" in not_yet.json()["error"]["message"]
+
+    # The worker admits it: a job measures it.
+    async with factory() as session:
+        def admit(s):
+            sub = s.get(BaselineSubmission, int(entry["id"]))
+            job = create_job(s, config=s.get(ConfigRecord, int(config_id)),
+                             benchmark_slug="bh-qwen-a100", machine_names=["gpu-5"],
+                             origin_kind="hub_entry", origin_ref=f"entry {sub.id}")
+            sub.job_id, sub.status = job.id, "running"
+        await session.run_sync(admit)
+        await session.commit()
+    read = (await http.get(f"{V1}/qwen-a100/entries/{entry['id']}")).json()
+    assert read["status"] == "measuring" and read["job_status"] == "queued"
+    job = (await http.get(f"{V1}/qwen-a100/entries/{entry['id']}/job")).json()
+    assert job["id"] == read["job"] and job["config"]["id"] == config_id
+    assert job["benchmark"] == "bh-qwen-a100" and job["status"] == "queued"
+
+    listed = (await http.get(f"{V1}/qwen-a100/entries", params={"status": "measuring"})).json()
+    assert [e["id"] for e in listed["items"]] == [entry["id"]]
+
+
+async def test_an_entry_is_refused_with_what_is_wrong(stack):  # noqa: F811
+    http, _, _ = stack
+    await _open_track(http)
+    for body, status, path in (
+        ({}, 422, "/config"),
+        ({"config": "999"}, 404, None),
+        ({"config": {"recipe": {"text": "x"}}}, 422, "/config"),
+        ({"config": "1", "machine": "gpu-5"}, 422, "/machine"),
+    ):
+        r = await http.post(f"{V1}/qwen-a100/entries", json=body)
+        assert r.status_code == status, (body, r.text)
+        if path:
+            assert r.json()["error"]["problems"][0]["path"] == path
+
+
+async def test_the_board_ranks_as_the_hub_page_does(stack):  # noqa: F811
+    http, factory, _ = stack
+    track = await _open_track(http)
+    await _known_config(http)
+    async with factory() as session:
+        sub = (await session.execute(select(BaselineSubmission))).scalars().first()
+        for i, value in enumerate((900.0, 1200.0)):
+            session.add(BaselineMeasurement(
+                submission_id=sub.id, track_id=track["id"], name=f"m{i}", version=1,
+                served_model_name="Qwen3.8-27B", engine="sglang", gpu_type="A100",
+                gpu_count=2, benchmark_slug="bh-qwen-a100", benchmark_config_hash="abc12345",
+                metrics={"perf_guidellm_sweep.total_tpm_card_norm": value},
+                passed=True, feasible=True, config_id=sub.config_id, job_id=7 if i else None,
+            ))
+        await session.commit()
+    page = (await http.get(f"/api/baseline-hub/tracks/{track['slug']}")).json()["board"]
+    v1 = (await http.get(f"{V1}/{track['slug']}/board")).json()
+    assert [r["measurement"] for r in v1["rows"]] == [str(r["measurement_id"]) for r in page]
+    assert [r["rank"] for r in v1["rows"]] == [r["rank"] for r in page]
+    top = v1["rows"][0]
+    assert top["entry"] == str(sub.id) and top["verdict"] == "pass"
+    assert top["benchmark_hash"] == "abc12345" and top["job"] == "7"
+    wrong = await http.get(f"{V1}/{track['slug']}/board", params={"method": "other"})
+    assert wrong.status_code == 422
+
+
+async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
+    from app.plugin_api import ConfigRecord, Principal, User
+
+    from autotune_hub.api.v1_hub import handoff_to_track, track_target
+
+    http, factory, _ = stack
+    await _open_track(http)
+    config_id = await _known_config(http)
+    async with factory() as session:
+        doc = await session.run_sync(lambda s: track_target(s, "qwen-a100"))
+        assert doc["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}
+        assert doc["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and doc["card_type"] == "A100"
+        assert doc["model_path"] == "/mnt/disk0/models/Qwen3.8-27B-FP8"
+        assert await session.run_sync(lambda s: track_target(s, "nope")) is None
+
+        config = await session.get(ConfigRecord, int(config_id))
+        admin = await session.get(User, 1)
+        principal = Principal(user=admin, actor="admin")
+        out = await handoff_to_track(session, principal, config,
+                                     {"job": "5"}, {"slug": "qwen-a100"})
+        sub = await session.get(BaselineSubmission, int(out["entry"]))
+        assert sub.config_id == config.id and sub.source["kind"] == "handoff"
+        assert sub.source["job"] == "5" and sub.status == "queued"
+        try:
+            await handoff_to_track(session, principal, config, {}, {"slug": "nope"})
+        except ValueError as exc:
+            assert "nope" in str(exc) or "track" in str(exc)
+        else:
+            raise AssertionError("an unknown track is refused")
+
+
+async def test_an_entry_is_cancelled_by_its_owner_only(stack):  # noqa: F811
+    http, _, as_user = stack
+    await _open_track(http)
+    config_id = await _known_config(http)
+    entry = (await http.post(f"{V1}/qwen-a100/entries", json={"config": config_id})).json()
+    assert entry["submitted_by_id"] == "1" and entry["cancel_requested"] is False
+    theirs = await http.post(f"{V1}/qwen-a100/entries/{entry['id']}/cancel", headers=as_user)
+    assert theirs.status_code == 403 and theirs.json()["error"]["code"] == "forbidden"
+    done = await http.post(f"{V1}/qwen-a100/entries/{entry['id']}/cancel")
+    assert done.status_code == 202, done.text
+    assert done.json()["status"] == "aborted" and done.json()["cancel_requested"] is True
+    again = await http.post(f"{V1}/qwen-a100/entries/{entry['id']}/cancel")
+    assert again.status_code == 409 and "already aborted" in again.json()["error"]["message"]
+
+    mine = (await http.get("/api/v1/hub/entries", params={"submitted_by": "me"})).json()
+    assert {e["id"] for e in mine["items"]} >= {entry["id"]}
+    assert all(e["track"] == "qwen-a100" for e in mine["items"])
+    theirs = (await http.get("/api/v1/hub/entries", params={"submitted_by": "me"},
+                             headers=as_user)).json()
+    assert theirs["items"] == []
+    aborted = (await http.get("/api/v1/hub/entries", params={"status": "aborted"})).json()
+    assert [e["id"] for e in aborted["items"]] == [entry["id"]]
+
+
+async def test_a_new_version_comes_from_an_entry(stack):  # noqa: F811
+    http, factory, as_user = stack
+    await _open_track(http)
+    config_id = await _known_config(http)
+    first = (await http.post(f"{V1}/qwen-a100/entries", json={"config": config_id})).json()
+    body = {"from": {"entry": first["id"]}, "note": "again", "annotations": {"by": "ui"}}
+    refused = await http.post(f"{V1}/qwen-a100/entries", json=body, headers=as_user)
+    assert refused.status_code == 403
+    made = await http.post(f"{V1}/qwen-a100/entries", json=body)
+    assert made.status_code == 202, made.text
+    second = made.json()
+    assert second["version"] == first["version"] + 1 and second["supersedes"] == first["id"]
+    assert second["config"]["config_hash"] == first["config"]["config_hash"]
+    assert second["annotations"] == {"by": "ui"}
+
+    async with factory() as session:
+        other = ConfigRecord(config_hash="f" * 64, recipe={"engine": "sglang"},
+                             files={"/etc/x.json": "{}"})
+        session.add(other)
+        await session.commit()
+        other_id = other.id
+    files = await http.post(f"{V1}/qwen-a100/entries",
+                            json={"from": {"entry": first["id"]}, "config": str(other_id)})
+    assert files.status_code == 422 and files.json()["error"]["code"] == "not_supported"
+    bad = await http.post(f"{V1}/qwen-a100/entries", json={"from": "1"})
+    assert bad.status_code == 422 and bad.json()["error"]["problems"][0]["path"] == "/from"
+
+
+async def test_an_entry_is_checked_without_submitting(stack, monkeypatch):  # noqa: F811
+    from app.plugin_api import preflight as pf
+
+    from autotune_hub import weights
+    from autotune_hub.api import tracks as tracks_api
+
+    class Node:
+        name = "k8s"
+
+        def preflight(self, info, *, image, model_path, widest_candidate_cards):
+            return [pf.Check("image", "Container image", pf.PASS, f"pulled {image}")]
+
+    monkeypatch.setattr(weights, "probe", lambda *a, **k: [])
+    monkeypatch.setattr(tracks_api, "_benchmark_check", lambda track: {
+        "key": "benchmark", "label": "Benchmark", "status": "pass", "detail": "ok",
+        "hint": "", "group": ""})
+    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
+    http, _, _ = stack
+    await _open_track(http)
+    config_id = await _known_config(http)
+    for body in ({"config": config_id}, {}):
+        checked = await http.post(f"{V1}/qwen-a100/entries/check", json=body)
+        assert checked.status_code == 200, checked.text
+        out = checked.json()
+        assert out["event"] == "done" and out["steps"][0]["key"] == "entry"
+        assert out["steps"][0]["status"] == "pass", out["steps"][0]
+
+
+async def test_the_hub_reads_without_the_old_routes(stack):  # noqa: F811
+    http, _, as_user = stack
+    await _open_track(http)
+    bench = (await http.get(f"{V1}/qwen-a100/benchmark")).json()
+    assert bench["id"] == "bh-qwen-a100" and bench["benchmark_hash"] == "abc12345"
+    assert "drifted" in bench and "recorded_config_hash" not in bench
+    yaml_ = await http.get(f"{V1}/qwen-a100/benchmark", params={"format": "yaml"},
+                           headers=as_user)
+    assert yaml_.status_code == 403
+    templates = (await http.get(f"{V1.removesuffix('/tracks')}/templates")).json()["items"]
+    assert templates and "name" in templates[0]
+    named = await http.get(f"{V1.removesuffix('/tracks')}/templates/{templates[0]['name']}")
+    assert named.status_code == 200
+    defaults = (await http.get("/api/v1/hub/track-defaults")).json()
+    assert defaults["ranking_metric"] and defaults["gate"]
+    flags = (await http.get("/api/v1/hub/flags")).json()
+    assert "sglang" in flags["engines"]
+    board = await http.get("/api/v1/hub/leaderboard", params={"model": "Qwen3.8-27B"})
+    assert board.status_code == 200 and board.json() == {"items": []}
+
+
+async def test_the_old_routes_are_counted_and_point_at_their_successor(stack):  # noqa: F811
+    http, _, as_user = stack
+    await _open_track(http)
+    old = await http.get("/api/baseline-hub/tracks", headers=as_user)
+    assert old.headers["Deprecation"] == "true"
+    assert old.headers["Link"] == '</api/v1/hub/tracks>; rel="successor-version"'
+    admin_only = await http.get("/api/baseline-hub/recipe-rules")
+    assert "Deprecation" not in admin_only.headers, "no successor yet: counted only"
+    assert (await http.get("/api/v1/hub/legacy-calls", headers=as_user)).status_code == 403
+    calls = (await http.get("/api/v1/hub/legacy-calls")).json()["items"]
+    mine = [c for c in calls if c["route"] == "/api/baseline-hub/tracks" and c["actor"] == "dev"]
+    assert mine and mine[0]["calls"] >= 1 and mine[0]["successor"] == "/api/v1/hub/tracks"
