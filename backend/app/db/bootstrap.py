@@ -241,7 +241,6 @@ def _seed(engine) -> None:
     """
     _seed_admin(engine)
     _seed_objectives(engine)
-    _seed_policies(engine)
     _register_local_cluster(engine)
     _ensure_screen_benchmark()
     _link_results(engine)
@@ -341,57 +340,6 @@ def _seed_objectives(engine) -> None:
             logger.info("updated built-in objectives: %s", ", ".join(updated))
     except Exception:  # noqa: BLE001 — never block a deploy
         logger.exception("could not seed the built-in objectives")
-
-
-def _seed_policies(engine) -> None:
-    """The search policies an install comes with (AUTOTUNE_DEFAULT_POLICIES, a
-    JSON list the chart's `defaultPolicies` writes), each added only while no
-    policy has its name: one an admin re-pointed at another image, or deleted
-    and re-added, is theirs. Owned by the first admin."""
-    import json
-
-    from sqlalchemy.orm import Session
-
-    from app.db.models import Policy, User, UserRole
-
-    raw = get_settings().default_policies.strip()
-    if not raw:
-        return
-    try:
-        wanted = json.loads(raw)
-        if not isinstance(wanted, list):
-            raise ValueError("not a list")
-    except ValueError as exc:
-        logger.error("AUTOTUNE_DEFAULT_POLICIES is not a JSON list (%s); no policy seeded", exc)
-        return
-    try:
-        with Session(engine) as session:
-            admin = (session.query(User).filter(User.role == UserRole.ADMIN.value)
-                     .order_by(User.id).first())
-            if admin is None:
-                logger.info("no admin yet; default policies wait for one")
-                return
-            for entry in wanted:
-                name = str(entry.get("name", "")).strip()
-                image = str(entry.get("image", "")).strip()
-                if not name or not image:
-                    logger.error("default policy %r needs a name and an image; skipped", entry)
-                    continue
-                if session.query(Policy.id).filter(Policy.name == name).first() is not None:
-                    continue
-                session.add(Policy(
-                    owner_id=admin.id, name=name, image=image,
-                    version=str(entry.get("version") or image.rsplit(":", 1)[-1]),
-                    description=str(entry.get("description", "")),
-                    repo_url=str(entry.get("repoUrl", entry.get("repo_url", ""))),
-                    gpus_in_container=bool(entry.get("gpusInContainer", False)),
-                    needs_model=bool(entry.get("needsModel", False)),
-                    env={},
-                ))
-                logger.info("registered the default policy %r (%s)", name, image)
-            session.commit()
-    except Exception:  # noqa: BLE001 — a seed must never block a deploy
-        logger.exception("default policy seeding failed")
 
 
 def _ensure_screen_benchmark() -> None:

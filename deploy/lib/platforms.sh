@@ -13,8 +13,6 @@ LLMBENCH_PORT=${LLMBENCH_PORT:-8081}
 BENCH_NS=llm-bench
 TUNE_NS=llm-autotune
 MOCK_MODEL_PATH=/var/lib/llm-autotune/mock-model
-# The published search policy quickstart registers; `policy` builds your own.
-POLICY_IMAGE=${POLICY_IMAGE:-ghcr.io/modelsphere/llm-autotune-policy-random-search:0.1.1}
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SCRIPT="deploy/$MODE_SCRIPT"
@@ -25,22 +23,10 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required ($2)"; }
 
-action=up ui=1 forward=0 yes=0 kind=0 context="" registry="" policy_dir="" policy_name="" gpus=0 needs_model=0
-policy_env=""
+action=up ui=1 forward=0 yes=0 kind=0 context="" registry=""
 while [ $# -gt 0 ]; do
   case "$1" in
     up|ui|down) action=$1 ;;
-    policy)
-      action=policy
-      [ $# -ge 2 ] || die "policy needs a directory, e.g. $SCRIPT policy policies/random-search"
-      policy_dir=$2; shift ;;
-    --name) [ $# -ge 2 ] || die "--name needs a value"; policy_name=$2; shift ;;
-    --env)
-      case "${2:-}" in *=*) ;; *) die "--env needs KEY=VALUE" ;; esac
-      value=${2#*=}; value=${value//\\/\\\\}; value=${value//\"/\\\"}
-      policy_env="$policy_env\"${2%%=*}\": \"$value\", "; shift ;;
-    --gpus) gpus=1 ;;
-    --needs-model) needs_model=1 ;;
     --registry) [ $# -ge 2 ] || die "--registry needs a value"; registry=${2%/}; shift ;;
     --context) [ $# -ge 2 ] || die "--context needs a value"; context=$2; shift ;;
     --kind)
@@ -97,7 +83,7 @@ if [ "$kind" != 1 ] && [ -f "$STATE/server" ]; then
     die "context $CTX now points at ${current_server:-nothing}, but this install lives on $(cat "$STATE/server"). Point KUBECONFIG at that cluster's kubeconfig$([ "$action" = up ] && echo ", or run $SCRIPT down there first to install elsewhere")."
 fi
 
-# The registry, once given, is remembered for later commands (policy).
+# The registry, once given, is remembered for later runs.
 if [ -n "$registry" ]; then
   mkdir -p "$STATE" && echo "$registry" > "$STATE/registry"
 elif [ -f "$STATE/registry" ]; then
@@ -316,46 +302,6 @@ if [ "$action" = ui ]; then
   exit 0
 fi
 
-# -- policy --------------------------------------------------------------------
-
-if [ "$action" = policy ]; then
-  need docker "to build the policy image"
-  # Policy pods run on the GPU clusters, not on this one: only the demo, whose
-  # mock runs live here, can load the image into the cluster directly.
-  [ "$MODE" = demo ] || [ -n "$registry" ] ||
-    die "pass --registry REPO: a registry you can push to and your GPU clusters' nodes pull from"
-  dir=$(cd "$policy_dir" 2>/dev/null && pwd) || die "no such directory: $policy_dir"
-  if [ ! -f "$dir/Dockerfile" ] && [ "${dir#"$REPO/policies"}" != "$dir" ]; then
-    say "Fetching the policies submodule"
-    git -C "$REPO" submodule update --init policies
-  fi
-  [ -f "$dir/Dockerfile" ] || die "$dir has no Dockerfile; a policy directory builds with docker build"
-  name=${policy_name:-$(basename "$dir")}
-  # A new tag per build: nodes keep images they already have, so reusing a tag
-  # would keep running the old build.
-  tag=$(date -u +%Y%m%d%H%M%S)
-  say "Building policy $name"
-  ref=$(deliver_image "llm-autotune-policy-$name:$tag" "$dir")
-  say "Registering $ref"
-  {
-    api_script "\"name\": \"$name\", \"image\": \"$ref\", \"version\": \"$tag\", \"env\": {${policy_env%, }}, \"gpus\": $([ "$gpus" = 1 ] && echo True || echo False), \"needs_model\": $([ "$needs_model" = 1 ] && echo True || echo False)"
-    cat <<'PY'
-body = {"name": CFG["name"], "image": CFG["image"], "version": CFG["version"], "env": CFG["env"],
-        "gpus_in_container": CFG["gpus"], "needs_model": CFG["needs_model"]}
-status, rows = call("GET", "/policies", token=token)
-existing = next((p for p in rows if p["name"] == CFG["name"]), None) if status == 200 else None
-if existing is None:
-    status, out = call("POST", "/policies", body, token)
-else:
-    status, out = call("PUT", f"/policies/{existing['id']}", {**existing, **body}, token)
-if status not in (200, 201):
-    sys.exit(f"could not register the policy: {status} {out}")
-print(f"   policy \"{CFG['name']}\" {'registered' if existing is None else 'updated'}: {CFG['image']}")
-PY
-  } | run_api
-  echo "In New campaign, pick it under Search > Strategy."
-  exit 0
-fi
 
 # -- up ------------------------------------------------------------------------
 
@@ -573,11 +519,6 @@ EOF
     fi
     # After the optional key above: it belongs to the llmbench: block.
     cat <<EOF
-defaultPolicies:
-  - name: random-search
-    image: "$POLICY_IMAGE"
-    description: Samples the search space at random.
-    repoUrl: https://github.com/modelsphere/llm-autotune-policies
 EOF
     if [ "$MODE" = demo ]; then
       printf 'mockModel:\n  image: "%s"\n' "$mock_image"
@@ -802,7 +743,7 @@ if k -n "$TUNE_NS" get ds/llm-autotune-mock-model >/dev/null 2>&1; then
   watching "$TUNE_NS" k -n "$TUNE_NS" rollout status ds/llm-autotune-mock-model --timeout="$WAIT"
 fi
 
-if [ "$MODE" = demo ]; then say "Wiring the two and starting the demo campaign"; else say "Wiring the two"; fi
+if [ "$MODE" = demo ]; then say "Wiring the two and starting the demo jobs"; else say "Wiring the two"; fi
 {
   api_script "\"demo\": $([ "$MODE" = demo ] && echo True || echo False), \"image\": \"$mock_image\", \"model_path\": \"$MOCK_MODEL_PATH\""
   cat <<'PY'
@@ -820,9 +761,6 @@ ensured = until("the screen benchmark on LLMBench", ensure)
 print(f"   AutoTune measures runs with {ensured['slug']} on LLMBench "
       f"({'created' if ensured['created'] else 'present'}, locked)")
 
-# random-search is the chart's defaultPolicies (POLICY_IMAGE), registered by
-# the migrate job unless a policy of that name already is (one built here with
-# `policy`, or edited on the Policies page).
 if not CFG["demo"]:
     sys.exit(0)
 
@@ -849,62 +787,33 @@ if m.get("lease_state") != "active":
         sys.exit(f"could not lease local-cluster: {status} {body}")
 print("   local-cluster is leased to the platform")
 
-SPACE = "Quickstart: mock token speed"
-status, spaces = call("GET", "/search-spaces", token=token)
-space = next((s for s in spaces if s["name"] == SPACE), None)
-if space is None:
-    status, space = call("POST", "/search-spaces", {
-        "name": SPACE, "engine": "sglang",
-        "description": "Two speeds of the mock engine; the faster one should rank first.",
-        "base": {}, "grid": {"mock_token_ms": [2, 20]},
+# Two speeds of the mock engine, each a config measured once by a job; the
+# faster one should measure faster.
+for ms in (2, 20):
+    command = (f"python3 -m sglang.launch_server --model-path {CFG['model_path']} "
+               f"--served-model-name mock --mock-token-ms {ms}")
+    status, found = call("POST", "/v1/configs/import",
+                         {"command": {"text": command, "image": CFG["image"]}}, token)
+    if status not in (200, 201):
+        sys.exit(f"could not import the demo config: {status} {found}")
+    config = found["config"]["id"]
+    status, job = call("POST", "/v1/jobs", {
+        "config": config, "benchmark": DEMO_BENCHMARK, "machine": "local-cluster",
+        "model_path": CFG["model_path"], "share_machine": True, "max_minutes": 30,
+        "annotations": {"demo": f"mock_token_ms={ms}"},
     }, token)
-    if status != 200:
-        sys.exit(f"could not create the search space: {status} {space}")
-
-
-def objective():
-    status, rows = call("GET", "/objectives", token=token)
-    return next((o for o in rows if o["is_builtin"] and o["name"] == "Throughput per GPU"), None) \
-        if status == 200 else None
-
-
-obj = until("the built-in objectives", objective)
-
-NAME = "Quickstart: mock engine"
-status, campaigns = call("GET", "/campaigns", token=token)
-campaign = next((c for c in campaigns if c["name"] == NAME), None)
-if campaign is None:
-    status, campaign = call("POST", "/campaigns", {
-        "name": NAME, "engine": "sglang", "image": CFG["image"], "model_path": CFG["model_path"],
-        "served_model_name": "mock", "extra_env": {}, "extra_volumes": {},
-        "machine_names": ["local-cluster"], "node_group": "", "service_port": 28200,
-        "share_machine": True, "max_run_minutes": 30, "benchmark_slug": DEMO_BENCHMARK,
-        "policy_id": None, "policy_settings": {}, "confirm_top_k": 0, "confirm_repeats": 3,
-        "run_baseline_canary": False, "daily_start": "23:00", "daily_end": "08:00",
-        "schedule_timezone": "UTC", "schedule_until": None,
-        "search_space": {k: space[k] for k in ("name", "base", "grid", "tied", "range", "conditions")},
-        "objective": {k: obj[k] for k in ("name", "target_metric", "direction", "redlines")},
-        "verify_benchmark_slug": "", "verify_top_k": 0, "verify_max_run_minutes": 180,
-        "verify_objective": {}, "dataset_profile": "", "dataset_policy": "rebuild_at_start",
-    }, token)
-    if status != 200:
-        sys.exit(f"could not create the demo campaign: {status} {campaign}")
-    # Campaigns run in a nightly window; the demo starts now.
-    status, body = call("POST", f"/campaigns/{campaign['id']}/force-start", {}, token)
-    if status != 200:
-        sys.exit(f"could not start the demo campaign: {status} {body}")
-    print(f"   started campaign {campaign['id']} \"{NAME}\": two configurations, about a minute each")
-else:
-    print(f"   campaign {campaign['id']} \"{NAME}\" already exists ({campaign['status']})")
+    if status not in (200, 202):
+        sys.exit(f"could not start the demo job: {status} {job}")
+    print(f"   job {job['id']}: the mock engine at {ms} ms a token")
 PY
 } | run_api
 
 say "Both platforms are up"
 if [ "$MODE" = demo ]; then
   cat <<EOF
-In LLM AutoTune, open Campaigns > "Quickstart: mock engine": each run goes
-pending > launching > health_check > benching > succeeded, and the leaderboard
-ranks the faster configuration first. Each run is also a submission on LLMBench.
+In LLM AutoTune, open Runs: each demo job's run goes pending > launching >
+health_check > benching > succeeded, and GET /api/v1/jobs shows what each
+measured. Each run is also a submission on LLMBench.
 EOF
 else
   cat <<EOF
@@ -914,15 +823,13 @@ kubeconfig:
   deploy/gpu-cluster.sh            # writes llm-autotune-runs.kubeconfig
 
 then in LLM AutoTune open Resources > Add GPU cluster, upload the file, and
-pick the GPU nodes to register. Lease them to the platform, then add a search
-space and a campaign. Bare-metal boxes over ssh: Resources > Add machine.
+pick the GPU nodes to register. Lease them to the platform, then start a
+workspace through /api/v1 (docs/rework). Bare-metal boxes over ssh:
+Resources > Add machine.
 EOF
 fi
 cat <<EOF
 
-Search policy: random-search, registered from
-  $POLICY_IMAGE
-To build it yourself: $SCRIPT policy policies/random-search$([ "$MODE" = demo ] || echo " --registry <registry>")
 Your own values go in ${STATE#"$REPO/"}/llm-autotune.custom.yaml and
 ${STATE#"$REPO/"}/llm-bench.custom.yaml; run $SCRIPT again to apply them.
 More in docs/after-installing.md.

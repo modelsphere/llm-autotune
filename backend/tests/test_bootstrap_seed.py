@@ -84,11 +84,10 @@ def test_every_seed_step_runs_when_users_already_exist(monkeypatch):
         session.add(User(username="ana", password_hash="x", role="admin"))
         session.commit()
     ran: list[str] = []
-    monkeypatch.setattr(bootstrap, "_seed_policies", lambda e: ran.append("policies"))
     monkeypatch.setattr(bootstrap, "_register_local_cluster", lambda e: ran.append("cluster"))
     monkeypatch.setattr(bootstrap, "_ensure_screen_benchmark", lambda: ran.append("benchmark"))
     bootstrap._seed(engine)
-    assert ran == ["policies", "cluster", "benchmark"]
+    assert ran == ["cluster", "benchmark"]
     with Session(engine) as session:
         assert session.query(User).count() == 1
         assert session.query(Objective).count() == len(bootstrap.BUILTIN_OBJECTIVES)
@@ -176,42 +175,3 @@ def test_a_described_fleet_is_left_alone(monkeypatch):
         assert [c.name for c in session.query(Cluster)] == ["theirs"]
 
 
-def test_default_policies_are_added_once_and_never_overwritten(monkeypatch):
-    import json
-
-    from app.db.models import Policy
-
-    image = "docker.io/4pdosc/llm-autotune-policy-random-search:0.1.1"
-    _settings(monkeypatch, default_policies=json.dumps([
-        {"name": "random-search", "image": image, "description": "Samples at random."},
-        {"name": "broken"},
-    ]))
-    engine = _engine()
-    bootstrap._seed_policies(engine)  # no admin yet: waits
-    with Session(engine) as session:
-        assert session.query(Policy).count() == 0
-        session.add(User(username="ana", password_hash="x", role="admin"))
-        session.commit()
-    bootstrap._seed_policies(engine)
-    with Session(engine) as session:
-        policy = session.query(Policy).one()
-        assert (policy.name, policy.image, policy.version) == ("random-search", image, "0.1.1")
-        assert not policy.gpus_in_container and not policy.needs_model
-        policy.image = "registry.example/random-search:mine"
-        session.commit()
-    bootstrap._seed_policies(engine)
-    with Session(engine) as session:
-        assert session.query(Policy).one().image == "registry.example/random-search:mine"
-
-
-def test_default_policies_that_are_not_a_list_seed_nothing(monkeypatch):
-    from app.db.models import Policy
-
-    _settings(monkeypatch, default_policies='{"name": "x"}')
-    engine = _engine()
-    with Session(engine) as session:
-        session.add(User(username="ana", password_hash="x", role="admin"))
-        session.commit()
-    bootstrap._seed_policies(engine)
-    with Session(engine) as session:
-        assert session.query(Policy).count() == 0

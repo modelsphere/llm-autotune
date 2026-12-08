@@ -43,16 +43,6 @@ allowSignup: true
 publicApiUrl: ""
 publicUiUrl: ""
 
-# Search policies registered on install, each only while no policy has its
-# name (one an admin edits is theirs). Each: name, image, and optionally
-# version (default: the image tag), description, repoUrl, gpusInContainer,
-# needsModel.
-defaultPolicies:
-  - name: random-search
-    image: ghcr.io/modelsphere/llm-autotune-policy-random-search:0.1.1
-    description: Samples the search space at random.
-    repoUrl: https://github.com/modelsphere/llm-autotune-policies
-
 # Browser origins allowed to call the API. "*" is right when the UI is served
 # from this same ingress, which is the default.
 corsOrigins: "*"

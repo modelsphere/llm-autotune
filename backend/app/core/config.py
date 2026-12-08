@@ -119,24 +119,6 @@ class Settings(BaseSettings):
     # the window's tail — and the first cut run teaches the real length.
     default_max_run_minutes: int = 240
 
-    # -- policy sessions (docs/api/policy-contract.md) ------------------------
-    #
-    # The URL a policy container on a GPU host uses to reach THIS platform —
-    # the one thing the platform cannot infer about itself. Injected into every
-    # policy container as AUTOTUNE_API_URL; the campaign preflight curls
-    # <public_api_url>/api/health from the machine to prove the path exists
-    # before a night depends on it. Empty = policy campaigns refuse to start
-    # on any machine `internal_api_url` does not cover.
-    public_api_url: str = ""
-    # The API's address inside its own cluster (its Service name), which the
-    # chart always sets. Handed to a policy on AutoTune's OWN cluster instead of
-    # `public_api_url`; a policy anywhere else (an external cluster, an ssh
-    # machine) cannot resolve it and gets `public_api_url`.
-    internal_api_url: str = ""
-    # Search policies registered on install when none has the name: a JSON list
-    # of {name, image, version?, description?, repoUrl?, gpusInContainer?,
-    # needsModel?}. The chart's `defaultPolicies` writes it.
-    default_policies: str = ""
     # Two clocks for a run that is coming up, because pulling a cold multi-GB
     # engine image is not the same failure as a wedged model load:
     #

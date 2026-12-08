@@ -6,9 +6,9 @@ name: release
 #   v0.1.0      -> 4pdosc/<image>:0.1.0 and 4pdosc/<image>:latest
 #   v0.1.0-rc1  -> 4pdosc/<image>:0.1.0-rc1 only; a candidate never takes latest
 #
-# The mock engine, the operator and the policies are built from source by
+# The mock engine and the operator are built from source by
 # whoever uses them (deploy/demo.sh builds the first and loads it into the
-# cluster); none of them is published.
+# cluster); neither is published.
 #
 # Credentials are the org secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN.
 on:
