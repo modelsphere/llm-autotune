@@ -1140,6 +1140,8 @@ export interface PlatformSettings {
   catalog_has_token: boolean
   catalog_writable: boolean
   reports_llm_endpoint_id: number | null
+  /** How the catalog export rewrites this platform's links, first match wins. */
+  catalog_url_rewrites: { from: string; to: string }[]
 }
 
 export interface PlatformCheck {

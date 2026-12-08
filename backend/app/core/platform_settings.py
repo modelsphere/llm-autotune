@@ -7,7 +7,8 @@ the env directly, so a value set in the UI takes effect without a restart.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +24,10 @@ VICTORIALOGS_URL = "victorialogs_url"
 # its api/v2/.
 CATALOG_URL = "catalog_url"
 CATALOG_TOKEN = "catalog_token"  # secret
+# How the catalog export rewrites this platform's links for the public
+# catalog: a JSON list of {"from": <prefix>, "to": <prefix>}, the first rule
+# whose prefix a link starts with wins. A link no rule matches is kept as is.
+CATALOG_URL_REWRITES = "catalog_url_rewrites"
 REPORTS_LLM_ENDPOINT = "reports_llm_endpoint_id"
 # Where a hand-off opens merge requests: a GitLab server and its API token.
 # The model-catalog repository a pull-request hand-off targets (owner/name on
@@ -31,8 +36,8 @@ CATALOG_REPO = "catalog_repo"
 DEFAULT_CATALOG_REPO = "modelsphere/model-catalog"
 CATALOG_REPO_TOKEN = "catalog_repo_token"  # secret
 
-KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, REPORTS_LLM_ENDPOINT, CATALOG_REPO,
-        CATALOG_REPO_TOKEN)
+KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, CATALOG_URL_REWRITES, REPORTS_LLM_ENDPOINT,
+        CATALOG_REPO, CATALOG_REPO_TOKEN)
 SECRET_KEYS = (CATALOG_TOKEN, CATALOG_REPO_TOKEN)
 
 
@@ -48,6 +53,8 @@ class Resolved:
     reports_llm_endpoint_id: int | None
     catalog_repo: str = ""
     catalog_repo_token: str = ""
+    # [{"from", "to"}], in order; see CATALOG_URL_REWRITES.
+    catalog_url_rewrites: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def catalog_writable(self) -> bool:
@@ -56,6 +63,20 @@ class Resolved:
 
 def _clean_url(url: str) -> str:
     return (url or "").strip().rstrip("/")
+
+
+def url_rewrites_of(text: str) -> list[dict[str, str]]:
+    """The stored rules, skipping any entry that is not a {"from", "to"} pair
+    with a "from": a hand-edited row must not break every export."""
+    try:
+        rules = json.loads(text or "[]")
+    except ValueError:
+        return []
+    out = []
+    for rule in rules if isinstance(rules, list) else []:
+        if isinstance(rule, dict) and isinstance(rule.get("from"), str) and rule["from"].strip():
+            out.append({"from": rule["from"].strip(), "to": str(rule.get("to") or "").strip()})
+    return out
 
 
 def _resolve(rows: dict[str, PlatformSetting]) -> Resolved:
@@ -82,6 +103,7 @@ def _resolve(rows: dict[str, PlatformSetting]) -> Resolved:
         catalog_repo=value(CATALOG_REPO) or DEFAULT_CATALOG_REPO,
         catalog_repo_token=(decrypt_secret(rows[CATALOG_REPO_TOKEN].secret)
                           if CATALOG_REPO_TOKEN in rows else ""),
+        catalog_url_rewrites=url_rewrites_of(value(CATALOG_URL_REWRITES)),
     )
 
 

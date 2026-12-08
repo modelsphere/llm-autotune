@@ -125,8 +125,7 @@ _RELEASE_TAG = re.compile(r"^v?\d+\.\d+(\.\d+)?([.-][0-9A-Za-z]+)*$")
 _PINNED_TAG = re.compile(r"@sha256:[a-f0-9]{64}$")
 _DEV_WORDS = re.compile(r"dev|latest|nightly|test|tmp|wip|snapshot", re.I)
 
-# Top-level chart value keys a catalog entry must not write (swiss refuses
-# them on load): the site profile's and the deploy form's layers.
+# Top-level chart values supplied by the site profile or deploy form.
 _FOREIGN_VALUE_KEYS = frozenset(
     {
         "namespace",
@@ -176,14 +175,13 @@ class VariantSource:
     # The tag to publish when the run's image was named by digest alone: the
     # catalog needs a tag, and the platform cannot invent one.
     image_tag: str = ""
-    # The recipe the run launched (app/control/recipe), when it ran as one. It
-    # is published as it is: no value added, removed or rewritten, so what a
-    # deploy renders is what was measured. Without one, `config` is converted
-    # (the deprecated drivers' runs).
+    # The recipe the run launched, when it ran as one. Without one, `config`
+    # is converted (the deprecated drivers' runs).
     recipe: Recipe | None = None
     # The catalog's published variant this config is (named by the caller):
     # exported as that variant, unchanged, so nothing is written for it.
     published_as: str = ""
+    highest_slo_concurrency: int | None = None
 
 
 @dataclass
@@ -611,9 +609,7 @@ def _variant_from_recipe(
     errors: list[str],
     details: list[str],
 ) -> dict[str, Any]:
-    """The variant a recipe IS. The values are the recipe's to the byte; what is
-    added is only what a publisher decides and the run cannot: the id, the
-    description, the cards it fits (gpuProduct) and the image digest it pulled."""
+    """Start with the measured recipe and attach its catalog identity and image digest."""
     assert src.recipe is not None
     body = src.recipe.to_variant()
     requires = dict(body["requires"])
@@ -997,6 +993,7 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
         doc.update({k: v for k, v in body.items() if k != "id"})
         status = "new"
         published = (existing.variants if existing else {}).get(doc["id"])
+        concurrency = src.highest_slo_concurrency
         twin, differs = ("", [])
         if src.published_as:
             if existing is None or src.published_as not in existing.variants:
@@ -1011,14 +1008,15 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
                         f"{twin}: named as the published variant this config is, but the"
                         " measured recipe differs from it; the export names the published one")
         elif src.recipe is not None and existing is not None:
-            twin, differs = _published_twin(doc, existing)
+            twin, differs = _published_twin(doc, existing, refresh_limit=concurrency is not None)
         if twin and not differs:
             # A published variant measured again (a recipe submitted from
             # the catalog): it is that variant, under its own id and words.
-            old = existing.variants[twin]
-            doc = copy.deepcopy(old["document"])
-            status = "unchanged"
-            details.append(f"{twin}: the published {old.get('version')} is this "
+            # Whether it is unchanged is decided below, once a measured route
+            # limit is set.
+            published = existing.variants[twin]
+            doc = copy.deepcopy(published["document"])
+            details.append(f"{twin}: the published {published.get('version')} is this "
                            + ("config, as named" if src.published_as else "recipe"))
         elif twin and twin != doc["id"]:
             warnings.append(
@@ -1026,11 +1024,24 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
                 " If that is this site's own setting (a port, a host path), deploy"
                 f" {twin} with an override instead of publishing a new variant"
             )
-        if status == "unchanged":
-            pass
-        elif published is not None:
+        old = published.get("document") if published is not None else None
+        with_measured_route = False
+        if concurrency is not None:
+            max_concurrency = (3 * concurrency + 1) // 2  # 1.5x, rounded up
+            _set_measured_route_limit(doc["values"], max_concurrency)
+            with_measured_route = True
+        elif src.recipe is None and isinstance(old, dict):
+            measured_peers = _published_measured_peers(old.get("values") or {})
+            if (
+                measured_peers is not None
+                and doc.get("image") == old.get("image")
+                and doc.get("chart") == old.get("chart")
+                and _serving(doc) == _serving(old, omit_measured_peers=True)
+            ):
+                _set_measured_route_limit(doc["values"], measured_peers[0]["maxConcurrency"])
+                with_measured_route = True
+        if published is not None:
             was = str(published.get("version") or "1.0.0")
-            old = published.get("document")
             if old is not None and _same_variant(old, doc):
                 doc["version"] = was
                 status = "unchanged"
@@ -1045,7 +1056,9 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
         # (no site path leaking into a variant). A recipe was not converted: it
         # meets the catalog's own rules, the schema above, and nothing stricter.
         if src.recipe is None:
-            errors += [f"{doc['id']}: {e}" for e in variant_problems(doc)]
+            errors += [f"{doc['id']}: {e}" for e in variant_problems(
+                doc, with_measured_route=with_measured_route
+            )]
         exported.append(
             ExportedVariant(
                 id=doc["id"],
@@ -1061,10 +1074,20 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
         )
 
     meta, suggestion = _metadata(name, sources, exported, opts, warnings, errors)
+    by_path: dict[str, ExportedVariant] = {}
+    conflicts: set[str] = set()
+    for variant in exported:
+        first = by_path.setdefault(variant.path, variant)
+        if first.document != variant.document:
+            conflicts.add(variant.path)
+    errors.extend(
+        f"{path}: selected runs produce conflicting versions or values for the same variant"
+        for path in sorted(conflicts)
+    )
     files = [
         CatalogFile(v.path, "variant", HEADER + dump(v.document))
-        for v in exported
-        if v.status != "unchanged"
+        for v in by_path.values()
+        if v.status != "unchanged" and v.path not in conflicts
     ]
     meta_text = dump(meta)
     if existing is not None and existing.metadata_text:
@@ -1176,10 +1199,68 @@ def _leaves(value: Any, prefix: str = "") -> dict[str, Any]:
     return {prefix: value}
 
 
-def _serving(doc: dict[str, Any]) -> dict[str, Any]:
+def _measured_route_peers(max_concurrency: int) -> list[dict[str, Any]]:
+    return [
+        {"use": "backend", "priority": 2, "maxConcurrency": max_concurrency},
+        {"use": "backend-svc", "priority": 1},
+    ]
+
+
+def _set_measured_route_limit(values: dict[str, Any], max_concurrency: int) -> None:
+    route = values.setdefault("modelRoute", {})
+    nginx = route.setdefault("nginx", {}) if isinstance(route, dict) else None
+    if not isinstance(nginx, dict):
+        raise ValueError("measured route needs values.modelRoute and nginx to be mappings")
+    peers = nginx.get("peers")
+    if peers is None:
+        nginx["peers"] = _measured_route_peers(max_concurrency)
+        return
+    if not isinstance(peers, list) or any(not isinstance(peer, dict) for peer in peers):
+        raise ValueError("values.modelRoute.nginx.peers must be a list of mappings")
+    for peer in peers:
+        if peer.get("use") == "backend":
+            peer["maxConcurrency"] = max_concurrency
+            return
+    peers.append(_measured_route_peers(max_concurrency)[0])
+
+
+def _published_measured_peers(values: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Recognize the exact peer layout emitted by this exporter."""
+    route = values.get("modelRoute")
+    nginx = route.get("nginx") if isinstance(route, dict) else None
+    peers = nginx.get("peers") if isinstance(nginx, dict) else None
+    if not isinstance(peers, list) or len(peers) != 2 or not isinstance(peers[0], dict):
+        return None
+    limit = peers[0].get("maxConcurrency")
+    if type(limit) is int and limit > 0 and peers == _measured_route_peers(limit):
+        return peers
+    return None
+
+
+def _serving(
+    doc: dict[str, Any], *, omit_measured_peers: bool = False, refresh_limit: bool = False,
+) -> dict[str, Any]:
     """What a variant serves, as the recipe identity reads it (flags and env by
     meaning), plus the image by repository and tag."""
     identity = Recipe.from_variant(doc, model_name=str(doc.get("model") or "")).identity()
+    values = identity["values"]
+    if omit_measured_peers and _published_measured_peers(values) is not None:
+        route = values["modelRoute"]
+        nginx = route["nginx"]
+        del nginx["peers"]
+        if not nginx:
+            del route["nginx"]
+        if not route:
+            del values["modelRoute"]
+    elif refresh_limit:
+        route = values.get("modelRoute")
+        nginx = route.get("nginx") if isinstance(route, dict) else None
+        peers = nginx.get("peers") if isinstance(nginx, dict) else None
+        if isinstance(peers, list):
+            for peer in peers:
+                if isinstance(peer, dict) and peer.get("use") == "backend":
+                    peer.pop("maxConcurrency", None)
+                    break
     image = doc.get("image") or {}
     identity["image"] = f"{image.get('repository', '')}:{image.get('tag', '')}"
     identity["nodes"] = (doc.get("requires") or {}).get("nodes") or 1
@@ -1191,12 +1272,13 @@ TWIN_MAX_DIFFERENCES = 3
 
 
 def _published_twin(
-    doc: dict[str, Any], existing: CatalogModel, exclude: frozenset[str] = frozenset()
+    doc: dict[str, Any], existing: CatalogModel, exclude: frozenset[str] = frozenset(),
+    *, refresh_limit: bool = False,
 ) -> tuple[str, list[str]]:
     """The published variant closest to this one, and the paths they differ in,
     when it is within TWIN_MAX_DIFFERENCES of them ("", [] when none is)."""
     try:
-        mine = _leaves(_serving(doc))
+        mine = _leaves(_serving(doc, refresh_limit=refresh_limit))
     except Exception:
         return "", []
     best: tuple[str, list[str]] = ("", [])
@@ -1207,7 +1289,10 @@ def _published_twin(
         if not isinstance(old, dict):
             continue
         try:
-            theirs = _leaves(_serving(old))
+            theirs = _leaves(_serving(
+                old, omit_measured_peers="values.modelRoute.nginx.peers" not in mine,
+                refresh_limit=refresh_limit,
+            ))
         except Exception:
             continue
         differs = sorted(
@@ -1398,6 +1483,33 @@ CATALOG_METRIC = re.compile(
     r"(?:(?:output|input|uncached_input|cached_input|total)_tpm(?:_per_gpu)?|request_rate"
     r"|(?:request_output_tps|request_prefill_tps|ttft_ms|itl_ms|tpot_ms)(?:@(?:mean|p50|p90|p99))?)"
 )
+
+
+def rewrite_url(url: str, rules: list[dict[str, str]]) -> str:
+    """`url` with the first matching rule's `from` prefix replaced by its `to`
+    (Settings → catalog link rules); unchanged when no rule matches. The
+    catalog is read outside this platform, where its own addresses may not
+    resolve, so links are published at the address the public uses."""
+    for rule in rules:
+        prefix = rule.get("from") or ""
+        if prefix and url.startswith(prefix):
+            return (rule.get("to") or "") + url[len(prefix):]
+    return url
+
+
+def rewrite_origin_urls(sources: list[VariantSource], rules: list[dict[str, str]]) -> list[str]:
+    """Apply the link rules to each source's origin link, in place; one line
+    per link changed, for the export's details."""
+    changed = []
+    for src in sources:
+        url = (src.made or {}).get("url")
+        if not url:
+            continue
+        public = rewrite_url(url, rules)
+        if public != url:
+            src.made = {**src.made, "url": public}
+            changed.append(f"origin link {url} published as {public}")
+    return changed
 
 
 def _origins(sources: list[VariantSource], exported: list[ExportedVariant]) -> list[dict[str, Any]]:
@@ -1712,7 +1824,7 @@ def validate(document: dict[str, Any], kind: str) -> list[str]:
     return out
 
 
-def variant_problems(variant: dict[str, Any]) -> list[str]:
+def variant_problems(variant: dict[str, Any], *, with_measured_route: bool = False) -> list[str]:
     """The rules model-catalog's validator adds on top of the schema for one
     variant file, plus the layer ownership swiss enforces when it loads one."""
     out = []
@@ -1729,9 +1841,11 @@ def variant_problems(variant: dict[str, Any]) -> list[str]:
     topology = requires.get("topology")
     if topology in ("lws", "pd") and (values.get(topology) or {}).get("enabled") is not True:
         out.append(f"requires.topology {topology} needs values.{topology}.enabled: true")
-    foreign = sorted(_FOREIGN_VALUE_KEYS & set(values))
+    foreign = _FOREIGN_VALUE_KEYS & set(values)
+    if with_measured_route:
+        foreign -= {"modelRoute"}
     if foreign:
-        out.append(f"values writes site/deploy-owned keys: {', '.join(foreign)}")
+        out.append(f"values writes site/deploy-owned keys: {', '.join(sorted(foreign))}")
     model = values.get("model") or {}
     for key in ("localPath", "gpus"):
         if key in model:

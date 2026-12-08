@@ -451,6 +451,14 @@ export default {
     catalogKey: 'Catalog write key',
     catalogKeyHint:
       'A bearer token from the catalog server\'s tokens file; its owner is the author of each commit. Stored encrypted, never shown again.',
+    linkRules: 'Catalog link rules',
+    linkRulesHint:
+      'Links the catalog export writes (where each variant came from) point at this platform. A link starting with a rule\'s first address is published with the second in its place, so readers outside reach a page they can open. First match wins; a link no rule matches is kept.',
+    linkFrom: 'Link starts with',
+    linkTo: 'Publish as',
+    linkAdd: 'Add rule',
+    linkSave: 'Save rules',
+    linkNone: 'No rules: links are published as this platform\'s own addresses.',
     keySet: 'set (type a new one to replace it)',
     keySetShort: 'set',
     keyUnset: 'not set',

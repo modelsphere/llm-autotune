@@ -27,6 +27,7 @@ from app.control.catalog_export import (
 from app.control.catalog_export.catalog_index import lookup
 from app.control.catalog_export.validation import content_sha256, validation_file
 from app.control.launch_config import LaunchConfig
+from app.control.recipe import Recipe
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
 from app.db.models import Campaign, Candidate, Result, Run, User
@@ -57,9 +58,10 @@ def _config(**overrides) -> LaunchConfig:
     return LaunchConfig(**{**base, **overrides}).normalized()
 
 
-def _pair() -> list[VariantSource]:
-    baseline = _config()
+def _pair(**overrides) -> list[VariantSource]:
+    baseline = _config(**overrides)
     tuned = _config(
+        **overrides,
         engine_args={**baseline.engine_args, "mem_fraction_static": 0.88, "context_length": 131072}
     )
     return [
@@ -522,6 +524,121 @@ def test_a_republished_variant_is_its_next_version_or_no_file_at_all():
         "uplift": 25.0,
         "report": REPORT,
     }, "the result names the versions measured"
+
+
+def test_measured_route_updates_a_published_recipe_and_is_stable_on_reexport():
+    name = "qwen3.5-35b-a3b"
+    src = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")[0]
+    first = build_catalog_entry([src], _opts(name=name)).variants[0].document
+    first = first | {"id": "existing", "description": "Published description"}
+    src.recipe = Recipe.from_variant(first)
+    src.highest_slo_concurrency = 5
+
+    published = _published(existing={"version": "1.0.0", "document": first})
+    result = build_catalog_entry([src], _opts(existing=published))
+    assert result.valid, result.errors
+    variant = result.variants[0]
+    assert (variant.id, variant.version, variant.status) == ("existing", "1.1.0", "updated")
+    assert variant.document["description"] == "Published description"
+    assert variant.document["values"]["modelRoute"]["nginx"]["peers"][0]["maxConcurrency"] == 8
+    assert "modelRoute" not in src.recipe.values
+
+    published = _published(existing={"version": variant.version, "document": variant.document})
+    again = build_catalog_entry([src], _opts(existing=published))
+    assert again.valid, again.errors
+    assert not any(f.kind == "variant" for f in again.files)
+
+
+def test_explicit_route_changes_are_published_alongside_measured_peers():
+    src = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")[0]
+    src.highest_slo_concurrency = 5
+    first = build_catalog_entry([src], _opts()).variants[0].document
+    first["values"]["modelRoute"]["nginx"]["outputConfigMap"] = "old"
+    src.recipe = Recipe.from_variant(first)
+    src.recipe.values["modelRoute"]["nginx"]["outputConfigMap"] = "new"
+    src.id = first["id"]
+    src.highest_slo_concurrency = None
+
+    published = _published(**{src.id: {"version": first["version"], "document": first}})
+    result = build_catalog_entry([src], _opts(existing=published))
+    assert result.valid, result.errors
+    variant = result.variants[0]
+    assert (variant.version, variant.status) == ("1.1.0", "updated")
+    nginx = variant.document["values"]["modelRoute"]["nginx"]
+    assert nginx["outputConfigMap"] == "new"
+    assert nginx["peers"] == first["values"]["modelRoute"]["nginx"]["peers"]
+    assert first["values"]["modelRoute"]["nginx"]["outputConfigMap"] == "old"
+
+
+def test_legacy_reexport_without_new_measurement_keeps_published_peers():
+    src = _pair()[0]
+    src.highest_slo_concurrency = 8
+    first = build_catalog_entry([src], _opts(name="qwen3.5-35b-a3b")).variants[0]
+    published = _published(**{first.id: {"version": first.version, "document": first.document}})
+
+    src.highest_slo_concurrency = None
+    result = build_catalog_entry([src], _opts(existing=published))
+    assert result.valid, result.errors
+    variant = result.variants[0]
+    assert (variant.version, variant.status) == (first.version, "unchanged")
+    assert variant.document["values"]["modelRoute"] == first.document["values"]["modelRoute"]
+    assert not any(f.kind == "variant" for f in result.files)
+
+
+def test_legacy_reexport_with_changed_serving_config_drops_old_limit():
+    baseline, changed = _pair()
+    baseline.highest_slo_concurrency = 8
+    first = build_catalog_entry([baseline], _opts(name="qwen3.5-35b-a3b")).variants[0]
+    published = _published(**{first.id: {"version": first.version, "document": first.document}})
+    changed.role = baseline.role
+    result = build_catalog_entry([changed], _opts(existing=published))
+    assert result.valid, result.errors
+    variant = result.variants[0]
+    assert (variant.id, variant.status) == (first.id, "updated")
+    assert "modelRoute" not in variant.document["values"]
+
+
+@pytest.mark.parametrize("concurrency, expected_limit", [(None, 3), (5, 8)])
+def test_reexport_respects_explicit_peers(concurrency, expected_limit):
+    src = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")[0]
+    src.highest_slo_concurrency = 8
+    first = build_catalog_entry([src], _opts(name="qwen3.5-35b-a3b")).variants[0]
+    src.id = first.id
+    src.recipe = Recipe.from_variant(first.document)
+    peers = src.recipe.values["modelRoute"]["nginx"]["peers"]
+    peers[0]["maxConcurrency"] = 3
+    if concurrency is not None:
+        peers[1]["priority"] = 4
+        peers.append({"use": "cart", "priority": 5})
+    src.highest_slo_concurrency = concurrency
+
+    published = _published(**{first.id: {"version": first.version, "document": first.document}})
+    result = build_catalog_entry([src], _opts(existing=published))
+    assert result.valid, result.errors
+    variant = result.variants[0]
+    assert (variant.id, variant.status) == (first.id, "updated")
+    exported = variant.document["values"]["modelRoute"]["nginx"]["peers"]
+    assert exported == [peers[0] | {"maxConcurrency": expected_limit}, *peers[1:]]
+    assert peers[0]["maxConcurrency"] == 3
+
+
+@pytest.mark.parametrize("second_concurrency, expected_files", [(5, 1), (6, 0), (8, 0)])
+def test_reexports_to_the_same_path_coalesce_or_conflict(second_concurrency, expected_files):
+    base, optimized = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")
+    base.highest_slo_concurrency = 8
+    first = build_catalog_entry([base], _opts(name="qwen3.5-35b-a3b")).variants[0]
+    published = _published(**{first.id: {"version": first.version, "document": first.document}})
+    for src, concurrency in ((base, 5), (optimized, second_concurrency)):
+        src.recipe = Recipe.from_variant(first.document)
+        src.highest_slo_concurrency = concurrency
+    result = build_catalog_entry([base, optimized], _opts(existing=published))
+    assert [v.id for v in result.variants] == [first.id, first.id]
+    assert len([f for f in result.files if f.kind == "variant"]) == expected_files
+    if expected_files:
+        assert result.valid, result.errors
+    else:
+        assert not result.valid
+        assert any("conflicting versions or values" in error for error in result.errors)
 
 
 def test_a_derived_id_another_deployment_holds_follows_the_recipe_it_came_from():
@@ -1118,6 +1235,69 @@ async def test_preview_exports_validation_from_plugin_track_overlay(stack, monke
     assert not any("original-track" in f["text"] for f in out["files"] if f["kind"] != "validation")
 
 
+@pytest.mark.parametrize(("modules", "bfcl_peak", "expected_limit"), [
+    (["guidellm"], None, 14),
+    (["bfcl"], 11, 17),
+    (["guidellm", "bfcl"], 11, 17),
+    (["guidellm", "bfcl"], 7, 14),
+    (["bfcl"], None, None),
+])
+async def test_preview_sets_route_from_the_highest_passing_track_concurrency(
+    stack, monkeypatch, modules, bfcl_peak, expected_limit,
+):
+    from app import plugins
+    from app.agent.overlay import RunOverlay
+    from app.evaluation.gate import Gate
+    from app.schemas.agent import RunGroup
+
+    sweep = "perf_guidellm_sweep"
+    reports = []
+    if "guidellm" in modules:
+        reports.append({"module": sweep, "params": {"input_tokens": 1000, "output_tokens": 200}})
+    if "bfcl" in modules:
+        reports.append({"module": "bfcl_v4", "bounds": [
+            {"metric": "accuracy", "role": "redline", "min": 0.8},
+        ]})
+    metrics = {
+        f"{sweep}.c4.total_tps_mean": 100,
+        f"{sweep}.c4.meets_slo": True,
+        f"{sweep}.c9.total_tps_mean": 80,
+        f"{sweep}.c9.ttft_p50_ms": 400,
+        f"{sweep}.c16.total_tps_mean": 120,
+        f"{sweep}.c16.ttft_p50_ms": 600,
+        "bfcl_v4.c16.valid": 1,
+        "bfcl_v4.c16.total_tpm": 100,
+        "bfcl_v4.c16.accuracy": 0.9,
+        "bfcl_v4.c16.active_http_peak": bfcl_peak,
+        "bfcl_v4.c32.valid": 1,
+        "bfcl_v4.c32.total_tpm": 150,
+        "bfcl_v4.c32.accuracy": 0.7,
+        "bfcl_v4.c32.active_http_peak": 30,
+    }
+    monkeypatch.setattr(plugins, "run_overlay", lambda session, run, campaign: RunOverlay(
+        group=RunGroup(kind="track", slug="original-track"),
+        module_reports=reports,
+        gate=Gate(ttft_ms=500),
+        metrics=metrics if run.id == 102 else {},
+    ))
+    http, factory = stack
+    await _seed(factory)
+    res = await http.post("/api/catalog-export/preview", json={
+        "variants": PAIR, "hf": HF, "use_catalog": False,
+    })
+    assert res.status_code == 200, res.text
+    files = res.json()["files"]
+    baseline, optimized = [yaml.safe_load(f["text"]) for f in files if f["kind"] == "variant"]
+    assert "modelRoute" not in baseline["values"]
+    if expected_limit is None:
+        assert "modelRoute" not in optimized["values"]
+        return
+    assert optimized["values"]["modelRoute"] == {"nginx": {"peers": [
+        {"use": "backend", "priority": 2, "maxConcurrency": expected_limit},
+        {"use": "backend-svc", "priority": 1},
+    ]}}
+
+
 @pytest.mark.parametrize(
     "variants,code",
     [
@@ -1348,6 +1528,52 @@ async def test_a_config_needs_one_source_and_a_measurement(stack):
         "variants": [{"config_id": 5}], "hf": HF, "use_catalog": False})
     assert both.status_code == 422
     assert unmeasured.status_code == 409 and "has no measurement" in unmeasured.json()["detail"]
+def test_a_rounded_delta_is_never_negative_zero():
+    import math
+
+    from app.agent.comparison import delta
+
+    out = delta(0.9900000000000001, 0.99, "uptime")
+    assert out is not None and out.pct == 0.0
+    assert math.copysign(1.0, out.pct) == 1.0
+
+
+async def test_a_saved_report_survives_postgres_dropping_negative_zero(stack):
+    """JSONB has no negative zero: a report saved from a comparison with a
+    -0.0 reads back with 0.0 and must still match the comparison now."""
+    from app.agent.comparison import comparison_digest, finalized_comparison
+    from app.agent.loader import load_run
+    from app.api.catalog_export import _matches_snapshot
+    from app.db.models import AgentReport
+    from app.schemas.agent import ComparisonDocument
+
+    def set_pcts(node, value):
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key == "pct" and isinstance(child, float | int | None):
+                    node[key] = value
+                else:
+                    set_pcts(child, value)
+        elif isinstance(node, list):
+            for child in node:
+                set_pcts(child, value)
+
+    _, factory = stack
+    await _seed(factory)
+    async with factory() as s:
+        comparison = finalized_comparison(await load_run(s, 101), [await load_run(s, 102)])
+    dumped = comparison.model_dump(mode="json")
+    set_pcts(dumped, -0.0)
+    assert '"pct": -0.0' in __import__("json").dumps(dumped)
+    as_built = ComparisonDocument.model_validate(dumped)
+    as_built.snapshot_digest = comparison_digest(as_built)
+    read_back = as_built.model_dump(mode="json")
+    set_pcts(read_back, 0.0)
+    report = AgentReport(id=9, title="r", lang="en", baseline_run_id=101,
+                         attempt_run_ids=[102], markdown="# r", comparison=read_back)
+    assert _matches_snapshot(report, comparison_digest(as_built))
+
+
 def _with_source(monkeypatch):
     """Our copy of the catalog's schema, as it reads once the catalog's origin
     has `source` (model-catalog#127)."""

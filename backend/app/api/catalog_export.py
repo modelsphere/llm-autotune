@@ -26,7 +26,7 @@ from app import plugins
 from app.agent import comparison as cmp
 from app.agent import export as report_export
 from app.agent.loader import load_run
-from app.agent.parts import benchmark_part, ranking_objective_of
+from app.agent.parts import benchmark_part, highest_slo_concurrency, ranking_objective_of
 from app.agent.publish import publishable
 from app.control.catalog_export import (
     CatalogExport,
@@ -34,6 +34,7 @@ from app.control.catalog_export import (
     CatalogOptions,
     VariantSource,
     build_catalog_entry,
+    rewrite_origin_urls,
     slug,
     split_image,
 )
@@ -277,6 +278,11 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
         found = await session.run_sync(lambda s: _job_source(s, s.get(Run, run.id), item))
         if found is not None:
             found[0].load_seconds = await _load_seconds(session, run.id)
+            if found[0].origin.get("track_slug"):
+                # A Hub entry's run: its route limit from its sweeps, as for a
+                # campaign's run of a track.
+                found[0].highest_slo_concurrency = highest_slo_concurrency(
+                    await load_run(session, run.id))
             return found
     campaign = await session.get(Campaign, run.campaign_id) if run is not None else None
     candidate = await session.get(Candidate, run.candidate_id) if run is not None else None
@@ -331,6 +337,7 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
     group = bundle.overlay.group if bundle and bundle.overlay else None
     if group is not None and group.kind == "track" and group.slug:
         source.origin["track_slug"] = group.slug
+        source.highest_slo_concurrency = highest_slo_concurrency(bundle)
     source.made = await _made(session, campaign, candidate, bundle.overlay if bundle else None)
     source.made.update(_platform())
     return source, campaign.served_model_name
@@ -512,10 +519,10 @@ def _public(report: AgentReport) -> AgentReport:
 def _matches_snapshot(report: AgentReport, digest: str | None) -> bool:
     if digest is None:
         return False
+    # The frozen copy is re-hashed rather than trusting the digest stored with
+    # it: that one was taken before Postgres stored the document, and JSONB
+    # does not keep every float as written (no negative zero).
     frozen = report.comparison or {}
-    stored = frozen.get("snapshot_digest")
-    if stored and stored != digest:
-        return False
     try:
         comparison = ComparisonDocument.model_validate(frozen)
     except ValidationError:
@@ -629,11 +636,12 @@ async def _export(
         model_names.append(model_name)
     comparison = await _attach_comparison(session, sources)
     digest = cmp.comparison_digest(comparison) if comparison is not None else None
+    resolved = await platform_settings.resolve(session)
+    rewritten = rewrite_origin_urls(sources, resolved.catalog_url_rewrites)
 
     name = body.name.strip() or slug(next((n for n in model_names if n), ""))
     existing, note = (
-        await lookup(index_url or (await platform_settings.resolve(session)).catalog_index_url,
-                     name, body.hf.strip())
+        await lookup(index_url or resolved.catalog_index_url, name, body.hf.strip())
         if body.use_catalog
         else (None, "")
     )
@@ -686,6 +694,7 @@ async def _export(
     if note:
         export.catalog = "unreachable"
         export.details.insert(0, note)
+    export.details += rewritten
     export.errors += report_errors
     # The rules an enabled plugin keeps on what the catalog may carry.
     written = [v.document for v in export.variants if v.status != "unchanged"]
