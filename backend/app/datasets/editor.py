@@ -55,6 +55,9 @@ class DatasetForm(BaseModel):
     # Where the logs keep a session id (dotted field); empty = message prefixes.
     session_field: str = Field("", max_length=200)
     max_idle_gap_s: float = Field(5.0, ge=0.0, le=3600.0)
+    # Timed only: also put back the requests the gateway rejected (429) in
+    # the slice, at the time they arrived, so a replay sees the raw arrivals.
+    include_rejected: bool = True
 
     @field_validator("model", "display_name", "name", "source_url", "extra_logsql")
     @classmethod
@@ -118,7 +121,8 @@ def profile_fields(form: DatasetForm, source_url: str) -> dict[str, Any]:
         # Sent only for a timed dataset, so a sampled one's profile is what it
         # always was (and an LLMBench without timed datasets is not asked).
         **({"layout": "timed", "session_field": form.session_field,
-            "max_idle_gap_s": form.max_idle_gap_s} if form.layout == "timed" else {}),
+            "max_idle_gap_s": form.max_idle_gap_s,
+            "include_rejected": form.include_rejected} if form.layout == "timed" else {}),
     }
 
 
@@ -160,4 +164,6 @@ def form_of(profile: dict[str, Any], refresh_hours: int) -> dict[str, Any]:
         "layout": profile.get("layout") or "sampled",
         "session_field": profile.get("session_field") or "",
         "max_idle_gap_s": profile.get("max_idle_gap_s", 5.0),
+        # Absent: an LLMBench without the option, which puts none back.
+        "include_rejected": bool(profile.get("include_rejected", False)),
     }

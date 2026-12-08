@@ -109,10 +109,14 @@ def sglang_env(root, notes):
             "deprecated_alias": alias if isinstance(alias, str) else "",
             "where": f"srt/environ.py:{node.lineno}",
         })
-    # Names read straight from os.environ elsewhere in the server.
+    # Names read straight from os.environ elsewhere in the server. Matched on
+    # the whole file, not line by line: a read wrapped over two lines
+    # (`os.environ.get(\n    "SGLANG_MOE_CONFIG_DIR", ...)`, how sglang 0.5.19
+    # picks its tuned MoE tables) was missed, and the platform then refused
+    # the variable as one the engine does not read.
     read = re.compile(
-        r"""(?:os\.environ\.get|os\.getenv|get_bool_env_var|get_int_env_var|"""
-        r"""get_float_env_var|os\.environ\[)\(?\s*["']((?:SGLANG|SGL)_[A-Z0-9_]+)["']"""
+        r"""(?:os\.environ\.get|os\.environ\.setdefault|os\.getenv|os\.environ\[|"""
+        r"""\bget_[a-z_]*env[a-z_]*)\s*\(?\s*["']((?:SGLANG|SGL)_[A-Z0-9_]+)["']"""
     )
     # A read whose neighbourhood says the variable is gone is a removal
     # notice, not a switch ("X has been removed: … always runs v2").
@@ -128,22 +132,24 @@ def sglang_env(root, notes):
                 continue
             full = os.path.join(dirpath, fn)
             try:
-                text = open(full, encoding="utf-8").read().splitlines()
+                source = open(full, encoding="utf-8").read()
             except Exception:
                 continue
-            for i, line in enumerate(text):
-                for name in read.findall(line):
-                    if name in declared or name in extra:
-                        continue
-                    lo, hi = max(0, i - 3), min(len(text), i + 4)
-                    if any(name in ln and retired.search(ln) for ln in text[i:i + 8]):
-                        gone.add(name)
-                        continue
-                    extra[name] = {
-                        "kind": "env", "name": name, "type": "", "default": None,
-                        "help": "\n".join(text[lo:hi]), "help_source": "source",
-                        "section": "", "where": f"{os.path.relpath(full, root)}:{i + 1}",
-                    }
+            text = source.splitlines()
+            for match in read.finditer(source):
+                name = match.group(1)
+                if name in declared or name in extra:
+                    continue
+                i = source.count("\n", 0, match.start(1))  # the name's line
+                lo, hi = max(0, i - 3), min(len(text), i + 4)
+                if any(name in ln and retired.search(ln) for ln in text[i:i + 8]):
+                    gone.add(name)
+                    continue
+                extra[name] = {
+                    "kind": "env", "name": name, "type": "", "default": None,
+                    "help": "\n".join(text[lo:hi]), "help_source": "source",
+                    "section": "", "where": f"{os.path.relpath(full, root)}:{i + 1}",
+                }
     for name in gone - set(extra):
         notes.append(f"{name}: read only to say it was removed; left out")
     notes.append(f"{len(entries)} env vars from the Envs registry, {len(extra)} read elsewhere")

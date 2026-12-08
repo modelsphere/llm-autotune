@@ -142,6 +142,8 @@ const emptyClusterForm = () => ({
   site_values: '',
   scheduler_name: '',
   gpu_request_resource: '',
+  pod_labels: '',
+  pod_annotations: '',
   node_host: '',
   service_nodeport: 0,
   gpu_resource: 'nvidia.com/gpu',
@@ -218,6 +220,7 @@ const emptyNewCluster = () => ({
   image_pull_secrets: '', node_selector: '', policy_node_selector: '',
   chart_repo: '', image_mirror: '',
   scheduler_name: '', gpu_request_resource: '',
+  pod_labels: '', pod_annotations: '',
 })
 const newCluster = ref(emptyNewCluster())
 /** A failed Connect: the probe that says why, nothing saved. */
@@ -633,6 +636,8 @@ function clusterFormOf(c: Cluster) {
     site_values: c.site_values ?? '',
     scheduler_name: c.scheduler_name ?? '',
     gpu_request_resource: c.gpu_request_resource ?? '',
+    pod_labels: c.pod_labels ?? '',
+    pod_annotations: c.pod_annotations ?? '',
     node_host: c.node_host,
     service_nodeport: c.service_nodeport,
     gpu_resource: c.gpu_resource,
@@ -1457,6 +1462,22 @@ onMounted(() => {
                   <el-input v-model.trim="newCluster.scheduler_name" class="mono"
                     :placeholder="t('resources.schedulerDefault')" />
                 </el-form-item>
+                <el-form-item>
+                  <template #label>
+                    {{ t('resources.podLabels') }}
+                    <InfoHint :width="360">{{ t('resources.podLabelsHint') }}</InfoHint>
+                  </template>
+                  <el-input v-model="newCluster.pod_labels" type="textarea" :autosize="{ minRows: 1, maxRows: 6 }"
+                    class="mono" :placeholder="t('resources.podKeysPlaceholder')" />
+                </el-form-item>
+                <el-form-item>
+                  <template #label>
+                    {{ t('resources.podAnnotations') }}
+                    <InfoHint :width="360">{{ t('resources.podAnnotationsHint') }}</InfoHint>
+                  </template>
+                  <el-input v-model="newCluster.pod_annotations" type="textarea" :autosize="{ minRows: 1, maxRows: 6 }"
+                    class="mono" :placeholder="t('resources.podKeysPlaceholder')" />
+                </el-form-item>
               </template>
             </div>
           </el-collapse-item>
@@ -1712,6 +1733,22 @@ onMounted(() => {
                   </template>
                   <el-input v-model.trim="clusterForm.scheduler_name" class="mono"
                     :placeholder="t('resources.schedulerDefault')" />
+                </el-form-item>
+                <el-form-item>
+                  <template #label>
+                    {{ t('resources.podLabels') }}
+                    <InfoHint :width="360">{{ t('resources.podLabelsHint') }}</InfoHint>
+                  </template>
+                  <el-input v-model="clusterForm.pod_labels" type="textarea" :autosize="{ minRows: 1, maxRows: 6 }"
+                    class="mono" :placeholder="t('resources.podKeysPlaceholder')" />
+                </el-form-item>
+                <el-form-item>
+                  <template #label>
+                    {{ t('resources.podAnnotations') }}
+                    <InfoHint :width="360">{{ t('resources.podAnnotationsHint') }}</InfoHint>
+                  </template>
+                  <el-input v-model="clusterForm.pod_annotations" type="textarea" :autosize="{ minRows: 1, maxRows: 6 }"
+                    class="mono" :placeholder="t('resources.podKeysPlaceholder')" />
                 </el-form-item>
               </template>
               <el-form-item label="RuntimeClass">

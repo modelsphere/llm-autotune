@@ -43,8 +43,8 @@ class Arg:
     start: int  # index of the flag's first item
     width: int  # 1, or 2 for the two-item form
     flag: str  # as written, "--tp-size"
-    raw: str | None  # the value as written; None for a bare switch
-    form: str  # "eq" | "space" | "pair" | "switch"
+    raw: str | list[str] | None  # the value as written; several for "multi"; None for a bare switch
+    form: str  # "eq" | "space" | "pair" | "multi" | "switch"
 
 
 def _key(flag: str) -> str:
@@ -90,10 +90,21 @@ def scan(items: list[Any]) -> list[Arg]:
             out.append(Arg(index, 1, flag, value.strip(), "space"))
             index += 1
             continue
-        following = texts[index + 1] if index + 1 < len(texts) else None
-        if following is not None and not following.startswith("--"):
-            out.append(Arg(index, 2, text, following, "pair"))
+        # Every item up to the next flag is this flag's: one is a pair, several
+        # are a flag that takes several values ("--cuda-graph-bs", "1", "2").
+        values = []
+        while index + 1 + len(values) < len(texts):
+            nxt = texts[index + 1 + len(values)]
+            if nxt.startswith("--"):
+                break
+            values.append(nxt)
+        if len(values) == 1:
+            out.append(Arg(index, 2, text, values[0], "pair"))
             index += 2
+            continue
+        if values:
+            out.append(Arg(index, 1 + len(values), text, values, "multi"))
+            index += 1 + len(values)
             continue
         out.append(Arg(index, 1, text, None, "switch"))
         index += 1
@@ -113,6 +124,8 @@ def flags(engine: str, items: list[Any] | None) -> dict[str, Any]:
         key, value = _canonical(engine, arg.flag, True if arg.raw is None else arg.raw)
         if isinstance(value, str):
             value = coerce(value)
+        elif isinstance(value, list):
+            value = [coerce(v) for v in value]
         out.pop(key, None)  # re-insert so the order is the effective order
         out[key] = value
     return out
@@ -139,6 +152,11 @@ def _rendered(engine: str, key: str, value: Any, like: Arg | None) -> list[str] 
         negated = negated_flag(engine, key)
         return [negated] if negated is not None else None
     flag = like.flag if positive else render_flag(engine, key)
+    if isinstance(value, (list, tuple)):
+        # Several values: the flag, then each value as its own item (the
+        # chart passes items as they are; one "--flag=1 2" item would reach
+        # the engine as the single value "1 2").
+        return [flag, *(fmt(v) for v in value)]
     text = fmt(value)
     form = like.form if like is not None else "eq"
     if form == "pair":

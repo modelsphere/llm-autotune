@@ -34,6 +34,7 @@ async function load() {
   form.victorialogs_url = s.data.victorialogs_url
   form.catalog_url = s.data.catalog_url
   form.catalog_token = ''
+  rules.value = (s.data.catalog_url_rewrites ?? []).map((r: { from: string; to: string }) => ({ ...r }))
 }
 const first = useFirstLoad(load)
 onMounted(first.run)
@@ -61,6 +62,29 @@ async function save() {
     ElMessage.error(apiErrorText(error, t('settings.saveFailed')))
   } finally {
     saving.value = false
+  }
+}
+
+// -- catalog link rules -------------------------------------------------------------
+
+const rules = ref<{ from: string; to: string }[]>([])
+const savingRules = ref(false)
+const rulesDirty = computed(
+  () => JSON.stringify(rules.value) !== JSON.stringify(settings.value?.catalog_url_rewrites ?? []),
+)
+const rulesComplete = computed(() => rules.value.every((r) => r.from.trim() && r.to.trim()))
+
+async function saveRules() {
+  savingRules.value = true
+  try {
+    const body = { catalog_url_rewrites: rules.value.map((r) => ({ from: r.from.trim(), to: r.to.trim() })) }
+    settings.value = (await api.put('/settings', body)).data
+    rules.value = (settings.value?.catalog_url_rewrites ?? []).map((r) => ({ ...r }))
+    ElMessage.success(t('settings.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, t('settings.saveFailed')))
+  } finally {
+    savingRules.value = false
   }
 }
 
@@ -239,6 +263,23 @@ function usedBy(row: LlmEndpoint): string {
           <el-tag v-if="settings.catalog_writable" type="success" size="small" class="tag">
             {{ t('settings.publishOn') }}</el-tag>
         </el-form>
+
+        <h4 class="uses">{{ t('settings.linkRules') }}</h4>
+        <p class="muted small">{{ t('settings.linkRulesHint') }}</p>
+        <p v-if="!rules.length" class="muted small">{{ t('settings.linkNone') }}</p>
+        <div v-for="(rule, i) in rules" :key="i" class="rule">
+          <el-input v-model="rule.from" class="mono" :placeholder="t('settings.linkFrom')"
+            :aria-label="t('settings.linkFrom')" />
+          <span class="arrow">→</span>
+          <el-input v-model="rule.to" class="mono" :placeholder="t('settings.linkTo')"
+            :aria-label="t('settings.linkTo')" />
+          <el-button type="danger" plain @click="rules.splice(i, 1)">{{ t('settings.delete') }}</el-button>
+        </div>
+        <div class="rule-actions">
+          <el-button @click="rules.push({ from: '', to: '' })">{{ t('settings.linkAdd') }}</el-button>
+          <el-button type="primary" :loading="savingRules" :disabled="!rulesDirty || !rulesComplete"
+            @click="saveRules">{{ t('settings.linkSave') }}</el-button>
+        </div>
       </el-card>
 
       <el-card shadow="never" class="block">
@@ -377,6 +418,19 @@ function usedBy(row: LlmEndpoint): string {
 }
 .uses {
   margin: 20px 0 8px;
+}
+.rule {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  max-width: 900px;
+  margin-bottom: 8px;
+}
+.arrow {
+  color: var(--el-text-color-secondary);
+}
+.rule-actions {
+  margin-top: 4px;
 }
 .ok {
   color: var(--el-color-success);

@@ -22,10 +22,11 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import plugins
 from app.agent import comparison as cmp
 from app.agent import export as report_export
 from app.agent.loader import load_run
-from app.agent.parts import benchmark_part, ranking_objective_of
+from app.agent.parts import benchmark_part, highest_slo_concurrency, ranking_objective_of
 from app.agent.publish import publishable
 from app.control.catalog_export import (
     CatalogExport,
@@ -33,6 +34,7 @@ from app.control.catalog_export import (
     CatalogOptions,
     VariantSource,
     build_catalog_entry,
+    rewrite_origin_urls,
     slug,
     split_image,
 )
@@ -207,11 +209,22 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
     group = bundle.overlay.group if bundle and bundle.overlay else None
     if group is not None and group.kind == "track" and group.slug:
         source.origin["track_slug"] = group.slug
+        source.highest_slo_concurrency = highest_slo_concurrency(bundle)
     source.made = await _made(session, campaign, candidate, bundle.overlay if bundle else None)
+    source.made.update(_platform())
     return source, campaign.served_model_name
 
 
 _POLICY_REF = re.compile(r"[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z._+-]*")
+
+
+def _platform() -> dict:
+    """This install's public address, which the catalog's origins name as the
+    platform their run ids belong to; {} when none is set."""
+    from app.core.config import get_settings
+
+    ui = get_settings().public_ui_url.rstrip("/")
+    return {"platform": ui} if ui else {}
 
 
 async def _made(session: AsyncSession, campaign: Campaign, candidate: Candidate, overlay) -> dict:
@@ -474,11 +487,12 @@ async def _export(
         model_names.append(model_name)
     comparison = await _attach_comparison(session, sources)
     digest = cmp.comparison_digest(comparison) if comparison is not None else None
+    resolved = await platform_settings.resolve(session)
+    rewritten = rewrite_origin_urls(sources, resolved.catalog_url_rewrites)
 
     name = body.name.strip() or slug(next((n for n in model_names if n), ""))
     existing, note = (
-        await lookup((await platform_settings.resolve(session)).catalog_index_url, name,
-                     body.hf.strip())
+        await lookup(resolved.catalog_index_url, name, body.hf.strip())
         if body.use_catalog
         else (None, "")
     )
@@ -531,7 +545,14 @@ async def _export(
     if note:
         export.catalog = "unreachable"
         export.details.insert(0, note)
+    export.details += rewritten
     export.errors += report_errors
+    # The rules an enabled plugin keeps on what the catalog may carry.
+    written = [v.document for v in export.variants if v.status != "unchanged"]
+    if written:
+        found = await session.run_sync(lambda sync: plugins.check_catalog_export(sync, written))
+        export.errors += found.errors
+        export.warnings += found.warnings
     if report_html:
         export.files.append(CatalogFile(report_path, "report", report_html))
         export.report_source = report_source

@@ -55,6 +55,11 @@ def render_args(engine_args: dict[str, Any], engine: str = "") -> list[str]:
 
     `env.<NAME>` keys are environment variables, not flags (env_keys.py):
     they never reach the command line.
+
+    A list is a flag that takes several values (argparse nargs, e.g. sglang's
+    `--cuda-graph-bs 1 2 4 8`): the flag once, then each value as its own
+    argument. Until 2026-11-27 a list rendered as one Python repr and was
+    refused, so no config could set such a flag.
     """
     from app.control.engines.env_keys import is_env_key
     from app.control.engines.flags import negated_flag, render_flag
@@ -71,6 +76,8 @@ def render_args(engine_args: dict[str, Any], engine: str = "") -> list[str]:
                 negated = negated_flag(engine, key)
                 if negated is not None:
                     out.append(negated)
+        elif isinstance(value, (list, tuple)):
+            out += [flag, *(str(v) for v in value)]
         else:
             out += [flag, str(value)]
     return out

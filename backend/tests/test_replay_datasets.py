@@ -369,7 +369,15 @@ def test_a_timed_form_sends_its_layout_and_a_sampled_one_sends_nothing_new():
     fields = editor.profile_fields(timed_form, "http://victorialogs:9428")
     assert fields["layout"] == "timed" and fields["session_field"] == "req_headers.x-s"
     assert fields["max_idle_gap_s"] == 3
+    # The gateway's 429s are put back unless the form says otherwise.
+    assert fields["include_rejected"] is True
     sampled = editor.profile_fields(editor.DatasetForm(model="m"), "http://victorialogs:9428")
-    assert not {"layout", "session_field", "max_idle_gap_s"} & set(sampled)
+    assert not {"layout", "session_field", "max_idle_gap_s", "include_rejected"} & set(sampled)
     back = editor.form_of({**fields, "name": "m"}, 0)
     assert back["layout"] == "timed" and back["max_idle_gap_s"] == 3
+    assert back["include_rejected"] is True
+    off = editor.DatasetForm(model="m", layout="timed", include_rejected=False)
+    assert editor.profile_fields(off, "http://victorialogs:9428")["include_rejected"] is False
+    # A profile from an LLMBench without the option puts none back.
+    older = {k: v for k, v in fields.items() if k != "include_rejected"}
+    assert editor.form_of({**older, "name": "m"}, 0)["include_rejected"] is False

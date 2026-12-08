@@ -107,9 +107,13 @@ async def create_policy(
 async def update_policy(
     policy_id: int,
     body: PolicyIn,
-    user: User = Depends(get_current_user),
+    principal: Principal = Depends(get_principal),
     db: AsyncSession = Depends(get_async_session),
 ):
+    # A service key may update one too, as it may register one: a service
+    # that registers its policy keeps it current (raising its ports, say;
+    # with a browser login required it got 401 and stayed capped at the old
+    # port count).
     policy = await db.get(Policy, policy_id)
     if policy is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such policy")
@@ -119,7 +123,7 @@ async def update_policy(
     if body.secret_env is not None:
         policy.set_secret_env(body.secret_env)
     db.add(
-        Event(actor=user.username, kind="policy_updated", payload={"name": policy.name})
+        Event(actor=principal.actor, kind="policy_updated", payload={"name": policy.name})
     )
     await db.commit()
     await db.refresh(policy)
