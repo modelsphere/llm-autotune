@@ -60,17 +60,37 @@ def test_ordinary_configs_round_trip_on_both_engines():
 
 def test_values_a_command_line_cannot_carry_are_refused():
     problems = round_trip_problems(
-        {"cuda_graph_bs": [1, 2, 4], "speculative_config": {"method": "eagle"},
+        {"cuda_graph_bs": [], "cuda_graph_bs_decode": [1, None],
+         "speculative_config": {"method": "eagle"},
          "tokenizer_mode": "", "weird": "--oops", "Bad-Key": 1},
         "sglang",
     )
     assert {p["param"]: p["kind"] for p in problems} == {
         "cuda_graph_bs": "not_renderable",
+        "cuda_graph_bs_decode": "not_renderable",
         "speculative_config": "not_renderable",
         "tokenizer_mode": "not_renderable",
         "weird": "not_renderable",
         "Bad-Key": "bad_key",
     }
+
+
+def test_a_list_is_a_flag_with_several_values():
+    # sglang's --cuda-graph-bs takes several (nargs): a list of plain values
+    # renders as the flag and then each value, and reads back the same.
+    from app.control.engine_command import parse_engine_args
+    from app.control.engines.base import render_args
+
+    config = {"cuda_graph_bs": [1, 2, 4, 8], "chunked_prefill_size": 8192}
+    assert round_trip_problems(config, "sglang") == []
+    argv = render_args(config, "sglang")
+    assert argv == ["--chunked-prefill-size", "8192", "--cuda-graph-bs", "1", "2", "4", "8"]
+    parsed = parse_engine_args(["python", "-m", "sglang.launch_server", *argv])
+    assert parsed["cuda_graph_bs"] == ["1", "2", "4", "8"]
+    # One value stays a value; the rest of a `bash -c` line is not the flag's.
+    assert round_trip_problems({"cuda_graph_bs": [16]}, "sglang") == []
+    line = "python -m sglang.launch_server --port 8000 && sleep 1"
+    assert parse_engine_args(line)["port"] == "8000"
 
 
 # -- over the API ------------------------------------------------------------------------
@@ -103,7 +123,7 @@ async def test_check_answers_without_refusing_and_launches_refuse_the_same(night
     assert clean["config"]["enable_cache_report"] is True  # base merged in
     assert "--tp-size" in clean["command"] and "2" in clean["command"]
 
-    bad = {"tp_size": 2, "quantization": "fp8", "cuda_graph_bs": [1, 2], "port": 1}
+    bad = {"tp_size": 2, "quantization": "fp8", "cuda_graph_bs": [], "port": 1}
     checked = await policy.post("/configs/check", json={"engine_args": bad})
     assert checked.status_code == 200
     body = checked.json()
@@ -112,7 +132,7 @@ async def test_check_answers_without_refusing_and_launches_refuse_the_same(night
 
     refused = await policy.post("/launches", json={"engine_args": bad, "gpu_indices": [0, 1]})
     assert refused.status_code == 422
-    for word in ("placement", "forbidden", "a list"):
+    for word in ("placement", "forbidden", "an empty list"):
         assert word in refused.text
 
     contenders = await policy.put("/contenders", {"contenders": [{

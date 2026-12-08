@@ -103,17 +103,24 @@ def parse_engine_args(command: Any) -> dict[str, Any]:
             index += 1
             continue
         key = _flag_to_key(token)
-        following = tokens[index + 1] if index + 1 < len(tokens) else None
-        if following is None or following.startswith("--"):
-            args[key] = True  # a bare switch, e.g. --enable-cache-report
+        # Every argument up to the next flag is this flag's: one is its value,
+        # several are a flag that takes several (--cuda-graph-bs 1 2 4 8).
+        values = []
+        index += 1
+        while index < len(tokens) and not tokens[index].startswith("--"):
+            if tokens[index] in _SHELL_OPERATORS or tokens[index].startswith((">", "2>", "1>")):
+                break  # the rest of a `bash -c` line, not this flag's
+            values.append(tokens[index])
             index += 1
+        if not values:
+            args[key] = True  # a bare switch, e.g. --enable-cache-report
         else:
-            args[key] = following
-            index += 2
+            args[key] = values[0] if len(values) == 1 else values
     return args
 
 
 _KEY_SHAPE = re.compile(r"^[a-z0-9][a-z0-9_]*$")
+_SHELL_OPERATORS = {"&&", "||", ";", "|", "&"}
 
 
 def round_trip_problems(config: dict[str, Any], engine: str) -> list[dict[str, Any]]:
@@ -124,9 +131,11 @@ def round_trip_problems(config: dict[str, Any], engine: str) -> list[dict[str, A
     read back from that argv (`parse_engine_args`, what capture and pasted
     deploy scripts go through) it must come out as the same config. Values
     that cannot make the trip are refused before a launch is spent on them:
-    a list or a dict (rendered with Python's str(), which no engine parses),
-    an empty string (dropped, so the flag turns into a bare switch), a value
-    that starts with "--" (read back as the next flag). Each problem is
+    a dict (rendered with Python's str(), which no engine parses), an empty
+    list, a list holding anything but plain values, an empty string (dropped,
+    so the flag turns into a bare switch), a value that starts with "--"
+    (read back as the next flag). A list of plain values is a flag that takes
+    several (nargs): it renders as the flag and then each value. Each problem is
     {"param", "kind", "message"}; an empty list means the config round-trips.
     """
     from app.control.engines.base import render_args
@@ -142,12 +151,23 @@ def round_trip_problems(config: dict[str, Any], engine: str) -> list[dict[str, A
             problem(str(key), "bad_key", f"{key!r} is not a snake_case flag name")
         elif value is None:
             problem(key, "not_renderable", f"{key} has no value (null)")
-        elif isinstance(value, (list, tuple, dict)):
-            kind = "a list" if isinstance(value, (list, tuple)) else "an object"
+        elif isinstance(value, dict):
             problem(
                 key, "not_renderable",
-                f"{key} is {kind}; give the value as the one string the engine "
+                f"{key} is an object; give the value as the one string the engine "
                 "expects on its command line (JSON text for a JSON flag)",
+            )
+        elif isinstance(value, (list, tuple)) and not value:
+            problem(key, "not_renderable", f"{key} is an empty list")
+        elif isinstance(value, (list, tuple)) and any(
+            item is None or isinstance(item, (list, tuple, dict, bool))
+            or (isinstance(item, str) and (not item.strip() or item.startswith("--")))
+            for item in value
+        ):
+            problem(
+                key, "not_renderable",
+                f"{key} is a list; each of its values must be a number or a "
+                "non-empty string (the flag's values, one argument each)",
             )
         elif isinstance(value, str) and not value.strip():
             problem(key, "not_renderable", f"{key} is an empty string")
@@ -170,6 +190,10 @@ def round_trip_problems(config: dict[str, Any], engine: str) -> list[dict[str, A
             # False on a switch with no --no- form is rendered as nothing,
             # which is exactly "off": absent reads back as False.
             ok = back is value or (value is False and back is None)
+        elif isinstance(value, (list, tuple)):
+            # A one-value list reads back as that value.
+            got = back if isinstance(back, list) else [back]
+            ok = back is not None and [str(v) for v in got] == [str(v) for v in value]
         else:
             ok = back is not None and str(back) == str(value)
         if not ok:
