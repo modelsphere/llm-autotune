@@ -261,3 +261,25 @@ async def test_the_old_routes_are_counted_and_point_at_their_successor(stack):  
     calls = (await http.get("/api/v1/hub/legacy-calls")).json()["items"]
     mine = [c for c in calls if c["route"] == "/api/baseline-hub/tracks" and c["actor"] == "dev"]
     assert mine and mine[0]["calls"] >= 1 and mine[0]["successor"] == "/api/v1/hub/tracks"
+
+
+async def test_a_new_version_is_measured_as_the_track_stands_now(stack):  # noqa: F811
+    # Found on a live install: the track's weights moved, the check (which
+    # reads the track) passed, and the new version launched from the old path.
+    http, factory, _ = stack
+    await _open_track(http)
+    config_id = await _known_config(http)
+    first = (await http.post(f"{V1}/qwen-a100/entries", json={"config": config_id})).json()
+    # Finished before the track changed (a queued entry follows the track).
+    await http.post(f"{V1}/qwen-a100/entries/{first['id']}/cancel")
+    moved = await http.patch("/api/baseline-hub/tracks/qwen-a100",
+                             json={"model_path": "/mnt/disk0/models/Qwen3.8-27B-moved"})
+    assert moved.status_code == 200, moved.text
+    second = (await http.post(f"{V1}/qwen-a100/entries",
+                              json={"from": {"entry": first["id"]}})).json()
+    async with factory() as session:
+        old = await session.get(BaselineSubmission, int(first["id"]))
+        new = await session.get(BaselineSubmission, int(second["id"]))
+    assert old.model_path == "/mnt/disk0/models/Qwen3.8-27B-FP8"
+    assert new.model_path == "/mnt/disk0/models/Qwen3.8-27B-moved"
+    assert (new.benchmark_slug, new.gpu_type) == (old.benchmark_slug, old.gpu_type)

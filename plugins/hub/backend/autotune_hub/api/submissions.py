@@ -584,6 +584,19 @@ async def resubmit(
         _require_cards_match(engine_args, gpu_count, machine_count)
     benchmark_slug = pick(body.benchmark_slug, old.benchmark_slug)
     target = pick(body.target_metric, (old.objective or {}).get("target_metric", ""))
+    # A track entry's next version is measured as the track stands now, as a
+    # first entry would be: its weights, benchmark and ranking metric may have
+    # moved since the version it evolves was made.
+    fixed = {
+        "model_path": pick(body.model_path, old.model_path),
+        "precision": pick(body.precision, old.precision),
+        "gpu_type": pick(body.gpu_type, old.gpu_type),
+        "max_run_minutes": pick(body.max_run_minutes, old.max_run_minutes),
+    }
+    if track is not None:
+        fixed = {f: getattr(track, f) for f in fixed}
+        benchmark_slug = track.benchmark_slug
+        target = track.ranking_metric or target
     await _require_benchmark_can_report(benchmark_slug, target)
 
     scan = dict(old.bfcl_sweep or {})
@@ -604,7 +617,7 @@ async def resubmit(
         served_model_name=(
             entry_recipe.served_name if entry_recipe is not None else old.served_model_name
         ),
-        model_path=pick(body.model_path, old.model_path),
+        model_path=fixed["model_path"],
         engine=entry_recipe.engine if entry_recipe is not None else old.engine,
         image=entry_recipe.image if entry_recipe is not None else pick(body.image, old.image),
         engine_args=engine_args,
@@ -628,14 +641,14 @@ async def resubmit(
             if entry_recipe is not None else ""
         ),
         service_port=pick(body.service_port, old.service_port),
-        precision=pick(body.precision, old.precision),
-        gpu_type=pick(body.gpu_type, old.gpu_type),
+        precision=fixed["precision"],
+        gpu_type=fixed["gpu_type"],
         gpu_count=gpu_count,
         machine_count=machine_count,
         share_machine=pick(body.share_machine, old.share_machine),
         benchmark_slug=benchmark_slug,
         objective=_objective_of(target),
-        max_run_minutes=pick(body.max_run_minutes, old.max_run_minutes),
+        max_run_minutes=fixed["max_run_minutes"],
         notes=pick(body.notes, old.notes),
         track_id=old.track_id,
         # A new version is the same entrant entering again, so it inherits the
