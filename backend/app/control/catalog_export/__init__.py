@@ -1399,6 +1399,33 @@ CATALOG_METRIC = re.compile(
 )
 
 
+def rewrite_url(url: str, rules: list[dict[str, str]]) -> str:
+    """`url` with the first matching rule's `from` prefix replaced by its `to`
+    (Settings → catalog link rules); unchanged when no rule matches. The
+    catalog is read outside this platform, where its own addresses may not
+    resolve, so links are published at the address the public uses."""
+    for rule in rules:
+        prefix = rule.get("from") or ""
+        if prefix and url.startswith(prefix):
+            return (rule.get("to") or "") + url[len(prefix):]
+    return url
+
+
+def rewrite_origin_urls(sources: list[VariantSource], rules: list[dict[str, str]]) -> list[str]:
+    """Apply the link rules to each source's origin link, in place; one line
+    per link changed, for the export's details."""
+    changed = []
+    for src in sources:
+        url = (src.made or {}).get("url")
+        if not url:
+            continue
+        public = rewrite_url(url, rules)
+        if public != url:
+            src.made = {**src.made, "url": public}
+            changed.append(f"origin link {url} published as {public}")
+    return changed
+
+
 def _origins(sources: list[VariantSource], exported: list[ExportedVariant]) -> list[dict[str, Any]]:
     """metadata.yaml's origins: where each exported variant version came from,
     when the source says (VariantSource.made). A tuned one names the baseline

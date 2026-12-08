@@ -55,6 +55,14 @@ browser, because the platform's API is what calls these systems.
   publish to it directly ([Publishing it to the model catalog](guide/results.md#publishing-it-to-the-model-catalog)).
   The key is a token from the server's tokens file. It is stored encrypted and
   never shown again.
+- **Catalog link rules:** the catalog export links each variant to the page
+  it came from (`origins[].url`), at this platform's own address. When the
+  catalog is read where that address does not resolve, add a rule: a link
+  starting with its first address is published with the second in its place,
+  for example `http://10.0.0.5:8080/baseline-hub/` →
+  `https://hub.example.com/baseline-hub/`. The first matching rule wins, and a
+  link no rule matches is published as it is. The export's details list each
+  link it rewrote.
 - **LLM endpoints:** OpenAI-compatible endpoints (requests go to
   `<base URL>/chat/completions`), each registered once with its model and key.
   **Test** makes one short call from the platform. Report writing uses the
