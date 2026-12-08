@@ -305,6 +305,38 @@ async def test_the_catalog_export_publishes_a_workspace_jobs_measurement(
     assert len(variant_files) == 2 and all("kind: Variant" in f["text"] for f in variant_files)
 
 
+
+async def test_a_workspace_hand_off_names_its_page_and_the_runs_that_measured_it(
+        stack, monkeypatch):  # noqa: F811
+    """origins: the found config links to its workspace, and each version names
+    the run behind it (source), once the catalog's schema takes it."""
+    import yaml
+
+    from app.core.config import get_settings
+    from tests.test_catalog_export import _with_source
+
+    http, sup, factory, configs = stack
+    wid, best = await _final(http, sup, factory, configs)
+
+    async def new_model(url, name, hf, transport=None):
+        return None, ""
+
+    monkeypatch.setattr(catalog_route, "lookup", new_model)
+    monkeypatch.setattr(get_settings(), "public_ui_url", "http://autotune.example")
+    _with_source(monkeypatch)
+    r = await http.post("/handoffs", json={
+        "config": best["config"]["id"], "evidence": {"workspace": {"id": wid,
+                                                                   "result": best["id"]}},
+        "to": {"catalog": {"model": "qwen3-6", "hf": "Qwen/Qwen3.6"}}})
+    files = {f["path"]: f["text"] for f in r.json()["preview"]["files"]}
+    origins = yaml.safe_load(files["models/qwen3-6/metadata.yaml"])["origins"]
+    found = next(o for o in origins if o["tool"] == "autotune")
+    assert found["url"] == f"http://autotune.example/workspaces/{wid}"
+    for o in origins:
+        assert o["source"]["platform"] == "http://autotune.example"
+        assert o["source"]["run"].isdigit()
+
+
 async def test_a_pull_request_preview_says_so_when_github_is_out_of_reach(
         stack, monkeypatch):  # noqa: F811
     from app.workspaces import catalog_pr
