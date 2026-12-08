@@ -12,6 +12,7 @@ from typing import Any
 
 import anyio
 from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -36,6 +37,7 @@ from app.db.models import (
 from app.evaluation.llmbench import LLMBenchClient, module_reports
 from app.ledger import refs
 from app.measures import measures_of
+from app.reporting.run_log import read_run_log
 
 router = APIRouter(prefix="/jobs", tags=["Ledger"])
 
@@ -366,7 +368,8 @@ async def cancel_job(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
-    await _job(db, job_id)
+    # An agent cancels only its own workspace's jobs, as it reads only those.
+    await _job(db, job_id, principal)
 
     def _cancel(session: Session) -> None:
         job_book.cancel_job(session, session.get(Job, job_id), actor=principal.actor)
@@ -374,6 +377,25 @@ async def cancel_job(
     await db.run_sync(_cancel)
     await db.commit()
     return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
+
+
+@router.get("/{job_id}/log", response_class=PlainTextResponse,
+            summary="The engine's log of one of the job's runs, the latest by default")
+async def job_log(
+    job_id: int,
+    run: str | None = Query(None, description="one of the job's runs; the latest if left out"),
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    job = await _job(db, job_id, principal)
+    runs = await db.run_sync(lambda s: job_book.runs_of(s, s.get(Job, job.id)))
+    if run is not None:
+        runs = [r for r in runs if str(r.id) == run]
+        if not runs:
+            raise ApiError(404, "not_found", f"job {job_id} has no run {run}")
+    if not runs:
+        raise ApiError(409, "state_conflict", f"job {job_id} has not started a run yet")
+    return await read_run_log(db, runs[-1])
 
 
 @router.get("/{job_id}/events", summary="The job's own event stream")

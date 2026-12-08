@@ -351,6 +351,31 @@ async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
         "job_created", "job_cancel_requested", "job_cancelled"]
 
 
+async def test_a_job_log_is_its_latest_run_unless_one_is_named(http, monkeypatch):
+    client, factory, config_id = http
+    made = (await client.post("/api/v1/jobs", json={
+        "config": str(config_id), "benchmark": "track-bench", "machine": "node-1"})).json()
+    early = await client.get(f"/api/v1/jobs/{made['id']}/log")
+    assert early.status_code == 409 and early.json()["error"]["code"] == "state_conflict"
+
+    async def fake_log(_session, run):
+        return f"log of run {run.id}"
+
+    monkeypatch.setattr(route, "read_run_log", fake_log)
+    async with factory() as session:
+        for _ in range(2):
+            session.add(Run(job_id=int(made["id"]), machine_id=1, status="failed"))
+        await session.commit()
+        first, last = [r.id for r in (await session.execute(
+            select(Run).where(Run.job_id == int(made["id"])).order_by(Run.id))).scalars()]
+    latest = await client.get(f"/api/v1/jobs/{made['id']}/log")
+    assert latest.status_code == 200 and latest.text == f"log of run {last}"
+    named = await client.get(f"/api/v1/jobs/{made['id']}/log", params={"run": str(first)})
+    assert named.text == f"log of run {first}"
+    other = await client.get(f"/api/v1/jobs/{made['id']}/log", params={"run": "999"})
+    assert other.status_code == 404
+
+
 @pytest.mark.parametrize("change, status, path", [
     ({"benchmark": "draft"}, 409, "/benchmark"),
     ({"benchmark": "none-such"}, 404, "/benchmark"),
