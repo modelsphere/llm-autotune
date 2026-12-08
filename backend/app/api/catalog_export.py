@@ -33,6 +33,7 @@ from app.control.catalog_export import (
     CatalogOptions,
     VariantSource,
     build_catalog_entry,
+    rewrite_origin_urls,
     slug,
     split_image,
 )
@@ -474,11 +475,12 @@ async def _export(
         model_names.append(model_name)
     comparison = await _attach_comparison(session, sources)
     digest = cmp.comparison_digest(comparison) if comparison is not None else None
+    resolved = await platform_settings.resolve(session)
+    rewritten = rewrite_origin_urls(sources, resolved.catalog_url_rewrites)
 
     name = body.name.strip() or slug(next((n for n in model_names if n), ""))
     existing, note = (
-        await lookup((await platform_settings.resolve(session)).catalog_index_url, name,
-                     body.hf.strip())
+        await lookup(resolved.catalog_index_url, name, body.hf.strip())
         if body.use_catalog
         else (None, "")
     )
@@ -531,6 +533,7 @@ async def _export(
     if note:
         export.catalog = "unreachable"
         export.details.insert(0, note)
+    export.details += rewritten
     export.errors += report_errors
     if report_html:
         export.files.append(CatalogFile(report_path, "report", report_html))

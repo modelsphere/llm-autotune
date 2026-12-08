@@ -7,7 +7,8 @@ the env directly, so a value set in the UI takes effect without a restart.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,9 +24,13 @@ VICTORIALOGS_URL = "victorialogs_url"
 # its api/v2/.
 CATALOG_URL = "catalog_url"
 CATALOG_TOKEN = "catalog_token"  # secret
+# How the catalog export rewrites this platform's links for the public
+# catalog: a JSON list of {"from": <prefix>, "to": <prefix>}, the first rule
+# whose prefix a link starts with wins. A link no rule matches is kept as is.
+CATALOG_URL_REWRITES = "catalog_url_rewrites"
 REPORTS_LLM_ENDPOINT = "reports_llm_endpoint_id"
 
-KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, REPORTS_LLM_ENDPOINT)
+KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, CATALOG_URL_REWRITES, REPORTS_LLM_ENDPOINT)
 SECRET_KEYS = (CATALOG_TOKEN,)
 
 
@@ -39,6 +44,8 @@ class Resolved:
     catalog_index_source: str  # "settings" | "install" | ""
     catalog_token: str
     reports_llm_endpoint_id: int | None
+    # [{"from", "to"}], in order; see CATALOG_URL_REWRITES.
+    catalog_url_rewrites: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def catalog_writable(self) -> bool:
@@ -47,6 +54,20 @@ class Resolved:
 
 def _clean_url(url: str) -> str:
     return (url or "").strip().rstrip("/")
+
+
+def url_rewrites_of(text: str) -> list[dict[str, str]]:
+    """The stored rules, skipping any entry that is not a {"from", "to"} pair
+    with a "from": a hand-edited row must not break every export."""
+    try:
+        rules = json.loads(text or "[]")
+    except ValueError:
+        return []
+    out = []
+    for rule in rules if isinstance(rules, list) else []:
+        if isinstance(rule, dict) and isinstance(rule.get("from"), str) and rule["from"].strip():
+            out.append({"from": rule["from"].strip(), "to": str(rule.get("to") or "").strip()})
+    return out
 
 
 def _resolve(rows: dict[str, PlatformSetting]) -> Resolved:
@@ -70,6 +91,7 @@ def _resolve(rows: dict[str, PlatformSetting]) -> Resolved:
         catalog_index_source="settings" if catalog else ("install" if env_index else ""),
         catalog_token=decrypt_secret(token_row.secret) if token_row is not None else "",
         reports_llm_endpoint_id=int(endpoint) if endpoint.isdigit() else None,
+        catalog_url_rewrites=url_rewrites_of(value(CATALOG_URL_REWRITES)),
     )
 
 

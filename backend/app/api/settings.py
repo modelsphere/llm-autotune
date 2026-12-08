@@ -15,6 +15,7 @@ the chart's values are defaults, not the only way to point at a platform.
 
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
@@ -62,6 +63,7 @@ async def _out(db: AsyncSession) -> SettingsOut:
         catalog_has_token=bool(resolved.catalog_token),
         catalog_writable=resolved.catalog_writable,
         reports_llm_endpoint_id=resolved.reports_llm_endpoint_id,
+        catalog_url_rewrites=resolved.catalog_url_rewrites,
     )
 
 
@@ -97,6 +99,17 @@ async def put_platform_settings(
     if body.catalog_token is not None:
         await ps.put(db, ps.CATALOG_TOKEN, body.catalog_token.strip(), admin.id)
         changed.append(ps.CATALOG_TOKEN)
+    if body.catalog_url_rewrites is not None:
+        rules = []
+        for rule in body.catalog_url_rewrites:
+            src, dst = _check_url(rule.from_), _check_url(rule.to)
+            # A prefix keeps what it ended with: "…/baseline-hub/" must not
+            # also match "…/baseline-hub-old".
+            if rule.from_.strip().endswith("/"):
+                src, dst = src + "/", dst + "/"
+            rules.append({"from": src, "to": dst})
+        await ps.put(db, ps.CATALOG_URL_REWRITES, json.dumps(rules) if rules else "", admin.id)
+        changed.append(ps.CATALOG_URL_REWRITES)
     if body.clear_reports_llm_endpoint:
         await ps.put(db, ps.REPORTS_LLM_ENDPOINT, "", admin.id)
         changed.append(ps.REPORTS_LLM_ENDPOINT)

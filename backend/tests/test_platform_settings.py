@@ -455,3 +455,58 @@ async def test_a_new_default_variant_passes_the_dry_run_then_lands(stack, monkey
     assert done["ok"], done
     sent = [c for c in calls if c[0] == "PUT" and c[1].endswith("/metadata") and not c[2]]
     assert len(sent) == 1, "the real metadata write went out once, with its default"
+
+
+# -- catalog link rules -------------------------------------------------------------
+
+
+def test_a_link_takes_the_first_matching_rule_and_keeps_its_path():
+    from app.control.catalog_export import rewrite_url
+
+    rules = [
+        {"from": "http://10.0.0.5:8080/baseline-hub/", "to": "http://hub.example/hub/baseline-hub/"},
+        {"from": "http://10.0.0.5:8080/", "to": "http://never.example/"},
+    ]
+    assert rewrite_url("http://10.0.0.5:8080/baseline-hub/273", rules) == (
+        "http://hub.example/hub/baseline-hub/273")
+    assert rewrite_url("http://10.0.0.5:8080/campaigns/9", rules) == "http://never.example/campaigns/9"
+    assert rewrite_url("http://elsewhere/campaigns/9", rules) == "http://elsewhere/campaigns/9"
+    assert rewrite_url("http://10.0.0.5:8080/x", []) == "http://10.0.0.5:8080/x"
+
+
+def test_stored_rules_that_do_not_parse_are_skipped():
+    assert ps.url_rewrites_of("not json") == []
+    stored = json.dumps([{"to": "http://x/"}, "x", {"from": " http://a/ ", "to": None}])
+    assert ps.url_rewrites_of(stored) == [{"from": "http://a/", "to": ""}]
+
+
+async def test_only_an_admin_sets_link_rules_and_a_prefix_keeps_its_slash(stack):
+    http, plain, _ = stack
+    rules = [{"from": "http://10.0.0.5:8080/baseline-hub/", "to": "http://hub.example/hub/baseline-hub"}]
+    refused = await plain.put("/api/settings", json={"catalog_url_rewrites": rules})
+    assert refused.status_code == 403
+    bad = await http.put("/api/settings", json={"catalog_url_rewrites": [{"from": "ftp://x/", "to": "http://y/"}]})
+    assert bad.status_code == 422
+    saved = (await http.put("/api/settings", json={"catalog_url_rewrites": rules})).json()
+    assert saved["catalog_url_rewrites"] == [
+        {"from": "http://10.0.0.5:8080/baseline-hub/", "to": "http://hub.example/hub/baseline-hub/"}]
+    # Another setting leaves the rules alone; [] clears them.
+    kept = (await http.put("/api/settings", json={"catalog_url": CATALOG})).json()
+    assert kept["catalog_url_rewrites"] == saved["catalog_url_rewrites"]
+    cleared = (await http.put("/api/settings", json={"catalog_url_rewrites": []})).json()
+    assert cleared["catalog_url_rewrites"] == []
+
+
+async def test_an_export_publishes_origin_links_at_the_public_address(stack, monkeypatch):
+    http, _, factory = stack
+    await _seed(factory)
+    monkeypatch.setattr(get_settings(), "public_ui_url", "http://10.0.0.5:8080/")
+    await http.put("/api/settings", json={"catalog_url_rewrites": [
+        {"from": "http://10.0.0.5:8080/campaigns/", "to": "http://public.example/runs/"}]})
+    preview = (await http.post("/api/catalog-export/preview",
+                               json={"variants": PAIR, "hf": HF, "use_catalog": False})).json()
+    meta = yaml.safe_load(next(f["text"] for f in preview["files"] if f["kind"] == "metadata"))
+    tuned = next(o for o in meta["origins"] if o["tool"] == "autotune")
+    assert tuned["url"] == "http://public.example/runs/9"
+    assert ("origin link http://10.0.0.5:8080/campaigns/9 published as "
+            "http://public.example/runs/9") in preview["details"]

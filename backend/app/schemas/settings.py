@@ -5,6 +5,15 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class UrlRewrite(BaseModel):
+    """One catalog link rule: a link starting with `from` gets `to` in its
+    place. Both are http(s) prefixes."""
+
+    from_: str = Field(alias="from", min_length=1, max_length=512)
+    to: str = Field(min_length=1, max_length=512)
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class SettingsOut(BaseModel):
     # What is set here ("" when nothing is), and what the install's env says,
     # which applies while nothing is set.
@@ -19,6 +28,8 @@ class SettingsOut(BaseModel):
     # Whether "Publish to catalog" can work: a catalog server and its key.
     catalog_writable: bool = False
     reports_llm_endpoint_id: int | None = None
+    # How the catalog export rewrites this platform's links, in order.
+    catalog_url_rewrites: list[UrlRewrite] = Field(default_factory=list)
 
 
 class SettingsIn(BaseModel):
@@ -28,6 +39,8 @@ class SettingsIn(BaseModel):
     victorialogs_url: str | None = None
     catalog_url: str | None = None
     catalog_token: str | None = None
+    # The whole list, replacing the saved one; [] clears it.
+    catalog_url_rewrites: list[UrlRewrite] | None = Field(default=None, max_length=50)
     reports_llm_endpoint_id: int | None = None
     # Set reports_llm_endpoint_id to null (no endpoint) rather than leave it.
     clear_reports_llm_endpoint: bool = False
