@@ -474,3 +474,99 @@ async def test_an_export_publishes_origin_links_at_the_public_address(stack, mon
     assert tuned["url"] == "http://public.example/runs/9"
     assert ("origin link http://10.0.0.5:8080/campaigns/9 published as "
             "http://public.example/runs/9") in preview["details"]
+
+
+# -- recipe outputs (#146) -------------------------------------------------------------
+
+V1 = "sha256:" + "1" * 64
+V2 = "sha256:" + "2" * 64
+
+
+def _published(calls: list, *, down=False):
+    """A catalog whose qwen variant is at 1.1.0 (V2), after 1.0.0 (V1)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if down:
+            return httpx.Response(502)
+        if request.url.path == "/index-v2.json":
+            return httpx.Response(200, json={"site": CATALOG + "/", "models": [{
+                "name": "qwen3-5-35b-a3b", "variants": [{
+                    "id": "sglang-tp2-h800", "version": "1.1.0", "digest": V2,
+                    "history": "models/qwen3-5-35b-a3b/sglang-tp2-h800.history.json"}]}]})
+        if request.url.path.endswith(".history.json"):
+            return httpx.Response(200, json={"revisions": [
+                {"version": "1.1.0", "digest": V2}, {"version": "1.0.0", "digest": V1}]})
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+def _output(**over):
+    return {"campaign_id": 9, "run_id": 102, "catalog": "internal", "model": "qwen3-5-35b-a3b",
+            "variant": "sglang-tp2-h800", "version": "1.0.0", "digest": V1, **over}
+
+
+async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack, monkeypatch):
+    http, plain, factory = stack
+    await _seed(factory)
+    calls: list = []
+    monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls))
+    await http.put("/api/settings", json={"catalog_url": CATALOG})
+    assert (await plain.get("/api/campaigns/9/recipe-outputs")).json() == []
+
+    # An earlier revision, found in the variant's history: a newer one is out.
+    first = await plain.post("/api/catalog-export/recipe-outputs", json=_output())
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert (body["candidate_id"], body["catalog_url"], body["version"], body["digest"],
+            body["created_by"]) == (102, CATALOG, "1.0.0", V1, "alice")
+    again = await plain.post("/api/catalog-export/recipe-outputs", json=_output())
+    assert again.status_code == 200 and again.json() == body
+    current = await plain.post("/api/catalog-export/recipe-outputs",
+                               json=_output(version="1.1.0", digest=V2))
+    assert current.status_code == 200
+    listed = (await plain.get("/api/campaigns/9/recipe-outputs")).json()
+    assert [(o["version"], o["digest"]) for o in listed] == [("1.0.0", V1), ("1.1.0", V2)]
+    async with factory() as s:
+        from sqlalchemy import select
+
+        from app.db.models import Event
+        published = select(Event).where(Event.kind == "catalog_published")
+        kinds = [(e.kind, e.run_id, e.payload["recipe_output"]["version"])
+                 for e in (await s.execute(published)).scalars()]
+    assert kinds == [("catalog_published", 102, "1.0.0"), ("catalog_published", 102, "1.1.0")]
+    assert (await plain.get("/api/campaigns/404/recipe-outputs")).status_code == 404
+
+
+async def test_a_recipe_output_is_refused_with_the_reason(stack, monkeypatch):
+    http, plain, factory = stack
+    await _seed(factory)
+    post = lambda **over: plain.post("/api/catalog-export/recipe-outputs", json=_output(**over))  # noqa: E731
+    calls: list = []
+    monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls))
+    await http.put("/api/settings", json={"catalog_url": CATALOG})
+
+    res = await post(campaign_id=404)
+    assert res.status_code == 404
+    res = await post(run_id=999)
+    assert res.status_code == 404
+    async with factory() as s:
+        s.add(Campaign(id=10, owner_id=1, name="other", engine="sglang", image="i",
+                       model_path="/m", served_model_name="m", search_space={},
+                       objective={}))
+        await s.commit()
+    res = await post(campaign_id=10)
+    assert res.status_code == 422 and "belongs to campaign 9" in res.text
+    res = await post(version="2.0.0")
+    assert res.status_code == 422 and "no version 2.0.0" in res.text and "1.0.0" in res.text
+    res = await post(digest=V2)
+    assert res.status_code == 422 and f"1.0.0 is at {V1}" in res.text
+    res = await post(variant="vllm-tp2")
+    assert res.status_code == 422 and "no variant" in res.text
+    res = await post(digest="abc")
+    assert res.status_code == 422
+    monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls, down=True))
+    res = await post()
+    assert res.status_code == 503 and "retry" in res.text
+    assert (await plain.get("/api/campaigns/9/recipe-outputs")).json() == []

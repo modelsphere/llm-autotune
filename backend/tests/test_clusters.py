@@ -200,3 +200,39 @@ def test_modes_route_per_cluster(mode):
     cluster = K8sClusterSettings(cluster_id=5, revision="r", k8s_api_mode=mode)
     api = get_k8s_api(cluster)
     assert api.cluster.cluster_id == 5
+
+
+def test_every_client_call_is_bounded_by_a_timeout():
+    """The stall this pins: an apiserver that accepts the connection and then
+    says nothing used to park the caller for good, because the client transport
+    set no timeout (kubectl's always had one). The worker is single-threaded, so
+    one such call in the capacity probe froze the whole tick loop."""
+    import socket
+
+    api = ClientApi(_cluster("https://quiet.example:6443", "quiet"))
+    api._ensure()
+    pool_kw = api._api_client.rest_client.pool_manager.connection_pool_kw
+    timeout = pool_kw["timeout"]
+    assert timeout.read_timeout == api.cluster.k8s_call_timeout
+    assert timeout.connect_timeout is not None
+    # And keep-alives, so a connection whose peer went away is not handed out
+    # again from the pool.
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in pool_kw["socket_options"]
+    assert (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) in pool_kw["socket_options"]
+
+
+def test_a_cluster_can_shorten_its_own_timeout():
+    api = ClientApi(
+        K8sClusterSettings(
+            cluster_id=2,
+            cluster_name="brief",
+            revision="r1",
+            kubeconfig_content=_kubeconfig("https://brief.example:6443", "brief"),
+            k8s_api_mode="client",
+            k8s_namespace="ns-brief",
+            k8s_call_timeout=5,
+        )
+    )
+    api._ensure()
+    timeout = api._api_client.rest_client.pool_manager.connection_pool_kw["timeout"]
+    assert (timeout.connect_timeout, timeout.read_timeout) == (5, 5)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -187,3 +188,32 @@ class CatalogPublishOut(BaseModel):
     message: str = ""
     # The export as published: without a report, so with no tuning entry.
     export: CatalogExportOut | None = None
+
+
+_DIGEST = r"^sha256:[0-9a-f]{64}$"
+
+
+class RecipeOutputIn(BaseModel):
+    """A recipe saved to the catalog from a measured run, to record (#146)."""
+
+    campaign_id: int
+    run_id: int
+    catalog: str = Field(min_length=1, max_length=128)  # its name to the caller
+    model: str = Field(min_length=1, max_length=256)
+    variant: str = Field(min_length=1, max_length=256)
+    version: str = Field(min_length=1, max_length=64)
+    digest: str = Field(pattern=_DIGEST)
+
+
+class RecipeOutputOut(BaseModel):
+    campaign_id: int
+    run_id: int
+    candidate_id: int | None
+    catalog: str
+    catalog_url: str
+    model: str
+    variant: str
+    version: str
+    digest: str
+    created_by: str = ""
+    created_at: datetime | None = None

@@ -17,9 +17,11 @@ import io
 import re
 import zipfile
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import plugins
@@ -38,7 +40,11 @@ from app.control.catalog_export import (
     slug,
     split_image,
 )
-from app.control.catalog_export.catalog_index import lookup
+from app.control.catalog_export.catalog_index import (
+    RevisionNotConfirmed,
+    confirm_revision,
+    lookup,
+)
 from app.control.catalog_export.publish import publish
 from app.control.catalog_export.validation import validation_file
 from app.control.launch_config import LaunchConfig
@@ -56,6 +62,7 @@ from app.db.models import (
     Event,
     Machine,
     Policy,
+    RecipeOutput,
     Result,
     Run,
     RunStatus,
@@ -73,6 +80,8 @@ from app.schemas.catalog_export import (
     CatalogVariantIn,
     EnvCategoryIn,
     EnvCategoryOut,
+    RecipeOutputIn,
+    RecipeOutputOut,
 )
 
 router = APIRouter(prefix="/catalog-export", tags=["catalog-export"])
@@ -786,6 +795,120 @@ async def publish_catalog_export(
 def _publish_transport():
     """Tests swap in a mock catalog server here."""
     return None
+
+
+def recipe_output_out(row: RecipeOutput) -> RecipeOutputOut:
+    return RecipeOutputOut(
+        campaign_id=row.campaign_id, run_id=row.run_id, candidate_id=row.candidate_id,
+        catalog=row.catalog, catalog_url=row.catalog_url, model=row.model,
+        variant=row.variant, version=row.version, digest=row.digest,
+        created_by=row.created_by, created_at=row.created_at,
+    )
+
+
+async def _existing_output(
+    session: AsyncSession, catalog_url: str, body: RecipeOutputIn
+) -> RecipeOutput | None:
+    return (
+        await session.execute(
+            select(RecipeOutput).where(
+                RecipeOutput.catalog_url == catalog_url,
+                RecipeOutput.run_id == body.run_id,
+                RecipeOutput.model == body.model,
+                RecipeOutput.variant == body.variant,
+                RecipeOutput.version == body.version,
+                RecipeOutput.digest == body.digest,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+@router.post("/recipe-outputs", response_model=RecipeOutputOut)
+async def register_recipe_output(
+    body: RecipeOutputIn,
+    principal: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Record that a recipe saved to the model catalog came from a measured
+    run of a campaign, at the exact revision the catalog confirms: `version`
+    at `digest` (sha256 of the variant file's bytes), now or earlier in the
+    variant's history. The catalog is the one set in Settings. Registering
+    the same revision again returns the record already kept."""
+    campaign = await session.get(Campaign, body.campaign_id)
+    if campaign is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no campaign {body.campaign_id}")
+    run = await session.get(Run, body.run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no run {body.run_id}")
+    if run.campaign_id != campaign.id:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"run {run.id} belongs to campaign {run.campaign_id}, not {campaign.id}",
+        )
+    if run.files:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"run {run.id} mounted files into its engine; its configuration cannot be a "
+            "catalog recipe yet",
+        )
+    if await _latest_result(session, run.id) is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"run {run.id} has no benchmark result; nothing was measured"
+        )
+    resolved = await platform_settings.resolve(session)
+    if not resolved.catalog_index_url:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "no model catalog to confirm the revision with: set the catalog server in Settings",
+        )
+    try:
+        catalog_url = await confirm_revision(
+            resolved.catalog_index_url, body.model, body.variant, body.version, body.digest,
+            transport=_publish_transport(),
+        )
+    except RevisionNotConfirmed as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            f"could not read the model catalog to confirm the revision ({exc}); retry",
+        ) from exc
+    existing = await _existing_output(session, catalog_url, body)
+    if existing is not None:
+        return recipe_output_out(existing)
+    row = RecipeOutput(
+        campaign_id=campaign.id, run_id=run.id, candidate_id=run.candidate_id,
+        catalog=body.catalog, catalog_url=catalog_url, model=body.model,
+        variant=body.variant, version=body.version, digest=body.digest,
+        created_by=principal.actor,
+    )
+    session.add(row)
+    output = {
+        "catalog": body.catalog, "catalog_url": catalog_url, "model": body.model,
+        "variant": body.variant, "version": body.version, "digest": body.digest,
+        "campaign_id": campaign.id, "run_id": run.id, "candidate_id": run.candidate_id,
+    }
+    session.add(
+        Event(
+            actor=principal.actor,
+            campaign_id=campaign.id,
+            run_id=run.id,
+            kind="catalog_published",
+            payload={"model": body.model, "catalog": catalog_url, "ok": True,
+                     "runs": [run.id], "writes": [], "recipe_output": output},
+        )
+    )
+    try:
+        await session.commit()
+    except IntegrityError:
+        # Registered at the same moment by another request: that one is kept.
+        await session.rollback()
+        existing = await _existing_output(session, catalog_url, body)
+        if existing is None:
+            raise
+        return recipe_output_out(existing)
+    await session.refresh(row)
+    return recipe_output_out(row)
 
 
 @router.post("/archive")

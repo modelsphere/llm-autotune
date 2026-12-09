@@ -1256,6 +1256,38 @@ class CatalogEnvCategory(Base):
     )
 
 
+class RecipeOutput(Base):
+    """A recipe saved to a model catalog from a measured run, as the catalog
+    confirmed it: which campaign and run it came from, and the exact revision
+    (version and digest) that was verified. Kept when newer versions of the
+    variant are published, so a campaign shows the revision that came from it.
+    One row per (catalog, run, variant, version, digest): a retried
+    registration finds it."""
+
+    __tablename__ = "recipe_outputs"
+    __table_args__ = (
+        UniqueConstraint("catalog_url", "run_id", "model", "variant", "version", "digest",
+                         name="uq_recipe_outputs_revision"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(
+        ForeignKey("campaigns.id", ondelete="CASCADE"), index=True
+    )
+    run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
+    candidate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True
+    )
+    catalog: Mapped[str] = mapped_column(String(128))  # its name to the caller (swiss)
+    catalog_url: Mapped[str] = mapped_column(String(512))  # where it was confirmed
+    model: Mapped[str] = mapped_column(String(256))
+    variant: Mapped[str] = mapped_column(String(256))
+    version: Mapped[str] = mapped_column(String(64))
+    digest: Mapped[str] = mapped_column(String(80))
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class PlatformSetting(Base):
     """One admin-set value from the Settings page: an external platform's
     address, or which LLM endpoint a job uses (core/platform_settings.py names
