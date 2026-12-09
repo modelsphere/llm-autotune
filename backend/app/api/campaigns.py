@@ -50,6 +50,7 @@ from app.db.models import (
     PolicySessionStatus,
     PolicyState,
     QueueTicket,
+    RecipeOutput,
     Result,
     Run,
     User,
@@ -69,6 +70,7 @@ from app.metrics_catalog import DEFAULT_VERIFY_TARGET_METRIC
 from app.objective import redlines, target_metric
 from app.reporting import render_campaign_report
 from app.reporting.activity import render_activity
+from app.schemas.catalog_export import RecipeOutputOut
 from app.schemas.core import (
     CampaignCreate,
     CampaignOut,
@@ -453,6 +455,28 @@ async def get_campaign(
     if campaign is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such campaign")
     return await _campaign_out(session, campaign)
+
+
+@router.get("/{campaign_id}/recipe-outputs", response_model=list[RecipeOutputOut])
+async def campaign_recipe_outputs(
+    campaign_id: int,
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Recipes saved to a model catalog from this campaign's runs, each at the
+    revision that was confirmed when it was registered, oldest first."""
+    from app.api.catalog_export import recipe_output_out
+
+    if await session.get(Campaign, campaign_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such campaign")
+    rows = (
+        await session.execute(
+            select(RecipeOutput)
+            .where(RecipeOutput.campaign_id == campaign_id)
+            .order_by(RecipeOutput.id)
+        )
+    ).scalars()
+    return [recipe_output_out(row) for row in rows]
 
 
 _LIVE_CAMPAIGN_STATES = (
