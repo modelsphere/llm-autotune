@@ -513,7 +513,9 @@ async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack
     calls: list = []
     monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls))
     await http.put("/api/settings", json={"catalog_url": CATALOG})
-    assert (await plain.get("/api/campaigns/9/recipe-outputs")).json() == []
+    # Run 102 is campaign 9's run: this line lists a run's records, as the
+    # campaigns route they were listed under is gone.
+    assert (await plain.get("/api/runs/102/recipe-outputs")).json() == []
 
     # An earlier revision, found in the variant's history: a newer one is out.
     first = await plain.post("/api/catalog-export/recipe-outputs", json=_output())
@@ -526,7 +528,7 @@ async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack
     current = await plain.post("/api/catalog-export/recipe-outputs",
                                json=_output(version="1.1.0", digest=V2))
     assert current.status_code == 200
-    listed = (await plain.get("/api/campaigns/9/recipe-outputs")).json()
+    listed = (await plain.get("/api/runs/102/recipe-outputs")).json()
     assert [(o["version"], o["digest"]) for o in listed] == [("1.0.0", V1), ("1.1.0", V2)]
     async with factory() as s:
         from sqlalchemy import select
@@ -536,7 +538,7 @@ async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack
         kinds = [(e.kind, e.run_id, e.payload["recipe_output"]["version"])
                  for e in (await s.execute(published)).scalars()]
     assert kinds == [("catalog_published", 102, "1.0.0"), ("catalog_published", 102, "1.1.0")]
-    assert (await plain.get("/api/campaigns/404/recipe-outputs")).status_code == 404
+    assert (await plain.get("/api/runs/404/recipe-outputs")).status_code == 404
 
 
 async def test_a_recipe_output_is_refused_with_the_reason(stack, monkeypatch):
@@ -569,4 +571,38 @@ async def test_a_recipe_output_is_refused_with_the_reason(stack, monkeypatch):
     monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls, down=True))
     res = await post()
     assert res.status_code == 503 and "retry" in res.text
-    assert (await plain.get("/api/campaigns/9/recipe-outputs")).json() == []
+    assert (await plain.get("/api/runs/102/recipe-outputs")).json() == []
+
+
+async def test_a_job_runs_recipe_output_is_recorded_by_its_run(stack, monkeypatch):
+    """A run a job measured has no campaign: it is registered by run alone and
+    listed under the run."""
+    from app.db.models import ConfigRecord, Job
+
+    http, plain, factory = stack
+    await _seed(factory)
+    async with factory() as s:
+        config = ConfigRecord(config_hash="c1", recipe={}, files={})
+        s.add(config)
+        await s.flush()
+        job = Job(config_id=config.id, benchmark_slug="bench-82", model_path="/m")
+        s.add(job)
+        await s.flush()
+        s.add(Run(id=201, job_id=job.id, env_snapshot={"card_type": "H800"}))
+        s.add(Result(run_id=201, source="llmbench", objective_value=1300.0, feasible=True,
+                     metrics={"request_output_tps": 1300.0}))
+        await s.commit()
+        job_id = job.id
+    monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published([]))
+    await http.put("/api/settings", json={"catalog_url": CATALOG})
+
+    res = await plain.post("/api/catalog-export/recipe-outputs",
+                           json=_output(campaign_id=None, run_id=201))
+    assert res.status_code == 200, res.text
+    assert (res.json()["campaign_id"], res.json()["job_id"]) == (None, job_id)
+    refused = await plain.post("/api/catalog-export/recipe-outputs", json=_output(run_id=201))
+    assert refused.status_code == 422 and f"job {job_id}, not a campaign" in refused.text
+    listed = (await plain.get("/api/runs/201/recipe-outputs")).json()
+    assert [(o["run_id"], o["version"]) for o in listed] == [(201, "1.0.0")]
+    assert (await plain.get("/api/runs/102/recipe-outputs")).json() == []
+    assert (await plain.get("/api/runs/999/recipe-outputs")).status_code == 404

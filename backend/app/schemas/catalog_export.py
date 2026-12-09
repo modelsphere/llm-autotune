@@ -194,9 +194,11 @@ _DIGEST = r"^sha256:[0-9a-f]{64}$"
 
 
 class RecipeOutputIn(BaseModel):
-    """A recipe saved to the catalog from a measured run, to record (#146)."""
+    """A recipe saved to the catalog from a measured run, to record (#146).
+    `campaign_id`, when given, must be the run's campaign; a run a job
+    measured has none."""
 
-    campaign_id: int
+    campaign_id: int | None = None
     run_id: int
     catalog: str = Field(min_length=1, max_length=128)  # its name to the caller
     model: str = Field(min_length=1, max_length=256)
@@ -206,7 +208,8 @@ class RecipeOutputIn(BaseModel):
 
 
 class RecipeOutputOut(BaseModel):
-    campaign_id: int
+    campaign_id: int | None
+    job_id: int | None = None
     run_id: int
     candidate_id: int | None
     catalog: str

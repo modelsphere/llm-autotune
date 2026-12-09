@@ -1258,7 +1258,7 @@ class CatalogEnvCategory(Base):
 
 class RecipeOutput(Base):
     """A recipe saved to a model catalog from a measured run, as the catalog
-    confirmed it: which campaign and run it came from, and the exact revision
+    confirmed it: which run it came from (and its campaign or job), and the exact revision
     (version and digest) that was verified. Kept when newer versions of the
     variant are published, so a campaign shows the revision that came from it.
     One row per (catalog, run, variant, version, digest): a retried
@@ -1271,8 +1271,12 @@ class RecipeOutput(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    campaign_id: Mapped[int] = mapped_column(
-        ForeignKey("campaigns.id", ondelete="CASCADE"), index=True
+    # The campaign whose run it is; None for a run a job measured.
+    campaign_id: Mapped[int | None] = mapped_column(
+        ForeignKey("campaigns.id", ondelete="CASCADE"), index=True, nullable=True
+    )
+    job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True
     )
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
     candidate_id: Mapped[int | None] = mapped_column(

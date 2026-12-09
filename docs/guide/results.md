@@ -237,10 +237,11 @@ measured on; the catalog's files and schema are unchanged by it.
 
 A recipe saved to the catalog by another tool (such as a console that writes
 through its own catalog client) can be recorded against the campaign and run it
-came from, so the campaign keeps saying which revision came from it after newer
+came from, so the run keeps saying which revision came from it after newer
 versions are published:
 
-- `POST /api/catalog-export/recipe-outputs` with `campaign_id`, `run_id`,
+- `POST /api/catalog-export/recipe-outputs` with `run_id`, `campaign_id`
+  (left out for a run a job measured),
   `catalog` (the catalog's name to the caller), `model`, `variant`, `version`
   and `digest` (`sha256:<hex>` of the variant file's bytes, as the catalog
   server serves it). The run must belong to the campaign, have a benchmark
@@ -250,10 +251,10 @@ versions are published:
   already kept. A missing campaign or run is `404`; a run of another campaign,
   or a revision the catalog does not have, is `422` with what it has instead; a
   catalog that cannot be read is `503`, to retry.
-- `GET /api/campaigns/{id}/recipe-outputs` lists them, oldest first (`[]` when
-  none, `404` for an unknown campaign).
+- `GET /api/runs/{id}/recipe-outputs` lists a run's, oldest first (`[]` when
+  none, `404` for an unknown run).
 
-The registration is also in the campaign's activity as a `catalog_published`
+The registration is also in the run's activity as a `catalog_published`
 event, its payload's `recipe_output` naming the revision.
 
 ---

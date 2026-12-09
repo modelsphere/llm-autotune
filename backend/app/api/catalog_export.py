@@ -799,7 +799,8 @@ def _publish_transport():
 
 def recipe_output_out(row: RecipeOutput) -> RecipeOutputOut:
     return RecipeOutputOut(
-        campaign_id=row.campaign_id, run_id=row.run_id, candidate_id=row.candidate_id,
+        campaign_id=row.campaign_id, job_id=row.job_id, run_id=row.run_id,
+        candidate_id=row.candidate_id,
         catalog=row.catalog, catalog_url=row.catalog_url, model=row.model,
         variant=row.variant, version=row.version, digest=row.digest,
         created_by=row.created_by, created_at=row.created_at,
@@ -830,20 +831,24 @@ async def register_recipe_output(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Record that a recipe saved to the model catalog came from a measured
-    run of a campaign, at the exact revision the catalog confirms: `version`
+    run (a campaign's or a job's), at the exact revision the catalog confirms: `version`
     at `digest` (sha256 of the variant file's bytes), now or earlier in the
     variant's history. The catalog is the one set in Settings. Registering
     the same revision again returns the record already kept."""
-    campaign = await session.get(Campaign, body.campaign_id)
-    if campaign is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no campaign {body.campaign_id}")
+    campaign = None
+    if body.campaign_id is not None:
+        campaign = await session.get(Campaign, body.campaign_id)
+        if campaign is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no campaign {body.campaign_id}")
     run = await session.get(Run, body.run_id)
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no run {body.run_id}")
-    if run.campaign_id != campaign.id:
+    if campaign is not None and run.campaign_id != campaign.id:
+        whose = (f"campaign {run.campaign_id}" if run.campaign_id
+                 else f"job {run.job_id}, not a campaign")
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"run {run.id} belongs to campaign {run.campaign_id}, not {campaign.id}",
+            f"run {run.id} belongs to {whose}, not campaign {campaign.id}",
         )
     if run.files:
         raise HTTPException(
@@ -877,7 +882,8 @@ async def register_recipe_output(
     if existing is not None:
         return recipe_output_out(existing)
     row = RecipeOutput(
-        campaign_id=campaign.id, run_id=run.id, candidate_id=run.candidate_id,
+        campaign_id=run.campaign_id, job_id=run.job_id, run_id=run.id,
+        candidate_id=run.candidate_id,
         catalog=body.catalog, catalog_url=catalog_url, model=body.model,
         variant=body.variant, version=body.version, digest=body.digest,
         created_by=principal.actor,
@@ -886,12 +892,14 @@ async def register_recipe_output(
     output = {
         "catalog": body.catalog, "catalog_url": catalog_url, "model": body.model,
         "variant": body.variant, "version": body.version, "digest": body.digest,
-        "campaign_id": campaign.id, "run_id": run.id, "candidate_id": run.candidate_id,
+        "campaign_id": run.campaign_id, "job_id": run.job_id, "run_id": run.id,
+        "candidate_id": run.candidate_id,
     }
     session.add(
         Event(
             actor=principal.actor,
-            campaign_id=campaign.id,
+            campaign_id=run.campaign_id,
+            job_id=run.job_id,
             run_id=run.id,
             kind="catalog_published",
             payload={"model": body.model, "catalog": catalog_url, "ok": True,

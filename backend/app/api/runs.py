@@ -16,6 +16,7 @@ from app.db.models import (
     Candidate,
     Event,
     Job,
+    RecipeOutput,
     Result,
     Run,
     RunStatus,
@@ -23,6 +24,7 @@ from app.db.models import (
     is_baseline_config,
 )
 from app.reporting.run_log import read_run_log
+from app.schemas.catalog_export import RecipeOutputOut
 from app.schemas.core import ResultOut, RunDetailOut, RunOut
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -209,6 +211,26 @@ async def stop_run(
     )
     await session.commit()
     return {"ok": True, "note": "stop requested; the worker applies it within one tick"}
+
+
+@router.get("/{run_id}/recipe-outputs", response_model=list[RecipeOutputOut])
+async def run_recipe_outputs(
+    run_id: int,
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Recipes saved to a model catalog from this run, a campaign's or a
+    job's, each at the revision confirmed when it was registered."""
+    from app.api.catalog_export import recipe_output_out
+
+    if await session.get(Run, run_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such run")
+    rows = (
+        await session.execute(
+            select(RecipeOutput).where(RecipeOutput.run_id == run_id).order_by(RecipeOutput.id)
+        )
+    ).scalars()
+    return [recipe_output_out(row) for row in rows]
 
 
 @router.get("/{run_id}/log", response_class=PlainTextResponse)
