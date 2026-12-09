@@ -332,6 +332,51 @@ class KubectlApi(K8sApi):
         return current
 
 
+def _bound_calls(api_client, seconds: int) -> None:
+    """Give every call an ApiClient makes a connect and a read timeout, and ask
+    the kernel for keep-alives on its connections.
+
+    The kubectl transport bounds each call with `k8s_call_timeout`; the client
+    transport, written later, had no bound at all, and urllib3 waits forever by
+    default. So a cluster that accepts the connection and then goes silent — a
+    remote apiserver reached over the internet, a connection a NAT dropped —
+    parks the caller for good. The worker is single-threaded: one such call in
+    `_refresh_k8s_capacity` stopped every tick (no scheduling, no Hub
+    admission, no workspace) until the pod was restarted, and because a hang is
+    not an exception the `try/except` around the probe never saw it.
+
+    Set on the connection pool rather than passed per call, so it covers the
+    reads taken with `_preload_content=False` (pod logs) too: those bypass the
+    generated methods, where a `_request_timeout` argument would live.
+    """
+    import socket
+
+    import urllib3
+
+    pool = getattr(getattr(api_client, "rest_client", None), "pool_manager", None)
+    if pool is None or not hasattr(pool, "connection_pool_kw"):  # pragma: no cover
+        logger.warning(
+            "the kubernetes client's connection pool is not where this version expects "
+            "it: cluster calls are UNBOUNDED, and a silent apiserver will hang the caller"
+        )
+        return
+    kw = pool.connection_pool_kw
+    kw["timeout"] = urllib3.Timeout(connect=min(10, seconds), read=seconds)
+    # The pool reuses connections, so without keep-alives one connection whose
+    # peer went away quietly stays "established" and is handed out again.
+    # TCP_NODELAY is urllib3's own default, repeated because naming
+    # socket_options replaces that default rather than adding to it.
+    options = [
+        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    ]
+    for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+        option = getattr(socket, name, None)  # all three on Linux, not on macOS
+        if option is not None:
+            options.append((socket.IPPROTO_TCP, option, value))
+    kw["socket_options"] = options
+
+
 class ClientApi(K8sApi):
     """Reaches the cluster with the official Kubernetes Python client.
 
@@ -345,6 +390,10 @@ class ClientApi(K8sApi):
     — only the first real call does. Typed responses are run through
     `sanitize_for_serialization`, so every method returns the same camelCase JSON
     dicts `kubectl -o json` produces and the driver already reads.
+
+    Every call is bounded by `k8s_call_timeout`, as the kubectl transport's are
+    (`_bound_calls`): a wedged cluster call must be a classified failure, never
+    a hang.
     """
 
     def __init__(self, cluster: K8sClusterSettings | Any | None = None):
@@ -427,6 +476,7 @@ class ClientApi(K8sApi):
         self._ApiException = ApiException
         self._cfg = cfg
         self._api_client = client.ApiClient(configuration=cfg)
+        _bound_calls(self._api_client, s.k8s_call_timeout)
         self._apps = client.AppsV1Api(self._api_client)
         self._batch = client.BatchV1Api(self._api_client)
         self._custom = client.CustomObjectsApi(self._api_client)
@@ -641,6 +691,9 @@ class ClientApi(K8sApi):
         # (node reads, pod lists, logs) fails with "'NoneType' object has no
         # attribute 'decode'"; meanwhile other threads' calls fail too.
         api_client = client.ApiClient(configuration=self._cfg)
+        # The exec's own deadline bounds the websocket; this bounds the HTTP
+        # call that opens it, which is a plain pool call like any other.
+        _bound_calls(api_client, self.cluster.k8s_call_timeout)
         try:
             core = client.CoreV1Api(api_client)
             return self._exec(core, stream, pod, container, command, timeout)
