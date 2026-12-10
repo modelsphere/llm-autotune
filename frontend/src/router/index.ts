@@ -12,6 +12,9 @@ export const router = createRouter({
     { path: '/', redirect: '/runs' },
     { path: '/datasets', component: () => import('../views/DatasetsView.vue') },
     { path: '/baselines', component: () => import('../views/BaselinesView.vue') },
+    { path: '/workspaces', component: () => import('../views/WorkspacesView.vue') },
+    { path: '/workspaces/new', component: () => import('../views/WorkspaceCreateView.vue') },
+    { path: '/workspaces/:id(\\d+)', component: () => import('../views/WorkspaceDetailView.vue') },
     { path: '/runs', component: () => import('../views/RunsView.vue') },
     // Campaign pages are gone, but links to them live on outside: LLMBench
     // rows and catalog origins name /campaigns/:id (?run= for one run). They

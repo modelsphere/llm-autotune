@@ -18,6 +18,7 @@ const activeMenu = computed(() => '/' + route.path.split('/')[1])
  *  they replay, the machines they run on. The Library holds what is set up
  *  once and reused, each entry saying what it is. */
 const NAV: NavItem[] = [
+  { path: '/workspaces', label: 'nav.workspaces', group: 'top', order: 18 },
   { path: '/runs', label: 'nav.runs', group: 'top', order: 20 },
   { path: '/datasets', label: 'nav.datasets', group: 'top', order: 25 },
   { path: '/resources', label: 'nav.resources', group: 'top', order: 30 },
