@@ -258,7 +258,7 @@ const zh: typeof en = {
     node: '节点',
     cards: '{n} 张卡',
     waitingCards: '等待 GPU',
-    waitingCardsHint: '集群暂时没有空闲的卡；有卡空出来时会自动开始。Run 日志里有集群给出的原因。',
+    waitingCardsHint: '可用卡数不足。资源满足后会自动开始。',
     waitingPort: '等待 NodePort',
     waitingPortHint: '集群的 NodePort 同一时间只能给一个 run 使用；端口空出来时会自动开始。',
     waitingImage: '拉取镜像中',

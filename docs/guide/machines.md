@@ -99,6 +99,25 @@ warning for why), then its machines, namespace and GPU resource.
   the cluster changes; `deploy/gpu-cluster.sh remove` revokes the account
   there.
 
+## Waiting for pool capacity
+
+Before submitting an engine to a selected node pool, the worker checks the cards available
+on each eligible node. If a pod needs eight cards and the most any eligible node has free
+is seven, the Run stays **Pending**. Its waiting reason shows the pool, request and
+available capacity. The worker checks again on its next tick.
+
+For LLMService whole-card runs, the worker reads the effective chart values for the pool
+(`hami.io/resource-pool` or `compute.rise.io/pool`) and compute mode (`whole`).
+It intersects the node selector with the physical devices assigned to that pool in
+`gpudevices.resource.hami.io` (`v1alpha1`), counting discovered, healthy devices
+without allocations. This requires the HAMi RPM device inventory and cluster-wide
+permission to list it. Ordinary node pools use unfinished pods across all namespaces
+to estimate occupancy. The optional `gpuCluster.countFreeCards` Helm setting and
+`gpu-cluster.sh --count-free-cards` grant these reads. If the inventory is unavailable,
+the worker logs the lookup failure and submits for scheduler placement. Capacity can
+change between the check and the scheduler binding the pod. To use scheduler-only
+placement, set `AUTOTUNE_K8S_CHECK_POOL_CAPACITY=false` on the worker.
+
 ## The machine card
 
 ![A leased machine](images/machine-leased.png)

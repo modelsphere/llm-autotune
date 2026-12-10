@@ -215,7 +215,8 @@ def test_a_port_service_that_may_still_be_in_use_is_waited_for(holder_state):
     assert released == []
 
 
-def test_a_paused_campaign_gives_back_a_run_that_only_waits_for_the_port():
+@pytest.mark.parametrize("resource", [WaitingFor.NODE_PORT, WaitingFor.CARDS])
+def test_a_paused_campaign_gives_back_a_run_waiting_before_submission(resource):
     supervisor, factory = _supervisor()
     _fixed_port_fleet(factory)
     with factory() as s:
@@ -223,13 +224,13 @@ def test_a_paused_campaign_gives_back_a_run_that_only_waits_for_the_port():
         s.commit()
 
     def launch(spec):
-        raise LaunchDeferred("held elsewhere", WaitingFor.NODE_PORT)
+        raise LaunchDeferred("held elsewhere", resource)
 
     supervisor.driver.launch = launch
     supervisor.tick()
     with factory() as s:
         run = s.scalars(select(Run).where(Run.campaign_id == 2)).one()
-        assert run.waiting_for == WaitingFor.NODE_PORT
+        assert run.waiting_for == resource
         s.get(Campaign, 2).status = CampaignStatus.PAUSED.value
         s.commit()
     supervisor.tick()

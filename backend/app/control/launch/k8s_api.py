@@ -59,6 +59,8 @@ def _unlink_quietly(path: str) -> None:
         pass
 
 
+HAMI_DEVICES = "gpudevices.resource.hami.io"
+
 # An LLMService (llm-operator), addressed the way kubectl names it. Fixed, not a
 # setting: unlike the TuningRun the old "custom" mode reconciled, its group and
 # version are the operator's published API.
@@ -639,6 +641,11 @@ class ClientApi(K8sApi):
                     ).get("items")
                     or []
                 )
+            elif resource == HAMI_DEVICES:
+                result = self._custom.list_cluster_custom_object(
+                    "resource.hami.io", "v1alpha1", "gpudevices", **kwargs
+                )
+                return result["items"]
             elif "." in resource:
                 # A custom resource, addressed as `<plural>.<group>` — how the
                 # probe asks whether the operator's CRD exists on this cluster.

@@ -369,6 +369,8 @@ class Settings(BaseSettings):
     k8s_engine_memory_request: str = ""
     k8s_engine_cpu_limit: str = ""
     k8s_engine_memory_limit: str = ""
+    # Check live card availability before submitting engines to a selected node pool.
+    k8s_check_pool_capacity: bool = True
     # Constrain which nodes a run's pod may land on, as comma-separated
     # `label=value` pairs (e.g. "kubernetes.io/hostname=gpu-a100-1" or
     # "nvidia.com/gpu.product=NVIDIA-A100-SXM4-80GB"). Empty = the scheduler is

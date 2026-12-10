@@ -445,13 +445,13 @@ def test_a_cluster_names_its_scheduler_and_what_its_cards_are_requested_as():
 
 
 def test_a_clusters_pod_keys_go_on_every_engine_pod_under_the_runs_own():
-    driver, api = _driver(
+    driver, _ = _driver(
         k8s_pod_labels="example.com/pool=whole-card-pool",
         k8s_pod_annotations="hami.io/resource-pool=whole-card-pool\nhami.io/compute-mode=whole",
         k8s_site_values='{"podLabels": {"example.com/pool": "from-site", "team": "x"}}',
     )
-    driver.launch_nodes(_spec(recipe=_variant_recipe().model_dump()))
-    layers = _layers(api)
+    _, obj = driver.manifest(_spec(recipe=_variant_recipe().model_dump()))
+    layers = {layer["name"]: layer["values"] for layer in obj["spec"]["layers"]}
     # The field goes over the site values' own key; the site values' others stay.
     assert layers["site"]["podLabels"] == {"example.com/pool": "whole-card-pool", "team": "x"}
     assert layers["site"]["podAnnotations"] == {
