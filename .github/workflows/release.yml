@@ -10,6 +10,10 @@ name: release
 # whoever uses them (deploy/demo.sh builds the first and loads it into the
 # cluster); none of them is published.
 #
+# The tag then gets a GitHub Release. That is how the chart leaves this repo:
+# the copy in modelsphere/helm-charts follows this repo's latest stable
+# Release, not its tags, so a tag without one leaves that copy behind.
+#
 # Credentials are the org secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN.
 on:
   push:
@@ -93,3 +97,31 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
+
+  # The Release the chart travels on. It comes after the images on purpose:
+  # helm-charts asks the registry for every image its synced chart renders, so
+  # a Release whose appVersion is not on Docker Hub yet would land there as a
+  # chart that cannot be installed.
+  #
+  # A candidate (v0.1.0-rc1) is marked prerelease, which the sync skips, so a
+  # rehearsal does not move the published chart.
+  release:
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: The tag gets a Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          LATEST: ${{ needs.version.outputs.latest }}
+        run: |
+          set -eu
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG already has a Release; leaving it as it is."
+            exit 0
+          fi
+          set -- "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+          if [ "$LATEST" != true ]; then set -- "$@" --prerelease; fi
+          gh release create "$@"
