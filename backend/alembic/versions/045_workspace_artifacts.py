@@ -35,7 +35,7 @@ def upgrade() -> None:
         ),
         sa.Column("size", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("sha256", sa.String(64), nullable=False, server_default=""),
-        sa.Column("blob", sa.LargeBinary(), nullable=False, server_default=b""),
+        sa.Column("blob", sa.LargeBinary(), nullable=False),
         sa.Column("compressed", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column(
             "updated_at",
