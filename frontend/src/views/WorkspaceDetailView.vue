@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
 
@@ -39,6 +39,7 @@ const workspaceId = computed(() => String(route.params.id ?? ''))
 const tab = ref<'artifacts' | 'messages' | 'logs' | 'events'>('artifacts')
 
 const loading = ref(false)
+const acting = ref(false)
 const workspace = ref<Record<string, any> | null>(null)
 const error = ref('')
 
@@ -171,6 +172,30 @@ async function loadEvents() {
   events.value = [...items].reverse()
 }
 
+async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
+  if (action === 'confirm' || action === 'stop') {
+    try {
+      await ElMessageBox.confirm(
+        action === 'confirm' ? t('workspaces.confirmPrompt') : t('workspaces.stopPrompt'),
+        action === 'confirm' ? t('workspaces.confirm') : t('workspaces.stop'),
+        { type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+  acting.value = true
+  try {
+    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/${action}`)
+    ElMessage.success(action)
+    await refreshCurrentTab()
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.error?.message || err?.message || String(err))
+  } finally {
+    acting.value = false
+  }
+}
+
 async function refreshCurrentTab() {
   await loadWorkspace()
   if (tab.value === 'artifacts') await loadArtifacts()
@@ -234,6 +259,42 @@ onBeforeUnmount(() => {
         </el-tag>
       </div>
       <div class="right">
+        <el-button
+          v-if="workspace?.status === 'ready'"
+          type="primary"
+          size="small"
+          :loading="acting"
+          @click="lifecycleAction('confirm')"
+        >
+          {{ t('workspaces.confirm') }}
+        </el-button>
+        <el-button
+          v-if="workspace?.status === 'running'"
+          size="small"
+          :loading="acting"
+          @click="lifecycleAction('pause')"
+        >
+          {{ t('workspaces.pause') }}
+        </el-button>
+        <el-button
+          v-if="workspace?.status === 'paused'"
+          type="primary"
+          size="small"
+          :loading="acting"
+          @click="lifecycleAction('resume')"
+        >
+          {{ t('workspaces.resume') }}
+        </el-button>
+        <el-button
+          v-if="['running', 'paused', 'queued', 'provisioning'].includes(workspace?.status ?? '')"
+          type="danger"
+          plain
+          size="small"
+          :loading="acting"
+          @click="lifecycleAction('stop')"
+        >
+          {{ t('workspaces.stop') }}
+        </el-button>
         <el-checkbox v-model="autoRefresh" :label="t('workspaces.autoRefresh')" />
         <el-button :loading="loading" @click="refreshCurrentTab">{{ t('workspaces.refresh') }}</el-button>
       </div>

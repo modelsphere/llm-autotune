@@ -58,7 +58,12 @@ onMounted(load)
   <div class="page">
     <div class="header">
       <h2>{{ t('workspaces.title') }}</h2>
-      <el-button :loading="loading" @click="load">{{ t('workspaces.refresh') }}</el-button>
+      <div class="actions">
+        <el-button type="primary" @click="router.push('/workspaces/new')">
+          + {{ t('workspaces.newTitle') }}
+        </el-button>
+        <el-button :loading="loading" @click="load">{{ t('workspaces.refresh') }}</el-button>
+      </div>
     </div>
 
     <el-alert v-if="error" :title="error" type="error" show-icon class="mb" />
@@ -109,6 +114,10 @@ onMounted(load)
 }
 .header h2 {
   margin: 0;
+}
+.actions {
+  display: flex;
+  gap: 8px;
 }
 .mb {
   margin-bottom: 12px;
