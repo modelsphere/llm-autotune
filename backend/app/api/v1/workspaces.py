@@ -15,7 +15,7 @@ from typing import Any
 
 import anyio
 import httpx
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,7 +45,7 @@ from app.db.models import (
 )
 from app.evaluation.llmbench import LLMBenchClient
 from app.reporting.run_log import read_run_log
-from app.workspaces import core, hosting, insights, vitals
+from app.workspaces import artifacts, core, hosting, insights, vitals
 from app.workspaces import targets as target_book
 
 router = APIRouter(tags=["Workspaces"])
@@ -1040,3 +1040,69 @@ async def agent_logs(workspace_id: int, tail: int = Query(200, ge=1, le=5000),
         return hosting.logs(session, ws, tail)
 
     return await db.run_sync(_read)
+
+
+# -- workspace artifacts ----------------------------------------------------------
+
+
+@router.get("/workspaces/{workspace_id}/artifacts",
+            summary="Files published by the workspace's agent")
+async def list_artifacts(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    def _list(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        return {"items": artifacts.list_for(session, ws)}
+
+    return await db.run_sync(_list)
+
+
+@router.get("/workspaces/{workspace_id}/artifacts/{name:path}",
+            summary="One file published by the workspace's agent")
+async def get_artifact(workspace_id: int, name: str,
+                       if_none_match: str | None = Header(None, alias="If-None-Match"),
+                       db: AsyncSession = Depends(get_async_session),
+                       principal: Principal = Depends(get_principal)):
+    def _read(session: Session) -> tuple[dict[str, Any], bytes] | None:
+        ws = _visible(session, workspace_id, principal)
+        try:
+            return artifacts.get(session, ws, name)
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+
+    found = await db.run_sync(_read)
+    if found is None:
+        raise ApiError(404, "not_found", f"artifact {name!r} not found")
+    meta, raw = found
+    etag = f'"{meta["sha256"]}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+    }
+    base_ct = meta["content_type"].split(";", 1)[0].strip().lower()
+    if base_ct in ("text/html", "image/svg+xml"):
+        headers["Content-Security-Policy"] = "sandbox allow-scripts"
+    if if_none_match and if_none_match.strip() in (etag, f"W/{etag}"):
+        return Response(status_code=304, headers=headers)
+    return Response(content=raw, media_type=meta["content_type"], headers=headers)
+
+
+@router.put("/workspaces/{workspace_id}/artifacts/{name:path}",
+            tags=["Agent hosting"], summary="Agent: publish or replace an artifact")
+async def put_artifact(workspace_id: int, name: str, request: Request,
+                       db: AsyncSession = Depends(get_async_session),
+                       principal: Principal = Depends(get_principal)):
+    _agent_only(principal, workspace_id)
+    raw = await request.body()
+    content_type = request.headers.get("content-type", "application/octet-stream")
+
+    def _put(session: Session) -> dict[str, Any]:
+        ws = _visible(session, workspace_id, principal)
+        try:
+            return artifacts.put(session, ws, name, raw, content_type)
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
+
+    meta = await db.run_sync(_put)
+    await db.commit()
+    return meta

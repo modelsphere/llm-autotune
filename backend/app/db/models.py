@@ -2232,6 +2232,27 @@ class WorkspaceMessage(Base):
     )
 
 
+class WorkspaceArtifact(Base):
+    """An agent-produced file kept on a workspace (notebook, rendered transcript, plots)."""
+
+    __tablename__ = "workspace_artifacts"
+    __table_args__ = (UniqueConstraint("workspace_id", "name", name="uq_workspace_artifacts_name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(256))
+    content_type: Mapped[str] = mapped_column(String(128), default="application/octet-stream")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    blob: Mapped[bytes] = mapped_column(LargeBinary, default=b"")
+    compressed: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class AgentKindRow(Base):
     """A registered agent kind at one version (app/api/v1/agents.py)."""
 

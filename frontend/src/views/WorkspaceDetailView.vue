@@ -1,0 +1,395 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { api } from '../api/client'
+import { useI18n } from '../i18n'
+
+interface ArtifactMeta {
+  name: string
+  content_type: string
+  size: number
+  sha256: string
+  updated_at: string | null
+}
+
+interface MessageItem {
+  id: string
+  at?: string
+  from?: string
+  kind?: string
+  text?: string
+  body?: string
+  status?: string
+}
+
+interface EventItem {
+  id: string
+  at?: string
+  kind?: string
+  actor?: string
+  data?: Record<string, unknown>
+}
+
+const route = useRoute()
+const router = useRouter()
+const { t } = useI18n()
+
+const workspaceId = computed(() => String(route.params.id ?? ''))
+const tab = ref<'artifacts' | 'messages' | 'logs' | 'events'>('artifacts')
+
+const loading = ref(false)
+const workspace = ref<Record<string, any> | null>(null)
+const error = ref('')
+
+// Artifacts
+const artifacts = ref<ArtifactMeta[]>([])
+const selectedName = ref('')
+const artifactText = ref('')
+const artifactLoading = ref(false)
+const lastSha = ref('')
+
+// Messages
+const messages = ref<MessageItem[]>([])
+const msgKind = ref<'steer' | 'query' | 'review'>('steer')
+const msgText = ref('')
+const sending = ref(false)
+
+// Logs & Events
+const logsText = ref('')
+const logsError = ref('')
+const events = ref<EventItem[]>([])
+
+const autoRefresh = ref(true)
+let timer: number | null = null
+
+const selectedMeta = computed(() => artifacts.value.find((a) => a.name === selectedName.value) ?? null)
+const isHtml = computed(() => (selectedMeta.value?.content_type ?? '').toLowerCase().startsWith('text/html'))
+const isHosted = computed(() => workspace.value?.agent?.hosting === 'hosted')
+const isActive = computed(() => ['running', 'provisioning', 'queued', 'stopping'].includes(workspace.value?.status ?? ''))
+
+function encodeArtifactPath(name: string): string {
+  return name.split('/').map(encodeURIComponent).join('/')
+}
+
+async function loadWorkspace() {
+  loading.value = true
+  error.value = ''
+  try {
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}`)
+    workspace.value = data
+  } catch (err: any) {
+    error.value = err?.response?.data?.error?.message || err?.message || String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadArtifacts(forceBody = false) {
+  try {
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/artifacts`)
+    const list: ArtifactMeta[] = Array.isArray(data?.items) ? data.items : []
+    artifacts.value = list
+    if (!selectedName.value || !list.some((a) => a.name === selectedName.value)) {
+      const preferred = list.find((a) => a.name === 'transcript.html') ?? list[0]
+      selectedName.value = preferred?.name ?? ''
+      lastSha.value = ''
+    }
+    if (selectedName.value) {
+      const meta = list.find((a) => a.name === selectedName.value)
+      if (forceBody || !meta || meta.sha256 !== lastSha.value) {
+        await loadArtifactBody(selectedName.value, meta?.sha256 ?? '')
+      }
+    } else {
+      artifactText.value = ''
+    }
+  } catch {
+    // keep existing state on transient poll error
+  }
+}
+
+async function loadArtifactBody(name: string, sha = '') {
+  artifactLoading.value = true
+  try {
+    const { data } = await api.get(
+      `/v1/workspaces/${encodeURIComponent(workspaceId.value)}/artifacts/${encodeArtifactPath(name)}`,
+      { responseType: 'text' },
+    )
+    artifactText.value = typeof data === 'string' ? data : JSON.stringify(data, null, 2)
+    lastSha.value = sha
+  } finally {
+    artifactLoading.value = false
+  }
+}
+
+async function loadMessages() {
+  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/messages`)
+  messages.value = Array.isArray(data?.items) ? data.items : []
+}
+
+async function sendMessage() {
+  if (!msgText.value.trim() && msgKind.value !== 'review') return
+  sending.value = true
+  try {
+    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/messages`, {
+      kind: msgKind.value,
+      text: msgText.value.trim(),
+    })
+    msgText.value = ''
+    await loadMessages()
+    ElMessage.success(t('workspaces.sent'))
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.error?.message || err?.message || String(err))
+  } finally {
+    sending.value = false
+  }
+}
+
+async function loadLogs() {
+  logsError.value = ''
+  if (!isHosted.value) {
+    logsText.value = ''
+    logsError.value = t('workspaces.externalNoLogs')
+    return
+  }
+  try {
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/agent/logs`, {
+      params: { tail: 500 },
+      responseType: 'text',
+    })
+    logsText.value = typeof data === 'string' ? data : ''
+  } catch (err: any) {
+    logsError.value = err?.response?.data?.error?.message || err?.message || String(err)
+  }
+}
+
+async function loadEvents() {
+  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/events`, {
+    params: { limit: 200 },
+  })
+  const items: EventItem[] = Array.isArray(data?.items) ? data.items : []
+  events.value = [...items].reverse()
+}
+
+async function refreshCurrentTab() {
+  await loadWorkspace()
+  if (tab.value === 'artifacts') await loadArtifacts()
+  else if (tab.value === 'messages') await loadMessages()
+  else if (tab.value === 'logs') await loadLogs()
+  else if (tab.value === 'events') await loadEvents()
+}
+
+function downloadArtifact() {
+  if (!selectedMeta.value) return
+  const blob = new Blob([artifactText.value], { type: selectedMeta.value.content_type })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = selectedMeta.value.name.split('/').pop() || 'artifact'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`
+}
+
+watch(selectedName, (name) => {
+  if (!name) return
+  const meta = artifacts.value.find((a) => a.name === name)
+  loadArtifactBody(name, meta?.sha256 ?? '')
+})
+
+watch(tab, () => {
+  refreshCurrentTab()
+})
+
+onMounted(async () => {
+  await refreshCurrentTab()
+  timer = window.setInterval(() => {
+    if (autoRefresh.value && isActive.value) {
+      refreshCurrentTab()
+    }
+  }, 15_000)
+})
+
+onBeforeUnmount(() => {
+  if (timer !== null) window.clearInterval(timer)
+})
+</script>
+
+<template>
+  <div class="page">
+    <div class="topbar">
+      <div class="left">
+        <el-button link @click="router.push('/workspaces')">← {{ t('workspaces.title') }}</el-button>
+        <h2 class="title">
+          #{{ workspaceId }} {{ workspace?.name || '' }}
+        </h2>
+        <el-tag v-if="workspace?.status" size="small">{{ workspace.status }}</el-tag>
+        <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
+          {{ workspace.agent.kind }} · {{ workspace.agent.hosting }}
+        </el-tag>
+      </div>
+      <div class="right">
+        <el-checkbox v-model="autoRefresh" :label="t('workspaces.autoRefresh')" />
+        <el-button :loading="loading" @click="refreshCurrentTab">{{ t('workspaces.refresh') }}</el-button>
+      </div>
+    </div>
+
+    <el-alert v-if="error" :title="error" type="error" show-icon class="mb" />
+
+    <el-tabs v-model="tab">
+      <el-tab-pane :label="t('workspaces.artifacts')" name="artifacts">
+        <div v-if="!artifacts.length" class="empty">
+          {{ t('workspaces.noArtifacts') }}
+        </div>
+        <div v-else class="artifact-layout">
+          <div class="artifact-toolbar">
+            <el-radio-group v-model="selectedName" size="small">
+              <el-radio-button v-for="a in artifacts" :key="a.name" :value="a.name">
+                {{ a.name }} ({{ formatBytes(a.size) }})
+              </el-radio-button>
+            </el-radio-group>
+            <el-button v-if="selectedMeta" size="small" @click="downloadArtifact">
+              {{ t('workspaces.download') }}
+            </el-button>
+          </div>
+
+          <div v-loading="artifactLoading" class="artifact-viewer">
+            <iframe
+              v-if="isHtml"
+              :srcdoc="artifactText"
+              sandbox="allow-scripts"
+              class="artifact-frame"
+              :title="selectedName"
+            />
+            <pre v-else class="artifact-pre">{{ artifactText }}</pre>
+          </div>
+        </div>
+      </el-tab-pane>
+
+      <el-tab-pane :label="t('workspaces.messages')" name="messages">
+        <div class="msg-form">
+          <el-select v-model="msgKind" style="width: 120px">
+            <el-option value="steer" label="steer" />
+            <el-option value="query" label="query" />
+            <el-option value="review" label="review" />
+          </el-select>
+          <el-input
+            v-model="msgText"
+            :placeholder="t('workspaces.messagePlaceholder')"
+            @keyup.enter="sendMessage"
+          />
+          <el-button type="primary" :loading="sending" @click="sendMessage">
+            {{ t('workspaces.send') }}
+          </el-button>
+        </div>
+
+        <el-table :data="messages" style="width: 100%">
+          <el-table-column prop="id" label="ID" width="70" />
+          <el-table-column prop="from" :label="t('workspaces.from')" width="110" />
+          <el-table-column prop="kind" :label="t('workspaces.kind')" width="100" />
+          <el-table-column :label="t('workspaces.content')">
+            <template #default="{ row }">
+              <pre class="inline-pre">{{ row.text || row.body || '' }}</pre>
+            </template>
+          </el-table-column>
+          <el-table-column prop="at" :label="t('workspaces.time')" width="180" />
+        </el-table>
+      </el-tab-pane>
+
+      <el-tab-pane :label="t('workspaces.logs')" name="logs">
+        <el-alert v-if="logsError" :title="logsError" type="info" show-icon class="mb" />
+        <pre v-else class="artifact-pre">{{ logsText || t('workspaces.noLogs') }}</pre>
+      </el-tab-pane>
+
+      <el-tab-pane :label="t('workspaces.events')" name="events">
+        <el-table :data="events" style="width: 100%">
+          <el-table-column prop="id" label="ID" width="80" />
+          <el-table-column prop="kind" :label="t('workspaces.kind')" width="200" />
+          <el-table-column prop="actor" :label="t('workspaces.from')" width="120" />
+          <el-table-column :label="t('workspaces.content')">
+            <template #default="{ row }">
+              <pre class="inline-pre">{{ JSON.stringify(row.data ?? {}, null, 2) }}</pre>
+            </template>
+          </el-table-column>
+          <el-table-column prop="at" :label="t('workspaces.time')" width="180" />
+        </el-table>
+      </el-tab-pane>
+    </el-tabs>
+  </div>
+</template>
+
+<style scoped>
+.page {
+  padding: 16px 24px;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.left,
+.right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.title {
+  margin: 0;
+  font-size: 18px;
+}
+.mb {
+  margin-bottom: 12px;
+}
+.empty {
+  padding: 32px;
+  text-align: center;
+  color: var(--el-text-color-secondary);
+}
+.artifact-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.artifact-frame {
+  width: 100%;
+  height: 75vh;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  background: #fff;
+}
+.artifact-pre {
+  margin: 0;
+  padding: 14px;
+  max-height: 75vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.inline-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+.msg-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+</style>
