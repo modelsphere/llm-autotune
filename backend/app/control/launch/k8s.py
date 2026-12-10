@@ -863,6 +863,37 @@ def _pod_matches_node(spec: dict, node: dict) -> bool:
     return False
 
 
+def _hami_pool(labels: dict, annotations: dict) -> str:
+    return (annotations.get("hami.io/resource-pool")
+            or labels.get("compute.rise.io/pool")
+            or annotations.get("compute.rise.io/pool") or "")
+
+
+def _gpu_pods_fit(free: list[int], requests: dict[int, int]) -> bool:
+    """Fit GPU pod counts by size. Only split prefill/decode has two GPU pod sizes."""
+    sizes = sorted(requests, reverse=True)
+    largest = sizes[0]
+    needed = requests[largest]
+    if sum(cards // largest for cards in free) < needed:
+        return False
+    if len(sizes) == 1:
+        return True
+
+    smaller = sizes[1]
+    # For every count of larger pods placed so far, retain the maximum room
+    # for smaller pods. Larger pods can leave different remainders on each node.
+    small_slots = {0: 0}
+    for cards in free:
+        next_slots: dict[int, int] = {}
+        for placed, slots in small_slots.items():
+            for here in range(min(cards // largest, needed - placed) + 1):
+                count = placed + here
+                available = slots + (cards - here * largest) // smaller
+                next_slots[count] = max(next_slots.get(count, 0), available)
+        small_slots = next_slots
+    return small_slots[needed] >= requests[smaller]
+
+
 def _pod_allowed_nodes(pod: dict) -> set[str]:
     """The hostnames a pod is limited to (LaunchSpec.allowed_nodes), read back
     from its own spec: the nodeSelector's hostname, or the affinity's list."""
@@ -992,7 +1023,7 @@ class K8sDriver(DeploymentDriver):
     # -- DeploymentDriver ----------------------------------------------------
 
     def _pod_gpu_holds(
-        self, resource: str, candidate_nodes: list[dict] | None = None
+        self, resource: str, candidate_nodes: list[dict] | None = None, *, whole_pool: str = "",
     ) -> tuple[dict[str, int], int]:
         held: dict[str, int] = {}
         unbound = 0
@@ -1002,7 +1033,15 @@ class K8sDriver(DeploymentDriver):
             node = spec.get("nodeName")
             if node:
                 held[node] = held.get(node, 0) + cards
-            elif cards and (candidate_nodes is None or any(
+                continue
+            if whole_pool and cards:
+                metadata = pod.get("metadata") or {}
+                pod_pool = _hami_pool(
+                    metadata.get("labels") or {}, metadata.get("annotations") or {},
+                )
+                if pod_pool and pod_pool != whole_pool:
+                    continue
+            if cards and (candidate_nodes is None or any(
                 cards <= _node_gpu_count(candidate, resource) and _pod_matches_node(spec, candidate)
                 for candidate in candidate_nodes
             )):
@@ -1024,16 +1063,19 @@ class K8sDriver(DeploymentDriver):
 
     def _check_pool_capacity(
         self, spec: LaunchSpec, selector: dict, allowed_nodes: list[str],
-        resource: str, per_pod: int, total: int, widest_pods: int = 1, whole_pool: str = "",
+        resource: str, requests: dict[int, int], *, whole_pool: str = "",
     ) -> None:
-        if not self.settings.k8s_check_pool_capacity or not per_pod:
+        if not self.settings.k8s_check_pool_capacity or not requests:
             return
         if not (selector or allowed_nodes or whole_pool):
             return
+        per_pod = max(requests)
+        total = sum(cards * count for cards, count in requests.items())
         labels = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
         pool = labels or "any node"
         if whole_pool:
             pool = f"HAMi pool {whole_pool} on {pool}"
+        reading = "candidate nodes"
         try:
             nodes = self.api.list("nodes", label_selector=labels)
             if allowed_nodes:
@@ -1046,50 +1088,59 @@ class K8sDriver(DeploymentDriver):
             held: dict[str, int] = {}
             unbound = 0
             if whole_pool and ready:
+                reading = "GPUDevice inventory"
                 by_node = self._free_whole_cards(whole_pool)
                 free = [min(_node_gpu_count(n, resource), by_node.get(_node_name(n), 0))
                         for n in ready]
                 try:
-                    _, unbound = self._pod_gpu_holds(resource, ready)
+                    _, unbound = self._pod_gpu_holds(resource, ready, whole_pool=whole_pool)
                 except Exception as exc:
-                    logger.warning("Run %s: pod occupancy unavailable for %s; using HAMi inventory: %s",
-                                   spec.run_id, pool, exc)
+                    logger.warning(
+                        "Run %s: pod occupancy unavailable for %s; using HAMi inventory: %s",
+                        spec.run_id, pool, exc,
+                    )
             else:
                 if ready:
                     held, unbound = self._pod_gpu_holds(resource, ready)
                 free = [max(0, _node_gpu_count(n, resource) - held.get(_node_name(n), 0))
                         for n in ready]
         except Exception as exc:
-            # Read-only cluster visibility is optional with namespace credentials.
-            logger.warning("Run %s: capacity unknown for %s; using Kubernetes placement: %s",
-                           spec.run_id, pool, exc)
-            return
-        if not nodes:
-            reason = f"no nodes match {pool}"
-        elif not ready:
-            reason = f"no Ready, schedulable nodes in {pool}"
-        elif unbound:
-            reason = (f"{pool} has {unbound} GPU(s) requested by pods not yet assigned "
-                      "to a node; capacity is unknown until Kubernetes schedules them")
-        elif sum(n // per_pod for n in free) < widest_pods or sum(free) < total:
-            reason = (f"{pool} has at most {max(free)} free on one node "
-                      f"and {sum(free)} free in total")
+            if not whole_pool:
+                # Read-only cluster visibility is optional for ordinary node pools.
+                logger.warning("Run %s: capacity unknown for %s; using Kubernetes placement: %s",
+                               spec.run_id, pool, exc)
+                return
+            reason = f"{pool}: {reading} is unavailable ({exc})"
         else:
-            quotas = self._card_quotas(resource, unscoped_only=True)
-            if quotas is None:
-                reason = f"namespace {self.settings.k8s_namespace} GPU quota is unreadable"
+            if not nodes:
+                reason = f"no nodes match {pool}"
+            elif not ready:
+                reason = f"no Ready, schedulable nodes in {pool}"
+            elif unbound:
+                reason = (f"{pool} has {unbound} GPU(s) requested by pods not yet assigned "
+                          "to a node; capacity is unknown until Kubernetes schedules them")
+            elif sum(free) < total or not _gpu_pods_fit(free, requests):
+                reason = (f"{pool} has at most {max(free)} free on one node "
+                          f"and {sum(free)} free in total")
             else:
-                remaining = min((hard - used for hard, used in quotas), default=total)
-                if remaining >= total:
-                    return
-                reason = (f"namespace {self.settings.k8s_namespace} quota has "
-                          f"{remaining} free for {pool}")
+                quotas = self._card_quotas(resource, unscoped_only=True)
+                if quotas is None:
+                    reason = f"namespace {self.settings.k8s_namespace} GPU quota is unreadable"
+                else:
+                    remaining = min((hard - used for hard, used in quotas), default=total)
+                    if remaining >= total:
+                        return
+                    reason = (f"namespace {self.settings.k8s_namespace} quota has "
+                              f"{remaining} free for {pool}")
         # Recovery after an apply succeeded but its database transaction did not:
         # the existing workload may itself be using the last available cards.
         if self.api.get(self._resource, spec.container_name) is None:
+            demand = ", ".join(
+                f"{count} × {cards}" for cards, count in sorted(requests.items(), reverse=True)
+            )
             raise LaunchDeferred(
                 f"{reason}; need {per_pod} x {resource} on one node "
-                f"({widest_pods} pod(s) of this size, {total} cards total)",
+                f"(pods × cards: {demand}; {total} cards total)",
                 WaitingFor.CARDS,
             )
 
@@ -1099,7 +1150,7 @@ class K8sDriver(DeploymentDriver):
         self._check_pool_capacity(
             spec, _node_selector(spec, self.settings),
             spec.allowed_nodes if self._mode == "deployment" else [],
-            self.card_request_resource(), cards, cards,
+            self.card_request_resource(), {cards: 1} if cards else {},
         )
         # apply, not create: idempotent, so a relaunch of the same run replaces
         # any stale objects rather than colliding on the name. A Service on the

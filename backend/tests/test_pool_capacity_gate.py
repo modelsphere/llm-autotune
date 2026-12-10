@@ -117,8 +117,14 @@ def test_namespace_quota_read_failure_defers_submission():
 
 @pytest.mark.parametrize("terms", [
     [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["selected"]}]}],
-    [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["other"]}]},
-     {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["zone-a"]}]}],
+    [
+        {"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["other"]},
+        ]},
+        {"matchExpressions": [
+            {"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["zone-a"]},
+        ]},
+    ],
 ])
 def test_unbound_pod_affinity_matches_fields_and_or_terms(terms):
     driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
@@ -245,7 +251,63 @@ def test_hami_inventory_still_gates_when_pod_listing_is_forbidden():
     assert not api.applied
 
 
-def test_hami_pool_without_devices_waits_until_inventory_is_unreadable():
+@pytest.mark.parametrize("pool_key", ["annotation", "label", "legacy_annotation"])
+def test_only_unbound_pods_in_a_possible_hami_pool_block_admission(pool_key):
+    from app.control.launch.k8s_api import HAMI_DEVICES
+
+    driver, api = llmsvc._driver(
+        k8s_pod_annotations="hami.io/compute-mode=whole,hami.io/resource-pool=target",
+    )
+    api.nodes = [node("a", 2)]
+    device = {"spec": {"identity": {"nodeName": "a"}, "poolRef": {"name": "target"}},
+              "status": {"healthy": True, "discovered": True}}
+    original_list = api.list
+    api.list = lambda kind, label_selector="": (
+        [device, device] if kind == HAMI_DEVICES else original_list(kind, label_selector)
+    )
+    section, key = {
+        "annotation": ("annotations", "hami.io/resource-pool"),
+        "label": ("labels", "compute.rise.io/pool"),
+        "legacy_annotation": ("annotations", "compute.rise.io/pool"),
+    }[pool_key]
+    metadata = {section: {key: "target"}}
+    api.list_cluster_pods = lambda: [{
+        "metadata": metadata,
+        "spec": {"containers": [{"resources": {"requests": {GPU: 2}}}]},
+    }]
+    with pytest.raises(LaunchDeferred, match="not yet assigned"):
+        driver.launch_nodes(llmsvc._spec())
+    metadata[section].clear()
+    with pytest.raises(LaunchDeferred, match="not yet assigned"):
+        driver.launch_nodes(llmsvc._spec())
+    assert not api.applied
+
+    metadata[section][key] = "other-pool"
+    driver.launch_nodes(llmsvc._spec())
+    assert [obj["kind"] for obj in api.applied] == ["LLMService"]
+
+
+def test_pd_requires_room_for_each_gpu_pod():
+    driver, api = llmsvc._driver(k8s_node_selector=POOL)
+    api.nodes = [node("a", 8), node("b", 2), node("c", 2)]
+    api.list_cluster_pods = lambda: []
+    spec = llmsvc._spec(recipe={"values": {
+        "image": {"repository": "lmsysorg/sglang", "tag": "v0.5.20"},
+        "model": {"name": "qwen"},
+        "pd": {"enabled": True,
+               "prefill": {"gpus": 8, "extraArgs": ["--tp-size=8"]},
+               "decode": {"gpus": 4, "extraArgs": ["--tp-size=4"]}},
+    }})
+    with pytest.raises(LaunchDeferred, match="at most 8 free on one node"):
+        driver.launch_nodes(spec)
+    assert not api.applied
+
+    api.nodes = [node("a", 8), node("b", 4)]
+    driver.launch_nodes(spec)
+    assert [obj["kind"] for obj in api.applied] == ["LLMService"]
+
+
+def test_hami_pool_waits_until_its_inventory_is_readable_and_has_free_cards():
     from app.control.launch.k8s_api import HAMI_DEVICES
 
     pool = "hami-4pd-wrb9j"
@@ -277,6 +339,15 @@ def test_hami_pool_without_devices_waits_until_inventory_is_unreadable():
         return original_list(kind, label_selector)
 
     api.list = unreadable_inventory
+    with pytest.raises(LaunchDeferred, match="GPUDevice inventory is unavailable"):
+        driver.launch_nodes(spec)
+    assert not api.applied
+
+    devices.extend({"spec": {"identity": {"nodeName": "a"}, "poolRef": {"name": pool}},
+                    "status": {"healthy": True, "discovered": True}} for _ in range(8))
+    api.list = lambda kind, label_selector="": (
+        devices if kind == HAMI_DEVICES else original_list(kind, label_selector)
+    )
     driver.launch_nodes(spec)
 
     assert [obj["kind"] for obj in api.applied] == ["LLMService"]

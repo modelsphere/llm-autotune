@@ -39,6 +39,7 @@ from app.control.launch.base import (
 from app.control.launch.k8s import (
     RUN_LABEL,
     K8sDriver,
+    _hami_pool,
     _node_selector,
     _tolerations,
 )
@@ -265,14 +266,14 @@ class LLMServiceDriver(K8sDriver):
         whole_pool = ""
         if (annotations.get("hami.io/compute-mode") or
                 annotations.get("device.rise.io/compute-mode")) == "whole":
-            whole_pool = (annotations.get("hami.io/resource-pool")
-                          or labels.get("compute.rise.io/pool")
-                          or annotations.get("compute.rise.io/pool") or "")
+            whole_pool = _hami_pool(labels, annotations)
+        requests: dict[int, int] = {}
+        for group in pods.groups:
+            if group.gpus > 0 and group.count > 0:
+                requests[group.gpus] = requests.get(group.gpus, 0) + group.count
         self._check_pool_capacity(
             spec, values.get("nodeSelector") or {}, spec.allowed_nodes,
-            resource, pods.max_pod_gpus, pods.total_gpus,
-            sum(group.count for group in pods.groups if group.gpus == pods.max_pod_gpus),
-            whole_pool=whole_pool,
+            resource, requests, whole_pool=whole_pool,
         )
         fixed = self._fixed_port_mode()
         if fixed:
