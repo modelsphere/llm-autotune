@@ -67,6 +67,103 @@ def test_llmservice_checks_composed_pool_and_request_before_port_and_files():
     assert any(obj["kind"] == "LLMService" for obj in api.applied)
 
 
+def test_unbound_gpu_pod_blocks_admission_until_it_is_scheduled():
+    driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
+    api = driver.api
+    api.nodes = [node("a", 4)]
+    pods = [{"spec": {"containers": [
+        {"resources": {"requests": {GPU: 4}}}
+    ]}}]
+    api.list_cluster_pods = lambda: pods
+
+    with pytest.raises(LaunchDeferred, match="not yet assigned to a node"):
+        driver.launch_nodes(k8s._spec())
+    assert not api.applied
+
+    pods[0]["spec"]["nodeName"] = "a"
+    with pytest.raises(LaunchDeferred, match="at most 0 free"):
+        driver.launch_nodes(k8s._spec())
+    assert not api.applied
+
+
+def test_oversized_unbound_pod_does_not_block_single_card_launch():
+    driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
+    driver.api.nodes = [node("a", 8), node("b", 8)]
+    driver.api.list_cluster_pods = lambda: [{"spec": {"containers": [
+        {"resources": {"requests": {GPU: 16}}}
+    ]}}]
+
+    driver.launch_nodes(k8s._spec(engine_args={"tp": 1}, gpu_indices=[0]))
+    assert driver.api.applied
+
+
+def test_namespace_quota_read_failure_defers_submission():
+    driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
+    api = driver.api
+    api.nodes = [node("a", 8)]
+    api.list_cluster_pods = lambda: []
+    original_list = api.list
+
+    def list_resources(resource, label_selector=""):
+        if resource == "resourcequotas":
+            raise RuntimeError("forbidden")
+        return original_list(resource, label_selector)
+
+    api.list = list_resources
+    with pytest.raises(LaunchDeferred, match="GPU quota is unreadable"):
+        driver.launch_nodes(k8s._spec())
+    assert not api.applied
+
+
+@pytest.mark.parametrize("terms", [
+    [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["selected"]}]}],
+    [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["other"]}]},
+     {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["zone-a"]}]}],
+])
+def test_unbound_pod_affinity_matches_fields_and_or_terms(terms):
+    driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
+    api = driver.api
+    selected = node("selected", 8)
+    selected["metadata"]["labels"]["topology.kubernetes.io/zone"] = "zone-a"
+    mismatch = node("mismatch", 8)
+    mismatch["metadata"]["labels"]["topology.kubernetes.io/zone"] = "zone-b"
+    api.nodes = [selected, mismatch]
+    api.list_cluster_pods = lambda: [{"spec": {
+        "containers": [{"resources": {"requests": {GPU: 8}}}],
+        "affinity": {"nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": terms
+            }
+        }},
+    }}]
+
+    with pytest.raises(LaunchDeferred, match="not yet assigned to a node"):
+        driver.launch_nodes(k8s._spec())
+    assert not api.applied
+    api.nodes = [mismatch]
+    driver.launch_nodes(k8s._spec())
+    assert api.applied
+
+
+def test_allowed_nodes_intersect_node_selector_before_capacity_admission():
+    driver, api = llmsvc._driver(
+        k8s_site_values='{"nodeSelector":{"compute.rise.io/pool":"system-whole-card"}}',
+        k8s_gpu_request_resource="huawei.com/Ascend910B4-1",
+    )
+    eligible = node("a", 8, "huawei.com/Ascend910B4-1")
+    eligible["metadata"]["labels"]["compute.rise.io/pool"] = "system-whole-card"
+    eligible["metadata"]["labels"]["kubernetes.io/hostname"] = "hostname-a"
+    api.nodes = [eligible]
+    api.list_cluster_pods = lambda: []
+
+    with pytest.raises(LaunchDeferred, match="no nodes match"):
+        driver.launch_nodes(llmsvc._spec(allowed_nodes=["a"]))
+    assert not api.applied
+
+    driver.launch_nodes(llmsvc._spec(allowed_nodes=["hostname-a"]))
+    assert any(obj["kind"] == "LLMService" for obj in api.applied)
+
+
 def test_unknown_pod_occupancy_keeps_namespace_scoped_install_working():
     driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
     driver.api.nodes = [node("a", 4)]
@@ -88,7 +185,8 @@ def test_hami_whole_cards_must_be_free_in_the_named_pool_on_one_node():
         k8s_scheduler_name="hami-scheduler",
     )
     spec = llmsvc._spec(engine_args={"tp": 8})
-    api.nodes = [node("a", 16, resource), node("b", 8, resource)]
+    # Kubernetes allocatable says eight cards; HAMi inventory is the gate.
+    api.nodes = [node("a", 8, resource), node("b", 8, resource)]
 
     def device(host, owner):
         return {"spec": {"identity": {"nodeName": host}, "poolRef": {"name": owner}},
@@ -106,7 +204,81 @@ def test_hami_whole_cards_must_be_free_in_the_named_pool_on_one_node():
         driver.launch_nodes(spec)
     assert not api.applied
     devices[0]["status"]["allocations"] = []
+    api.nodes[0] = node("a", 7, resource)
+    with pytest.raises(LaunchDeferred, match=f"HAMi pool {pool}.*at most 7 free"):
+        driver.launch_nodes(spec)
+    assert not api.applied
+    api.nodes[0] = node("a", 8, resource)
     driver.launch_nodes(spec)
+    assert [obj["kind"] for obj in api.applied] == ["LLMService"]
+
+
+def test_hami_inventory_still_gates_when_pod_listing_is_forbidden():
+    from app.control.launch.k8s_api import HAMI_DEVICES
+
+    pool = "hami-4pd-wrb9j"
+    resource = "huawei.com/Ascend910B4-1"
+    driver, api = llmsvc._driver(
+        k8s_gpu_request_resource=resource,
+        k8s_node_selector="node.kubernetes.io/npu.chip.name=910B4-1",
+        k8s_pod_labels=f"compute.rise.io/pool={pool}",
+        k8s_pod_annotations=f"hami.io/resource-pool={pool},hami.io/compute-mode=whole",
+        k8s_scheduler_name="hami-scheduler",
+    )
+    api.nodes = [node("a", 8, resource)]
+
+    def device():
+        return {"spec": {"identity": {"nodeName": "a"}, "poolRef": {"name": pool}},
+                "status": {"healthy": True, "discovered": True}}
+
+    devices = [device() for _ in range(7)]
+    original_list = api.list
+    api.list = lambda kind, label_selector="": (
+        devices if kind == HAMI_DEVICES else original_list(kind, label_selector)
+    )
+    def forbidden():
+        raise PermissionError("forbidden")
+
+    api.list_cluster_pods = forbidden
+    with pytest.raises(LaunchDeferred, match=f"HAMi pool {pool}.*at most 7 free"):
+        driver.launch_nodes(llmsvc._spec(engine_args={"tp": 8}))
+    assert not api.applied
+
+
+def test_hami_pool_without_devices_waits_until_inventory_is_unreadable():
+    from app.control.launch.k8s_api import HAMI_DEVICES
+
+    pool = "hami-4pd-wrb9j"
+    resource = "huawei.com/Ascend910B4-1"
+    driver, api = llmsvc._driver(
+        k8s_gpu_request_resource=resource,
+        k8s_node_selector="node.kubernetes.io/npu.chip.name=910B4-1",
+        k8s_pod_labels=f"compute.rise.io/pool={pool}",
+        k8s_pod_annotations=f"hami.io/resource-pool={pool},hami.io/compute-mode=whole",
+        k8s_scheduler_name="hami-scheduler",
+    )
+    api.nodes = [node("a", 8, resource)]
+    original_list = api.list
+    devices = []
+    api.list = lambda kind, label_selector="": (
+        devices if kind == HAMI_DEVICES else original_list(kind, label_selector)
+    )
+    spec = llmsvc._spec(engine_args={"tp": 8})
+    with pytest.raises(LaunchDeferred, match="at most 0 free"):
+        driver.launch_nodes(spec)
+    devices.append({"spec": {"poolRef": {"name": "other-pool"}}})
+    with pytest.raises(LaunchDeferred, match="at most 0 free"):
+        driver.launch_nodes(spec)
+    assert not api.applied
+
+    def unreadable_inventory(kind, label_selector=""):
+        if kind == HAMI_DEVICES:
+            raise PermissionError("forbidden")
+        return original_list(kind, label_selector)
+
+    api.list = unreadable_inventory
+    driver.launch_nodes(spec)
+
     assert [obj["kind"] for obj in api.applied] == ["LLMService"]
 
 
