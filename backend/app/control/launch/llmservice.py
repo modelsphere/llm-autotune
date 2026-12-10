@@ -39,6 +39,7 @@ from app.control.launch.base import (
 from app.control.launch.k8s import (
     RUN_LABEL,
     K8sDriver,
+    _hami_pool,
     _node_selector,
     _tolerations,
 )
@@ -64,6 +65,7 @@ from app.control.recipe.compose import (
     unanswered_inputs,
 )
 from app.control.recipe.legacy import from_fields
+from app.control.recipe.shape import accelerator_names, shape
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +249,32 @@ class LLMServiceDriver(K8sDriver):
 
     def launch(self, spec: LaunchSpec) -> tuple[DeploymentHandle, str]:
         recipe, obj = self.manifest(spec)
+        values = effective_values(
+            [(layer["name"], layer["values"]) for layer in obj["spec"]["layers"]]
+        )
+        effective = recipe.model_copy(update={"values": values})
+        pods = shape(effective)
+        resource = get_value(values, "model.gpuResource") or DEFAULT_GPU_RESOURCE
+        explicit = accelerator_names(values)
+        if explicit and not effective.gpus and effective.topology != "pd":
+            resource = max(explicit, key=lambda key: max(
+                int((values["resources"].get(section) or {}).get(key, 0))
+                for section in ("requests", "limits")
+            ))
+        annotations = values.get("podAnnotations") or {}
+        labels = values.get("podLabels") or {}
+        whole_pool = ""
+        if (annotations.get("hami.io/compute-mode") or
+                annotations.get("device.rise.io/compute-mode")) == "whole":
+            whole_pool = _hami_pool(labels, annotations)
+        requests: dict[int, int] = {}
+        for group in pods.groups:
+            if group.gpus > 0 and group.count > 0:
+                requests[group.gpus] = requests.get(group.gpus, 0) + group.count
+        self._check_pool_capacity(
+            spec, values.get("nodeSelector") or {}, spec.allowed_nodes,
+            resource, requests, whole_pool=whole_pool,
+        )
         fixed = self._fixed_port_mode()
         if fixed:
             # The port first: refused, nothing else is applied and the run

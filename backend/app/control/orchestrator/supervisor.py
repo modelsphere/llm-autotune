@@ -1663,12 +1663,11 @@ class Supervisor:
                     continue  # not ours to withdraw
                 if (
                     run.status == RunStatus.PENDING.value
-                    and run.waiting_for == WaitingFor.NODE_PORT
+                    and run.waiting_for in (WaitingFor.NODE_PORT, WaitingFor.CARDS)
                     and run.kind != RunKind.POLICY_LAUNCH.value
                 ):
-                    # Placed, never launched, waiting for the cluster's port:
-                    # it holds the port and its cards for a campaign a human
-                    # has stopped. Nothing was started, so nothing is lost.
+                    # Admitted locally but still waiting before submission. A paused
+                    # campaign gives these logical card and port slots back.
                     self._release_to_queue(session, run)
                     continue
                 try:

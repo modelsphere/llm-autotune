@@ -65,6 +65,7 @@ _OVERRIDABLE: tuple[str, ...] = (
     "k8s_engine_memory_request",
     "k8s_engine_cpu_limit",
     "k8s_engine_memory_limit",
+    "k8s_check_pool_capacity",
     "k8s_node_selector",
     "k8s_tolerate_gpu_taint",
     "k8s_tolerations",
@@ -168,6 +169,7 @@ class K8sClusterSettings:
     k8s_engine_memory_request: str = ""
     k8s_engine_cpu_limit: str = ""
     k8s_engine_memory_limit: str = ""
+    k8s_check_pool_capacity: bool = True
     k8s_node_selector: str = ""
     k8s_tolerate_gpu_taint: bool = True
     k8s_tolerations: str = ""

@@ -16,6 +16,10 @@ def _driver(**over):
     settings = _clone(k8s_workload_kind="deployment", **over)
     api = FakeK8sApi(settings)
     driver = K8sDriver(api=api, settings=settings)
+    # These tests exercise placement after a successful initial submission.
+    api.nodes = [_node(8)]
+    api.nodes[0]["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+    api.list_cluster_pods = lambda: []
     handle, _ = driver.launch(_spec(machine=MachineInfo(
         name="pool-a", host="h", gpu_count=8, driver="k8s",
         node_selector="nvidia.com/gpu.product=NVIDIA-A100-SXM4-80GB",

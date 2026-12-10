@@ -267,7 +267,7 @@ export default {
     node: 'Node',
     cards: '{n} card(s)',
     waitingCards: 'waiting for cards',
-    waitingCardsHint: 'The cluster has no room for it yet; it starts on its own when cards free up. The run log has what the cluster said.',
+    waitingCardsHint: 'Waiting for sufficient cards. The run starts automatically when capacity is available.',
     waitingPort: 'waiting for the node port',
     waitingPortHint: 'The cluster lets one run be reached at a time on its node port; this one starts on its own once the port is free.',
     waitingImage: 'pulling the image',

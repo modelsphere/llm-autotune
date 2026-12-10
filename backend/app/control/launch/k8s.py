@@ -64,7 +64,7 @@ from app.control.launch.base import (
 )
 from app.control.launch.clusters import K8sClusterSettings, as_cluster, resolve_cluster
 from app.control.launch.failures import TRANSIENT_PLACEMENT_FAILURES
-from app.control.launch.k8s_api import K8sApi, K8sError, get_k8s_api, port_taken
+from app.control.launch.k8s_api import HAMI_DEVICES, K8sApi, K8sError, get_k8s_api, port_taken
 from app.control.launch.locality import ANOTHER_CLUSTER, same_cluster, unreachable_by_name
 from app.core.config import Settings, get_settings
 from app.hardware import normalize_gpu_type
@@ -803,14 +803,95 @@ def _pod_gpu_request(pod: dict, resource: str) -> int:
     """GPUs this pod asks the scheduler for, summed over its containers and read
     from the pod's own spec — the number the scheduler actually weighed, not the
     one we believe we requested."""
-    total = 0
-    for container in ((pod.get("spec") or {}).get("containers") or []):
-        limits = (container.get("resources") or {}).get("limits") or {}
+    spec = pod.get("spec") or {}
+
+    def requested(container: dict) -> int:
+        resources = container.get("resources") or {}
+        limits = resources.get("limits") or {}
+        requests = resources.get("requests") or {}
+        return _quantity_int(requests.get(resource, limits.get(resource, 0)))
+
+    running = sum(requested(c) for c in spec.get("containers", []))
+    sidecars = peak = 0
+    for container in spec.get("initContainers", []):
+        cards = requested(container)
+        peak = max(peak, sidecars + cards)
+        if container.get("restartPolicy") == "Always":
+            sidecars += cards
+    return max(peak, running + sidecars) + _quantity_int((spec.get("overhead") or {}).get(resource))
+
+
+def _selector_requirement_matches(requirement: dict, attributes: dict) -> bool:
+    key = requirement["key"]
+    value = attributes.get(key)
+    values = requirement.get("values") or []
+    operator = requirement["operator"]
+    if operator == "In":
+        return value in values
+    if operator == "NotIn":
+        return value not in values
+    if operator == "Exists":
+        return key in attributes
+    if operator == "DoesNotExist":
+        return key not in attributes
+    if operator in ("Gt", "Lt") and value is not None and len(values) == 1:
         try:
-            total += int(limits.get(resource, 0) or 0)
-        except (TypeError, ValueError):
+            actual, threshold = int(value), int(values[0])
+        except ValueError:
+            return False
+        return actual > threshold if operator == "Gt" else actual < threshold
+    return False
+
+
+def _pod_matches_node(spec: dict, node: dict) -> bool:
+    labels = (node.get("metadata") or {}).get("labels") or {}
+    if any(labels.get(key) != value for key, value in (spec.get("nodeSelector") or {}).items()):
+        return False
+    affinity = (spec.get("affinity") or {}).get("nodeAffinity") or {}
+    required = affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+    if required is None:
+        return True
+    fields = {"metadata.name": _node_name(node)}
+    for term in required.get("nodeSelectorTerms") or []:
+        expressions = term.get("matchExpressions") or []
+        field_rules = term.get("matchFields") or []
+        if not expressions and not field_rules:
             continue
-    return total
+        if (all(_selector_requirement_matches(rule, labels) for rule in expressions)
+                and all(_selector_requirement_matches(rule, fields) for rule in field_rules)):
+            return True
+    return False
+
+
+def _hami_pool(labels: dict, annotations: dict) -> str:
+    return (annotations.get("hami.io/resource-pool")
+            or labels.get("compute.rise.io/pool")
+            or annotations.get("compute.rise.io/pool") or "")
+
+
+def _gpu_pods_fit(free: list[int], requests: dict[int, int]) -> bool:
+    """Fit GPU pod counts by size. Only split prefill/decode has two GPU pod sizes."""
+    sizes = sorted(requests, reverse=True)
+    largest = sizes[0]
+    needed = requests[largest]
+    if sum(cards // largest for cards in free) < needed:
+        return False
+    if len(sizes) == 1:
+        return True
+
+    smaller = sizes[1]
+    # For every count of larger pods placed so far, retain the maximum room
+    # for smaller pods. Larger pods can leave different remainders on each node.
+    small_slots = {0: 0}
+    for cards in free:
+        next_slots: dict[int, int] = {}
+        for placed, slots in small_slots.items():
+            for here in range(min(cards // largest, needed - placed) + 1):
+                count = placed + here
+                available = slots + (cards - here * largest) // smaller
+                next_slots[count] = max(next_slots.get(count, 0), available)
+        small_slots = next_slots
+    return small_slots[needed] >= requests[smaller]
 
 
 def _pod_allowed_nodes(pod: dict) -> set[str]:
@@ -941,8 +1022,136 @@ class K8sDriver(DeploymentDriver):
 
     # -- DeploymentDriver ----------------------------------------------------
 
+    def _pod_gpu_holds(
+        self, resource: str, candidate_nodes: list[dict] | None = None, *, whole_pool: str = "",
+    ) -> tuple[dict[str, int], int]:
+        held: dict[str, int] = {}
+        unbound = 0
+        for pod in self.api.list_cluster_pods():
+            spec = pod.get("spec") or {}
+            cards = _pod_gpu_request(pod, resource)
+            node = spec.get("nodeName")
+            if node:
+                held[node] = held.get(node, 0) + cards
+                continue
+            if whole_pool and cards:
+                metadata = pod.get("metadata") or {}
+                pod_pool = _hami_pool(
+                    metadata.get("labels") or {}, metadata.get("annotations") or {},
+                )
+                if pod_pool and pod_pool != whole_pool:
+                    continue
+            if cards and (candidate_nodes is None or any(
+                cards <= _node_gpu_count(candidate, resource) and _pod_matches_node(spec, candidate)
+                for candidate in candidate_nodes
+            )):
+                unbound += cards
+        return held, unbound
+
+    def _free_whole_cards(self, pool: str) -> dict[str, int]:
+        """HAMi RPM records the owning pool and allocations of each physical device."""
+        free: dict[str, int] = {}
+        for device in self.api.list(HAMI_DEVICES):
+            spec = device["spec"]
+            if (spec.get("poolRef") or {}).get("name") != pool:
+                continue
+            status = device.get("status") or {}
+            if status.get("discovered") and status.get("healthy") and not status.get("allocations"):
+                node = spec["identity"]["nodeName"]
+                free[node] = free.get(node, 0) + 1
+        return free
+
+    def _check_pool_capacity(
+        self, spec: LaunchSpec, selector: dict, allowed_nodes: list[str],
+        resource: str, requests: dict[int, int], *, whole_pool: str = "",
+    ) -> None:
+        if not self.settings.k8s_check_pool_capacity or not requests:
+            return
+        if not (selector or allowed_nodes or whole_pool):
+            return
+        per_pod = max(requests)
+        total = sum(cards * count for cards, count in requests.items())
+        labels = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
+        pool = labels or "any node"
+        if whole_pool:
+            pool = f"HAMi pool {whole_pool} on {pool}"
+        reading = "candidate nodes"
+        try:
+            nodes = self.api.list("nodes", label_selector=labels)
+            if allowed_nodes:
+                pool += f" (hosts: {', '.join(allowed_nodes)})"
+                nodes = [
+                    n for n in nodes if (n["metadata"].get("labels") or {}).get(HOSTNAME_LABEL)
+                    in allowed_nodes
+                ]
+            ready = [n for n in nodes if _node_takes_pods(n, self.settings)]
+            held: dict[str, int] = {}
+            unbound = 0
+            if whole_pool and ready:
+                reading = "GPUDevice inventory"
+                by_node = self._free_whole_cards(whole_pool)
+                free = [min(_node_gpu_count(n, resource), by_node.get(_node_name(n), 0))
+                        for n in ready]
+                try:
+                    _, unbound = self._pod_gpu_holds(resource, ready, whole_pool=whole_pool)
+                except Exception as exc:
+                    logger.warning(
+                        "Run %s: pod occupancy unavailable for %s; using HAMi inventory: %s",
+                        spec.run_id, pool, exc,
+                    )
+            else:
+                if ready:
+                    held, unbound = self._pod_gpu_holds(resource, ready)
+                free = [max(0, _node_gpu_count(n, resource) - held.get(_node_name(n), 0))
+                        for n in ready]
+        except Exception as exc:
+            if not whole_pool:
+                # Read-only cluster visibility is optional for ordinary node pools.
+                logger.warning("Run %s: capacity unknown for %s; using Kubernetes placement: %s",
+                               spec.run_id, pool, exc)
+                return
+            reason = f"{pool}: {reading} is unavailable ({exc})"
+        else:
+            if not nodes:
+                reason = f"no nodes match {pool}"
+            elif not ready:
+                reason = f"no Ready, schedulable nodes in {pool}"
+            elif unbound:
+                reason = (f"{pool} has {unbound} GPU(s) requested by pods not yet assigned "
+                          "to a node; capacity is unknown until Kubernetes schedules them")
+            elif sum(free) < total or not _gpu_pods_fit(free, requests):
+                reason = (f"{pool} has at most {max(free)} free on one node "
+                          f"and {sum(free)} free in total")
+            else:
+                quotas = self._card_quotas(resource, unscoped_only=True)
+                if quotas is None:
+                    reason = f"namespace {self.settings.k8s_namespace} GPU quota is unreadable"
+                else:
+                    remaining = min((hard - used for hard, used in quotas), default=total)
+                    if remaining >= total:
+                        return
+                    reason = (f"namespace {self.settings.k8s_namespace} quota has "
+                              f"{remaining} free for {pool}")
+        # Recovery after an apply succeeded but its database transaction did not:
+        # the existing workload may itself be using the last available cards.
+        if self.api.get(self._resource, spec.container_name) is None:
+            demand = ", ".join(
+                f"{count} × {cards}" for cards, count in sorted(requests.items(), reverse=True)
+            )
+            raise LaunchDeferred(
+                f"{reason}; need {per_pod} x {resource} on one node "
+                f"(pods × cards: {demand}; {total} cards total)",
+                WaitingFor.CARDS,
+            )
+
     def launch(self, spec: LaunchSpec) -> tuple[DeploymentHandle, str]:
         manifests = render_workload(spec, self.settings)
+        cards = _gpu_count(spec)
+        self._check_pool_capacity(
+            spec, _node_selector(spec, self.settings),
+            spec.allowed_nodes if self._mode == "deployment" else [],
+            self.card_request_resource(), {cards: 1} if cards else {},
+        )
         # apply, not create: idempotent, so a relaunch of the same run replaces
         # any stale objects rather than colliding on the name. A Service on the
         # cluster's fixed NodePort goes first: refused, nothing else is applied.
@@ -1482,8 +1691,8 @@ class K8sDriver(DeploymentDriver):
 
         Also how many cards are free right now, for people to read: what other
         pods hold is subtracted node by node, and nodes that take no new pods
-        (cordoned, not Ready) count as nothing free. Placement never relies on
-        it; whether a run is running or waiting is what its pod says.
+        (cordoned, not Ready) count as nothing free. This summary is for display.
+        Engine admission takes a fresh reading using the actual workload request.
         `gpu_free` is None when other namespaces' pods cannot be read.
         """
         selector = machine.node_selector or self.settings.k8s_node_selector
@@ -1509,11 +1718,7 @@ class K8sDriver(DeploymentDriver):
         held: dict[str, int] | None = None
         if nodes:
             try:
-                held = {}
-                for pod in self.api.list_cluster_pods():
-                    where = (pod.get("spec") or {}).get("nodeName")
-                    if where:
-                        held[where] = held.get(where, 0) + _pod_gpu_request(pod, resource)
+                held, _unbound = self._pod_gpu_holds(resource)
             except NotImplementedError:
                 held = None
             except Exception:
@@ -1598,23 +1803,30 @@ class K8sDriver(DeploymentDriver):
         }
 
     def _quota_limit(self) -> tuple[int, int] | None:
-        """(hard, used) of the namespace's tightest GPU quota; None when there
-        is none or it cannot be read."""
-        keys = (f"requests.{self.settings.k8s_gpu_resource}", self.settings.k8s_gpu_resource)
+        """(hard, used) of the namespace's tightest readable GPU quota."""
+        quotas = self._card_quotas(self.settings.k8s_gpu_resource)
+        return min(quotas or [], key=lambda limit: limit[0], default=None)
+
+    def _card_quotas(
+        self, resource: str, *, unscoped_only: bool = False
+    ) -> list[tuple[int, int]] | None:
+        keys = (f"requests.{resource}", resource)
         try:
             quotas = self.api.list("resourcequotas")
         except Exception:
             return None
-        found: tuple[int, int] | None = None
+        found = []
         for quota in quotas:
+            spec = quota.get("spec") or {}
+            if unscoped_only and (spec.get("scopes") or spec.get("scopeSelector")):
+                continue
             status = quota.get("status") or {}
             limits = status.get("hard") or (quota.get("spec") or {}).get("hard") or {}
             spent = status.get("used") or {}
             for key in keys:
                 if key in limits:
                     value = _quantity_int(limits[key])
-                    if found is None or value < found[0]:
-                        found = (value, _quantity_int(spent.get(key, 0)))
+                    found.append((value, _quantity_int(spent.get(key, 0))))
                     break
         return found
 
