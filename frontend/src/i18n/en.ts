@@ -1496,5 +1496,7 @@ export default {
     resume: 'Resume',
     stop: 'Stop',
     stopPrompt: 'Stop this workspace and release its GPUs?',
+    podError: 'Agent pod error',
+    agentStalled: 'Agent has not sent a heartbeat yet (stalled).',
   },
 }

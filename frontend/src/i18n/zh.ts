@@ -1476,6 +1476,8 @@ const zh: typeof en = {
     resume: '恢复',
     stop: '停止',
     stopPrompt: '停止该 workspace 并释放其占用的 GPU？',
+    podError: 'Agent Pod 启动失败',
+    agentStalled: 'Agent 尚未上报心跳（stalled）。',
   },
 }
 

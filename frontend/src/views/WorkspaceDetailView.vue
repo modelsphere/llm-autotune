@@ -301,6 +301,20 @@ onBeforeUnmount(() => {
     </div>
 
     <el-alert v-if="error" :title="error" type="error" show-icon class="mb" />
+    <el-alert
+      v-if="workspace?.agent?.pod?.error"
+      :title="`${t('workspaces.podError')}: ${workspace.agent.pod.error}`"
+      type="error"
+      show-icon
+      class="mb"
+    />
+    <el-alert
+      v-else-if="workspace?.agent?.stalled && isActive"
+      :title="t('workspaces.agentStalled')"
+      type="warning"
+      show-icon
+      class="mb"
+    />
 
     <el-tabs v-model="tab">
       <el-tab-pane :label="t('workspaces.artifacts')" name="artifacts">
