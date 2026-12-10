@@ -360,6 +360,8 @@ export default {
       "generated": "tokens generated",
       "held": "held",
       "image": "Image",
+      "job": "Job",
+      "liveLog": "Live log",
       "machine": "Machine",
       "measurement": "Measurement",
       "modelPath": "Model path",

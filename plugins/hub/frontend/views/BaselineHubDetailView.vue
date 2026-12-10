@@ -16,7 +16,7 @@ import { api } from '@/plugins/api'
 import { type BaselineMeasurement, type BaselineSubmission, type BaselineTrack, type FlagSpec } from '../types'
 import { BackLink } from '@/plugins/api'
 import BaselineSubmitDialog from '../components/BaselineSubmitDialog.vue'
-import { CampaignRuns } from '@/plugins/api'
+import { RunDrawer, RunList } from '@/plugins/api'
 import { FlagChips } from '@/plugins/api'
 import { CatalogExportDialog, type CatalogCandidate } from '@/plugins/api'
 import { useI18n } from '@/plugins/api'
@@ -41,6 +41,8 @@ const sub = ref<BaselineSubmission | null>(null)
 const track = ref<BaselineTrack | null>(null)
 const gpuTypes = ref<string[]>([])
 const evolveOpen = ref(false)
+/** The running run's drawer: its log, following it as it grows. */
+const liveLogOpen = ref(false)
 const canEvolve = computed(
   () => !!sub.value && (!sub.value.track_slug || track.value?.status === 'open'),
 )
@@ -537,7 +539,10 @@ onMounted(async () => {
             : t('baselineHub.detail.wholeMachine') }}</span></div>
         <div v-if="sub.machine_name"><span class="muted">{{ t('baselineHub.detail.machine') }}</span>
           <span>{{ sub.machine_name }}</span></div>
-        <div v-if="sub.campaign_id"><span class="muted">{{ t('baselineHub.detail.campaign') }}</span>
+        <div v-if="sub.job_id"><span class="muted">{{ t('baselineHub.detail.job') }}</span>
+          <span>#{{ sub.job_id }}</span>
+          <span v-if="sub.job_status" class="muted"> · {{ sub.job_status }}</span></div>
+        <div v-else-if="sub.campaign_id"><span class="muted">{{ t('baselineHub.detail.campaign') }}</span>
           <span>#{{ sub.campaign_id }}</span>
           <span v-if="sub.campaign_status" class="muted"> · {{ sub.campaign_status }}</span></div>
       </div>
@@ -556,19 +561,24 @@ onMounted(async () => {
       <div v-if="sub.notes" class="muted tiny">{{ sub.notes }}</div>
     </el-card>
 
-    <!-- The entry's runs, right here: an entry is a hidden one-config
-         campaign, and "running" alone sent readers off to find it. Each run
-         opens to its launch command, results, error and captured log. -->
-    <el-card v-if="sub.campaign_id" class="block" shadow="never">
+    <!-- The entry's runs, right here: "running" alone sent readers off to
+         find them. Its job measures it (an old entry, its hidden campaign);
+         each run opens to its launch, results, error and the log as it grows. -->
+    <el-card v-if="sub.job_id || sub.campaign_id" class="block" shadow="never">
       <template #header>
         <div class="measure-head">
           <b>{{ t('baselineHub.detail.runs') }}</b>
           <span v-if="sub.status === 'running' && sub.run_status" class="muted tiny">
             {{ sub.run_status }}<template v-if="sub.run_id"> · run #{{ sub.run_id }}</template>
           </span>
+          <span class="spacer" />
+          <el-button v-if="live && sub.run_id" size="small" type="primary" plain
+            @click="liveLogOpen = true">{{ t('baselineHub.detail.liveLog') }}</el-button>
         </div>
       </template>
-      <CampaignRuns :campaign-id="sub.campaign_id" :name="sub.name" />
+      <RunList :job-id="sub.job_id" :campaign-id="sub.job_id ? null : sub.campaign_id"
+        :name="sub.name" />
+      <RunDrawer v-model="liveLogOpen" :run-id="sub.run_id ?? null" :name="sub.name" />
     </el-card>
 
     <el-card v-for="m in sub.measurements ?? []" :key="m.id" class="block" shadow="never">

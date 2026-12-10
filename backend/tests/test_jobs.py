@@ -131,6 +131,11 @@ def test_a_job_launches_its_config_and_measures_it_with_no_campaign():
         assert context["benchmark_slug"] == "track-bench"
         assert context["contributor"] == "autotune:alice"
         assert context["hardware"]["cards_per_machine"] == 4
+        assert "source_url" not in context, "no public address, no way back"
+        sup.settings.public_ui_url = "https://autotune.example/"
+        # The way back from LLMBench: the run, opened on the runs page.
+        assert sup._bench_context(run)["source_url"] == (
+            f"https://autotune.example/runs?run={run.id}")
 
 
 def test_a_benchmark_that_ran_to_the_end_is_a_measurement_even_short_of_redlines():

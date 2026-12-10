@@ -91,6 +91,8 @@ export interface BaselineSubmission {
   failure_class: string
   error: string
   campaign_id: number | null
+  /** The job that measures it; an old entry has a campaign instead. */
+  job_id: number | null
   machine_name: string
   /** Why a queued submission has not started, in plain words — empty while a
    *  machine is ready and the next tick will place it. */
@@ -107,6 +109,7 @@ export interface BaselineSubmission {
   finished_at: string | null
   cards: number
   campaign_status: string
+  job_status: string
   run_id: number | null
   run_status: string
   latest_measurement: BaselineMeasurement | null

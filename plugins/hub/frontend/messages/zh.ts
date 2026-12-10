@@ -360,6 +360,8 @@ export default {
       "generated": "token 生成量",
       "held": "满足",
       "image": "镜像",
+      "job": "Job",
+      "liveLog": "实时日志",
       "machine": "机器",
       "measurement": "测量结果",
       "modelPath": "权重路径",

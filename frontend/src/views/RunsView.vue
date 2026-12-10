@@ -2,8 +2,10 @@
 import { apiErrorText } from '../utils/apiError'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, type Run } from '../api/client'
 import ListFilters from '../components/ListFilters.vue'
+import RunDrawer from '../components/RunDrawer.vue'
 import { useI18n } from '../i18n'
 import { useFirstLoad } from '../utils/load'
 import { usePoll } from '../utils/poll'
@@ -12,17 +14,64 @@ import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
 
 const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
 const runs = ref<Run[]>([])
 
 // The server filters: the list is the newest 200 runs, and a filter has to
-// reach past them to the runs it asks for.
-const { selected } = useQueryFilters(['status'])
+// reach past them to the runs it asks for. `job` and `campaign` narrow it to
+// one job's (or one old campaign's) runs: links arrive with them, and an old
+// /campaigns/:id link lands here as ?campaign=.
+const { selected } = useQueryFilters(['status', 'job', 'campaign'])
+
+/** The filter menu offers status only; job and campaign show as a tag. */
+const statusFilter = computed({
+  get: () => ({ status: selected.value.status ?? [] }),
+  set: (v: Record<string, string[]>) => { selected.value = { ...selected.value, status: v.status ?? [] } },
+})
+const scope = computed(() => {
+  const job = selected.value.job?.[0]
+  if (job) return { key: 'job', label: t('runs.job', { id: job }) }
+  const campaign = selected.value.campaign?.[0]
+  if (campaign) return { key: 'campaign', label: t('runs.campaignN', { id: campaign }) }
+  return null
+})
+function showJob(id: number) {
+  selected.value = { ...selected.value, job: [String(id)], campaign: [] }
+}
+function clearScope() {
+  selected.value = { ...selected.value, job: [], campaign: [] }
+}
 
 async function load() {
   const params = new URLSearchParams()
   for (const s of selected.value.status ?? []) params.append('status', s)
+  for (const j of selected.value.job ?? []) params.append('job_id', j)
+  for (const c of selected.value.campaign ?? []) params.append('campaign_id', c)
   runs.value = (await api.get('/runs', { params })).data
 }
+
+// -- one run, in a drawer; ?run=<id> opens it, so a run can be linked to -----
+const openId = ref<number | null>(null)
+const drawerOpen = ref(false)
+function queryRun(): number | null {
+  const id = Number(route.query.run)
+  return Number.isInteger(id) && id > 0 ? id : null
+}
+function openRun(run: Pick<Run, 'id'>) {
+  openId.value = run.id
+  drawerOpen.value = true
+  if (queryRun() !== run.id) void router.replace({ query: { ...route.query, run: String(run.id) } })
+}
+watch(drawerOpen, (isOpen) => {
+  if (isOpen || queryRun() == null) return
+  const { run: _closed, ...rest } = route.query
+  void router.replace({ query: rest })
+})
+watch(() => route.query.run, () => {
+  const id = queryRun()
+  if (id != null && (id !== openId.value || !drawerOpen.value)) openRun({ id })
+})
 
 const first = useFirstLoad(load)
 watch(selected, () => { page.value = 1; void load() }, { deep: true })
@@ -69,19 +118,25 @@ const poll = usePoll(load, 10000)
 onMounted(() => {
   void first.run()
   poll.start()
+  const linked = queryRun()
+  if (linked != null) openRun({ id: linked })
 })
 </script>
 
 <template>
   <div class="page">
     <h1 class="page-title">{{ t('runs.title') }}</h1>
-    <ListFilters v-model="selected" :fields="filterFields" />
-    <el-table :data="pageRows"
+    <div class="filters-row">
+      <el-tag v-if="scope" closable class="scope" @close="clearScope">{{ scope.label }}</el-tag>
+      <ListFilters v-model="statusFilter" :fields="filterFields" class="grow" />
+    </div>
+    <el-table :data="pageRows" class="clickable" @row-click="openRun"
       v-loading="first.loading" :empty-text="first.emptyText()">
       <el-table-column prop="id" :label="t('common.id')" width="70" />
       <el-table-column :label="t('runs.of')" min-width="200">
         <template #default="{ row }">
-          <span v-if="row.job_id">{{ t('runs.job', { id: row.job_id }) }}</span>
+          <a v-if="row.job_id" href="#" class="nav-link" :title="t('runs.onlyThisJob')"
+            @click.stop.prevent="showJob(row.job_id)">{{ t('runs.job', { id: row.job_id }) }}</a>
           <span v-else class="muted">{{ row.campaign_name || '—' }}</span>
         </template>
       </el-table-column>
@@ -125,9 +180,13 @@ onMounted(() => {
     </el-table>
     <el-pagination v-if="runs.length > PAGE" v-model:current-page="page" :page-size="PAGE"
       :total="runs.length" layout="total, prev, pager, next" class="pager" />
+    <RunDrawer v-model="drawerOpen" :run-id="openId" />
   </div>
 </template>
 
 <style scoped>
 .pager { margin-top: 12px; justify-content: flex-end; }
+.filters-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.filters-row .grow { flex: 1; }
+.clickable :deep(.el-table__row) { cursor: pointer; }
 </style>

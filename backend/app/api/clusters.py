@@ -243,10 +243,12 @@ async def _live_work(session: AsyncSession, cluster_id: int) -> dict:
     if not machines:
         return {"runs": [], "sessions": []}
     done = [s.value for s in TERMINAL_RUN_STATES]
+    # A job's run has no campaign: an inner join hid it, and with it the very
+    # work that makes a namespace or kind change strand pods.
     runs = (
         await session.execute(
             select(Run, Campaign.name)
-            .join(Campaign, Campaign.id == Run.campaign_id)
+            .outerjoin(Campaign, Campaign.id == Run.campaign_id)
             .where(Run.machine_id.in_(machines),
                    or_(Run.status.not_in(done), Run.teardown_pending.is_(True)))
             .order_by(Run.id)
@@ -263,7 +265,8 @@ async def _live_work(session: AsyncSession, cluster_id: int) -> dict:
     ).all()
     return {
         "runs": [
-            {"id": r.id, "campaign_id": r.campaign_id, "campaign": name,
+            {"id": r.id, "campaign_id": r.campaign_id, "job_id": r.job_id,
+             "campaign": name or (f"job {r.job_id}" if r.job_id is not None else ""),
              "machine": machines.get(r.machine_id, ""), "status": r.status,
              "teardown_pending": bool(r.teardown_pending),
              "started_at": r.started_at.isoformat() if r.started_at else None}

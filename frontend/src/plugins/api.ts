@@ -23,7 +23,10 @@ export { renderReport, type ReportInput } from '../report/render'
 // The building blocks of the platform's own pages, so a plugin's pages look
 // and behave like them: at-a-glance tiles, list filters, dialogs.
 export { default as BackLink } from '../components/BackLink.vue'
-export { default as CampaignRuns } from '../components/CampaignRuns.vue'
+// The runs of a job (or an old campaign) with their drawer; CampaignRuns is
+// the name plugins knew it by, and takes the same props it always did.
+export { default as RunList, default as CampaignRuns } from '../components/RunList.vue'
+export { default as RunDrawer } from '../components/RunDrawer.vue'
 export { default as CatalogExportDialog } from '../components/CatalogExportDialog.vue'
 export type { CatalogCandidate } from '../components/CatalogExportDialog.vue'
 export { default as ConfigChips } from '../components/ConfigChips.vue'

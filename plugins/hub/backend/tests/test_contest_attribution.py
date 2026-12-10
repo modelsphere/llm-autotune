@@ -144,10 +144,8 @@ def test_an_entry_with_no_chosen_name_falls_back_to_who_submitted(db):
 
 @pytest.fixture
 def ui_base(monkeypatch):
-    def _set(ui="", api=""):
-        settings = get_settings()
-        monkeypatch.setattr(settings, "public_ui_url", ui)
-        monkeypatch.setattr(settings, "public_api_url", api)
+    def _set(ui=""):
+        monkeypatch.setattr(get_settings(), "public_ui_url", ui)
     return _set
 
 
@@ -164,16 +162,6 @@ def test_a_trailing_slash_does_not_double_up(db, ui_base):
     track = _track(db)
     sub = _entry(db, campaign_id=11, track_id=track.id)
     assert attribution_for(db, 11)["source_url"].endswith(f"test/baseline-hub/{sub.id}")
-
-
-def test_the_api_address_is_never_borrowed_as_a_link(db, ui_base):
-    """public_api_url is the API container as GPU machines see it, and it
-    serves no page of the app. A link built from it would 404 — worse than no
-    link, because it reaches the contest board looking like it works."""
-    ui_base(api="http://autotune.example:28100")
-    track = _track(db)
-    _entry(db, campaign_id=11, track_id=track.id)
-    assert "source_url" not in attribution_for(db, 11)
 
 
 def test_a_platform_that_cannot_address_itself_sends_no_link(db, ui_base):

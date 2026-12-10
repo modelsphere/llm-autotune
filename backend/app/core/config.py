@@ -91,11 +91,11 @@ class Settings(BaseSettings):
     static_dir: str = ""
 
     # Where a person's BROWSER reaches this platform — the UI's own address
-    # (its nginx, port 28080 on the deploy stack), NOT `public_api_url`, which
-    # is the API container as GPU machines see it and serves no page of the
-    # app. Used to build links we hand to other systems: a run's page, carried
-    # through to the benchmark platform's submission list so a row there can
-    # point back at what produced it. Empty means no link is sent.
+    # (its nginx, port 28080 on the deploy stack), not the API container's,
+    # which serves no page of the app. Used to build links we hand to other
+    # systems: a run's page, carried through to the benchmark platform's
+    # submission list so a row there can point back at what produced it.
+    # Empty means no link is sent.
     public_ui_url: str = ""
 
     # The agent API (/api/agent/v1) and the Reports pages. Off by default: not

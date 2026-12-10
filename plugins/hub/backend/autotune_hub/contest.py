@@ -46,11 +46,9 @@ def entry_url(submission_id: int) -> str:
     """This entry's page in our own UI, or "" when we cannot address ourselves.
 
     `public_ui_url` is the browser's address for this platform, and the only
-    thing consulted: `public_api_url` is the address GPU machines use, and on
-    the deployed stack it belongs to the API container, which serves no page of
-    the app. Falling back to it would mint a link that 404s — worse than none,
-    because it reaches the contest board looking like it works. Unset means no
-    link, and the entry forwards as it always did.
+    thing consulted: a link guessed from anywhere else would 404 — worse than
+    none, because it reaches the contest board looking like it works. Unset
+    means no link, and the entry forwards as it always did.
     """
     base = (get_settings().public_ui_url or "").strip().rstrip("/")
     if not base:

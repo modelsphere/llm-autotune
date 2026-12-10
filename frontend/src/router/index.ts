@@ -13,6 +13,20 @@ export const router = createRouter({
     { path: '/datasets', component: () => import('../views/DatasetsView.vue') },
     { path: '/baselines', component: () => import('../views/BaselinesView.vue') },
     { path: '/runs', component: () => import('../views/RunsView.vue') },
+    // Campaign pages are gone, but links to them live on outside: LLMBench
+    // rows and catalog origins name /campaigns/:id (?run= for one run). They
+    // land on that campaign's runs, the run opened when one was named.
+    {
+      path: '/campaigns/:id(\\d+)',
+      redirect: (to) => ({
+        path: '/runs',
+        query: {
+          campaign: String(to.params.id),
+          ...(typeof to.query.run === 'string' ? { run: to.query.run } : {}),
+        },
+      }),
+    },
+    { path: '/campaigns', redirect: '/runs' },
     { path: '/resources', component: () => import('../views/ResourcesView.vue') },
     { path: '/api-keys', component: () => import('../views/ApiKeysView.vue') },
     // Admins only (its API refuses anyone else); reached from the user menu.

@@ -7,7 +7,9 @@ import { relativeTime } from '../utils/time'
 
 export interface LiveRun {
   id: number
-  campaign_id: number
+  campaign_id: number | null
+  job_id?: number | null
+  /** What it belongs to: its campaign's name, or "job N". */
   campaign: string
   machine: string
   status: string

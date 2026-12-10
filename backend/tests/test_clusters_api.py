@@ -292,6 +292,39 @@ async def test_kind_or_namespace_cannot_change_under_live_runs(client):
     assert (await client.put(f"/api/clusters/{created['id']}", json=same)).status_code == 200
 
 
+async def test_a_jobs_run_counts_as_live_work(client):
+    """A job's run has no campaign; joining runs to campaigns hid it, so the
+    kind or namespace could change under it and strand its pods."""
+    from app.control.orchestrator import jobs as job_book
+    from app.control.recipe.legacy import from_fields
+    from app.db.models import Run
+    from app.ledger import configs as ledger_configs
+
+    created = await _add(client)
+    async with client.factory() as session:
+        session.add(Machine(id=9, name="pool", host="", driver="k8s",
+                            cluster_id=created["id"], gpu_count=8))
+        await session.flush()
+
+        def job(s):
+            recipe = from_fields(engine="sglang", image="img", served_model_name="m",
+                                 engine_args={})
+            config = ledger_configs.record(s, recipe, {}, model="m", origin_kind="recipe")
+            return job_book.create_job(s, config=config, benchmark_slug="b",
+                                       machine_names=["pool"], model_path="/m",
+                                       actor="alice", origin_kind="api").id
+
+        job_id = await session.run_sync(job)
+        session.add(Run(id=12, job_id=job_id, machine_id=9, status="serving"))
+        await session.commit()
+    body = {"name": "gpu-cluster-a", "kubeconfig": "", "namespace": "elsewhere",
+            "workload_kind": "deployment"}
+    resp = await client.put(f"/api/clusters/{created['id']}", json=body)
+    assert resp.status_code == 409, resp.text
+    runs = [(r["id"], r["job_id"], r["campaign"]) for r in resp.json()["detail"]["runs"]]
+    assert runs == [(12, job_id, f"job {job_id}")]
+
+
 async def test_a_run_still_tearing_down_counts_as_live(client):
     created = await _cluster_with_a_live_run(client, status="failed", teardown_pending=True)
     body = {"name": "gpu-cluster-a", "kubeconfig": "", "namespace": "other",

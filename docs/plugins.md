@@ -258,10 +258,13 @@ behave like them:
   `error`, and a table's empty text while it loads), `PageLoading` (a
   spinner, or the error with a retry) and `all` (requests at once, not in a
   row);
-- **At a glance:** `FactTile`, `ScoreBars`, `ConfigChips`, `FlagChips`, the
-  status helpers (`campaignStatus`, `runStatus`, `failureLabel`);
-- **Forms:** `WorkloadPicker`, `NightlyWindow`, `InfoHint`;
-- **Runs and results:** `CampaignRuns`, `LogDialog`, `CatalogExportDialog`;
+- **At a glance:** `FactTile`, `ConfigChips`, `FlagChips`, the status
+  helpers (`runStatus`, `runLabel`, `isLive`, `failureLabel`);
+- **Forms:** `InfoHint`;
+- **Runs and results:** `RunList` (a job's runs, or an old campaign's;
+  `CampaignRuns` is the same component under its old name), `RunDrawer`
+  (one run: launch, results, error, and its log as it grows), `LogDialog`,
+  `CatalogExportDialog`;
 - **Links:** `LinkButton`, `BackLink`.
 
 Keep a plugin's forms to what most people change, and put the rest under an

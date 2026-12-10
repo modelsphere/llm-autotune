@@ -1923,8 +1923,13 @@ class Supervisor:
         else:
             context["contributor"] = f"autotune:{owner.username}" if owner else "autotune"
         ui = self.settings.public_ui_url.rstrip("/")
-        if ui and run.job_id is None:
-            context["source_url"] = f"{ui}/campaigns/{campaign.id}"
+        if ui:
+            # A job's run opens on the runs page; an old campaign's link
+            # redirects there too (the UI's /campaigns/:id route).
+            context["source_url"] = (
+                f"{ui}/runs?run={run.id}" if run.job_id is not None
+                else f"{ui}/campaigns/{campaign.id}"
+            )
         # What plugins add to the submission (`Plugin.submission_extras`): a
         # different listing name or way back, or fields of their own.
         if session is not None:
