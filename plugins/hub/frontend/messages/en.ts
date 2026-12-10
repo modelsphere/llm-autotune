@@ -692,6 +692,15 @@ export default {
     }
   },
   "nav": {
-    "baselineHub": "Baseline Hub"
+    "baselineHub": "Baseline Hub",
+    "tuningAgent": "TuningAgent"
+  },
+  "tuningAgent": {
+    "failed": "Could not read where the TuningAgent console is",
+    "howTo": "The address belongs to the install, not to this app: set AUTOTUNE_HUB_TUNING_AGENT_URL on the API to the console as a browser reaches it, and this tab leads there.",
+    "looking": "Looking up where the console is\u2026",
+    "none": "This install names no TuningAgent console.",
+    "opening": "Opening the TuningAgent console. If nothing happens, follow the link:",
+    "title": "TuningAgent"
   }
 }

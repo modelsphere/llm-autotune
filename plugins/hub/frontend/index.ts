@@ -1,5 +1,5 @@
-/** The Baseline Hub's frontend: tracks, entries, boards, and the contest
- *  token on the account page.
+/** The Baseline Hub's frontend: tracks, entries, boards, the contest token on
+ *  the account page, and the way out to the TuningAgent console.
  *
  *  Slots it fills: `account.cards` (the contest token) and
  *  `campaign-detail.sections` (enter a tuning winner in a track).
@@ -29,8 +29,14 @@ const plugin: FrontendPlugin = {
     { path: '/baseline-hub', component: () => import('./views/BaselineHubView.vue') },
     { path: '/baseline-hub/tracks/:slug', component: () => import('./views/BaselineTrackView.vue') },
     { path: '/baseline-hub/:id', component: () => import('./views/BaselineHubDetailView.vue') },
+    { path: '/tuning-agent', component: () => import('./views/TuningAgentView.vue') },
   ],
-  nav: [{ path: '/baseline-hub', label: 'nav.baselineHub', group: 'top', order: 10 }],
+  nav: [
+    { path: '/baseline-hub', label: 'nav.baselineHub', group: 'top', order: 10 },
+    // The agent console is a site of its own: the entry leads to a page that
+    // hands the browser over to wherever this install says it is.
+    { path: '/tuning-agent', label: 'nav.tuningAgent', group: 'top', order: 15 },
+  ],
   messages: { en, zh },
   slots: {
     'account.cards': ContestTokenCard,

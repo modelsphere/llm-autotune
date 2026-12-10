@@ -692,6 +692,15 @@ export default {
     }
   },
   "nav": {
-    "baselineHub": "基线中心"
+    "baselineHub": "基线中心",
+    "tuningAgent": "TuningAgent"
+  },
+  "tuningAgent": {
+    "failed": "读取 TuningAgent console 地址失败",
+    "howTo": "这个地址属于部署，不在前端代码里：在 API 上把 AUTOTUNE_HUB_TUNING_AGENT_URL 设成浏览器能访问的 console 地址，这个标签页就会跳过去。",
+    "looking": "正在查询 console 地址\u2026",
+    "none": "这个环境没有配置 TuningAgent console。",
+    "opening": "正在打开 TuningAgent console。如果没有反应，点下面的链接：",
+    "title": "TuningAgent"
   }
 }

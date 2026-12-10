@@ -85,6 +85,9 @@ def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
             "id": f"track:{track.slug}",
             "revision": len(hashes) or 1,
             "model": {"hf_id": track.model_name, "served_name": track.served_model_name},
+            # Where the weights are on the track's machines: what a job
+            # launches from, and what a workspace's target is checked against.
+            "model_path": track.model_path or "",
             "checkpoints": [],
             "card_type": track.gpu_type,
             "images": [{"tag": str(i.get("image") or ""), "digest": str(i.get("digest") or "")}
@@ -635,8 +638,6 @@ def track_target(db, slug: str) -> dict[str, Any] | None:
     target = _track(track, 0)["target"]
     for key in ("id", "revision", "track", "created_at"):
         target.pop(key, None)
-    # Where the weights are on the track's machines: what a job launches from.
-    target["model_path"] = track.model_path or ""
     return target
 
 

@@ -44,6 +44,7 @@ SUCCESSORS: dict[tuple[str, str], str] = {
     ("GET", "/api/baseline-hub/flag-catalog"): f"{_V1}/flags",
     ("GET", "/api/baseline-hub/leaderboard"): f"{_V1}/leaderboard",
     ("POST", "/api/baseline-hub/parse"): "/api/v1/configs/import",
+    ("GET", "/api/baseline-hub/tuning-agent"): f"{_V1}/tuning-agent",
 }
 
 _calls: Counter[tuple[str, str, str]] = Counter()

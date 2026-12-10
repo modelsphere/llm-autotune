@@ -1,0 +1,173 @@
+"""/api/v1/hub/tracks/{slug}/workspace: the body that creates a workspace on a
+track, and where the TuningAgent console is.
+
+Tuning a track is a native workspace, so the draft only names the track and the
+config its reference entry ran — the platform resolves the rest from the target.
+What matters here is that the body is one `POST /api/v1/workspaces` accepts, and
+that a track it cannot be filled from says why instead of answering a body that
+would be refused.
+"""
+
+from __future__ import annotations
+
+import json
+
+from app.plugin_api import ConfigRecord
+
+from autotune_hub.api import tuning_agent_link
+from autotune_hub.models import BaselineTrack
+from tests.test_baseline_tracks_api import (
+    IMAGE,
+    _measurement,
+    _open_track,
+    stack,  # noqa: F401
+)
+
+REPO, TAG = IMAGE.rsplit(":", 1)
+RECIPE = {
+    "engine": "sglang",
+    "chart": {"name": "sglang", "version": ">=0.8.0"},
+    "values": {
+        "image": {"repository": REPO, "tag": TAG},
+        "model": {"name": "Qwen3.8-27B", "gpus": "2"},
+        "extraArgs": ["--tp-size=2", "--mem-fraction-static=0.88"],
+    },
+    "image_digest": "",
+}
+TABLE = {"/opt/moe/E=256,N=256.json": '{"1": {"BLOCK_SIZE_M": 16}}'}
+WORKSPACE = "/api/v1/hub/tracks/qwen-a100/workspace"
+
+
+async def _config(factory) -> int:
+    async with factory() as s:
+        row = ConfigRecord(config_hash="sha256:reference", recipe=RECIPE, files={})
+        s.add(row)
+        await s.flush()
+        made = row.id
+        await s.commit()
+        return made
+
+
+async def _reference(factory, track_id, *, config_id=None, on_entry=None, files=None) -> int:
+    """The track's confirmed reference entry, measured. `on_entry` makes the
+    measurement the one that entry produced, which is how a measurement with no
+    config of its own still has the entry's."""
+    async with factory() as s:
+        m = _measurement(on_entry or 7, track_id, "reference", tpm=20000.0)
+        m.recipe, m.files, m.config_id = {}, files or {}, config_id
+        s.add(m)
+        await s.flush()
+        row = await s.get(BaselineTrack, track_id)
+        row.reference = {"measurement_id": m.id}
+        await s.commit()
+        return m.id
+
+
+async def test_the_draft_is_a_body_the_workspace_api_takes(stack):  # noqa: F811
+    http, factory, _ = stack
+    track = await _open_track(http)
+    config_id = await _config(factory)
+    await _reference(factory, track["id"], config_id=config_id)
+    r = await http.get(WORKSPACE)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # The whole body: the track by slug, and the config to start from. The
+    # model, cards, images, benchmark and redlines are the target's, which the
+    # platform resolves from the slug.
+    assert body["workspace"] == {
+        "target": {"track": "qwen-a100"},
+        "search": {"start": {"config": str(config_id)}},
+    }
+    assert body["warnings"] == []
+
+
+async def test_a_track_with_no_reference_says_what_to_name(stack):  # noqa: F811
+    http, _, _ = stack
+    await _open_track(http)
+    body = (await http.get(WORKSPACE)).json()
+    # No start config to be had: the target alone, and a warning rather than a
+    # body the workspace API would refuse.
+    assert body["workspace"] == {"target": {"track": "qwen-a100"}}
+    assert "no confirmed reference entry" in body["warnings"][0]
+    assert "search.start" in body["warnings"][0]
+
+
+async def test_a_reference_the_entry_knows_the_config_of(stack):  # noqa: F811
+    """A measurement from before configs were records still has its entry's."""
+    http, factory, _ = stack
+    track = await _open_track(http)
+    entry = await http.post("/api/baseline-hub/tracks/qwen-a100/submissions",
+                            json={"name": "reference", "image": IMAGE,
+                                  "recipe_text": json.dumps(RECIPE)})
+    assert entry.status_code == 201, entry.text
+    submitted = entry.json()
+    await _reference(factory, track["id"], on_entry=submitted["id"])
+    body = (await http.get(WORKSPACE)).json()
+    assert body["workspace"]["search"] == {"start": {"config": str(submitted["config_id"])}}
+
+
+async def test_a_reference_with_no_config_on_record_says_so(stack):  # noqa: F811
+    http, factory, _ = stack
+    track = await _open_track(http)
+    measurement_id = await _reference(factory, track["id"])
+    body = (await http.get(WORKSPACE)).json()
+    assert "search" not in body["workspace"]
+    assert f"measurement {measurement_id}" in body["warnings"][0]
+    assert "no config on record" in body["warnings"][0]
+
+
+async def test_a_config_this_install_does_not_hold_is_not_offered(stack):  # noqa: F811
+    """An id that would be refused at creation, with no hint why."""
+    http, factory, _ = stack
+    track = await _open_track(http)
+    await _reference(factory, track["id"], config_id=4242)
+    body = (await http.get(WORKSPACE)).json()
+    assert "search" not in body["workspace"]
+    assert "this install does not hold" in body["warnings"][0]
+
+
+async def test_files_the_reference_mounts_are_named(stack):  # noqa: F811
+    http, factory, _ = stack
+    track = await _open_track(http)
+    config_id = await _config(factory)
+    await _reference(factory, track["id"], config_id=config_id, files=TABLE)
+    body = (await http.get(WORKSPACE)).json()
+    assert body["workspace"]["search"] == {"start": {"config": str(config_id)}}
+    assert "mounts files" in body["warnings"][0]
+
+
+async def test_a_retired_track_is_a_warning_not_a_refusal(stack):  # noqa: F811
+    http, factory, _ = stack
+    track = await _open_track(http)
+    config_id = await _config(factory)
+    await _reference(factory, track["id"], config_id=config_id)
+    retired = await http.post("/api/baseline-hub/tracks/qwen-a100/retire")
+    assert retired.status_code == 200, retired.text
+    body = (await http.get(WORKSPACE)).json()
+    assert body["workspace"]["search"] == {"start": {"config": str(config_id)}}
+    assert any("the track is retired" in w for w in body["warnings"])
+
+
+async def test_an_unknown_track_is_a_v1_error(stack):  # noqa: F811
+    http, _, _ = stack
+    r = await http.get("/api/v1/hub/tracks/nope/workspace")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+
+
+async def test_the_console_link_is_on_v1_too(stack, monkeypatch):  # noqa: F811
+    http, _, _ = stack
+    monkeypatch.setenv(tuning_agent_link.ENV, "http://ta.example:32581/ ")
+    assert (await http.get("/api/v1/hub/tuning-agent")).json() == {
+        "url": "http://ta.example:32581",
+        "new_workspace": "http://ta.example:32581/new?track={slug}",
+    }
+    monkeypatch.delenv(tuning_agent_link.ENV)
+    assert (await http.get("/api/v1/hub/tuning-agent")).json() == {
+        "url": "", "new_workspace": ""}
+
+
+async def test_the_draft_needs_a_signed_in_caller(stack):  # noqa: F811
+    http, _, _ = stack
+    await _open_track(http)
+    r = await http.get(WORKSPACE, headers={"Authorization": ""})
+    assert r.status_code == 401

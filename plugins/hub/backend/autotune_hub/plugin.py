@@ -14,6 +14,7 @@ from autotune_hub.api import (
     tracks,
     tuning_agent_link,
     v1_hub,
+    v1_workspace,
 )
 from autotune_hub.api import (
     recipe_rules as recipe_rules_api,
@@ -38,6 +39,7 @@ plugin = Plugin(
         contest_token.router,
         agent_tracks.router,
         v1_hub.router,
+        v1_workspace.router,
     ),
     tick_steps=(check_weights, advance_hub),
     migrations=str(Path(__file__).parent / "migrations"),
