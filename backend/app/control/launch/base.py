@@ -275,6 +275,11 @@ class WaitingFor(StrEnum):
     """What a queued run waits for: the resource it starts on once freed."""
 
     CARDS = "cards"
+    # No node MATCHES what the pod asks for — a pool or product label it
+    # requires that nothing carries, a taint it does not tolerate. Cards are
+    # not the shortage, so waiting for one to free up is the wrong thing to be
+    # told: nothing frees up until the ask or the labels change.
+    PLACEMENT = "placement"
     # The cluster's one fixed NodePort (`service_nodeport`), held by another run
     # or another Service.
     NODE_PORT = "node_port"

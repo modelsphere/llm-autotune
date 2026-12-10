@@ -41,6 +41,7 @@ from app.control.launch.failures import (
     is_infrastructure,
     is_transient_placement,
     restart_kind,
+    waiting_kind_for,
 )
 from app.control.orchestrator import allocations as alloc_book
 from app.control.orchestrator import jobs as job_book
@@ -1636,19 +1637,21 @@ class Supervisor:
                 # Two clocks: a cold image pull gets a generous budget, the
                 # model load a tighter one from when its container started — so a
                 # slow first pull no longer trips a false ready_timeout.
-                timed_out, why, waiting = self._startup_timed_out(run, driver, handle)
+                timed_out, why, waiting, kind = self._startup_timed_out(run, driver, handle)
                 if timed_out:
                     self._capture_failure(
                         session, run, handle, failure_class="ready_timeout", error=why,
                     )
                 else:
-                    # Queued for cards, or no longer queued — either way say so
-                    # before the status transition, so a run that has been
-                    # waiting since 19:40 reads as waiting and not as a launch
-                    # that has been LAUNCHING for three hours.
-                    self._note_placement(
-                        session, run, waiting, WaitingFor.CARDS if waiting else "",
-                    )
+                    # Queued, or no longer queued — either way say so before
+                    # the status transition, so a run that has been waiting
+                    # since 19:40 reads as waiting and not as a launch that has
+                    # been LAUNCHING for three hours. WHAT it waits for comes
+                    # from the substrate: cards that are busy clear on their
+                    # own, a pod no node matches does not, and calling the
+                    # second one "waiting for cards" sent readers to look at a
+                    # busy cluster instead of at the labels.
+                    self._note_placement(session, run, waiting, kind if waiting else "")
                     if run.status == RunStatus.LAUNCHING.value:
                         self._transition(session, run, RunStatus.WAITING_READY)
                 # STARTING within budget → keep waiting
@@ -2523,7 +2526,7 @@ class Supervisor:
         started = _as_utc(run.started_at)
         return _now() - started > timedelta(minutes=self._ready_minutes(run))
 
-    def _startup_timed_out(self, run: Run, driver, handle) -> tuple[bool, str, str]:
+    def _startup_timed_out(self, run: Run, driver, handle) -> tuple[bool, str, str, str]:
         """Has a coming-up run overrun its budget — and if so, which one.
 
         Two clocks (see Settings.image_pull_timeout_minutes): while the pod is
@@ -2532,11 +2535,13 @@ class Supervisor:
         started. A substrate that cannot tell the phases apart ('unknown') keeps
         the old single ready-timeout.
 
-        Returns (timed_out, why, waiting): `waiting` is a human reason the run
-        is QUEUED rather than late — set only for placement the substrate calls
-        transient, which never times out at all."""
+        Returns (timed_out, why, waiting, kind): `waiting` is a human reason
+        the run is QUEUED rather than late — set only for placement the
+        substrate calls transient, which never times out at all — and `kind`
+        is the WaitingFor value it reads as (busy cards, or no matching node).
+        """
         if run.started_at is None:
-            return (False, "", "")
+            return (False, "", "", "")
         started = _as_utc(run.started_at)
         now = _now()
         try:
@@ -2551,8 +2556,8 @@ class Supervisor:
         if status.get("phase") == "running" and running_since is not None:
             if now - running_since > ready_limit:
                 return (True, f"engine not ready {ready_minutes} "
-                              "min after its container started", "")
-            return (False, "", "")
+                              "min after its container started", "", "")
+            return (False, "", "", "")
         if status.get("phase") == "pulling":
             # Ask the cluster why the pod is not running yet, from the first
             # half minute rather than only once the pull budget is spent: a pod
@@ -2565,9 +2570,9 @@ class Supervisor:
                     early = None
                 if early is not None:
                     if is_transient_placement(early[0]):
-                        return (False, "", early[1])
+                        return (False, "", early[1], waiting_kind_for(early[0]))
                     if early[0] == "unplaceable":
-                        return (True, early[1], "")
+                        return (True, early[1], "", "")
             if now - started > pull_limit:
                 # Prefer the substrate's own reason (e.g. the unschedulable pod's
                 # "0/N nodes available: …") over a generic timeout — a pod stuck
@@ -2587,15 +2592,15 @@ class Supervisor:
                     # SAYING what is happening; the machine's lease is the real
                     # bound, and drains the run like any other when it ends.
                     if is_transient_placement(reason[0]):
-                        return (False, "", reason[1])
-                    return (True, reason[1], "")
+                        return (False, "", reason[1], waiting_kind_for(reason[0]))
+                    return (True, reason[1], "", "")
                 return (True, f"pod still not running {self.settings.image_pull_timeout_minutes} "
-                              "min after launch (scheduling / image pull)", "")
-            return (False, "", "")
+                              "min after launch (scheduling / image pull)", "", "")
+            return (False, "", "", "")
         # Unknown substrate: the original single-timeout behaviour, unchanged.
         if now - started > ready_limit:
-            return (True, f"not ready after {ready_minutes} min", "")
-        return (False, "", "")
+            return (True, f"not ready after {ready_minutes} min", "", "")
+        return (False, "", "", "")
 
     def _record_result(self, session: Session, run: Run, source: str, outcome) -> None:
         result = Result(

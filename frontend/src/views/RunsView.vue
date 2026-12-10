@@ -11,6 +11,7 @@ import { useFirstLoad } from '../utils/load'
 import { usePoll } from '../utils/poll'
 import { useQueryFilters } from '../utils/queryFilters'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
+import { WAITING, WAITING_HINTS } from '../utils/waiting'
 import { duration, exactTime, relativeTime } from '../utils/time'
 
 const { t } = useI18n()
@@ -91,6 +92,17 @@ const filterFields = computed(() => [
   },
 ])
 
+// Why a live run has not started, on the row itself: a run queued for cards
+// clears on its own, a pod no node matches does not, and the list is where
+// someone notices either.
+function waitingLabel(run: Run): string {
+  return t(WAITING[run.waiting_for || 'cards'] ?? 'runs.waitingCards')
+}
+function waitingHint(run: Run): string {
+  const hint = t(WAITING_HINTS[run.waiting_for || 'cards'] ?? 'runs.waitingCardsHint')
+  return run.waiting_reason ? `${hint} ${run.waiting_reason}` : hint
+}
+
 async function stopRun(run: Run) {
   try {
     await ElMessageBox.confirm(
@@ -140,11 +152,16 @@ onMounted(() => {
           <span v-else class="muted">{{ row.campaign_name || '—' }}</span>
         </template>
       </el-table-column>
-      <el-table-column :label="t('common.status')" width="130">
+      <el-table-column :label="t('common.status')" min-width="190">
         <template #default="{ row }">
           <el-tag :type="runStatus(row.status).type" size="small">
             {{ runLabel(row.status) }}
           </el-tag>
+          <el-tooltip v-if="row.waiting_since && isLive(row.status)"
+            :content="waitingHint(row)" placement="top">
+            <el-tag size="small" type="warning" effect="plain" class="waiting">
+              {{ waitingLabel(row) }}</el-tag>
+          </el-tooltip>
         </template>
       </el-table-column>
       <el-table-column :label="t('runs.failure')" width="130">
@@ -189,4 +206,5 @@ onMounted(() => {
 .filters-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .filters-row .grow { flex: 1; }
 .clickable :deep(.el-table__row) { cursor: pointer; }
+.waiting { margin-left: 4px; }
 </style>

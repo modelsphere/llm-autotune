@@ -13,6 +13,7 @@ import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
 import { isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
+import { WAITING, WAITING_HINTS } from '../utils/waiting'
 import LogDialog from './LogDialog.vue'
 import RunDrawer from './RunDrawer.vue'
 
@@ -92,17 +93,13 @@ const logSources = computed<LogSource[]>(() =>
   })),
 )
 
-// What a queued run waits for, as its tag reads; the tooltip adds what the
-// cluster or the queue last said.
-const WAITING: Record<string, string> = {
-  cards: 'runs.waitingCards', node_port: 'runs.waitingPort', image: 'runs.waitingImage',
-}
+// What a queued run waits for, as its tag reads; the tooltip adds the hint and
+// what the cluster last said.
 function waitingLabel(run: Run): string {
   return t(WAITING[run.waiting_for || 'cards'] ?? 'runs.waitingCards')
 }
 function waitingHint(run: Run): string {
-  const hint = run.waiting_for === 'node_port' ? t('runs.waitingPortHint')
-    : run.waiting_for === 'image' ? t('runs.waitingImageHint') : t('runs.waitingCardsHint')
+  const hint = t(WAITING_HINTS[run.waiting_for || 'cards'] ?? 'runs.waitingCardsHint')
   return run.waiting_reason ? `${hint} ${run.waiting_reason}` : hint
 }
 

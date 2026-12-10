@@ -63,7 +63,7 @@ from app.control.launch.base import (
     smoke_check,
 )
 from app.control.launch.clusters import K8sClusterSettings, as_cluster, resolve_cluster
-from app.control.launch.failures import TRANSIENT_PLACEMENT_FAILURES
+from app.control.launch.failures import NO_MATCHING_NODE, TRANSIENT_PLACEMENT_FAILURES
 from app.control.launch.k8s_api import K8sApi, K8sError, get_k8s_api, port_taken
 from app.control.launch.locality import ANOTHER_CLUSTER, same_cluster, unreachable_by_name
 from app.core.config import Settings, get_settings
@@ -85,6 +85,9 @@ DEFAULT_ENV = {
 RUN_LABEL = "autotune.modelsphere.dev/run"
 MANAGED_LABEL = "autotune.modelsphere.dev/managed"
 HOSTNAME_LABEL = "kubernetes.io/hostname"
+
+# Label operators we can decide without guessing; Gt/Lt are skipped.
+_LABEL_OPERATORS = frozenset({"In", "NotIn", "Exists", "DoesNotExist"})
 # A policy container's Job and its pod. Distinct from RUN_LABEL: a policy is not
 # a run, and its pods must never be selected by an engine's log or state read.
 POLICY_LABEL = "autotune.modelsphere.dev/policy"
@@ -832,6 +835,80 @@ def _pod_allowed_nodes(pod: dict) -> set[str]:
     return out
 
 
+def _pod_label_requirements(pod: dict) -> list[tuple[str, str, list[str]]]:
+    """What the pod requires of a node's labels, as (key, operator, values).
+
+    Its own `nodeSelector` (each pair is an equality requirement) plus the
+    required node affinity's match expressions. The hostname key is left out:
+    `_pod_allowed_nodes` already answers that one, and it is the only
+    requirement we can check against node NAMES rather than labels.
+
+    Operators we cannot evaluate exactly (Gt, Lt) are dropped rather than
+    guessed — a requirement we misread would accuse the wrong label.
+    """
+    spec = pod.get("spec") or {}
+    out: list[tuple[str, str, list[str]]] = [
+        (key, "In", [str(value)])
+        for key, value in (spec.get("nodeSelector") or {}).items()
+        if key != HOSTNAME_LABEL
+    ]
+    terms = (
+        ((spec.get("affinity") or {}).get("nodeAffinity") or {})
+        .get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+    ).get("nodeSelectorTerms") or []
+    for term in terms:
+        for expr in term.get("matchExpressions") or []:
+            key, operator = str(expr.get("key") or ""), str(expr.get("operator") or "")
+            if key and key != HOSTNAME_LABEL and operator in _LABEL_OPERATORS:
+                out.append((key, operator, [str(v) for v in expr.get("values") or []]))
+    return out
+
+
+def _label_satisfies(carried: str | None, operator: str, values: list[str]) -> bool:
+    """Does a node carrying `carried` for the key (None = not labelled at all)
+    satisfy this requirement?"""
+    if operator == "In":
+        return carried in values
+    if operator == "NotIn":
+        return carried is not None and carried not in values
+    if operator == "Exists":
+        return carried is not None
+    return carried is None  # DoesNotExist
+
+
+def _unmet_requirement(
+    nodes: list[dict], requirements: list[tuple[str, str, list[str]]]
+) -> tuple[tuple[str, str, list[str]], dict[str, str]] | None:
+    """The first requirement NO candidate node satisfies, with what each of
+    them carries for that key instead; None when every requirement has at least
+    one node that meets it.
+
+    One requirement at a time on purpose: a pod can ask for several labels, and
+    naming the first unmet one with the values beside it is what a reader acts
+    on. "No node matches" alone is what sent people to the wrong page.
+    """
+    if not nodes:
+        return None
+    for key, operator, values in requirements:
+        labels = [((node.get("metadata") or {}).get("labels") or {}) for node in nodes]
+        if any(_label_satisfies(ls.get(key), operator, values) for ls in labels):
+            continue
+        carried = {
+            _node_name(node): str(ls.get(key)) if ls.get(key) is not None else "(unset)"
+            for node, ls in zip(nodes, labels, strict=True)
+        }
+        return ((key, operator, values), carried)
+    return None
+
+
+def _requirement_text(key: str, operator: str, values: list[str]) -> str:
+    if operator == "In":
+        return f"{key}={values[0]}" if len(values) == 1 else f"{key} in {sorted(values)}"
+    if operator == "NotIn":
+        return f"{key} not in {sorted(values)}"
+    return f"{key} {operator.lower()}"
+
+
 def _node_name(node: dict) -> str:
     return str((node.get("metadata") or {}).get("name") or "")
 
@@ -1273,6 +1350,21 @@ class K8sDriver(DeploymentDriver):
                     f"largest node matching {selector or 'this cluster'} has {biggest} "
                     "allocatable; no amount of waiting fits it",
                 )
+        # Cards are not the shortage: no node carries a label the pod requires.
+        # Name the label and what the candidate nodes carry instead — this is
+        # the difference between "the cluster is busy" (wait) and "this pod
+        # asks for something that moved" (change the ask or the labels).
+        unmet = _unmet_requirement(nodes, _pod_label_requirements(pod))
+        if unmet is not None:
+            (key, operator, values), carried = unmet
+            carries = ", ".join(f"{name} has {value}" for name, value in sorted(carried.items()))
+            return (
+                NO_MATCHING_NODE,
+                f"{message} — the pod requires "
+                f"{_requirement_text(key, operator, values)}, which no node it may use "
+                f"carries: {carries}. Waiting will not place it: change the ask or the "
+                "node labels",
+            )
         return ("unschedulable", message)
 
     def _event_failure(self, pod: dict) -> tuple[str, str] | None:

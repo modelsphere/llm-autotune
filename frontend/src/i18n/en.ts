@@ -272,6 +272,8 @@ export default {
     cards: '{n} card(s)',
     waitingCards: 'waiting for cards',
     waitingCardsHint: 'The cluster has no room for it yet; it starts on its own when cards free up. The run log has what the cluster said.',
+    waitingPlacement: 'no matching node',
+    waitingPlacementHint: "No node this run may use carries a label its pod requires, so the scheduler has nowhere to put it. This one does not clear on its own: the reason names the label and what the nodes carry instead.",
     waitingPort: 'waiting for the node port',
     waitingPortHint: 'The cluster lets one run be reached at a time on its node port; this one starts on its own once the port is free.',
     waitingImage: 'pulling the image',

@@ -18,6 +18,7 @@ import { useI18n } from '../i18n'
 import { usePoll } from '../utils/poll'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
+import { WAITING, WAITING_HINTS } from '../utils/waiting'
 import { toYaml } from '../utils/yaml'
 import CopyButton from './CopyButton.vue'
 
@@ -149,18 +150,11 @@ const tabs = computed(() => [
   ...(launchYaml.value ? [{ name: 'yaml', label: t('runs.launchConfigTab') }] : []),
 ])
 
-// What a queued run waits for, as its tag reads; the line beside it adds what
-// the cluster or the queue last said.
-const WAITING: Record<string, string> = {
-  cards: 'runs.waitingCards', node_port: 'runs.waitingPort', image: 'runs.waitingImage',
-}
-const waitingLabel = computed(() => t(WAITING[run.value?.waiting_for || 'cards'] ?? 'runs.waitingCards'))
-const waitingHint = computed(() => {
-  const r = run.value
-  const hint = r?.waiting_for === 'node_port' ? t('runs.waitingPortHint')
-    : r?.waiting_for === 'image' ? t('runs.waitingImageHint') : t('runs.waitingCardsHint')
-  return r?.waiting_reason ? `${hint} ${r.waiting_reason}` : hint
-})
+// What it waits for, as the tag and the hint beside it read.
+const waitingKind = computed(() => run.value?.waiting_for || 'cards')
+const waitingLabel = computed(() => t(WAITING[waitingKind.value] ?? 'runs.waitingCards'))
+const waitingHint = computed(() =>
+  t(WAITING_HINTS[waitingKind.value] ?? 'runs.waitingCardsHint'))
 
 function metricCount(metrics: Record<string, unknown> | undefined): number {
   return Object.keys(metrics ?? {}).length
@@ -198,9 +192,16 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
         </div>
         <div v-if="run.llmbench_submission_id"><span class="muted">LLMBench</span>
           <span class="mono">#{{ run.llmbench_submission_id }}</span></div>
-        <div v-if="run.waiting_since && isLive(run.status)" class="wide">
-          <el-tag size="small" type="warning" effect="plain">{{ waitingLabel }}</el-tag>
-          <span class="muted tiny"> {{ relativeTime(run.waiting_since) }} · {{ waitingHint }}</span>
+        <div v-if="run.waiting_since && isLive(run.status)" class="wide waiting">
+          <div>
+            <el-tag size="small" type="warning" effect="plain">{{ waitingLabel }}</el-tag>
+            <span class="muted tiny"> {{ relativeTime(run.waiting_since) }}</span>
+          </div>
+          <div class="muted tiny">{{ waitingHint }}</div>
+          <!-- The cluster's own words: which label does not match, and what
+               the nodes carry instead. That is the substance, so it gets a
+               line of its own rather than a tooltip nobody hovers. -->
+          <pre v-if="run.waiting_reason" class="mono block waiting-reason">{{ run.waiting_reason }}</pre>
         </div>
       </div>
 
@@ -294,6 +295,14 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
 }
 .facts .wide {
   grid-column: 1 / -1;
+}
+.waiting {
+  display: grid;
+  gap: 4px;
+}
+.waiting-reason {
+  max-height: 140px;
+  font-size: 11px;
 }
 .facts .muted {
   margin-right: 6px;

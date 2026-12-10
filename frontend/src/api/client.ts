@@ -563,8 +563,10 @@ export interface Run {
   created_at: string
   /** Set while the run is queued. */
   waiting_since?: string | null
-  /** What it waits for: cards, the cluster's one fixed NodePort, or its image. */
-  waiting_for?: '' | 'cards' | 'node_port' | 'image'
+  /** What it waits for: cards, the cluster's one fixed NodePort, its image, or
+   *  `placement` — no node matches a label its pod requires, which is the one
+   *  wait that does not clear on its own. */
+  waiting_for?: '' | 'cards' | 'node_port' | 'image' | 'placement'
   /** What the cluster or the queue last said about it. */
   waiting_reason?: string
   /** The k8s node its pod landed on, once it did. */

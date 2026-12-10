@@ -30,12 +30,20 @@ def _node(gpus: int):
     }
 
 
-def _unschedulable_pod(gpus_wanted: int):
+def _unschedulable_pod(gpus_wanted: int, node_selector: dict | None = None,
+                       affinity: list | None = None):
+    spec: dict = {"containers": [
+        {"resources": {"limits": {"nvidia.com/gpu": str(gpus_wanted)}}}
+    ]}
+    if node_selector:
+        spec["nodeSelector"] = node_selector
+    if affinity:
+        spec["affinity"] = {"nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [{"matchExpressions": affinity}]}}}
     return {
         "metadata": {"name": "autotune-run-7-abc"},
-        "spec": {"containers": [
-            {"resources": {"limits": {"nvidia.com/gpu": str(gpus_wanted)}}}
-        ]},
+        "spec": spec,
         "status": {"conditions": [
             {"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
              "message": "0/40 nodes available: insufficient nvidia.com/gpu"},
@@ -113,6 +121,75 @@ def test_asking_for_more_cards_than_any_node_has_is_hopeless():
     failure_class, message = driver.failure_reason(handle)
     assert failure_class == "unplaceable"
     assert "8 x nvidia.com/gpu" in message and "has 4" in message
+
+
+def test_a_pool_label_that_moved_is_named_with_what_the_node_carries():
+    """A resource-pool change relabels the nodes; a pod still asking for the old
+    pool matches nothing. It reads as "waiting for cards" unless the label is
+    named, and a reader then spends the evening looking at a busy cluster.
+
+    Seen for real: a device scheduler's pools were rearranged, the node a job
+    was pinned to moved into a new pool, and its pod went on asking for the old
+    one. The pinned node then failed the pool requirement while every other
+    node failed the hostname pin, so nothing could ever match — and the run sat
+    under "waiting for cards" until its lease drained it."""
+    driver, api, handle = _driver()
+    node = _node(8)
+    node["metadata"]["labels"] = {"scheduling.example.com/pool": "pool-b"}
+    api.nodes = [node]
+    api.pods = [_unschedulable_pod(4, node_selector={
+        "scheduling.example.com/pool": "pool-a"})]
+
+    failure_class, message = driver.failure_reason(handle)
+
+    # Transient: a label can come back, and failing a run needs proof.
+    assert failure_class == "no_matching_node"
+    assert "scheduling.example.com/pool=pool-a" in message
+    assert "gpu-a100-1 has pool-b" in message
+
+
+def test_a_required_affinity_is_checked_too_not_only_the_nodeselector():
+    """The pool ask usually arrives as an injected node affinity rather than a
+    nodeSelector, so both are read."""
+    driver, api, handle = _driver()
+    node = _node(8)
+    node["metadata"]["labels"] = {"scheduling.example.com/pool": "pool-b"}
+    api.nodes = [node]
+    api.pods = [_unschedulable_pod(4, affinity=[
+        {"key": "scheduling.example.com/pool", "operator": "In", "values": ["pool-a"]}])]
+
+    failure_class, message = driver.failure_reason(handle)
+    assert failure_class == "no_matching_node"
+    assert "scheduling.example.com/pool=pool-a" in message
+
+
+def test_a_label_the_node_does_carry_leaves_the_verdict_on_the_cards():
+    """The requirement is met, so nothing is accused: the pod is simply queued
+    behind a full node, and that is still a plain card wait."""
+    driver, api, handle = _driver()
+    node = _node(8)
+    node["metadata"]["labels"] = {"scheduling.example.com/pool": "pool-a"}
+    api.nodes = [node]
+    api.pods = [_unschedulable_pod(4, node_selector={
+        "scheduling.example.com/pool": "pool-a"})]
+
+    assert driver.failure_reason(handle) == (
+        "unschedulable", "0/40 nodes available: insufficient nvidia.com/gpu"
+    )
+
+
+def test_a_hostname_pin_is_left_to_the_node_check():
+    """The hostname key is the one requirement answered against node NAMES, so
+    the label check must not also accuse it — a pod pinned to the node it is
+    running on would otherwise be reported as asking for the impossible."""
+    driver, api, handle = _driver()
+    api.nodes = [_node(8)]  # named gpu-a100-1, carrying no labels at all
+    api.pods = [_unschedulable_pod(4, node_selector={
+        "kubernetes.io/hostname": "gpu-a100-1"})]
+
+    assert driver.failure_reason(handle) == (
+        "unschedulable", "0/40 nodes available: insufficient nvidia.com/gpu"
+    )
 
 
 def test_an_unreadable_node_list_leaves_the_run_waiting():

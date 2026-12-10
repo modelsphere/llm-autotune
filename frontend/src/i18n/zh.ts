@@ -263,6 +263,8 @@ const zh: typeof en = {
     cards: '{n} 张卡',
     waitingCards: '等待 GPU',
     waitingCardsHint: '集群暂时没有空闲的卡；有卡空出来时会自动开始。Run 日志里有集群给出的原因。',
+    waitingPlacement: '没有匹配的 node',
+    waitingPlacementHint: '这个 run 能用的 node 都不带 pod 要求的 label，调度器无处安放它。这种等待不会自行结束：下面的原因写明了是哪个 label，以及 node 实际带的值。',
     waitingPort: '等待 NodePort',
     waitingPortHint: '集群的 NodePort 同一时间只能给一个 run 使用；端口空出来时会自动开始。',
     waitingImage: '拉取镜像中',

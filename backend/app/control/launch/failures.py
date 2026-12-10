@@ -12,6 +12,8 @@ question: did the CONFIGURATION fail, or did the infrastructure?
 
 import re
 
+from app.control.launch.base import WaitingFor
+
 # The machine, the network or the registry misbehaved. A config is only ever
 # condemned by its own behaviour, never by flaky infrastructure, so these are
 # retried on a fresh placement and kept out of a search's model.
@@ -62,7 +64,27 @@ INFRASTRUCTURE_FAILURES = frozenset(
 # buys the right to ASK for a schedule, not a guarantee of one, and waiting is
 # what asking looks like. The outer bound is the machine's lease, not a timer:
 # when the lease ends the run is drained like any other.
-TRANSIENT_PLACEMENT_FAILURES = frozenset({"unschedulable"})
+# A pod no node matches: the same "not placed yet" from the scheduler's point
+# of view, but it does NOT clear on its own — a pool label that moved, a
+# product label nothing carries. Still transient (a label can come back, and
+# failing a run needs proof), but it must not be shown as a queue for cards:
+# that sent a reader looking at a busy cluster instead of at the labels.
+NO_MATCHING_NODE = "no_matching_node"
+
+TRANSIENT_PLACEMENT_FAILURES = frozenset({"unschedulable", NO_MATCHING_NODE})
+
+# What each transient placement is shown as waiting for.
+_WAITING_KINDS = {
+    "unschedulable": WaitingFor.CARDS,
+    NO_MATCHING_NODE: WaitingFor.PLACEMENT,
+}
+
+
+def waiting_kind_for(failure_class: str) -> str:
+    """A WaitingFor value for a transient placement class: cards that are busy,
+    or no node that matches at all. Anything else reads as cards, which is what
+    a queued run meant before the two were told apart."""
+    return _WAITING_KINDS.get(failure_class, WaitingFor.CARDS)
 
 # Not a failure either, and not the substrate's doing: WE withdrew the run.
 # A paused campaign gives its unplaced runs back so they stop competing for
