@@ -41,13 +41,14 @@ Prepare each GPU cluster with its admin kubeconfig:
 deploy/gpu-cluster.sh            # on the GPU cluster's context; --namespace NS
 ```
 
-It creates a namespace for engine and policy pods, a ServiceAccount allowed
-only to manage those (Deployments, Services, Jobs, TuningRuns) and read their
-pods, logs and events, read-only access to nodes, and a kubeconfig carrying
-only that account's token. It never grants write access to nodes: no cordon,
-label or taint. With `--count-free-cards` it may also list pods in every
-namespace, so the platform can show how many cards other workloads leave free;
-a pod listing includes other teams' pod specs, so it is off by default. On
+It creates a namespace for engine, policy, and hosted-agent pods, a
+ServiceAccount allowed to manage those (Deployments, StatefulSets, Services,
+Jobs, LLMServices, TuningRuns, ConfigMaps, Secrets, PVCs) and read their pods,
+logs and events, read-only access to nodes and cluster-wide pod listing (so the
+platform can show how many cards other workloads leave free), and a kubeconfig
+carrying only that account's token. It never grants write access to nodes: no
+cordon, label or taint. Pass `--no-count-free-cards` or `--no-host-agents` to
+omit cluster-wide pod listing or hosted-agent permissions. On
 **Resources ▸ Add GPU cluster**, upload the kubeconfig (encrypted at rest with
 `jwtSecret`) and register each GPU type as a pool, or each node as its own
 machine ([Node pools](guide/machines.md#node-pools)).
