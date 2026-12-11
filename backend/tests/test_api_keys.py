@@ -124,3 +124,41 @@ async def test_a_key_answers_who_am_i_and_stops_once_revoked(env):
     await http.delete(f"/api-keys/{key['id']}", headers=alice)
     r = await http.get("/auth/me", headers={"X-API-Key": key["secret"]})
     assert r.status_code == 401
+
+
+async def test_api_key_authenticates_user_and_admin_endpoints(env):
+    """Routes backed by get_current_user or require_admin accept X-API-Key
+    (and Bearer atk_…) with the key owner's role."""
+    http, _ = env
+    admin = await _register(http, "admin")
+    alice = await _register(http, "alice")
+    admin_key = await _mint(http, admin, "admin-cli")
+    alice_key = await _mint(http, alice, "alice-cli")
+
+    for hdr in (
+        {"X-API-Key": admin_key["secret"]},
+        {"Authorization": f"Bearer {admin_key['secret']}"},
+    ):
+        assert (await http.get("/machines", headers=hdr)).status_code == 200
+        assert (
+            await http.post(
+                "/campaigns/recipe",
+                json={"text": "vllm serve Qwen/Qwen3-8B --tensor-parallel-size 2"},
+                headers=hdr,
+            )
+        ).status_code == 200
+        assert (await http.get("/auth/users", headers=hdr)).status_code == 200
+
+    # A non-admin key passes get_current_user but is refused by require_admin.
+    alice_hdr = {"X-API-Key": alice_key["secret"]}
+    assert (await http.get("/machines", headers=alice_hdr)).status_code == 200
+    assert (await http.get("/auth/users", headers=alice_hdr)).status_code == 403
+
+    # Once revoked, the key is rejected with 401 everywhere.
+    await http.delete(f"/api-keys/{admin_key['id']}", headers=admin)
+    assert (
+        await http.get("/machines", headers={"X-API-Key": admin_key["secret"]})
+    ).status_code == 401
+    assert (
+        await http.get("/auth/users", headers={"X-API-Key": admin_key["secret"]})
+    ).status_code == 401

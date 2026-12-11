@@ -51,9 +51,9 @@ def create_token(user: User) -> str:
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    session: AsyncSession = Depends(get_async_session),
+async def _user_from_jwt(
+    credentials: HTTPAuthorizationCredentials | None,
+    session: AsyncSession,
 ) -> User:
     if credentials is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
@@ -69,12 +69,6 @@ async def get_current_user(
     ).scalar_one_or_none()
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unknown user")
-    return user
-
-
-async def require_admin(user: User = Depends(get_current_user)) -> User:
-    if user.role != UserRole.ADMIN.value:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
     return user
 
 
@@ -136,21 +130,34 @@ async def get_principal(
     falling through to the JWT path would answer it with "Not authenticated"
     rather than something it can act on.
     """
+    # A key may also come as a bearer token (`Authorization: Bearer atk_…`).
+    if not api_key and credentials is not None and apikeys.split(credentials.credentials):
+        api_key = credentials.credentials
     if api_key:
         principal = await _principal_from_key(api_key, session)
         if principal is not None:
             return principal
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or revoked API key")
-    user = await get_current_user(credentials, session)
+    user = await _user_from_jwt(credentials, session)
     return Principal(user=user, actor=user.username)
+
+
+async def get_current_user(
+    principal: Principal = Depends(get_principal),
+) -> User:
+    return principal.user
+
+
+async def require_admin(user: User = Depends(get_current_user)) -> User:
+    if user.role != UserRole.ADMIN.value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
+    return user
 
 
 async def require_admin_principal(
     principal: Principal = Depends(get_principal),
 ) -> Principal:
-    """Admin-only for endpoints a service key may also call: the key's OWNER
-    must be an admin. `require_admin` above understands browser sessions only,
-    which would lock an admin's own automation out of admin work."""
+    """Admin-only for endpoints that also record `principal.actor`."""
     if principal.user.role != UserRole.ADMIN.value:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
     return principal
