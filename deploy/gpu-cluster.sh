@@ -6,43 +6,39 @@
 #   deploy/gpu-cluster.sh                 create the namespace and a scoped account, write the kubeconfig
 #   deploy/gpu-cluster.sh remove          revoke the account (the namespace and its runs stay)
 #
-# The platform gets one namespace for its engine and policy pods, and a
-# ServiceAccount that may manage only those (Deployments, Services, Jobs,
-# TuningRuns), read their pods, logs and events, and read nodes, which is how
-# it registers the cluster's GPU nodes and their cards. It never writes a node.
-# The kubeconfig it writes carries only that account's token.
+# The platform gets one namespace for its engine, policy, and hosted-agent pods,
+# and a ServiceAccount that may manage those (Deployments, StatefulSets,
+# Services, Jobs, LLMServices, TuningRuns, ConfigMaps, Secrets, PVCs), read
+# their pods, logs and events, read nodes (to register GPU nodes and cards), and
+# list pods across namespaces (to report free cards per node). It never writes a
+# node. The kubeconfig it writes carries only that account's token.
 #
 # Options:
-#   --context NAME     the kubectl context of the GPU cluster (default: the current one)
-#   --namespace NS     the namespace engine pods run in (default: llm-autotune-runs).
-#                      Every name derives from it, so two platforms can share a
-#                      cluster by using two namespaces.
-#   --out FILE         where to write the kubeconfig (default: <namespace>.kubeconfig)
-#   --api-server URL   the API server address the platform should use, when it
-#                      reaches the cluster differently from this machine (e.g.
-#                      https://10.0.0.5:6443). The certificate is still checked
-#                      against the original name. A name this machine resolves
-#                      only through /etc/hosts is replaced by its address on
-#                      its own, since the platform's pods cannot resolve it, and
-#                      so is the loopback port of a kind or k3d cluster.
-#   --count-free-cards also let the account list pods in every namespace, so the
-#                      platform can show how many cards other workloads leave
-#                      free on each node. A pod listing includes other teams'
-#                      pod specs, so it is off unless asked for; without it the
-#                      free count reads "unknown".
-#   --host-agents      also let the account run hosted agents here: one StatefulSet
-#                      per workspace, with its Secret (the workspace token and
-#                      the LLM key) and its volume, in the same namespace. Off
-#                      unless asked for; re-run with it to add it to an
-#                      existing install.
-#   --yes              do not ask before acting on the cluster
+#   --context NAME          the kubectl context of the GPU cluster (default: the current one)
+#   --namespace NS          the namespace engine pods run in (default: llm-autotune-runs).
+#                           Every name derives from it, so two platforms can share a
+#                           cluster by using two namespaces.
+#   --out FILE              where to write the kubeconfig (default: <namespace>.kubeconfig)
+#   --api-server URL        the API server address the platform should use, when it
+#                           reaches the cluster differently from this machine (e.g.
+#                           https://10.0.0.5:6443). The certificate is still checked
+#                           against the original name. A name this machine resolves
+#                           only through /etc/hosts is replaced by its address on
+#                           its own, since the platform's pods cannot resolve it, and
+#                           so is the loopback port of a kind or k3d cluster.
+#   --no-count-free-cards   do not grant cluster-wide pod listing (other teams'
+#                           pod specs stay hidden, and free-card counts read
+#                           "unknown").
+#   --no-host-agents        do not grant StatefulSet/Secret/PVC permissions for
+#                           hosted agents in this namespace.
+#   --yes                   do not ask before acting on the cluster
 set -euo pipefail
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 command -v kubectl >/dev/null 2>&1 || die "kubectl is required"
 
-action=up context="" ns=llm-autotune-runs out="" yes=0 api_server="" free_cards=0 agents=0
+action=up context="" ns=llm-autotune-runs out="" yes=0 api_server="" free_cards=1 agents=1
 while [ $# -gt 0 ]; do
   case "$1" in
     remove) action=remove ;;
@@ -51,7 +47,9 @@ while [ $# -gt 0 ]; do
     --out|-o) [ $# -ge 2 ] || die "--out needs a value"; out=$2; shift ;;
     --api-server) [ $# -ge 2 ] || die "--api-server needs a value"; api_server=${2%/}; shift ;;
     --count-free-cards) free_cards=1 ;;
+    --no-count-free-cards) free_cards=0 ;;
     --host-agents) agents=1 ;;
+    --no-host-agents) agents=0 ;;
     --yes|-y) yes=1 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;

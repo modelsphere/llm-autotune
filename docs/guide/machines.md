@@ -112,8 +112,9 @@ warning for why), then its machines, namespace and GPU resource.
   the machine's total, and the GPU type when known.
   On a cluster, also the cards **free on the cluster**: those no pod holds, on
   nodes that take new pods. It needs the platform to read pods in every
-  namespace, which is off by default (`gpuCluster.countFreeCards` in the chart,
-  `gpu-cluster.sh --count-free-cards`); without it the count is not shown.
+  namespace, which `gpu-cluster.sh` grants by default (disable with
+  `--no-count-free-cards`; in the chart, enable `gpuCluster.countFreeCards`).
+  Without it the count is not shown.
   Then **pool · N nodes** for a node pool, the cluster's name, the host and
   the node group, when they apply.
 - **Notes**, on a line of their own.
