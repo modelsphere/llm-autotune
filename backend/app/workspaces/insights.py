@@ -53,6 +53,9 @@ UNCLASSIFIED = "unclassified"
 _RULES: list[tuple[str, str]] = [
     # Clearly not performance: serving plumbing, logging, adapters, inputs.
     (NOT_TUNING, r"^(host|port|api_key|admin_api_key|served_model_name|model|model_path|tokenizer_path|tokenizer_mode|revision|code_revision|trust_remote_code|download_dir|load_format|config_format|seed|random_seed|chat_template|completion_template|hf_chat_template_name|file_storage_path|weight_version|device|base_gpu_id|gpu_id_step|node_rank|nnodes_rank|dist_init_addr|dist_timeout|master_addr|master_port|tool_server|tool_call_parser|reasoning_parser|watchdog_timeout|soft_watchdog_timeout|crash_dump_folder|numa_node|gc_threshold|fastapi_root_path|uvicorn_access_log_exclude_prefixes)$|^(log_|ssl_|grpc_|otlp_|lora_|enable_lora|max_lora|max_loras|max_loaded_loras|debug_|trace_|enable_trace|kv_events|export_metrics|bucket_|mm_|limit_mm|enable_mm|media_|allowed_media|allowed_local_media|video_|hf_|sidecar|smg_|decoupled_spec_|kv_canary|disaggregation_|encoder_|remote_instance_|checkpoint_engine|modelexpress|weight_loader|weight_cache|custom_weight|delete_ckpt|decrypted_|dllm_|asr_|forward_pass_metrics|structured_outputs|watermark|pooler|profiler|logging|show_hidden|collect_detailed|enable_layerwise_nvtx|ray_workers|worker_cls|worker_extension|io_processor|logits_processors|reasoning_|override_generation|generation_config|model_loader|model_impl|model_class|model_config|json_model_override|tokens_only|shutdown_timeout|fault_tolerance|use_tqdm|pt_load|ignore_patterns|safetensors_|enable_sleep|sleep_)|(_metrics|_metrics_.*|_stats|_logging|_log_level|_parser|_template)$|metrics$|enable_metrics|enable_cache_report|stream_response_default_include_usage|enable_return_|return_hidden|enable_request_time|decode_log_interval|show_time_cost|enable_memory_saver|enable_weights_cpu_backup|enable_custom_logit_processor|enable_deterministic|enable_streaming_session|incremental_streaming_output|stream_output|skip_server_warmup|warmups|enable_http2|http2_|enable_multimodal|is_embedding|enable_tower_connector|default_mm|fully_sharded_loras|specialize_active_lora|experts_shared_outer_loras|lora$"),  # noqa: E501
+    ("communication", r"^env\.(deepep_)?hccl_"),
+    ("memory and KV cache", r"^env\.pytorch_npu_alloc_conf$"),
+    ("kernels and backends", r"mlapo|fia_nz|npu_use_multi_stream"),
     ("speculative decoding", r"^speculative|^num_speculative|eagle|^spec_|draft|^ngram|replayssm_spec"),  # noqa: E501
     ("kernels and backends", r"_backend$|^backend$|attention_backend"),
     ("MoE experts", r"eplb|expert_location|expert_placement|redundant_expert|ep_dispatch|expert_distribution|shared_experts?_fusion|moe_runner|moe_a2a|deepep|ep_num|elastic_ep|expert_backup|balancedness|^num_experts|^kt_|enable_moe|fuseep|max_ep_size|ep_join"),  # noqa: E501
@@ -328,10 +331,13 @@ def image_flags(row: EngineVocabulary | None) -> dict[str, str] | None:
     return out
 
 
-def save_directions(session: Session, image: str, answers: dict[str, str]) -> int:
+def save_directions(session: Session, image: str, answers: dict[str, str],
+                    ws: Workspace | None = None) -> int:
     """Keep the agent's classification of an image's flags. Only flags the
     image has, and only into a known direction (or NOT_TUNING)."""
-    row = vocabulary(session, image)
+    from app.workspaces import engines
+
+    row = engines.scoped_row(session, ws, image) if ws else vocabulary(session, image)
     if row is None:
         raise ValueError(f"no vocabulary for image {image!r}: it has not been read yet")
     allowed = {*DIRECTION_NAMES, NOT_TUNING}
@@ -363,7 +369,18 @@ def directions(session: Session, ws: Workspace, image: str | None = None,
     start = session.get(ConfigRecord, int(ws.search["start"]))
     base_image = image_of(start)
     image = image or base_image
-    flags = image_flags(vocabulary(session, image))
+    from app.workspaces import engines
+
+    hw = engines.hardware(session, ws)
+    from app.control.engines import vocabulary as vocab
+
+    row = engines.scoped_row(session, ws, image)
+    flags = image_flags(row)
+    if row and flags and hw["card_type"]:
+        visible = vocab.annotate(vocab.from_row(row), hw["card_type"])
+        keys = {normal_flag(("env." if e["kind"] == "env" else "") + e["name"])
+                for e in visible}
+        flags = {key: d for key, d in flags.items() if key in keys}
     known = {f: d for f, d in (flags or {}).items()}
     levers = ws.search.get("levers") or {}
     precision_allowed = bool((levers.get("precision") or {}).get("allowed"))
@@ -427,6 +444,8 @@ def directions(session: Session, ws: Workspace, image: str | None = None,
         image_list = sorted(in_image.get(name, []))
         out_groups.append({
             "name": name,
+            "display_name": ("NPU graphs and compilation" if hw["vendor"] == "ascend"
+                             and name == "CUDA graphs and compilation" else name),
             "flags": image_list,
             "tried": g is not None,
             "configs": len(g["configs"]) if g else 0,

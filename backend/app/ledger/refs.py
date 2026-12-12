@@ -67,7 +67,7 @@ def build(session: Session, ref: Any, *, path: str = "/config") -> tuple[Recipe,
         if not isinstance(doc, dict):
             raise RefRefused(422, "invalid", "a document is an object", f"{path}/document")
         files = doc.get("files") or {}
-        if isinstance(files, list):
+        if not isinstance(files, dict):
             raise RefRefused(422, "invalid", "a document's files are {path: content} here "
                              "(the digests a config shows cannot be launched)",
                              f"{path}/document/files")
@@ -98,6 +98,8 @@ def build(session: Session, ref: Any, *, path: str = "/config") -> tuple[Recipe,
         if ref.get("image"):
             recipe = with_image(recipe, str(ref["image"]))
         files = dict(base.files or {})
+        if not isinstance(ref.get("files") or {}, dict):
+            raise RefRefused(422, "invalid", "files must be an object", f"{path}/files")
         for name, content in (ref.get("files") or {}).items():
             if content is None:
                 files.pop(name, None)

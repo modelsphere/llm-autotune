@@ -626,15 +626,17 @@ def advance(session: Session) -> list[Workspace]:
     return started
 
 
-def images_and_model(session: Session, ws: Workspace) -> tuple[str, list[str], str]:
-    """What the platform reads for a workspace's agent: the engine, the start
-    config's image and the target's others, and where the weights are."""
+def engine_images(session: Session, ws: Workspace) -> list[tuple[str, str]]:
+    """Keep the base's engine with each image. Target-only tags use the start engine."""
     from app.workspaces import insights
 
-    start = session.get(ConfigRecord, int(ws.search["start"]))
-    doc = target_document(session, ws)
-    images = [insights.image_of(start), *[i["tag"] for i in doc.get("images") or []]]
-    return start.engine, list(dict.fromkeys(i for i in images if i)), doc.get("model_path") or ""
+    bases = [session.get(ConfigRecord, int(key))
+             for key in [ws.search["start"], *ws.search.get("bases", [])]]
+    pairs = [(row.engine, insights.image_of(row)) for row in bases]
+    tags = {tag for _, tag in pairs}
+    pairs.extend((bases[0].engine, i["tag"]) for i in target_document(session, ws).get("images", [])
+                 if i["tag"] not in tags)
+    return list(dict.fromkeys(pair for pair in pairs if pair[1]))
 
 
 def _advance_one(session: Session, ws: Workspace) -> None:
@@ -781,9 +783,9 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; jobs run while it is running",
                                code="state_conflict", status=409)
-    one_pod(config)
-    if not final:
-        check_levers(session, ws, config)
+    from app.workspaces import preflight
+
+    preflight.validate(session, ws, config)
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
@@ -827,8 +829,9 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
     if ws.status != WorkspaceStatus.RUNNING.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; deployments run while it is running",
                                code="state_conflict", status=409)
-    one_pod(config)
-    check_levers(session, ws, config)
+    from app.workspaces import preflight
+
+    preflight.validate(session, ws, config)
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
@@ -1253,6 +1256,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         "id": str(ws.id),
         "name": ws.name,
         "owner": ws.owner,
+        "engine_api": 1,
         "labels": list(ws.labels or []),
         "status": ws.status,
         "outcome": ws.outcome or None,
@@ -1373,8 +1377,8 @@ def model_facts(session: Session, ws: Workspace) -> dict[str, Any]:
     target's weights; read when the workspace starts."""
     from app.db.models import ModelConfig
 
-    _engine, _images, path = images_and_model(session, ws)
     doc = target_document(session, ws)
+    path = doc.get("model_path") or ""
     row = session.scalars(select(ModelConfig).where(ModelConfig.model_path == path)
                           .order_by(ModelConfig.id.desc()).limit(1)).first() if path else None
     return {

@@ -355,13 +355,16 @@ class Supervisor:
                 None, DeploymentDriver.run_in_image
             ):
                 return
-            engine, images, model_path = workspaces.images_and_model(session, ws)
-            for image in images:
-                if vocabulary_store.needs_reading(session, engine, image):
+            images = workspaces.engine_images(session, ws)
+            model_path = workspaces.target_document(session, ws).get("model_path") or ""
+            accelerator = vocabulary_store.accelerator_of(info)
+            for engine, image in images:
+                if vocabulary_store.needs_reading(session, engine, image, accelerator):
                     vocabulary_store.in_background(
-                        self.session_factory, ("image", image),
-                        lambda image=image: EngineVocabulary(**vocabulary_store.read_image(
-                            driver, info, engine, image)),
+                        self.session_factory, (f"image:{engine}:{accelerator}", image),
+                        lambda engine=engine, image=image: EngineVocabulary(
+                            **vocabulary_store.read_image(driver, info, engine, image)
+                        ),
                     )
             if images and model_path and vocabulary_store.needs_model_reading(
                 session, model_path
@@ -369,7 +372,7 @@ class Supervisor:
                 vocabulary_store.in_background(
                     self.session_factory, ("model", model_path),
                     lambda: ModelConfig(**model_facts.read_model(
-                        driver, info, images[0], model_path,
+                        driver, info, images[0][1], model_path,
                         self.settings.engine_vocab_timeout_seconds)),
                 )
         except Exception:  # noqa: BLE001 - an extra, never a reason to fail a workspace
@@ -1630,6 +1633,15 @@ class Supervisor:
                 # teardown there is nothing left to ask, and asking every tick
                 # would put an ssh round-trip on the readiness poll.
                 self._snapshot_environment(run, handle)
+                if run.job_id and run.job.workspace_id:
+                    from app.workspaces.engines import placement_error
+
+                    problem = placement_error(session, run.job, run.env_snapshot or {})
+                    if problem:
+                        self._capture_failure(
+                            session, run, handle, failure_class="configuration", error=problem,
+                        )
+                        return
                 self._transition(session, run, RunStatus.HEALTH_CHECK)
             elif state == DeploymentState.CRASHED:
                 self._capture_failure(session, run, handle)
@@ -2504,6 +2516,7 @@ class Supervisor:
             run.machine.gpu_type if run.machine is not None else ""
         )
         if card_type:
+            snapshot["card_type_source"] = "driver" if snapshot.get("card_type") else "machine"
             snapshot["card_type"] = card_type
         snapshot["gpu_indices"] = list(run.gpu_indices or [])
         run.env_snapshot = snapshot

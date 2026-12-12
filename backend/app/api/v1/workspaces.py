@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import shlex
-from typing import Any
+import sqlite3
+from typing import Any, Literal
 
 import anyio
 import httpx
@@ -24,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.api.v1 import ApiError
 from app.api.v1.jobs import config_ref
 from app.api.v1.jobs import out as job_out
+from app.control.engines import references
 from app.control.launch import MachineInfo, get_driver
 from app.control.launch.base import DeploymentHandle
 from app.control.orchestrator import jobs as job_book
@@ -45,7 +47,7 @@ from app.db.models import (
 )
 from app.evaluation.llmbench import LLMBenchClient
 from app.reporting.run_log import read_run_log
-from app.workspaces import artifacts, core, hosting, insights, vitals
+from app.workspaces import artifacts, core, engines, hosting, insights, vitals
 from app.workspaces import targets as target_book
 
 router = APIRouter(tags=["Workspaces"])
@@ -556,6 +558,110 @@ def _deployment(session: Session, ws: Workspace, deployment_id: str) -> Job:
     return row
 
 
+# -- workspace engine references and launch preview ----------------------------------
+
+
+def _engine_input(session, workspace_id, principal, base, image, deployment):
+    ws = _visible(session, workspace_id, principal)
+    job = _deployment(session, ws, deployment) if deployment else None
+    try:
+        recipe, mounted = engines.resolve(session, ws, base, image, job)
+    except ValueError as exc:
+        raise ApiError(422, "invalid", str(exc)) from exc
+    run = core.engine_run(session, job) if job else None
+    return ws, recipe, mounted, (run.env_snapshot if run else None)
+
+
+@router.get("/workspaces/{workspace_id}/engine/context")
+async def engine_context(workspace_id: int, base: str = "", image: str = "", deployment: str = "",
+                         db: AsyncSession = Depends(get_async_session),
+                         principal: Principal = Depends(get_principal)):
+    def read(session: Session):
+        ws, recipe, mounted, snapshot = _engine_input(session, workspace_id, principal,
+                                            base, image, deployment)
+        return {"base": base or (None if deployment else "start"), "deployment": deployment or None,
+                **engines.context(session, ws, recipe, mounted, snapshot)}
+
+    return await db.run_sync(read)
+
+
+@router.get("/workspaces/{workspace_id}/engine/vocabulary")
+async def engine_vocabulary(workspace_id: int, base: str = "", image: str = "",
+                            deployment: str = "", kind: str = Query("", pattern="^(|flag|env)$"),
+                            query: str = Query("", max_length=200), direction: str = "",
+                            level: str = Query("", pattern="^(|high|mid|low|unknown)$"),
+                            limit: int = Query(200, ge=1, le=1000), offset: int = Query(0, ge=0),
+                            db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    def read(session: Session):
+        ws, recipe, _, snapshot = _engine_input(
+            session, workspace_id, principal, base, image, deployment)
+        return engines.flags(session, ws, recipe, kind=kind, query=query, direction=direction,
+                             level=level, limit=limit, offset=offset, snapshot=snapshot)
+
+    return await db.run_sync(read)
+
+
+@router.get("/workspaces/{workspace_id}/engine/{kind}")
+async def engine_reference(workspace_id: int, kind: Literal["docs", "source"], op: str,
+                           base: str = "", image: str = "", deployment: str = "",
+                           component: str = "", revision: str = "", path: str = "",
+                           pattern: str = "", start: int = 1, lines: int = 30,
+                           limit: int = Query(20, alias="max"),
+                           db: AsyncSession = Depends(get_async_session),
+                           principal: Principal = Depends(get_principal)):
+    context = await engine_context(workspace_id, base, image, deployment, db, principal)
+    try:
+        result = await anyio.to_thread.run_sync(lambda: references.lookup(
+            context["references"], kind, op, component=component, revision=revision, path=path,
+            pattern=pattern, start=start, lines=lines, limit=limit))
+    except ValueError as exc:
+        raise ApiError(422, "invalid", str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise ApiError(503, "unavailable", "reference index unavailable or timed out") from exc
+    return {"base": context["base"], "deployment": context["deployment"],
+            "engine": context["engine"], "image": context["image"], **result}
+
+
+@router.post("/workspaces/{workspace_id}/configs/check")
+async def workspace_check(workspace_id: int, body: dict[str, Any] = Body(...),
+                          db: AsyncSession = Depends(get_async_session),
+                          principal: Principal = Depends(get_principal)):
+    from app.api.v1 import configs
+    from app.control.recipe.campaign import config_hash
+    from app.control.recipe.shape import shape
+    from app.ledger import refs
+    from app.workspaces import preflight
+
+    def preview(session: Session):
+        ws = _visible(session, workspace_id, principal)
+        ref = body.get("config")
+        try:
+            recipe, files, row = refs.build(session, ref)
+            if row is None:
+                base = session.get(ConfigRecord, int(ref["from"])) if "from" in ref else None
+                row = ConfigRecord(recipe=recipe.model_dump(), files=files, engine=recipe.engine,
+                                   gpu_type=base.gpu_type if base else "")
+            details = preflight.validate(session, ws, row)
+            if not details:
+                return configs.check(session, ref, body.get("cards"))
+            count = shape(recipe).total_gpus
+            if body.get("cards") not in (None, count):
+                raise core.WorkspaceRefused(f"expected {count} cards")
+            return {"ok": True, "problems": [], "cards": count, "image": recipe.image,
+                    "engine": recipe.engine, "flags": recipe.flags(), "env": recipe.env(),
+                    "files": sorted(files), "config_hash": config_hash(recipe, files), **details}
+        except refs.RefRefused as exc:
+            return {"ok": False, "problems": [{"path": exc.path, "message": str(exc)}]}
+        except core.WorkspaceRefused as exc:
+            return {"ok": False, "problems": exc.problems or [
+                {"path": "/config", "message": str(exc)}]}
+        except (TypeError, ValueError, AttributeError, KeyError) as exc:
+            return {"ok": False, "problems": [{"path": "/config", "message": str(exc)}]}
+
+    return await db.run_sync(preview)
+
+
 @router.get("/workspaces/{workspace_id}/deployments", summary="Engines kept up on the allocation")
 async def list_deployments(workspace_id: int, live: bool = False,
                            db: AsyncSession = Depends(get_async_session),
@@ -773,8 +879,11 @@ async def workspace_noise(workspace_id: int, db: AsyncSession = Depends(get_asyn
 async def workspace_directions(workspace_id: int, image: str | None = None,
                                db: AsyncSession = Depends(get_async_session),
                                principal: Principal = Depends(get_principal)):
-    return await db.run_sync(
-        lambda s: insights.directions(s, _visible(s, workspace_id, principal), image))
+    try:
+        return await db.run_sync(
+            lambda s: insights.directions(s, _visible(s, workspace_id, principal), image))
+    except core.WorkspaceRefused as exc:
+        raise _refused(exc) from exc
 
 
 @router.put("/workspaces/{workspace_id}/insights/directions",
@@ -792,7 +901,9 @@ async def classify_directions(workspace_id: int, body: dict[str, Any] = Body(...
         image = body.get("image") or insights.image_of(
             session.get(ConfigRecord, int(ws.search["start"])))
         try:
-            saved = insights.save_directions(session, image, answers)
+            saved = insights.save_directions(session, image, answers, ws)
+        except core.WorkspaceRefused as exc:
+            raise _refused(exc) from exc
         except ValueError as exc:
             raise ApiError(422, "invalid", str(exc),
                            [{"path": "/directions", "message": "not accepted"}]) from exc
