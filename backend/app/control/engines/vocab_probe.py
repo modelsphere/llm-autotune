@@ -262,26 +262,30 @@ def vllm_env(root, notes):
     return entries
 
 
-def vllm_parser(notes):
+def vllm_parser(notes, probe):
     # vllm writes help text only when the command line asks for help, and
     # decides on import: ask, before anything of vllm is imported.
     if not any("--help" in a for a in sys.argv):
         sys.argv.append("--help")
-    # vllm's parser asks the platform for its defaults, and with no card
-    # visible (this probe never takes one) nothing is detected: read them as
-    # the CUDA platform would, which is what campaigns run on.
+    # The parser asks the active platform for defaults even in a cardless probe.
     import vllm.platforms as platforms
 
-    if not getattr(platforms.current_platform, "device_type", ""):
+    device = getattr(platforms.current_platform, "device_type", "")
+    probe["defaults_platform"] = device or "unknown"
+    if probe["accelerator"] == "ascend" and device != "npu":
+        raise RuntimeError(f"Ascend platform not active (device={device!r}), defaults unknown")
+    if not device and probe["accelerator"] == "nvidia":
         try:
             from vllm.platforms.cuda import CudaPlatform
 
             platforms.current_platform = CudaPlatform()
+            probe["defaults_platform"] = "cuda"
             notes.append("no GPU in the probe: flags read with the CUDA platform's defaults")
         except Exception:  # no CUDA driver library in the container either
             from vllm.platforms.cpu import CpuPlatform
 
             platforms.current_platform = CpuPlatform()
+            probe["defaults_platform"] = "cpu"
             notes.append("no CUDA driver in the probe: flags read with the CPU platform's "
                          "defaults, a few of which differ on GPUs")
     try:
@@ -398,10 +402,51 @@ def version_of(dist):
         return ""
 
 
-def main(engine):
+def plugin_env(root):
+    # Plugin releases use both an env registry and direct environment reads.
+    found = {}
+    marker = re.compile(r"""["'](VLLM_(?:ASCEND|NPU)_[A-Z0-9_]+)["']""")
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            if not name.endswith(".py") or os.path.islink(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    source = f.read()
+            except (OSError, UnicodeError):
+                continue
+            for match in marker.finditer(source):
+                key = match.group(1)
+                if not re.search(r"(?:environ|getenv|env_var)\s*(?:\.get)?[\[(]\s*$",
+                                 source[max(0, match.start()-50):match.start()]) and not (
+                    name == "envs.py" and source[match.end():].lstrip().startswith(":")
+                ):
+                    continue
+                line = source.count("\n", 0, match.start()) + 1
+                where = f"vllm_ascend/{os.path.relpath(path, root)}:{line}"
+                found.setdefault(key, {"kind": "env", "name": key, "where": where,
+                                       "section": "Ascend", "default": None})
+    return list(found.values())
+
+
+def main(engine, accelerator="unknown"):
     notes, entries, status = [], [], "ok"
-    root = package_dir(engine)
+    names = [engine, "torch"]
+    if accelerator == "ascend":
+        names.append("torch-npu")
+        if engine == "vllm":
+            names.append("vllm-ascend")
+            try:
+                entries.extend(plugin_env(package_dir("vllm_ascend")))
+            except Exception as exc:
+                status = "partial"
+                notes.append(f"vllm_ascend package unreadable: {type(exc).__name__}")
+    probe = {"accelerator": accelerator, "defaults_platform": "unknown",
+             "components": {name: version_of(name) or None for name in names}}
     try:
+        root = package_dir(engine)
         entries += (sglang_env if engine == "sglang" else vllm_env)(root, notes)
         registry = os.path.join(root, "srt", "environ.py") if engine == "sglang" else (
             os.path.join(root, "envs.py"))
@@ -410,7 +455,7 @@ def main(engine):
         status = "partial"
         notes.append(f"env vars unreadable: {type(exc).__name__}: {exc}")
     try:
-        parser = (sglang_parser if engine == "sglang" else vllm_parser)(notes)
+        parser = sglang_parser(notes) if engine == "sglang" else vllm_parser(notes, probe)
         flags = flags_of(parser)
         if engine == "sglang":
             sglang_open_choices(flags, notes)
@@ -424,7 +469,7 @@ def main(engine):
     payload = {
         "engine": engine, "engine_version": version_of(engine), "status": status,
         "notes": notes, "entries": entries,
-        "python": sys.version.split()[0],
+        "python": sys.version.split()[0], "probe": probe,
     }
     blob = base64.b64encode(zlib.compress(json.dumps(payload).encode(), 9)).decode()
     sys.stdout.write(f"\n{MARKER}{blob}\n")
@@ -432,4 +477,5 @@ def main(engine):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "sglang")
+    main(sys.argv[1] if len(sys.argv) > 1 else "sglang",
+         sys.argv[2] if len(sys.argv) > 2 else "unknown")

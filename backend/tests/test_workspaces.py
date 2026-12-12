@@ -105,12 +105,12 @@ def _ticks(sup, n):
         sup.tick()
 
 
-async def _workspace(http, configs, **search):
+async def _workspace(http, configs, *, card_type="H100", **search):
     r = await http.post("/agents", json={"kind": "minimal", "version": "0.1",
                                          "contract": "1", "hosting": "external"})
     assert r.status_code == 201, r.text
     r = await http.post("/targets", json={
-        "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": "H100", "benchmark": "bench",
+        "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": card_type, "benchmark": "bench",
         "objective": METRIC, "model_path": "/models/qwen",
         "redlines": [{"metric": "perf_guidellm_sweep.ttft_p99_ms", "op": "<=", "value": 500}]})
     assert r.status_code == 201, r.text

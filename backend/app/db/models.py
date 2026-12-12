@@ -1852,6 +1852,7 @@ class EngineVocabulary(Base):
     image_digest: Mapped[str] = mapped_column(String(128), default="", server_default="")
     engine_version: Mapped[str] = mapped_column(String(64), default="", server_default="")
     status: Mapped[str] = mapped_column(String(16), default="ok", server_default="ok")
+    probe: Mapped[dict] = mapped_column(JsonCol, default=dict, server_default="{}")
     # [{kind, name, type, default, choices, help, help_source, where}, ...]
     entries: Mapped[list] = mapped_column(JsonCol, default=list)
     # What could not be read, and where descriptions came from.

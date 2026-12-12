@@ -146,6 +146,7 @@ class Settings(BaseSettings):
     # The fetch is optional: empty, unreachable or a missing page falls back
     # to the nearest shipped version.
     engine_vocab_timeout_seconds: int = 900
+    engine_reference_db: str = ""
     engine_docs_url_sglang: str = (
         "https://raw.githubusercontent.com/sgl-project/sglang/v{version}"
         "/docs/docs/references/environment_variables.mdx"

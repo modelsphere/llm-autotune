@@ -30,6 +30,7 @@ class MachineInfo(BaseModel):
     ssh_user: str = "root"
     ssh_port: int = 22
     gpu_count: int = 8
+    gpu_type: str = ""
     # The address the ENGINE uses to reach this machine for inter-node traffic
     # (dist-init / NCCL), when that is not the same as `host` — `host` is the
     # ssh target and the address LLMBench is given. Empty = `host`, which is
@@ -79,6 +80,7 @@ class MachineInfo(BaseModel):
             ssh_user=machine.ssh_user,
             ssh_port=machine.ssh_port,
             gpu_count=machine.gpu_count,
+            gpu_type=getattr(machine, "gpu_type", "") or "",
             data_host=getattr(machine, "data_host", "") or "",
             nccl_ifname=getattr(machine, "nccl_ifname", "") or "",
             driver=machine.driver,
