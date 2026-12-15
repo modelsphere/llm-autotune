@@ -211,6 +211,54 @@ results. On the platform's own cluster it uses the API's Service name, which
 the chart always sets; on any other cluster or ssh machine it uses
 `publicApiUrl`, and a policy campaign there fails at start without one.
 
+They are usually the same address, so `publicUrl` sets both:
+
+```yaml
+publicUrl: http://10.0.0.5:30080    # both of the above
+```
+
+Either setting above still wins where they differ (an API behind its own
+hostname, say). One place is worth having when the address changes: a NodePort
+install whose node leaves the cluster is reached at another node's address
+afterwards, and editing one value cannot leave the two disagreeing.
+
+## Removing an install, and starting over
+
+`helm uninstall` deliberately keeps the data: the Postgres volume and the
+release's Secret both carry `helm.sh/resource-policy: keep`, so a new install
+in the same namespace opens the same database with the same passwords. **A
+reinstall is therefore not a reset.** To start clean, delete the namespace
+(which takes the claim and the Secret with it), or delete
+`data-<release>-llm-autotune-postgresql-0` and the `<release>-secrets` Secret
+by hand. Delete neither on its own: a kept volume beside a fresh Secret means
+a new Postgres password against a database that still has the old one, and the
+API cannot sign in to it.
+
+The install and upgrade hook Jobs are not release objects, so `helm uninstall`
+leaves them too; they are collected a day after they finish
+(`hooks.ttlSecondsAfterFinished`), which leaves their logs readable after a
+failure. Deleting the namespace removes them at once.
+
+### An install that timed out
+
+`helm install --wait` gives up with `context deadline exceeded` and says
+nothing about what it was waiting for. The release exists but is not
+complete, and `helm uninstall` may then report `release: not found` or fail
+in turn. What the pods say is the answer:
+
+```bash
+kubectl -n <namespace> get pods
+kubectl -n <namespace> describe pod <the one that is not Running>
+kubectl -n <namespace> logs <pod> -c <its init container, if it has not started>
+```
+
+A pod `Pending` with `FailedScheduling` wants a node that does not match
+(`nodeSelector`, a taint, or a claim whose storage class binds to one node);
+`Init:0/1` is waiting for something it cannot reach, and its init container's
+log says which address. Fix that, then `helm upgrade --install` again — the
+same release, no uninstall needed. Uninstall and delete the namespace only to
+start the data over as well.
+
 ## The operator
 
 ```yaml

@@ -1,0 +1,58 @@
+# publicUrl covers the two addresses that are normally the same one, so an
+# install reached at a new address is a one-line change; either setting still
+# wins where they differ.
+suite: publicUrl fills the public addresses
+release:
+  name: ci
+set:
+  jwtSecret: ci
+  adminPassword: ci
+tests:
+  - it: fills both when only publicUrl is given
+    template: templates/configmap.yaml
+    set:
+      publicUrl: http://10.0.0.5:30080
+    asserts:
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_API_URL
+          value: http://10.0.0.5:30080
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_UI_URL
+          value: http://10.0.0.5:30080
+
+  - it: lets each setting override it
+    template: templates/configmap.yaml
+    set:
+      publicUrl: http://10.0.0.5:30080
+      publicApiUrl: http://10.0.0.5:30080/api-only
+      publicUiUrl: https://ui.example.com
+    asserts:
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_API_URL
+          value: http://10.0.0.5:30080/api-only
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_UI_URL
+          value: https://ui.example.com
+
+  - it: keeps the settings on their own, without publicUrl
+    template: templates/configmap.yaml
+    set:
+      publicApiUrl: https://api.example.com
+      publicUiUrl: https://ui.example.com
+    asserts:
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_API_URL
+          value: https://api.example.com
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_UI_URL
+          value: https://ui.example.com
+
+  - it: is empty when nothing is given
+    template: templates/configmap.yaml
+    asserts:
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_API_URL
+          value: ""
+      - equal:
+          path: data.AUTOTUNE_PUBLIC_UI_URL
+          value: ""

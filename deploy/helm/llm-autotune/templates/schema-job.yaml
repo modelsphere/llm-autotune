@@ -21,6 +21,10 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
   backoffLimit: 2
+  # Collected like the migrate Job's (see migrate-job.yaml).
+  {{- if .Values.hooks.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ .Values.hooks.ttlSecondsAfterFinished }}
+  {{- end }}
   # Waits up to 10 minutes for the database, then fails the upgrade rather
   # than starting new pods against a schema it could not migrate.
   activeDeadlineSeconds: 1200

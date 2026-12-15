@@ -29,6 +29,14 @@ jwtSecret: ""
 adminUsername: admin
 adminPassword: ""
 
+# The install and upgrade hook Jobs (schema, migrate). Helm never deletes a
+# hook Job on uninstall and only replaces it when the next hook runs, so
+# Kubernetes collects a finished one this many seconds later; its log is
+# readable until then. Empty or 0 keeps them until the next install or
+# upgrade, and past an uninstall.
+hooks:
+  ttlSecondsAfterFinished: 86400
+
 # Whether the sign-in page offers "Create account" to anyone who can reach it.
 # false: an admin adds users on the Account page.
 allowSignup: true
@@ -40,6 +48,13 @@ allowSignup: true
 #                  Service name instead; one on any other cluster or ssh
 #                  machine needs this, or its campaign fails at start.
 #   publicUiUrl  — how a PERSON's browser reaches the UI.
+# Both are usually the same address, so publicUrl sets both at once: give it
+# the base URL this install is reached at (e.g. http://10.0.0.5:30080 for a
+# NodePort install, https://autotune.example.com behind an ingress). Either of
+# the two below overrides it when they differ. Keeping the address in one
+# place matters when it changes: a NodePort install moved to another node,
+# say, which otherwise means editing both and keeping them consistent.
+publicUrl: ""
 publicApiUrl: ""
 publicUiUrl: ""
 

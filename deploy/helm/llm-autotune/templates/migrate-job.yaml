@@ -17,6 +17,13 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
   backoffLimit: 6
+  # Helm's before-hook-creation policy only deletes the previous hook Job as
+  # the next one is made, so a finished Job (and its pod) stays until then,
+  # and `helm uninstall` leaves it behind for good. Let Kubernetes collect it
+  # instead, late enough that its log is still there to read after a failure.
+  {{- if .Values.hooks.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ .Values.hooks.ttlSecondsAfterFinished }}
+  {{- end }}
   template:
     metadata:
       labels:
