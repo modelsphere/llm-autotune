@@ -165,3 +165,15 @@ rwo {{ $sc.metadata.name }} {{ $sc.provisioner }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The addresses handed to other systems: each setting, else the one publicUrl
+covers both with (values.yaml).
+*/}}
+{{- define "llm-autotune.publicApiUrl" -}}
+{{- .Values.publicApiUrl | default .Values.publicUrl -}}
+{{- end -}}
+
+{{- define "llm-autotune.publicUiUrl" -}}
+{{- .Values.publicUiUrl | default .Values.publicUrl -}}
+{{- end -}}

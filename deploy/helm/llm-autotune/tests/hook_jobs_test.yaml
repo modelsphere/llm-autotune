@@ -1,0 +1,44 @@
+# Helm never deletes a hook Job on uninstall, and before-hook-creation only
+# replaces it when the next hook runs, so without a TTL every finished Job and
+# its pod stay in the namespace: an uninstalled release leaves them behind.
+suite: the hook Jobs are collected after they finish
+release:
+  name: ci
+set:
+  jwtSecret: ci
+  adminPassword: ci
+tests:
+  - it: migrate carries the default TTL
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
+
+  - it: schema carries the default TTL
+    template: templates/schema-job.yaml
+    asserts:
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
+
+  - it: takes a TTL of its own
+    templates:
+      - templates/migrate-job.yaml
+      - templates/schema-job.yaml
+    set:
+      hooks.ttlSecondsAfterFinished: 600
+    asserts:
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 600
+
+  - it: keeps the Jobs when the TTL is off
+    templates:
+      - templates/migrate-job.yaml
+      - templates/schema-job.yaml
+    set:
+      hooks.ttlSecondsAfterFinished: 0
+    asserts:
+      - notExists:
+          path: spec.ttlSecondsAfterFinished

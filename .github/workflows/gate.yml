@@ -65,5 +65,24 @@ jobs:
             -f deploy/helm/llm-autotune/values-demo.yaml \
             -f deploy/helm/llm-autotune/values-mock.yaml \
             --set jwtSecret=ci --set adminPassword=ci > /dev/null
+      - name: publicUrl covers both addresses, and the hook Jobs are collected
+        run: |
+          # deploy/helm/llm-autotune/tests/ covers these too (helm unittest,
+          # run by hand); asserted here as well so neither can regress
+          # without a plugin install in CI.
+          rendered=$(helm template t deploy/helm/llm-autotune \
+            --set jwtSecret=ci --set adminPassword=ci --set publicUrl=http://10.0.0.5:30080)
+          echo "$rendered" | grep -q 'AUTOTUNE_PUBLIC_API_URL: "http://10.0.0.5:30080"' \
+            || { echo "publicUrl did not fill publicApiUrl"; exit 1; }
+          echo "$rendered" | grep -q 'AUTOTUNE_PUBLIC_UI_URL: "http://10.0.0.5:30080"' \
+            || { echo "publicUrl did not fill publicUiUrl"; exit 1; }
+          jobs=$(echo "$rendered" | grep -c "ttlSecondsAfterFinished")
+          test "$jobs" = 2 || { echo "expected 2 collected hook Jobs, rendered $jobs"; exit 1; }
+          # A setting of its own still wins over publicUrl.
+          helm template t deploy/helm/llm-autotune \
+            --set jwtSecret=ci --set adminPassword=ci \
+            --set publicUrl=http://10.0.0.5:30080 --set publicUiUrl=https://ui.example.com \
+            | grep -q 'AUTOTUNE_PUBLIC_UI_URL: "https://ui.example.com"' \
+            || { echo "publicUiUrl did not override publicUrl"; exit 1; }
       - name: The install scripts pass shellcheck
         run: shellcheck -x deploy/quickstart.sh deploy/demo.sh deploy/lib/platforms.sh deploy/gpu-cluster.sh deploy/dev/mock-gpu-cluster.sh deploy/dev/demo-traffic.sh deploy/dev/check-catalog-export.sh
