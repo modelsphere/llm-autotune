@@ -1333,6 +1333,11 @@ class LlmEndpoint(Base):
     base_url: Mapped[str] = mapped_column(String(512))
     model: Mapped[str] = mapped_column(String(255))
     api_key: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # 3-part pricing per 1M tokens (nullable = unpriced / metered by tokens only).
+    input_price_per_1m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cached_input_price_per_1m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_price_per_1m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", server_default="USD")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -2029,6 +2034,48 @@ class Job(Base):
     config: Mapped[ConfigRecord] = relationship()
 
 
+class MachinePool(Base):
+    """A named, live-editable set of homogeneous machines shared across
+    Workspaces, Hub Tracks, and Arena Tournaments.
+
+    Unlike a MachineGroup (a multi-node gang deployed across all members at
+    once), a MachinePool is an ANY-OF pool: each allocation or job takes one
+    free eligible machine from the pool. Members may be added or removed live
+    without disturbing in-flight runs."""
+
+    __tablename__ = "machine_pools"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    gpu_type: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    driver: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    cluster_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clusters.id", ondelete="SET NULL"), nullable=True
+    )
+    description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MachinePoolMember(Base):
+    __tablename__ = "machine_pool_members"
+
+    pool_id: Mapped[int] = mapped_column(
+        ForeignKey("machine_pools.id", ondelete="CASCADE"), primary_key=True
+    )
+    machine_id: Mapped[int] = mapped_column(
+        ForeignKey("machines.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class AllocationStatus(StrEnum):
     WAITING = "waiting"
     HELD = "held"
@@ -2048,6 +2095,14 @@ class Allocation(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
+    machine_pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("machine_pools.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # "all": hold `cards` on every machine in machine_names simultaneously (legacy default).
+    # "any": pick one free eligible machine from machine_pool_id or machine_names.
+    selection_mode: Mapped[str] = mapped_column(
+        String(16), default="all", server_default="all"
+    )
     cards: Mapped[int] = mapped_column(Integer, default=1)  # per machine
     share_machine: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     minutes: Mapped[int] = mapped_column(Integer, default=60)
@@ -2149,7 +2204,12 @@ class Workspace(Base):
     )
     doing: Mapped[str] = mapped_column(String(512), default="", server_default="")
     llm_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_cached_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     llm_output_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    gpu_hours: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    isolated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    hands_off: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     stop_requested_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -2276,7 +2336,13 @@ class AgentKindRow(Base):
     params_schema: Mapped[dict] = mapped_column(JsonCol, default=dict)
     # A hosted kind's pod: {containers: [{name, image, command, env, mounts}]}.
     pod: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    digest_map: Mapped[dict] = mapped_column(JsonCol, default=dict)
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner: Mapped[str] = mapped_column(String(128), default="", server_default="")
     actor: Mapped[str] = mapped_column(String(128), default="", server_default="")
     registered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

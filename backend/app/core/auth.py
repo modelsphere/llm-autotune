@@ -144,6 +144,8 @@ def agent_may(workspace_id: int, method: str, path: str) -> bool:
     own = f"/api/v1/workspaces/{workspace_id}"
     if path == own or path.startswith(own + "/"):
         return True
+    if path.startswith("/api/v1/llm-proxy/"):
+        return True
     if method == "GET" and path.startswith(("/api/v1/configs", "/api/v1/benchmarks/",
                                             "/api/v1/jobs/", "/api/v1/engine/",
                                             "/api/v1/targets/")):

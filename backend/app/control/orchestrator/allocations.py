@@ -34,7 +34,9 @@ class AllocationRefused(ValueError):
 def request_allocation(
     session: Session,
     *,
-    machine_names: list[str],
+    machine_names: list[str] | None = None,
+    machine_pool_id: int | None = None,
+    selection_mode: str = "all",
     cards: int,
     minutes: int,
     share_machine: bool = False,
@@ -44,14 +46,21 @@ def request_allocation(
     annotations: dict[str, Any] | None = None,
 ) -> Allocation:
     """A waiting allocation, flushed, committing with the caller."""
-    if not machine_names:
-        raise AllocationRefused("an allocation names the machines it holds cards on")
-    if cards <= 0:
-        raise AllocationRefused("an allocation holds at least one card per machine")
+    names = list(machine_names or [])
+    if not names and machine_pool_id is None:
+        raise AllocationRefused(
+            "an allocation names the machines or machine pool it holds cards on"
+        )
+    if selection_mode not in ("all", "any"):
+        raise AllocationRefused("selection_mode must be 'all' or 'any'")
+    if cards < 0:
+        raise AllocationRefused("an allocation cannot hold negative cards")
     if minutes <= 0:
         raise AllocationRefused("an allocation needs a deadline")
     row = Allocation(
-        machine_names=list(machine_names),
+        machine_names=names,
+        machine_pool_id=machine_pool_id,
+        selection_mode=selection_mode,
         cards=int(cards),
         minutes=int(minutes),
         share_machine=share_machine,
@@ -66,8 +75,8 @@ def request_allocation(
     session.add(row)
     session.flush()
     session.add(Event(actor=actor or "worker", kind="allocation_requested", payload={
-        "allocation": row.id, "machines": list(machine_names), "cards": cards,
-        "minutes": minutes,
+        "allocation": row.id, "machines": names, "machine_pool_id": machine_pool_id,
+        "selection_mode": selection_mode, "cards": cards, "minutes": minutes,
     }))
     return row
 

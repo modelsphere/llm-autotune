@@ -466,6 +466,19 @@ async def delete_machine(
     the row can go without erasing the night it measured."""
     machine = await _get_machine(machine_id, session)
     _guard_in_use(machine, await _blocking_campaigns(session, machine), "remove")
+    from app.db.models import Allocation, AllocationStatus
+
+    held_allocs = (
+        await session.execute(
+            select(Allocation).where(Allocation.status == AllocationStatus.HELD.value)
+        )
+    ).scalars().all()
+    if any(machine.name in (a.held_cards or {}) for a in held_allocs):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"cannot remove {machine.name}: an active workspace allocation holds cards on it; "
+            "wait for it to finish or stop the workspace first",
+        )
     groups = (await session.execute(
         select(MachineGroup.name)
         .join(MachineGroupMember, MachineGroupMember.group_id == MachineGroup.id)

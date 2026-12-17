@@ -107,13 +107,56 @@ def _told(session: Session, ws: Workspace, kind: str) -> list[dict[str, Any]]:
     )) if kind in (m.body or {})]
 
 
+def total_llm_tokens(ws: Workspace) -> int:
+    return (
+        int(ws.llm_input_tokens or 0)
+        + int(ws.llm_cached_input_tokens or 0)
+        + int(ws.llm_output_tokens or 0)
+    )
+
+
+def _allocated_cards(session: Session, ws: Workspace) -> int:
+    if ws.allocation_id:
+        alloc = session.get(Allocation, ws.allocation_id)
+        if alloc is not None:
+            if alloc.held_cards:
+                return sum(len(v) for v in alloc.held_cards.values())
+            return int(alloc.cards or 0)
+    grant = ws.grant or {}
+    if grant.get("cards_per_run") is not None:
+        return int(grant["cards_per_run"])
+    return sum(int(c.get("count") or 0) for c in (grant.get("cards") or []))
+
+
+def _update_gpu_hours(session: Session, ws: Workspace) -> None:
+    cards = _allocated_cards(session, ws)
+    ws.gpu_hours = round(run_hours(ws) * cards, 4)
+
+
 def _notices(session: Session, ws: Workspace) -> None:
     """What the agent should hear while it runs: the LLM grant nearly spent,
     and deployments standing idle."""
-    tokens = (ws.grant.get("llm") or {}).get("tokens")
-    used = ws.llm_input_tokens + ws.llm_output_tokens
+    llm_grant = (ws.grant or {}).get("llm") or {}
+    tokens = llm_grant.get("tokens")
+    used = total_llm_tokens(ws)
     if tokens and used >= BUDGET_NEAR * tokens and not _told(session, ws, "budget_near"):
         notice(session, ws, {"budget_near": {"used": used, "limit": tokens}})
+    cost_cap = llm_grant.get("cost_usd")
+    if (
+        cost_cap
+        and float(ws.llm_cost_usd or 0.0) >= BUDGET_NEAR * float(cost_cap)
+        and not _told(session, ws, "budget_near")
+    ):
+        notice(
+            session,
+            ws,
+            {
+                "budget_near": {
+                    "cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+                    "limit_usd": cost_cap,
+                }
+            },
+        )
     told = {str(t.get("deployment")) for t in _told(session, ws, "idle_deployment")}
     moment = now()
     for d in deployments(session, ws, live_only=True):
@@ -190,27 +233,91 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
 # -- making one -----------------------------------------------------------------
 
 
-def _grant(raw: Any) -> dict[str, Any]:
+def _grant(raw: Any, session: Session | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise WorkspaceRefused("a workspace needs a grant",
                                [{"path": "/grant", "message": "required"}])
+    hours = raw.get("hours")
+    if not isinstance(hours, (int, float)) or hours <= 0:
+        raise WorkspaceRefused("the grant needs hours",
+                               [{"path": "/grant/hours", "message": "expected a positive number"}])
+    llm = raw.get("llm") or {}
+    llm_out: dict[str, Any] = {}
+    if llm.get("tokens") is not None:
+        llm_out["tokens"] = int(llm["tokens"])
+    if llm.get("cost_usd") is not None:
+        llm_out["cost_usd"] = float(llm["cost_usd"])
+
+    # Pool / ANY-OF grant: {pool, cards_per_run} or {machines: [...], cards_per_run}
+    if raw.get("pool") is not None or raw.get("machines") is not None:
+        cards_per_run = raw.get("cards_per_run")
+        if cards_per_run is None:
+            cards_per_run = 1
+        if (
+            not isinstance(cards_per_run, int)
+            or isinstance(cards_per_run, bool)
+            or cards_per_run < 0
+        ):
+            raise WorkspaceRefused(
+                "cards_per_run must be a non-negative integer",
+                [{"path": "/grant/cards_per_run", "message": "expected >= 0"}],
+            )
+        pool_id: int | None = None
+        pool_name: str | None = None
+        machine_names: list[str] = []
+        if raw.get("pool") is not None:
+            if session is None:
+                raise WorkspaceRefused("pool lookup requires a DB session")
+            from app.control import machine_pools as pool_book
+
+            pool = pool_book.resolve_pool(session, raw["pool"])
+            if pool is None:
+                raise WorkspaceRefused(
+                    f"no machine pool {raw['pool']!r}",
+                    [{"path": "/grant/pool", "message": "unknown"}],
+                    code="not_found",
+                    status=404,
+                )
+            pool_id = pool.id
+            pool_name = pool.name
+        else:
+            machine_names = [str(m).strip() for m in (raw.get("machines") or []) if str(m).strip()]
+            if not machine_names:
+                raise WorkspaceRefused(
+                    "the grant needs at least one machine",
+                    [{"path": "/grant/machines", "message": "expected non-empty list"}],
+                )
+        return {
+            "selection_mode": "any",
+            "pool_id": pool_id,
+            "pool": pool_name,
+            "machines": machine_names,
+            "cards_per_run": cards_per_run,
+            "cards": [{"machine": m, "count": cards_per_run} for m in machine_names],
+            "hours": float(hours),
+            "llm": llm_out,
+            "max_deployments": _max_deployments(raw.get("max_deployments")),
+        }
+
     cards = raw.get("cards") or []
-    if not cards or not all(isinstance(c, dict) and c.get("machine") and
-                            isinstance(c.get("count"), int) and c["count"] >= 1 for c in cards):
+    if not cards or not all(
+        isinstance(c, dict)
+        and c.get("machine")
+        and isinstance(c.get("count"), int)
+        and not isinstance(c.get("count"), bool)
+        and c["count"] >= 0
+        for c in cards
+    ):
         raise WorkspaceRefused("the grant names machines and a card count on each",
                                [{"path": "/grant/cards", "message": "expected [{machine, count}]"}])
     if len({c["count"] for c in cards}) > 1:
         raise WorkspaceRefused("v1 holds the same number of cards on every machine",
                                [{"path": "/grant/cards", "message": "counts differ"}],
                                code="not_supported")
-    hours = raw.get("hours")
-    if not isinstance(hours, (int, float)) or hours <= 0:
-        raise WorkspaceRefused("the grant needs hours",
-                               [{"path": "/grant/hours", "message": "expected a positive number"}])
-    llm = raw.get("llm") or {}
     return {"cards": [{"machine": str(c["machine"]), "count": c["count"]} for c in cards],
+            "selection_mode": str(raw.get("selection_mode") or "all"),
             "hours": float(hours),
-            "llm": {"tokens": llm.get("tokens")} if llm.get("tokens") is not None else {},
+            "llm": llm_out,
             "max_deployments": _max_deployments(raw.get("max_deployments"))}
 
 
@@ -363,6 +470,8 @@ def create(
         return setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
                                   idempotency_key=idempotency_key, target_id=target.id,
                                   revision=revision)
+    hands_off = bool(body.get("hands_off", False))
+    isolated = bool(body.get("isolated", False))
     ws = Workspace(
         name=str(body.get("name") or "")[:255],
         owner_id=owner.id,
@@ -372,8 +481,11 @@ def create(
         target_id=target.id,
         target_revision=revision,
         search=_search(session, body.get("search")),
-        grant=_grant(body.get("grant")),
+        grant=_grant(body.get("grant"), session),
         agent=agent,
+        isolated=isolated,
+        hands_off=hands_off,
+        brief={"status": "skipped"} if hands_off else {},
         annotations=dict(body.get("annotations") or {}),
         idempotency_key=idempotency_key,
         created_at=now(),
@@ -417,21 +529,61 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
         raise WorkspaceRefused(f"workspace is {ws.status}, not ready", code="state_conflict",
                                status=409)
     grant = ws.grant
-    small = [
-        {"path": f"/grant/cards/{i}", "message": f"{m.name} has {m.gpu_count} cards, "
-                                                 f"not {card['count']}"}
-        for i, card in enumerate(grant["cards"])
-        for m in session.scalars(select(Machine).where(Machine.name == card["machine"]))
-        if 0 < m.gpu_count < card["count"]
-    ]
-    if small:
-        raise WorkspaceRefused("the grant asks for more cards than a machine has", small,
-                               code="invalid", status=422)
-    brief_book.confirm(session, ws, body or {}, actor=actor)
+    selection_mode = str(grant.get("selection_mode") or "all")
+    pool_id = grant.get("pool_id")
+    if selection_mode == "any":
+        from app.control import machine_pools as pool_book
+
+        cards_needed = int(grant.get("cards_per_run") if grant.get("cards_per_run") is not None
+                           else (grant["cards"][0]["count"] if grant.get("cards") else 1))
+        machine_names = list(
+            grant.get("machines") or [c["machine"] for c in grant.get("cards") or []]
+        )
+        candidates = pool_book.resolve_candidates(
+            session,
+            pool_id=pool_id,
+            machine_names=machine_names if not pool_id else None,
+            include_away=True,
+        )
+        if not candidates:
+            raise WorkspaceRefused(
+                "the workspace's machine pool has no registered machines",
+                [{"path": "/grant", "message": "no machines"}],
+                code="invalid",
+                status=422,
+            )
+        if not any(m.gpu_count <= 0 or m.gpu_count >= cards_needed for m in candidates):
+            raise WorkspaceRefused(
+                f"no machine in the pool has {cards_needed} cards",
+                [{"path": "/grant/cards_per_run", "message": "exceeds pool capacity"}],
+                code="invalid",
+                status=422,
+            )
+    else:
+        cards_needed = grant["cards"][0]["count"]
+        machine_names = [c["machine"] for c in grant["cards"]]
+        small = [
+            {"path": f"/grant/cards/{i}", "message": f"{m.name} has {m.gpu_count} cards, "
+                                                     f"not {card['count']}"}
+            for i, card in enumerate(grant["cards"])
+            for m in session.scalars(select(Machine).where(Machine.name == card["machine"]))
+            if 0 < m.gpu_count < card["count"]
+        ]
+        if small:
+            raise WorkspaceRefused("the grant asks for more cards than a machine has", small,
+                                   code="invalid", status=422)
+    if not ws.hands_off:
+        brief_book.confirm(session, ws, body or {}, actor=actor)
     row = alloc_book.request_allocation(
-        session, machine_names=[c["machine"] for c in grant["cards"]],
-        cards=grant["cards"][0]["count"], minutes=max(1, int(grant["hours"] * 60)),
-        origin_kind="workspace", origin_ref=f"workspace {ws.id}", actor=actor,
+        session,
+        machine_names=[] if pool_id else machine_names,
+        machine_pool_id=pool_id,
+        selection_mode=selection_mode,
+        cards=cards_needed,
+        minutes=max(1, int(grant["hours"] * 60)),
+        origin_kind="workspace",
+        origin_ref=f"workspace {ws.id}",
+        actor=actor,
     )
     ws.allocation_id = row.id
     ws.status = WorkspaceStatus.WAITING.value
@@ -490,6 +642,7 @@ def pause(session: Session, ws: Workspace, *, actor: str) -> None:
     ws.status = WorkspaceStatus.PAUSED.value
     ws.paused_at = moment
     ws.updated_at = moment
+    _update_gpu_hours(session, ws)
     notice(session, ws, {"pause": {"by": actor, "minutes_left": round(left, 1),
                                    "cancelled_jobs": [str(j.id) for j in live]}})
     _event(session, ws, "paused", actor=actor, jobs=[j.id for j in live],
@@ -507,10 +660,24 @@ def resume(session: Session, ws: Workspace, *, actor: str) -> None:
         request_stop(session, ws, by=actor, reason="deadline")
         return
     grant = ws.grant
+    selection_mode = str(grant.get("selection_mode") or "all")
+    pool_id = grant.get("pool_id")
+    cards_needed = int(
+        grant.get("cards_per_run")
+        if grant.get("cards_per_run") is not None
+        else grant["cards"][0]["count"]
+    )
+    machine_names = list(grant.get("machines") or [c["machine"] for c in grant.get("cards") or []])
     row = alloc_book.request_allocation(
-        session, machine_names=[c["machine"] for c in grant["cards"]],
-        cards=grant["cards"][0]["count"], minutes=left,
-        origin_kind="workspace", origin_ref=f"workspace {ws.id}", actor=actor,
+        session,
+        machine_names=[] if pool_id else machine_names,
+        machine_pool_id=pool_id,
+        selection_mode=selection_mode,
+        cards=cards_needed,
+        minutes=left,
+        origin_kind="workspace",
+        origin_ref=f"workspace {ws.id}",
+        actor=actor,
     )
     ws.allocation_id = row.id
     ws.status = WorkspaceStatus.WAITING.value
@@ -531,6 +698,13 @@ NEEDS = {"steer": "steer", "query": "query", "review": "review", "ask": "ask"}
 def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bool,
                  body: dict[str, Any]) -> WorkspaceMessage:
     kind = str(body.get("kind") or "")
+    if ws.hands_off and not from_agent and kind in ("steer", "review", "answer"):
+        raise WorkspaceRefused(
+            "this workspace runs hands-off; human steering messages are disabled",
+            [{"path": "/kind", "message": "hands_off"}],
+            code="hands_off",
+            status=403,
+        )
     allowed = AGENT_KINDS if from_agent else PERSON_KINDS
     if kind not in allowed:
         raise WorkspaceRefused(
@@ -548,6 +722,13 @@ def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bo
     from app.workspaces import brief as brief_book
 
     blocking = bool(body.get("blocking"))
+    if blocking and ws.hands_off:
+        raise WorkspaceRefused(
+            "this workspace runs hands-off; blocking asks are not allowed",
+            [{"path": "/blocking", "message": "hands_off"}],
+            code="hands_off",
+            status=403,
+        )
     if blocking and not (from_agent and kind == "ask" and brief_book.in_brief(ws)):
         raise WorkspaceRefused(
             "an ask blocks only during Brief; during the run it carries a default",
@@ -663,13 +844,18 @@ def _advance_one(session: Session, ws: Workspace) -> None:
     _follow_final_checks(session, ws)
     _ensure_results(session, ws)
     if ws.status == WorkspaceStatus.RUNNING.value:
+        _update_gpu_hours(session, ws)
         deadline = as_utc(ws.deadline)
-        tokens = (ws.grant.get("llm") or {}).get("tokens")
+        llm_grant = (ws.grant or {}).get("llm") or {}
+        tokens = llm_grant.get("tokens")
+        cost_cap = llm_grant.get("cost_usd")
         if allocation is None or allocation.status != AllocationStatus.HELD.value or (
             deadline is not None and moment >= deadline
         ):
             request_stop(session, ws, by="platform", reason="deadline")
-        elif tokens is not None and ws.llm_input_tokens + ws.llm_output_tokens >= tokens:
+        elif tokens is not None and total_llm_tokens(ws) >= int(tokens):
+            request_stop(session, ws, by="platform", reason="budget")
+        elif cost_cap is not None and float(ws.llm_cost_usd or 0.0) >= float(cost_cap):
             request_stop(session, ws, by="platform", reason="budget")
         else:
             _notices(session, ws)
@@ -705,6 +891,7 @@ def _finish(session: Session, ws: Workspace) -> None:
     ws.status = WorkspaceStatus.STOPPED.value
     ws.stopped_at = now()
     ws.updated_at = now()
+    _update_gpu_hours(session, ws)
     _revoke_tokens(session, ws)
     _event(session, ws, "stopped", outcome=ws.outcome)
 
@@ -798,7 +985,8 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
         label, bench = search_benchmark(session, ws, dataset)
     job = job_book.create_job(
         session, config=config, benchmark_slug=bench["id"],
-        machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
+        machine_names=list(allocation.held_cards or {}) or list(allocation.machine_names),
+        model_path=doc.get("model_path") or "",
         max_minutes=min(left, 240), origin_kind="workspace", origin_ref=f"workspace {ws.id}",
         actor=actor, annotations=annotations,
     )
@@ -841,7 +1029,8 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
     with session.begin_nested():
         job = job_book.create_job(
             session, config=config, benchmark_slug=doc["benchmark"]["id"],
-            machine_names=list(allocation.machine_names), model_path=doc.get("model_path") or "",
+            machine_names=list(allocation.held_cards or {}) or list(allocation.machine_names),
+            model_path=doc.get("model_path") or "",
             max_minutes=left, origin_kind="workspace", origin_ref=f"workspace {ws.id}",
             actor=actor, annotations=annotations, mode=JobMode.DEPLOY.value,
         )
@@ -1221,14 +1410,34 @@ def heartbeat(session: Session, ws: Workspace, doing: str) -> dict[str, Any]:
             "deadline": ws.deadline.isoformat() if ws.deadline else None}
 
 
-def report_usage(session: Session, ws: Workspace, input_tokens: int,
-                 output_tokens: int) -> int | None:
-    ws.llm_input_tokens += max(0, int(input_tokens))
-    ws.llm_output_tokens += max(0, int(output_tokens))
-    tokens = (ws.grant.get("llm") or {}).get("tokens")
+def report_usage(
+    session: Session,
+    ws: Workspace,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    cached_input_tokens: int = 0,
+    cost_usd: float = 0.0,
+) -> int | None:
+    ws.llm_input_tokens = int(ws.llm_input_tokens or 0) + max(0, int(input_tokens))
+    ws.llm_cached_input_tokens = int(ws.llm_cached_input_tokens or 0) + max(
+        0, int(cached_input_tokens)
+    )
+    ws.llm_output_tokens = int(ws.llm_output_tokens or 0) + max(0, int(output_tokens))
+    if cost_usd > 0:
+        ws.llm_cost_usd = round(float(ws.llm_cost_usd or 0.0) + float(cost_usd), 8)
+    llm_grant = (ws.grant or {}).get("llm") or {}
+    cost_cap = llm_grant.get("cost_usd")
+    if (
+        cost_cap is not None
+        and float(ws.llm_cost_usd or 0.0) >= float(cost_cap)
+        and ws.status == WorkspaceStatus.RUNNING.value
+    ):
+        request_stop(session, ws, by="platform", reason="budget")
+    tokens = llm_grant.get("tokens")
     if tokens is None:
         return None
-    left = tokens - ws.llm_input_tokens - ws.llm_output_tokens
+    left = int(tokens) - total_llm_tokens(ws)
     if left <= 0 and ws.status == WorkspaceStatus.RUNNING.value:
         request_stop(session, ws, by="platform", reason="budget")
     return max(0, left)
@@ -1273,7 +1482,16 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         **({"brief": {"status": ws.brief.get("status")}} if ws.brief else {}),
         "grant": {**dict(ws.grant or {}),
                   "deadline": ws.deadline.isoformat() if ws.deadline else None,
-                  "used": {"llm_tokens": ws.llm_input_tokens + ws.llm_output_tokens}},
+                  "used": {
+                      "llm_tokens": total_llm_tokens(ws),
+                      "llm_input_tokens": int(ws.llm_input_tokens or 0),
+                      "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
+                      "llm_output_tokens": int(ws.llm_output_tokens or 0),
+                      "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+                      "gpu_hours": round(float(ws.gpu_hours or 0.0), 4),
+                  }},
+        "isolated": bool(ws.isolated),
+        "hands_off": bool(ws.hands_off),
         "agent": {**agent, "last_heartbeat": ws.last_heartbeat.isoformat()
                   if ws.last_heartbeat else None,
                   "stalled": stalled(ws), "doing": ws.doing or None,
@@ -1338,7 +1556,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
     declared_best = next((r for r in rows.values() if r["declared"] == "best"), None)
     leader = max(feasible, key=lambda r: r["objective"].get("gain") or 0.0, default=None)
     found = insights.directions(session, ws)
-    cards = sum(c["count"] for c in ws.grant.get("cards") or [])
+    cards = _allocated_cards(session, ws)
     hours = run_hours(ws)
     return {
         "status": ws.status,
@@ -1351,8 +1569,16 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
         "tried": [{"direction": g["name"], "configs": g["configs"], "best_gain": g["best_gain"]}
                   for g in found["groups"] if g["tried"]],
         "untried": found["untried"],
-        "usage": {"hours": hours, "card_hours": round(hours * cards, 2),
-                  "llm_tokens": int(ws.llm_input_tokens + ws.llm_output_tokens)},
+        "usage": {
+            "hours": hours,
+            "card_hours": round(hours * cards, 2),
+            "gpu_hours": round(float(ws.gpu_hours or (hours * cards)), 4),
+            "llm_tokens": total_llm_tokens(ws),
+            "llm_input_tokens": int(ws.llm_input_tokens or 0),
+            "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
+            "llm_output_tokens": int(ws.llm_output_tokens or 0),
+            "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+        },
         "report": f"/api/v1/workspaces/{ws.id}/report",
     }
 

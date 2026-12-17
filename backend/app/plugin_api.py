@@ -27,6 +27,7 @@ from app.agent.overlay import RunOverlay
 from app.agent.parts import benchmark_part, launch_part, results_part
 from app.api.v1 import ApiError
 from app.api.v1.jobs import out as job_out
+from app.control import machine_pools as _machine_pools
 from app.control.engine_command import baseline_engine_args, parse_launch_command
 from app.control.engines.base import MODEL_MOUNT
 from app.control.engines.flags import (
@@ -77,7 +78,12 @@ from app.core.auth import (
     require_admin_principal,
 )
 from app.core.config import get_settings
-from app.core.platform_settings import LlmTarget, reports_llm
+from app.core.platform_settings import (
+    LlmTarget,
+    agent_hosting_settings,
+    arena_settings,
+    reports_llm,
+)
 from app.core.secrets import decrypt_secret, encrypt_secret
 from app.datasets import pinning
 from app.datasets.profiles import BuildInFlight, DatasetBuild, DatasetProfileError
@@ -85,7 +91,10 @@ from app.db.base import get_async_session, sync_session_factory
 from app.db.models import (
     JOB_TERMINAL,
     TERMINAL_RUN_STATES,
+    AgentKindRow,
     AgentReport,
+    Allocation,
+    AllocationStatus,
     Baseline,
     Campaign,
     CampaignStatus,
@@ -97,17 +106,24 @@ from app.db.models import (
     Event,
     Job,
     JobStatus,
+    LlmEndpoint,
     Machine,
     MachineGroup,
+    MachinePool,
+    MachinePoolMember,
     MachineState,
     Result,
     Run,
     RunKind,
     RunStatus,
+    Target,
+    TargetRevision,
     User,
     UserRole,
     Workspace,
+    WorkspaceMessage,
     WorkspaceResult,
+    WorkspaceStatus,
 )
 from app.db.models import JsonCol as JsonType
 from app.evaluation import scenarios
@@ -150,7 +166,28 @@ from app.schemas.agent import (
 from app.schemas.core import MachineWarningOut, UserOut
 from app.schemas.launch import check_launch_files
 from app.staging import SCREEN, VERIFY
+from app.workspaces import core as _ws_core
+from app.workspaces import targets as _ws_targets
 from app.workspaces.targets import TARGET_DOCUMENT_KEYS
+
+# Thin service wrappers for plugins (Arena, Hub) so they never touch private modules.
+WorkspaceRefused = _ws_core.WorkspaceRefused
+create_workspace = _ws_core.create
+confirm_workspace = _ws_core.confirm
+stop_workspace = _ws_core.request_stop
+issue_workspace_token = _ws_core.issue_token
+workspace_out = _ws_core.out
+workspace_summary = _ws_core.summary
+workspace_results = _ws_core.results
+target_of_track = _ws_targets.of_track
+create_target = _ws_targets.create
+target_document_from_input = _ws_targets.document_from_input
+PoolRefused = _machine_pools.PoolRefused
+resolve_machine_pool = _machine_pools.resolve_pool
+pool_members = _machine_pools.pool_members
+resolve_pool_candidates = _machine_pools.resolve_candidates
+preflight_machine_pool = _machine_pools.preflight_pool
+validate_homogeneous_machines = _machine_pools.validate_homogeneous
 
 __all__ = [
     # Hooks and the plugin itself
@@ -187,7 +224,10 @@ __all__ = [
     # The platform's tables (read-only to plugins; campaigns and candidates
     # only as old runs' records)
     "TERMINAL_RUN_STATES",
+    "AgentKindRow",
     "AgentReport",
+    "Allocation",
+    "AllocationStatus",
     "Baseline",
     "Campaign",
     "Cluster",
@@ -197,18 +237,25 @@ __all__ = [
     "CandidateStatus",
     "Event",
     "JsonType",
+    "LlmEndpoint",
     "Machine",
     "MachineGroup",
+    "MachinePool",
+    "MachinePoolMember",
     "MachineState",
     "Result",
     "Run",
     "RunKind",
     "RunStatus",
+    "Target",
+    "TargetRevision",
     "User",
     "UserRole",
     # Users, sessions, settings, secrets
     "Principal",
     "UserOut",
+    "agent_hosting_settings",
+    "arena_settings",
     "decrypt_secret",
     "encrypt_secret",
     "get_async_session",
@@ -283,9 +330,28 @@ __all__ = [
     "job_measurement_of",
     "job_out",
     "job_runs",
-    # Workspaces: what a track's target and a hand-off to a track read
+    # Workspaces & machine pools: what Hub and Arena plugins read and orchestrate
     "Workspace",
+    "WorkspaceMessage",
+    "WorkspaceRefused",
     "WorkspaceResult",
+    "WorkspaceStatus",
+    "confirm_workspace",
+    "create_target",
+    "create_workspace",
+    "issue_workspace_token",
+    "stop_workspace",
+    "target_document_from_input",
+    "target_of_track",
+    "workspace_out",
+    "workspace_results",
+    "workspace_summary",
+    "PoolRefused",
+    "pool_members",
+    "preflight_machine_pool",
+    "resolve_machine_pool",
+    "resolve_pool_candidates",
+    "validate_homogeneous_machines",
     # Engines and configs
     "MODEL_MOUNT",
     "LaunchConfig",

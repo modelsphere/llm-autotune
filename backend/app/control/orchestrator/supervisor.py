@@ -1227,16 +1227,67 @@ class Supervisor:
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Hold the allocation's cards on every machine it names, all at
-        once, or nothing: a holder given half its machines cannot use them.
-        Its machines it could use but found busy go into `busy`."""
+        """Hold the allocation's cards on its target machine(s).
+
+        - `selection_mode == "any"` (unified machine pool): resolve live
+          members from `machine_pool_id` (or `machine_names`) and grant on the
+          FIRST free eligible machine.
+        - `selection_mode == "all"` (legacy default): hold cards on every
+          machine named, all at once, or nothing.
+        """
         busy = set() if busy is None else busy
+        if (row.selection_mode or "all") == "any":
+            from app.control import machine_pools as pool_book
+
+            candidates = pool_book.resolve_candidates(
+                session,
+                pool_id=row.machine_pool_id,
+                machine_names=list(row.machine_names or []) if not row.machine_pool_id else None,
+            )
+            if not candidates:
+                return False
+            fitting = [m for m in candidates if m.gpu_count <= 0 or m.gpu_count >= row.cards]
+            if not fitting:
+                alloc_book.release_allocation(
+                    session,
+                    row,
+                    reason=f"unplaceable: no pool machine has {row.cards} cards",
+                )
+                return False
+            waiting: set[int] = set()
+            for machine in fitting:
+                if not accepts_new_work(machine) or machine.needs_attention:
+                    continue
+                if not is_node_pool(machine) and machine_has_live_session(session, machine):
+                    waiting.add(machine.id)
+                    continue
+                found = self._free_cards_for(
+                    session,
+                    machine,
+                    share=bool(row.share_machine),
+                    campaign_id=None,
+                    blocked=blocked,
+                    busy=waiting,
+                )
+                if found is None:
+                    continue
+                free, _ = found
+                if machine.gpu_count > 0 and len(free) < row.cards:
+                    waiting.add(machine.id)
+                    continue
+                chosen = free[: row.cards] if machine.gpu_count > 0 else []
+                alloc_book.grant(session, row, {machine.name: chosen})
+                machine.state = MachineState.RESERVED.value
+                return True
+            busy.update(waiting)
+            return False
+
         names = list(row.machine_names or [])
         machines = {m.name: m for m in session.scalars(
             select(Machine).where(Machine.name.in_(names or [""]))
         ).all()}
         cards: dict[str, list[int]] = {}
-        waiting: set[int] = set()
+        waiting = set()
         for name in names:
             machine = machines.get(name)
             if machine is not None and 0 < machine.gpu_count < row.cards:

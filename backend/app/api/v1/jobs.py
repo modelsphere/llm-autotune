@@ -286,10 +286,12 @@ async def list_jobs(
     limit: int = Query(50, ge=1, le=500),
     cursor: str | None = None,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
     def _list(session: Session) -> dict[str, Any]:
         query = select(Job).order_by(Job.id.desc())
+        if principal.is_agent:
+            query = query.where(Job.workspace_id == principal.workspace_id)
         if status:
             query = query.where(Job.status == status)
         if config:

@@ -24,7 +24,7 @@ from app.control.recipe.importer import NotARecipe, parse
 from app.core import platform_settings
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
-from app.db.models import ConfigRecord, Result
+from app.db.models import ConfigRecord, Job, Result, Run, Workspace
 from app.ledger import configs as ledger
 
 router = APIRouter(prefix="/configs", tags=["Ledger"])
@@ -60,6 +60,43 @@ def _summaries(rows: list[Result]) -> list[dict[str, Any]]:
     return out
 
 
+async def _isolated_workspace_id(db: AsyncSession, principal: Principal) -> int | None:
+    """Return workspace_id when the caller is an agent token on an isolated workspace."""
+    if not principal.is_agent or principal.workspace_id is None:
+        return None
+    ws = await db.get(Workspace, principal.workspace_id)
+    if ws is not None and ws.isolated:
+        return ws.id
+    return None
+
+
+async def _isolated_config_ids(db: AsyncSession, workspace_id: int) -> set[int]:
+    ws = await db.get(Workspace, workspace_id)
+    allowed: set[int] = set()
+    if ws is not None:
+        search = ws.search or {}
+        for ref in [search.get("start"), *(search.get("bases") or [])]:
+            if str(ref or "").isdigit():
+                allowed.add(int(str(ref)))
+    job_cids = (
+        await db.execute(select(Job.config_id).where(Job.workspace_id == workspace_id))
+    ).scalars().all()
+    allowed.update(job_cids)
+    own_cids = (
+        await db.execute(
+            select(ConfigRecord.id).where(ConfigRecord.origin_ref == f"workspace {workspace_id}")
+        )
+    ).scalars().all()
+    allowed.update(own_cids)
+    return allowed
+
+
+async def _workspace_run_ids(db: AsyncSession, workspace_id: int) -> set[int]:
+    job_ids = select(Job.id).where(Job.workspace_id == workspace_id)
+    rows = (await db.execute(select(Run.id).where(Run.job_id.in_(job_ids)))).scalars().all()
+    return set(rows)
+
+
 @router.get("", summary="Find configs, wherever they came from")
 async def list_configs(
     model: str | None = None,
@@ -71,9 +108,15 @@ async def list_configs(
     limit: int = Query(50, ge=1, le=500),
     cursor: str | None = None,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
+    isolated_ws = await _isolated_workspace_id(db, principal)
     query = select(ConfigRecord).order_by(ConfigRecord.id.desc())
+    if isolated_ws is not None:
+        allowed_ids = await _isolated_config_ids(db, isolated_ws)
+        if not allowed_ids:
+            return {"items": [], "next_cursor": None}
+        query = query.where(ConfigRecord.id.in_(allowed_ids))
     if model:
         query = query.where(ConfigRecord.model == model)
     if gpu_type:
@@ -86,6 +129,9 @@ async def list_configs(
         measured = select(Result.config_id).where(
             Result.benchmark_hash == benchmark_hash, Result.method == method
         )
+        if isolated_ws is not None:
+            ws_runs = await _workspace_run_ids(db, isolated_ws)
+            measured = measured.where(Result.run_id.in_(ws_runs or {-1}))
         query = query.where(ConfigRecord.id.in_(measured))
     if cursor:
         try:
@@ -94,11 +140,16 @@ async def list_configs(
             raise ApiError(422, "invalid", "cursor is not one this API gave") from exc
     rows = (await db.execute(query.limit(limit + 1))).scalars().all()
     page, more = rows[:limit], len(rows) > limit
-    results = (await db.execute(
-        select(Result).where(
+    if page:
+        res_query = select(Result).where(
             Result.config_id.in_([r.id for r in page]), Result.method == method
         )
-    )).scalars().all() if page else []
+        if isolated_ws is not None:
+            ws_runs = await _workspace_run_ids(db, isolated_ws)
+            res_query = res_query.where(Result.run_id.in_(ws_runs or {-1}))
+        results = (await db.execute(res_query)).scalars().all()
+    else:
+        results = []
     by_config: dict[int, list[Result]] = defaultdict(list)
     for result in results:
         by_config[result.config_id].append(result)
@@ -113,14 +164,21 @@ async def get_config(
     config_id: int,
     method: str = DEFAULT_METHOD,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
+    isolated_ws = await _isolated_workspace_id(db, principal)
+    if isolated_ws is not None:
+        allowed_ids = await _isolated_config_ids(db, isolated_ws)
+        if config_id not in allowed_ids:
+            raise ApiError(404, "not_found", f"no config {config_id}")
     row = await db.get(ConfigRecord, config_id)
     if row is None:
         raise ApiError(404, "not_found", f"no config {config_id}")
-    results = (await db.execute(
-        select(Result).where(Result.config_id == row.id, Result.method == method)
-    )).scalars().all()
+    res_query = select(Result).where(Result.config_id == row.id, Result.method == method)
+    if isolated_ws is not None:
+        ws_runs = await _workspace_run_ids(db, isolated_ws)
+        res_query = res_query.where(Result.run_id.in_(ws_runs or {-1}))
+    results = (await db.execute(res_query)).scalars().all()
     return ledger.out(row, _summaries(list(results)))
 
 
@@ -175,6 +233,13 @@ async def import_config(
     principal: Principal = Depends(get_principal),
 ):
     kind, settings = _one_key(body)
+    isolated_ws = await _isolated_workspace_id(db, principal)
+    if isolated_ws is not None and kind not in ("recipe", "command"):
+        raise ApiError(
+            403,
+            "forbidden",
+            f"isolated workspace may only import recipe or command configs (not {kind!r})",
+        )
     sources = {
         name: source
         for plugin in plugins.enabled()
@@ -218,9 +283,10 @@ async def import_config(
 
     def _record(session: Session) -> tuple[ConfigRecord, bool]:
         _, existing = ledger.identify(session, found.recipe, found.files)
+        origin_ref = f"workspace {isolated_ws}" if isolated_ws is not None else found.origin_ref
         row = ledger.record(
             session, found.recipe, found.files, model=found.model, gpu_type=found.gpu_type,
-            origin_kind=kind, origin_ref=found.origin_ref, actor=principal.actor,
+            origin_kind=kind, origin_ref=origin_ref, actor=principal.actor,
         )
         return row, existing is not None
 

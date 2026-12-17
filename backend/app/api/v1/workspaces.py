@@ -72,16 +72,49 @@ def _kind_out(row: AgentKindRow) -> dict[str, Any]:
             "contract": row.contract, "hosting": row.hosting,
             "capabilities": list(row.capabilities or []),
             "params_schema": dict(row.params_schema or {}), "pod": dict(row.pod or {}),
+            "digest_map": dict(row.digest_map or {}),
+            "status": row.status or "active",
+            "owner_id": row.owner_id,
+            "owner": row.owner or row.actor or "",
             "description": row.description,
             "registered_at": row.registered_at.isoformat() if row.registered_at else None,
             "actor": row.actor}
 
 
+def _normalize_hosted_pod(body: dict[str, Any]) -> dict[str, Any] | None:
+    """Support both unified `pod: {containers: [...]}` and single-image shorthand
+    `{image, command?, env?, mounts?, workdir?, memory?, cpu?}`."""
+    if body.get("pod") is not None:
+        return body["pod"]
+    if body.get("image"):
+        container: dict[str, Any] = {
+            "name": "agent",
+            "image": str(body["image"]),
+            "command": list(body.get("command") or []),
+            "env": dict(body.get("env") or {}),
+            "mounts": dict(body.get("mounts") or {}),
+            "workdir": str(body.get("workdir") or ""),
+            "memory": str(body.get("memory") or "2Gi"),
+        }
+        if body.get("cpu"):
+            container["cpu"] = str(body["cpu"])
+        return {"containers": [container]}
+    return None
+
+
 @router.get("/agents", tags=["Agent hosting"], summary="The registered agent kinds")
-async def list_agents(db: AsyncSession = Depends(get_async_session),
-                      _: Principal = Depends(get_principal)):
-    rows = (await db.execute(select(AgentKindRow).order_by(AgentKindRow.kind,
-                                                           AgentKindRow.id))).scalars()
+async def list_agents(
+    owner: str | None = None,
+    status: str | None = None,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    query = select(AgentKindRow).order_by(AgentKindRow.kind, AgentKindRow.id)
+    if owner:
+        query = query.where(AgentKindRow.owner == owner)
+    if status:
+        query = query.where(AgentKindRow.status == status)
+    rows = (await db.execute(query)).scalars()
     return {"items": [_kind_out(r) for r in rows]}
 
 
@@ -93,43 +126,92 @@ SUPPORTED_CONTRACTS = ("1",)
 async def register_agent(body: dict[str, Any] = Body(...),
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
+    from app.core import platform_settings as ps
+
     _person(principal)
-    if principal.user.role != UserRole.ADMIN.value:
-        raise ApiError(403, "forbidden", "admins register agent kinds")
+    is_admin = principal.user.role == UserRole.ADMIN.value
+    limits = await db.run_sync(ps.agent_hosting_settings)
+    if not is_admin and not limits.get("allow_self_service_registration", True):
+        raise ApiError(
+            403, "forbidden", "self-service agent registration is disabled; admins register kinds"
+        )
     missing = [k for k in ("kind", "version", "contract", "hosting") if not body.get(k)]
     if missing:
         raise ApiError(422, "invalid", f"an agent kind needs {', '.join(missing)}",
                        [{"path": f"/{k}", "message": "required"} for k in missing])
+    kind_name = str(body["kind"]).strip()
+    version_name = str(body["version"]).strip()
+    if kind_name == "hosting":
+        raise ApiError(422, "invalid", "'hosting' is a reserved route name",
+                       [{"path": "/kind", "message": "reserved"}])
     if str(body["contract"]) not in SUPPORTED_CONTRACTS:
         raise ApiError(422, "not_supported", f"contract {body['contract']} is not supported",
                        [{"path": "/contract", "message": "supported: 1"}])
     if body["hosting"] not in ("hosted", "external"):
         raise ApiError(422, "invalid", "hosting is hosted or external",
                        [{"path": "/hosting", "message": "unknown"}])
+
+    # Namespace ownership: only the original owner or an admin may register new versions.
+    existing_kind = (
+        await db.execute(
+            select(AgentKindRow)
+            .where(AgentKindRow.kind == kind_name)
+            .order_by(AgentKindRow.id)
+            .limit(1)
+        )
+    ).scalars().first()
+    if existing_kind is not None and not is_admin:
+        if existing_kind.owner_id is not None and existing_kind.owner_id != principal.user.id:
+            raise ApiError(
+                403,
+                "forbidden",
+                f"agent kind {kind_name!r} is owned by {existing_kind.owner or 'another user'}",
+            )
+        if existing_kind.owner_id is None:
+            raise ApiError(
+                403,
+                "forbidden",
+                f"agent kind {kind_name!r} is platform-owned; only admins may add versions",
+            )
+
     pod: dict[str, Any] = {}
+    digest_map: dict[str, str] = {}
     if body["hosting"] == "hosted":
+        raw_pod = _normalize_hosted_pod(body)
         try:
-            pod = hosting.check_pod(body.get("pod"))
+            pod = hosting.check_pod(raw_pod, limits=limits)
         except hosting.HostingRefused as exc:
             raise ApiError(422, "invalid", str(exc),
-                           [{"path": "/pod", "message": "required for a hosted kind"}]) from exc
-        body.setdefault("image", pod["containers"][0]["image"])
+                           [{"path": "/pod", "message": str(exc)}]) from exc
+        digest_map = hosting.extract_digests(pod)
+        body = {**body, "image": body.get("image") or pod["containers"][0]["image"]}
+
     taken = (await db.execute(select(AgentKindRow).where(
-        AgentKindRow.kind == body["kind"], AgentKindRow.version == str(body["version"]),
+        AgentKindRow.kind == kind_name, AgentKindRow.version == version_name,
     ))).scalars().first()
     if taken is not None:
         if _kind_out(taken)["capabilities"] == list(body.get("capabilities") or []) and \
                 taken.hosting == body["hosting"] and taken.image == (body.get("image") or "") \
                 and dict(taken.pod or {}) == pod:
             return _kind_out(taken)  # registered already, the same
-        raise ApiError(409, "conflict", f"{body['kind']} {body['version']} is registered "
+        raise ApiError(409, "conflict", f"{kind_name} {version_name} is registered "
                        "differently; register a new version")
-    row = AgentKindRow(kind=str(body["kind"]), version=str(body["version"]),
-                       image=str(body.get("image") or ""), contract=str(body["contract"]),
-                       hosting=body["hosting"],
-                       capabilities=[str(c) for c in body.get("capabilities") or []],
-                       params_schema=dict(body.get("params_schema") or {}), pod=pod,
-                       description=str(body.get("description") or ""), actor=principal.actor)
+    row = AgentKindRow(
+        kind=kind_name,
+        version=version_name,
+        image=str(body.get("image") or ""),
+        contract=str(body["contract"]),
+        hosting=body["hosting"],
+        capabilities=[str(c) for c in body.get("capabilities") or []],
+        params_schema=dict(body.get("params_schema") or {}),
+        pod=pod,
+        digest_map=digest_map,
+        status="active",
+        owner_id=principal.user.id,
+        owner=principal.user.username,
+        description=str(body.get("description") or ""),
+        actor=principal.actor,
+    )
     db.add(row)
     await db.commit()
     await db.refresh(row)
@@ -151,10 +233,15 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
         raise ApiError(422, "not_supported", "this install hosts no agents yet: an admin sets "
                        "PUT /api/v1/agents/hosting first, or use an external kind",
                        [{"path": "/agent/kind", "message": "hosted"}])
-    return {"kind": row.kind, "version": row.version, "params": dict(raw.get("params") or {}),
-            "contract": row.contract, "hosting": row.hosting,
-            "capabilities": list(row.capabilities or []),
-            "image": {"tag": row.image, "digest": ""} if row.image else None}
+    out: dict[str, Any] = {
+        "kind": row.kind, "version": row.version, "params": dict(raw.get("params") or {}),
+        "contract": row.contract, "hosting": row.hosting,
+        "capabilities": list(row.capabilities or []),
+        "image": {"tag": row.image, "digest": ""} if row.image else None,
+    }
+    if isinstance(raw.get("llm"), dict):
+        out["llm"] = dict(raw["llm"])
+    return out
 
 
 # -- targets -----------------------------------------------------------------------
@@ -500,13 +587,22 @@ async def usage(workspace_id: int, body: dict[str, Any] = Body(...),
                 principal: Principal = Depends(get_principal)):
     _agent_only(principal, workspace_id)
     counts = [body.get("input_tokens"), body.get("output_tokens")]
-    if not all(isinstance(c, int) and c >= 0 for c in counts):
-        raise ApiError(422, "invalid", "usage is input_tokens and output_tokens",
-                       [{"path": "/input_tokens", "message": "expected a count"}])
+    cached = body.get("cached_input_tokens", 0)
+    if not all(
+        isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in (*counts, cached)
+    ):
+        raise ApiError(
+            422,
+            "invalid",
+            "usage is input_tokens, output_tokens (and optional cached_input_tokens)",
+            [{"path": "/input_tokens", "message": "expected a non-negative integer"}],
+        )
 
     def _report(session: Session) -> int | None:
         ws = _visible(session, workspace_id, principal)
-        return core.report_usage(session, ws, counts[0], counts[1])
+        return core.report_usage(
+            session, ws, counts[0], counts[1], cached_input_tokens=cached
+        )
 
     left = await db.run_sync(_report)
     await db.commit()
@@ -1124,6 +1220,87 @@ async def put_hosting(body: dict[str, Any] = Body(...),
     out = await db.run_sync(_put)
     await db.commit()
     return out
+
+
+@router.get("/agents/{kind}", tags=["Agent hosting"], summary="List versions of an agent kind")
+async def get_agent_kind_versions(
+    kind: str,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    rows = (
+        await db.execute(
+            select(AgentKindRow)
+            .where(AgentKindRow.kind == kind)
+            .order_by(AgentKindRow.id.desc())
+        )
+    ).scalars().all()
+    if not rows:
+        raise ApiError(404, "not_found", f"no agent kind {kind!r}")
+    return {"items": [_kind_out(r) for r in rows]}
+
+
+@router.get(
+    "/agents/{kind}/{version}", tags=["Agent hosting"], summary="Inspect one agent kind version"
+)
+async def get_agent_kind_version(
+    kind: str,
+    version: str,
+    db: AsyncSession = Depends(get_async_session),
+    _: Principal = Depends(get_principal),
+):
+    row = (
+        await db.execute(
+            select(AgentKindRow).where(
+                AgentKindRow.kind == kind, AgentKindRow.version == version
+            )
+        )
+    ).scalars().first()
+    if row is None:
+        raise ApiError(404, "not_found", f"no agent kind {kind!r} version {version!r}")
+    return _kind_out(row)
+
+
+@router.patch(
+    "/agents/{kind}/{version}",
+    tags=["Agent hosting"],
+    summary="Update description or archive status of an agent kind version",
+)
+async def patch_agent_kind_version(
+    kind: str,
+    version: str,
+    body: dict[str, Any] = Body(...),
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    _person(principal)
+    row = (
+        await db.execute(
+            select(AgentKindRow).where(
+                AgentKindRow.kind == kind, AgentKindRow.version == version
+            )
+        )
+    ).scalars().first()
+    if row is None:
+        raise ApiError(404, "not_found", f"no agent kind {kind!r} version {version!r}")
+    is_admin = principal.user.role == UserRole.ADMIN.value
+    if not is_admin and (row.owner_id is None or row.owner_id != principal.user.id):
+        raise ApiError(403, "forbidden", "only the agent owner or an admin may edit this version")
+    if "description" in body and body["description"] is not None:
+        row.description = str(body["description"])
+    if "status" in body and body["status"] is not None:
+        st = str(body["status"]).strip()
+        if st not in ("active", "archived"):
+            raise ApiError(
+                422,
+                "invalid",
+                "status must be active or archived",
+                [{"path": "/status", "message": "expected active|archived"}],
+            )
+        row.status = st
+    await db.commit()
+    await db.refresh(row)
+    return _kind_out(row)
 
 
 @router.post("/workspaces/{workspace_id}/agent/restart", status_code=202,
