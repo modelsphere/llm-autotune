@@ -75,6 +75,7 @@ known-third-party = ["app", "autotune_hub", "autotune_plugin_testing"]
 "autotune_hub.recipes".msg = "import from autotune_hub.public"
 "autotune_hub.recipe_rules".msg = "import from autotune_hub.public"
 "autotune_hub.provenance".msg = "import from autotune_hub.public"
+"autotune_hub.revisions".msg = "import from autotune_hub.public"
 "autotune_hub.pair".msg = "import from autotune_hub.public"
 "autotune_hub.weights".msg = "import from autotune_hub.public"
 "autotune_hub.plugin".msg = "import from autotune_hub.public"
@@ -82,6 +83,7 @@ known-third-party = ["app", "autotune_hub", "autotune_plugin_testing"]
 "autotune_hub.templates".msg = "import from autotune_hub.public"
 "autotune_competitions".msg = "pricing does not build on competitions"
 "autotune_autoreport".msg = "pricing does not build on autoreport"
+"autotune_arena".msg = "pricing does not build on arena"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
