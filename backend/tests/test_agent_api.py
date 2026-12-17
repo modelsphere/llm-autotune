@@ -673,6 +673,148 @@ async def test_report_survives_machine_capacity_refresh(stack):
     assert comparison_digest(changed) != current["snapshot_digest"]
 
 
+async def test_comparison_digest_ignores_volatile_live_and_presentation_fields(stack, monkeypatch):
+    from app.agent.comparison import comparison_digest
+    from app.core.config import get_settings
+    from app.schemas.agent import ComparisonDocument
+
+    http, factory = stack
+    ids = await _seed_five(factory)
+    query = {"baseline": ids["A"], "attempts": f"{ids['C']},{ids['D']}"}
+    original = (await http.get("/api/agent/v1/comparison", params=query)).json()
+    digest = original["snapshot_digest"]
+
+    # Live settings (LLMBench URL), Machine row, and Campaign title can change
+    # after measurement without invalidating an existing report.
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llmbench_web_url", "https://renamed-bench.example.com")
+    async with factory() as session:
+        machine = await session.get(Machine, 1)
+        machine.name = "renamed-host"
+        machine.gpu_count = 15
+        machine.driver = "k8s"
+        campaign = await session.get(Campaign, 1)
+        campaign.name = "Renamed Campaign"
+        await session.commit()
+
+    refreshed = (await http.get("/api/agent/v1/comparison", params=query)).json()
+    assert refreshed["benchmark"]["llmbench"]["url"].startswith("https://renamed-bench.example.com")
+    assert refreshed["baseline"]["environment"]["machine"]["name"] == "renamed-host"
+    assert refreshed["baseline"]["launch"]["origin"]["campaign_name"] == "Renamed Campaign"
+    assert refreshed["snapshot_digest"] == digest
+
+    # Mutate every Tier 1 (live admin/metadata) and Tier 2 (display/rendered)
+    # field on a document copy; the digest must stay identical.
+    mutated = copy.deepcopy(original)
+    mutated["links"]["self"] = "/api/agent/v1/comparison?changed=1"
+    mutated["catalog"] = {
+        "throughput": {"key": "throughput", "label": "Reworded", "unit": "tok/s", "help": "New"}
+    }
+    mutated["group"] = {
+        "kind": "track", "slug": "demo-track", "name": "Original Title",
+        "model_name": "m", "served_model_name": "m", "precision": "fp8",
+        "gpu_type": "H800", "page_path": "/baseline-hub/tracks/demo-track",
+    }
+    mutated["benchmark"]["platform"]["extensions"] = {
+        "track_slug": "demo-track", "template": "tpl-a",
+        "reference": {"submission_id": 1}, "board_columns": [{"key": "a"}],
+    }
+    mutated["extensions"]["autoreport"] = {
+        "bfcl_benchmarks": {"1": copy.deepcopy(mutated["benchmark"])}
+    }
+    mutated["baseline"]["launch"]["origin"]["extensions"] = {
+        "submission_name": "base", "notes": "note-a", "submitted_by": "alice",
+        "page_path": "/baseline-hub/1",
+        "bfcl_report_ranking": {"metric": "tpm", "value": 10.0, "eligible": True, "columns": ["a"]},
+    }
+    base_doc = ComparisonDocument.model_validate(mutated)
+    base_digest = comparison_digest(base_doc)
+
+    drifted = copy.deepcopy(mutated)
+    drifted["group"]["name"] = "Updated Title"
+    drifted["group"]["page_path"] = "/tracks/demo-track"
+    for bench in (
+        drifted["benchmark"],
+        drifted["extensions"]["autoreport"]["bfcl_benchmarks"]["1"],
+    ):
+        bench["llmbench"]["url"] = "https://other.example/benchmarks/x"
+        bench["llmbench"]["submission_url"] = "https://other.example/submissions/x"
+        bench["llmbench"]["config_hash_recorded"] = "deadbeef"
+        bench["llmbench"]["drifted"] = True
+        bench["llmbench"]["benchmark_id"] = 999
+        for mod in bench["modules"]:
+            mod["label"] = "Reformatted module label"
+        bench["platform"]["gate_text"] = "Reworded SLO gate"
+        bench["platform"]["max_run_minutes"] = 999
+        bench["platform"]["extensions"]["board_columns"] = [{"key": "b"}]
+        bench["platform"]["extensions"]["reference"] = {"submission_id": 42}
+        bench["platform"]["extensions"]["template"] = "tpl-b"
+    if drifted["best"]["overall"]:
+        drifted["best"]["overall"]["label"] = "Different winner label"
+    for row in drifted["best"]["per_scenario"]:
+        row["label"] = "Different scenario winner label"
+    for s in drifted["series"]:
+        s["scenario_label"] = "Reworded series scenario"
+        for line in s["lines"]:
+            line["label"] = "Different line label"
+    for run in [drifted["baseline"], *drifted["attempts"]]:
+        run["label"] = "Different run label"
+        run["environment"]["machine"] = {
+            "name": "deleted", "gpu_type": "", "gpu_count": 0, "driver": "ssh_docker",
+        }
+        run["launch"]["rendered"]["engine_command"] = "sglang serve --reformatted"
+        run["launch"]["rendered"]["serve_command"] = "sglang serve \\\n  --reformatted"
+        run["launch"]["rendered"]["engine_flags"] = {"tp": "--tp-size"}
+        run["launch"]["origin"]["campaign_name"] = "Other Campaign"
+        orig_ext = run["launch"]["origin"]["extensions"]
+        orig_ext["submission_name"] = "renamed"
+        orig_ext["notes"] = "edited notes"
+        orig_ext["submitted_by"] = "bob"
+        orig_ext["page_path"] = "/other/1"
+        if "bfcl_report_ranking" in orig_ext:
+            orig_ext["bfcl_report_ranking"]["columns"] = ["b", "c"]
+        run["results"]["links"] = {"self": "/other"}
+        for sc in run["results"]["scenarios"]:
+            sc["label"] = "Reformatted scenario label"
+        for dk in ("deltas", "deltas_vs_previous"):
+            if dk in run:
+                for sc in run[dk]["scenarios"]:
+                    sc["label"] = "Reformatted delta label"
+    assert comparison_digest(ComparisonDocument.model_validate(drifted)) == base_digest
+
+    # Substantive changes MUST still invalidate the digest.
+    def changed_copy():
+        return ComparisonDocument.model_validate(copy.deepcopy(mutated))
+
+    c = changed_copy()
+    c.benchmark.llmbench.config_hash_frozen = "changed-frozen"
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.benchmark.platform.quality_floors = {"gpqa": 0.9}
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.benchmark.platform.slo = {"ttft_ms": 500}
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.baseline.launch.rendered.docker_command = "docker run different"
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.baseline.environment.gpu_indices = [0, 1, 2, 3]
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.baseline.launch.origin.extensions["bfcl_report_ranking"]["eligible"] = False
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.attempts[0].results.headline.ranking_value = 999999.0
+    assert comparison_digest(c) != base_digest
+
+
 async def test_report_save_requires_matching_comparison_snapshot_when_provided(stack):
     http, factory = stack
     ids = await _seed_five(factory)
