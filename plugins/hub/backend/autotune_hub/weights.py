@@ -38,7 +38,6 @@ from typing import Any
 from app.plugin_api import (
     Machine,
     MachineInfo,
-    MachineState,
     as_utc,
     get_driver,
     now,
@@ -100,12 +99,11 @@ def image_of(track: BaselineTrack) -> str:
 
 
 def machines_for(db: Session, track: BaselineTrack, *, away: bool = False) -> list[Machine]:
-    """The machines of the track's card type; `away` ones too when asked (the
-    page lists them; the worker does not probe a machine it does not hold)."""
-    query = select(Machine).where(Machine.gpu_type == track.gpu_type).order_by(Machine.id)
-    if not away:
-        query = query.where(Machine.state != MachineState.AWAY.value)
-    return list(db.scalars(query).all())
+    """The candidate machines for this track (unified pool -> pinned list -> pinned machine
+    -> all machines of its card type)."""
+    from autotune_hub.revisions import track_machines
+
+    return track_machines(db, track, include_away=away)
 
 
 # -- what placement reads --------------------------------------------------------------

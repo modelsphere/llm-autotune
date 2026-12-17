@@ -28,6 +28,7 @@ from app.plugin_api import (
     Job,
     Machine,
     MachineInfo,
+    MachinePool,
     Principal,
     Recipe,
     Run,
@@ -45,6 +46,7 @@ from app.plugin_api import (
     record_event,
     require_admin_principal,
     run_recipe,
+    validate_homogeneous_machines,
 )
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -392,6 +394,29 @@ async def _pinnable(session: AsyncSession, machine_id: int, gpu_type: str) -> Ma
     return machine
 
 
+async def _pinnable_pool(session: AsyncSession, pool_id: int, gpu_type: str) -> MachinePool:
+    pool = await session.get(MachinePool, pool_id)
+    if pool is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no machine pool with id {pool_id}")
+    if pool.gpu_type and pool.gpu_type != gpu_type:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"pool {pool.name!r} has {pool.gpu_type} cards, not {gpu_type}",
+        )
+    return pool
+
+
+async def _pinnable_list(session: AsyncSession, machine_ids: list[int], gpu_type: str) -> list[int]:
+    deduped = list(dict.fromkeys(int(i) for i in machine_ids if int(i) > 0))
+    machines = [await _pinnable(session, mid, gpu_type) for mid in deduped]
+    if machines:
+        try:
+            validate_homogeneous_machines(machines, expected_gpu_type=gpu_type)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    return deduped
+
+
 async def _track_out(
     session: AsyncSession,
     track: BaselineTrack,
@@ -402,9 +427,15 @@ async def _track_out(
     if track.pinned_machine_id:
         m = await session.get(Machine, track.pinned_machine_id)
         pinned = m.name if m else f"#{track.pinned_machine_id} (deleted)"
+    pool_name = ""
+    if track.machine_pool_id:
+        p = await session.get(MachinePool, track.machine_pool_id)
+        pool_name = p.name if p else f"#{track.machine_pool_id} (deleted)"
     return BaselineTrackOut.model_validate(track).model_copy(
         update={
             "pinned_machine_name": pinned,
+            "machine_pool_name": pool_name,
+            "pinned_machine_ids": list(track.pinned_machine_ids or []),
             "hf_model_id": track.model_name if is_hf_model_id(track.model_name) else "",
             "gate_text": gate_of(track).describe() or "Benchmark redlines",
             "entry_count": stats.get("entry_count", 0),
@@ -590,6 +621,9 @@ async def create_track(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     if body.pinned_machine_id:
         await _pinnable(session, body.pinned_machine_id, body.gpu_type)
+    if body.machine_pool_id:
+        await _pinnable_pool(session, body.machine_pool_id, body.gpu_type)
+    pinned_ids = await _pinnable_list(session, body.pinned_machine_ids, body.gpu_type)
 
     gate = body.gate.model_dump()
     ranking_metric = body.ranking_metric.strip()
@@ -610,6 +644,8 @@ async def create_track(
         precision=body.precision,
         gpu_type=body.gpu_type,
         pinned_machine_id=body.pinned_machine_id or None,
+        machine_pool_id=body.machine_pool_id or None,
+        pinned_machine_ids=pinned_ids,
         images=[i.model_dump() for i in body.images],
         allow_custom_image=body.allow_custom_image,
         slo=gate,
@@ -876,6 +912,14 @@ async def update_track(
         if body.pinned_machine_id:
             await _pinnable(session, body.pinned_machine_id, track.gpu_type)
         track.pinned_machine_id = body.pinned_machine_id or None
+    if body.machine_pool_id is not None:
+        if body.machine_pool_id:
+            await _pinnable_pool(session, body.machine_pool_id, track.gpu_type)
+        track.machine_pool_id = body.machine_pool_id or None
+    if body.pinned_machine_ids is not None:
+        track.pinned_machine_ids = await _pinnable_list(
+            session, body.pinned_machine_ids, track.gpu_type
+        )
     if body.contest_benchmark_id is not None:
         # 0 means unbind. Push either way — LLMBench holds the binding, so a
         # change that stops at our row would keep forwarding to the old board.

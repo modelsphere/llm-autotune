@@ -341,11 +341,12 @@ class BaselineTrack(HubBase):
 
     # -- the fixed card side --------------------------------------------------
     gpu_type: Mapped[str] = mapped_column(String(64))
-    # Optional: the ONE machine this track's entries may run on. Placement is
-    # otherwise the first fitting machine by id, which never asks whether the
-    # weights are on it — fine while every box held every model, wrong once
-    # weights are split across machines to save disk. NULL = any matching box.
+    # Legacy single-machine pin (kept for backward compatibility).
     pinned_machine_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Unified homogeneous machine pool (loose int FK to Core machine_pools.id)
+    # or an inline homogeneous list of machine IDs.
+    machine_pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    pinned_machine_ids: Mapped[list] = mapped_column(JsonCol, default=list)
 
     # -- what the submitter may pick from, and what every entry is held to ----
     # images: [{engine, image, label}] — exact references; mirrors of one

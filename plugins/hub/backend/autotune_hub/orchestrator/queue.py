@@ -124,11 +124,16 @@ def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine])
 
 def usable_for(session: Session, sub: BaselineSubmission) -> list[Machine]:
     """The machines of the asked card type that are the platform's to use —
-    only the track's pinned machine, when it has one."""
+    honoring the track's unified machine pool or pin(s) when set."""
+    track = session.get(BaselineTrack, sub.track_id) if sub.track_id else None
+    if track is not None:
+        from autotune_hub.revisions import track_machines
+
+        machines = track_machines(session, track, include_away=False)
+        if sub.gpu_type:
+            machines = [m for m in machines if m.gpu_type == sub.gpu_type]
+        return [m for m in machines if m.gpu_count >= cards_on_machine(sub)]
     query = select(Machine).where(Machine.state != MachineState.AWAY.value)
     if sub.gpu_type:
         query = query.where(Machine.gpu_type == sub.gpu_type)
-    track = session.get(BaselineTrack, sub.track_id) if sub.track_id else None
-    if track is not None and track.pinned_machine_id:
-        query = query.where(Machine.id == track.pinned_machine_id)
     return [m for m in session.scalars(query).all() if m.gpu_count >= cards_on_machine(sub)]

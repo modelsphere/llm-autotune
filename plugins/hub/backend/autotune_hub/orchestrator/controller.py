@@ -207,9 +207,21 @@ def _plausible_groups(db: Session, sub: BaselineSubmission, wanted: int):
         yield group
 
 
-def _pinned_machine_id(db: Session, sub: BaselineSubmission) -> int | None:
+def _track_candidate_machines(
+    db: Session, sub: BaselineSubmission, *, include_away: bool = False
+) -> tuple[list[Machine], bool]:
+    """Return `(machines, is_pinned)` for a submission, honoring unified machine pools."""
     track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
-    return track.pinned_machine_id if track is not None and track.pinned_machine_id else None
+    if track is not None and (
+        track.machine_pool_id or (track.pinned_machine_ids or []) or track.pinned_machine_id
+    ):
+        from autotune_hub.revisions import track_machines
+
+        return track_machines(db, track, include_away=include_away), True
+    query = select(Machine).order_by(Machine.id)
+    if not include_away:
+        query = query.where(Machine.state != MachineState.AWAY.value)
+    return list(db.scalars(query).all()), False
 
 
 def placement_blockers(db: Session, sub: BaselineSubmission) -> list[str]:
@@ -219,22 +231,19 @@ def placement_blockers(db: Session, sub: BaselineSubmission) -> list[str]:
     B300, so an H100 being busy is not a reason. When nothing is even a
     candidate the answer is the ask itself.
     """
-    query = select(Machine).order_by(Machine.id)
-    # A pinned track waits for its pin and nothing else, so the other boxes of
-    # the card type are not why it is waiting (placement does not look at them).
-    pin = _pinned_machine_id(db, sub)
-    if pin is not None:
-        query = query.where(Machine.id == pin)
+    all_machines, is_pinned = _track_candidate_machines(db, sub, include_away=True)
     candidates = [
         machine
-        for machine in db.scalars(query).all()
+        for machine in all_machines
         if (not sub.gpu_type or machine.gpu_type == sub.gpu_type)
         and machine.gpu_count >= cards_on_machine(sub)
     ]
     if not candidates:
-        if pin is not None:
-            return [f"the track is pinned to machine #{pin}, which cannot hold "
-                    f"{cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"]
+        if is_pinned:
+            return [
+                f"the track's pinned machine pool cannot hold "
+                f"{cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"
+            ]
         return [
             f"no registered machine offers {cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"
         ]
@@ -370,21 +379,10 @@ class BaselineHubController:
     ) -> Machine | None:
         """A machine the ask fits on, or None. A machine it could use but that
         is occupied, or held for an older waiter, goes into `busy`."""
-        query = (
-            select(Machine)
-            .where(
-                Machine.state != MachineState.AWAY.value,
-                Machine.needs_attention.is_(False),
-            )
-            .order_by(Machine.id)
-        )
-        # A track pinned to one machine waits for THAT machine. Unpinned, the
-        # machines without the weights are ruled out by machine_unusable.
-        pin = _pinned_machine_id(db, sub)
-        if pin is not None:
-            query = query.where(Machine.id == pin)
+        candidates, _ = _track_candidate_machines(db, sub, include_away=False)
+        candidates = [m for m in candidates if not m.needs_attention]
         track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
-        for machine in db.scalars(query).all():
+        for machine in candidates:
             if machine_unusable(db, sub, machine, weights_too=False) is not None:
                 continue
             missing = weights.blocker(db, track, machine)

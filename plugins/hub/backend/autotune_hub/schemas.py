@@ -370,6 +370,8 @@ class BaselineTrackCreate(BaseModel):
     # the track's card type that holds the weights (weights.py checks). A pin
     # is for keeping a track off boxes for another reason.
     pinned_machine_id: int | None = Field(default=None, ge=1)
+    machine_pool_id: int | None = Field(default=None, ge=1)
+    pinned_machine_ids: list[int] = Field(default_factory=list)
 
     @field_validator("gpu_type")
     @classmethod
@@ -413,6 +415,10 @@ class BaselineTrackUpdate(BaseModel):
     notes: str | None = None
     # 0 clears the pin (any machine of the card type again); None leaves it.
     pinned_machine_id: int | None = Field(default=None, ge=0)
+    # 0 clears machine_pool_id; None leaves it.
+    machine_pool_id: int | None = Field(default=None, ge=0)
+    # [] clears inline machine pins; None leaves them.
+    pinned_machine_ids: list[int] | None = None
     # [] is a real value here: it means "go back to the automatic columns".
     board_columns: list[TrackBoardColumn] | None = None
 
@@ -475,6 +481,9 @@ class BaselineTrackOut(BaseModel):
     gpu_type: str
     pinned_machine_id: int | None = None
     pinned_machine_name: str = ""
+    machine_pool_id: int | None = None
+    machine_pool_name: str = ""
+    pinned_machine_ids: list[int] = Field(default_factory=list)
     images: list[dict[str, Any]]
     allow_custom_image: bool = False
     slo: dict[str, Any]
