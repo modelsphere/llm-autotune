@@ -54,8 +54,8 @@ No GPUs: campaigns run the mock engine. Use image
 and model path {{ .Values.mockModel.path }} (a placeholder on every node).
 {{- end }}
 
-{{ if not .Values.publicApiUrl -}}
-NOTE: publicApiUrl is empty. {{ if .Values.gpuCluster.inCluster }}Policies on this cluster call the platform by
+{{ if not (include "llm-autotune.publicApiUrl" .) -}}
+NOTE: publicApiUrl is empty (publicUrl sets it and publicUiUrl together). {{ if .Values.gpuCluster.inCluster }}Policies on this cluster call the platform by
 its Service name; a policy on any other GPU cluster or ssh machine needs
 publicApiUrl, an address that machine can reach.{{ else }}Policy campaigns need it — it is how a policy
 container on a GPU machine calls the platform back. Set it to an address that

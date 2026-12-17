@@ -8,8 +8,8 @@ data:
   # A policy on this cluster calls home by the API's Service name; one on any
   # other cluster or machine needs publicApiUrl.
   AUTOTUNE_INTERNAL_API_URL: {{ printf "http://%s-api.%s.svc.%s:8000" $fullName .Release.Namespace (.Values.clusterDomain | default "cluster.local") | quote }}
-  AUTOTUNE_PUBLIC_API_URL: {{ .Values.publicApiUrl | quote }}
-  AUTOTUNE_PUBLIC_UI_URL: {{ .Values.publicUiUrl | quote }}
+  AUTOTUNE_PUBLIC_API_URL: {{ include "llm-autotune.publicApiUrl" . | quote }}
+  AUTOTUNE_PUBLIC_UI_URL: {{ include "llm-autotune.publicUiUrl" . | quote }}
   AUTOTUNE_CORS_ORIGINS: {{ .Values.corsOrigins | quote }}
   AUTOTUNE_RUN_LOG_DIR: /app/runs
   AUTOTUNE_ADMIN_USERNAME: {{ .Values.adminUsername | quote }}
