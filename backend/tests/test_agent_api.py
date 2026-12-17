@@ -635,6 +635,44 @@ async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack
     assert missing.status_code == 404
 
 
+async def test_report_survives_machine_capacity_refresh(stack):
+    from app.agent.comparison import comparison_digest
+    from app.api.catalog_export import _matches_snapshot
+    from app.db.models import AgentReport
+    from app.schemas.agent import ComparisonDocument
+
+    http, factory = stack
+    ids = await _seed_five(factory)
+    query = {"baseline": ids["A"], "attempts": f"{ids['C']},{ids['D']}"}
+    path = "/api/agent/v1/comparison"
+    original = (await http.get(path, params=query)).json()
+    async with factory() as session:
+        machine = await session.get(Machine, 1)
+        machine.gpu_count = 15
+        await session.commit()
+
+    current = (await http.get(path, params=query)).json()
+    for run in [current["baseline"], *current["attempts"]]:
+        assert run["environment"]["machine"]["gpu_count"] == 15
+    assert current["snapshot_digest"] == original["snapshot_digest"]
+    body = {
+        "title": "Capacity refresh", "baseline_run_id": ids["A"],
+        "attempt_run_ids": [ids["C"], ids["D"]], "markdown": "Report body",
+        "comparison_digest": original["snapshot_digest"],
+    }
+    for suffix, expected in [("?dry_run=true", 200), ("", 201)]:
+        response = await http.post(f"/api/agent/v1/reports{suffix}", json=body)
+        assert response.status_code == expected, response.text
+
+    # Existing reports carry the pre-fix digest. Export rehashes their frozen data.
+    original["snapshot_digest"] = "0" * 64
+    report = AgentReport(comparison=original)
+    assert _matches_snapshot(report, current["snapshot_digest"])
+    changed = ComparisonDocument.model_validate(current)
+    changed.attempts[1].launch.cards += 1
+    assert comparison_digest(changed) != current["snapshot_digest"]
+
+
 async def test_report_save_requires_matching_comparison_snapshot_when_provided(stack):
     http, factory = stack
     ids = await _seed_five(factory)

@@ -632,5 +632,9 @@ def _canonical(value: Any) -> Any:
 
 def comparison_digest(doc: ComparisonDocument) -> str:
     snapshot = _canonical(doc.model_dump(mode="json", exclude={"snapshot_digest", "rendered"}))
+    # Capacity probes update the machine row long after measurement. Keep the
+    # run's launch.cards, assigned GPU indices and captured environment hashed.
+    for run in [snapshot["baseline"], *snapshot["attempts"]]:
+        run["environment"]["machine"].pop("gpu_count", None)
     payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
