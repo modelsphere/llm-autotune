@@ -1137,6 +1137,50 @@ export interface Policy {
 
 // -- settings (admin) -----------------------------------------------------------
 
+export interface AgentHostingSettings {
+  self_service_registration: boolean
+  default_cpu_cores: number
+  max_cpu_cores: number
+  default_memory_gib: number
+  max_memory_gib: number
+  default_storage_gib: number
+  max_storage_gib: number
+  default_timeout_hours: number
+  max_timeout_hours: number
+  allowed_registries: string[]
+  require_digest_pinning: boolean
+  allow_external_agents: boolean
+  max_agents_per_user: number
+}
+
+export interface ArenaSettings {
+  smoke_check_machine: string
+  smoke_check_benchmark_slug: string
+  smoke_check_timeout_minutes: number
+  smoke_check_max_concurrent: number
+  default_max_concurrent_runs: number
+  default_max_concurrent_per_agent: number
+  require_smoke_check_to_enroll: boolean
+}
+
+export interface PlatformSettingsCategories {
+  integrations: {
+    victorialogs_url: string
+    victorialogs_install: string
+    catalog_url: string
+    catalog_index_install: string
+    catalog_index_url: string
+    catalog_has_token: boolean
+    catalog_writable: boolean
+    catalog_url_rewrites: { from: string; to: string }[]
+  }
+  llm: {
+    reports_llm_endpoint_id: number | null
+  }
+  agent_hosting: AgentHostingSettings
+  arena: ArenaSettings
+}
+
 /** GET/PUT /settings. A URL left empty falls back to the install's value. */
 export interface PlatformSettings {
   victorialogs_url: string
@@ -1150,6 +1194,7 @@ export interface PlatformSettings {
   reports_llm_endpoint_id: number | null
   /** How the catalog export rewrites this platform's links, first match wins. */
   catalog_url_rewrites: { from: string; to: string }[]
+  categories?: PlatformSettingsCategories
 }
 
 export interface PlatformCheck {
@@ -1169,10 +1214,58 @@ export interface LlmEndpoint {
   base_url: string
   model: string
   has_api_key: boolean
+  input_price_per_1m: number | null
+  cached_input_price_per_1m: number | null
+  output_price_per_1m: number | null
+  currency: string
   /** "reports", and "policy:<name>" for each policy that uses it. */
   used_by: string[]
   created_at: string | null
   updated_at: string | null
+}
+
+export interface MachinePoolMember {
+  id: number
+  name: string
+  gpu_type: string
+  gpu_count: number
+  gpus_free: number
+  driver: string
+  state: string
+  ready: boolean
+  needs_attention: boolean
+}
+
+export interface MachinePool {
+  id: string
+  name: string
+  description: string
+  gpu_type: string
+  driver: string
+  cluster_id: number | null
+  machine_count: number
+  ready_count: number
+  machines: MachinePoolMember[]
+  created_by: string
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface MachinePoolPreflightMachine {
+  machine: string
+  gpu_type: string
+  gpu_count: number
+  driver: string
+  ok: boolean
+  checks: { key: string; status: 'pass' | 'warn' | 'fail'; detail: string }[]
+}
+
+export interface MachinePoolPreflight {
+  ok: boolean
+  all_ok: boolean
+  homogeneous: boolean
+  homogeneity_error: string
+  machines: MachinePoolPreflightMachine[]
 }
 
 export interface LlmTest {

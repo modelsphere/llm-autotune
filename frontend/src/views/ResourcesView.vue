@@ -11,6 +11,7 @@ import ClusterEndpointFields from '../components/ClusterEndpointFields.vue'
 import ClusterHealth from '../components/ClusterHealth.vue'
 import ClusterLocation from '../components/ClusterLocation.vue'
 import LiveWorkDialog, { type LiveRun } from '../components/LiveWorkDialog.vue'
+import MachinePoolsTab from '../components/MachinePoolsTab.vue'
 import SmokeTestDialog from '../components/SmokeTestDialog.vue'
 import { Lock, Warning } from '@element-plus/icons-vue'
 import { readKubeconfig } from '../utils/kubeconfig'
@@ -31,7 +32,13 @@ const isAdmin = computed(() => auth.user?.role === 'admin')
  *  URL so a link or a reload keeps it. */
 const route = useRoute()
 const router = useRouter()
-const tab = ref<'machines' | 'clusters'>(route.query.tab === 'clusters' ? 'clusters' : 'machines')
+const tab = ref<'machines' | 'pools' | 'clusters'>(
+  route.query.tab === 'clusters'
+    ? 'clusters'
+    : route.query.tab === 'pools'
+      ? 'pools'
+      : 'machines',
+)
 watch(tab, (value) => {
   router.replace({ query: { ...route.query, tab: value === 'machines' ? undefined : value } })
 })
@@ -1063,14 +1070,18 @@ onMounted(() => {
           <el-button v-else type="primary" @click="openAdd">{{ t('resources.addMachine') }}</el-button>
         </template>
       </div>
-      <div v-else>
+      <div v-else-if="tab === 'clusters'">
         <el-button text @click="openDocs">API</el-button>
         <el-button v-if="isAdmin" type="primary" @click="openAddCluster">{{ t('resources.addCluster') }}</el-button>
+      </div>
+      <div v-else>
+        <el-button text @click="openDocs">API</el-button>
       </div>
     </div>
 
     <el-tabs v-model="tab" class="resource-tabs">
       <el-tab-pane name="machines" :label="`${t('resources.machinesTab')} (${machines.length})`" />
+      <el-tab-pane name="pools" :label="t('resources.poolsTab')" />
       <el-tab-pane name="clusters" :label="`${t('resources.clusters')} (${clusters.length})`" />
     </el-tabs>
 
@@ -1246,6 +1257,10 @@ onMounted(() => {
 
     </div>
 
+    </template>
+
+    <template v-else-if="tab === 'pools'">
+      <MachinePoolsTab :machines="machines" :is-admin="isAdmin" />
     </template>
 
     <template v-else>
