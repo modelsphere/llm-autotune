@@ -767,6 +767,23 @@ def _resubmitted_recipe(old: BaselineSubmission, body: BaselineResubmit):
     return recipes.read(source, image=body.image or "", served_name=old.served_model_name)
 
 
+async def _has_track_machine(session: AsyncSession, track: BaselineTrack) -> bool:
+    # Busy and unleased machines still count. Scheduling handles capacity.
+    query = select(Machine.id).where(Machine.gpu_type == track.gpu_type)
+    if track.pinned_machine_id is not None:
+        query = query.where(Machine.id == track.pinned_machine_id)
+    return await session.scalar(query.exists().select())
+
+
+async def _require_track_machine(session: AsyncSession, track: BaselineTrack) -> None:
+    if not await _has_track_machine(session, track):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"No registered {track.gpu_type} machine matches track {track.slug}. "
+            "Ask an administrator to register a matching machine before submitting.",
+        )
+
+
 async def _track_for_resubmit(
     session: AsyncSession, old: BaselineSubmission, body: BaselineResubmit
 ) -> BaselineTrack | None:
@@ -781,6 +798,7 @@ async def _track_for_resubmit(
             status.HTTP_409_CONFLICT,
             f"this entry's track is {track.status if track else 'gone'}; it takes no new versions",
         )
+    await _require_track_machine(session, track)
     fixed = [
         f for f in ("model_path", "gpu_type", "benchmark_slug", "target_metric",
                     "precision", "max_run_minutes")

@@ -28,6 +28,7 @@ async def test_a_track_reads_as_its_target(stack):  # noqa: F811
     assert [t["slug"] for t in listed["items"]] == ["qwen-a100"]
     assert listed["next_cursor"] is None
     track = (await http.get(f"{V1}/qwen-a100")).json()
+    assert track["has_registered_machine"] is True
     target = track["target"]
     assert target["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and target["card_type"] == "A100"
     assert target["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}

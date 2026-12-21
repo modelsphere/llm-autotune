@@ -650,6 +650,7 @@ class TrackEntryPreflight(BaseModel):
 
 
 class BaselineTrackDetailOut(BaselineTrackOut):
+    has_registered_machine: bool
     board: list[TrackBoardRow] = Field(default_factory=list)
     entries: list[BaselineSubmissionOut] = Field(default_factory=list)
     pair: TrackPair = Field(default_factory=TrackPair)
