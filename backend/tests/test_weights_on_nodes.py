@@ -186,3 +186,15 @@ def test_each_node_says_how_many_of_the_requested_cards_it_offers():
     found = driver.model_presence(POOL, image=ENGINE, model_path=MODEL, timeout=5)
     assert {r["node"]: (r["present"], r["cards"]) for r in found} == {
         "gpu-node-a": (True, 0), "gpu-node-b": (False, 8)}
+
+
+def test_weights_check_explains_untolerated_cordon():
+    class Cordoned(PoolApi):
+        def list(self, resource, label_selector=""):
+            return [{**_node("gpu-a"), "spec": {"unschedulable": True}}]
+
+    driver = K8sDriver(api=Cordoned(set()), settings=_settings(k8s_tolerations=""))
+    row, = driver.model_presence(POOL, image=ENGINE, model_path=MODEL)
+    assert row["present"] is None
+    assert "gpu-a is cordoned" in row["detail"]
+    assert "node.kubernetes.io/unschedulable:NoSchedule" in row["detail"]

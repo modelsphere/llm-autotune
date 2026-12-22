@@ -120,7 +120,15 @@ def record_capacity(machine, probe: dict) -> bool:
     from datetime import UTC, datetime
 
     if not (probe.get("supported") and (probe.get("node_count") or probe.get("quota"))):
+        if getattr(machine, "driver", "") == "k8s":
+            # Keep the last scheduling budget, but never advertise stale free cards.
+            machine.capacity_issue = probe.get("capacity_issue") or "unreachable"
+            machine.gpu_free = None
+            machine.node_gpu_total = None
         return False
+    machine.capacity_issue = probe.get("capacity_issue")
+    nodes = probe.get("nodes") if getattr(machine, "driver", "") == "k8s" else None
+    machine.node_gpu_total = sum(n["gpu_count"] for n in nodes) if nodes else None
     machine.gpu_count = probe.get("gpu_count", machine.gpu_count)
     if probe.get("gpu_type"):
         machine.gpu_type = probe["gpu_type"]

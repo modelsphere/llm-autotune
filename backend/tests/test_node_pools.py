@@ -341,3 +341,45 @@ async def test_leasing_reads_the_machines_own_cluster(client, monkeypatch):  # n
         await session.commit()
     assert (await client.post("/api/machines/lease", json={"name": "node"})).status_code == 200
     assert asked == [7]
+
+
+def test_cordon_inventory_is_display_only_and_recovers_after_toleration():
+    from app.hardware import record_capacity
+
+    info = MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+    row = Machine(name="pool", host="", driver="k8s", gpu_count=8)
+    for effect in ("NoExecute", "NoSchedule"):
+        settings = _clone(k8s_api_mode="kubectl",
+                          k8s_tolerations=f"node.kubernetes.io/unschedulable:{effect}")
+        api = _ClusterApi(settings)
+        api.nodes = [_node("gpu-a", 8, cordoned=True)]
+        api.cluster_pods = []
+        assert record_capacity(row, _driver(settings, api).probe_capacity(info))
+        assert row.node_gpu_total == 8
+        if effect == "NoExecute":
+            assert row.capacity_issue == "cordon"
+            assert row.gpu_count == row.node_gpu_max == row.gpu_free == 0
+        else:
+            assert row.capacity_issue is None
+            assert row.gpu_count == row.node_gpu_max == row.gpu_free == 8
+
+
+def test_failed_tls_read_invalidates_free_count_and_recovers():
+    from app.hardware import record_capacity
+
+    class BadCertificate(_NoNodesApi):
+        def list(self, resource, label_selector=""):
+            raise RuntimeError("[SSL: CERTIFICATE_VERIFY_FAILED] private server address")
+
+    settings = _clone(k8s_api_mode="kubectl")
+    info = MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+    row = Machine(name="pool", host="", driver="k8s", gpu_count=0, gpu_free=0)
+    probe = _driver(settings, BadCertificate(settings)).probe_capacity(info)
+    assert not record_capacity(row, probe)
+    assert row.capacity_issue == "tls" and row.gpu_free is None
+    assert row.node_gpu_total is None and row.capacity_checked_at is None
+    api = _ClusterApi(settings)
+    api.nodes = [_node("gpu-a", 8)]
+    api.cluster_pods = [_pod("gpu-a", 2)]
+    assert record_capacity(row, _driver(settings, api).probe_capacity(info))
+    assert row.capacity_issue is None and row.gpu_free == 6

@@ -115,6 +115,14 @@ class LocalityOut(BaseModel):
     same_cluster: bool | None
 
 
+class MachineScope(BaseModel):
+    """A product pool or one of its nodes. Require the selector the admin saw."""
+
+    current_selector: str
+    product: str = Field(min_length=1)
+    hostname: str | None = Field(None, min_length=1)
+
+
 class RegisterNodes(BaseModel):
     """GPU nodes of a cluster to register as machines, by hostname label."""
 

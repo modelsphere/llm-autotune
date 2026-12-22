@@ -1020,11 +1020,22 @@ def _tolerates_cordon(settings: Settings | None) -> bool:
     cordons GPU nodes to keep everything else off them, for this platform to
     use, adds `node.kubernetes.io/unschedulable:NoSchedule` to the cluster's
     tolerations: the scheduler then places our pods there and nothing else."""
-    for raw in ((settings.k8s_tolerations if settings else "") or "").split(","):
-        key = raw.strip().partition(":")[0].partition("=")[0].strip()
-        if key == CORDON_TAINT:
-            return True
-    return False
+    return settings is not None and any(
+        t["key"] == CORDON_TAINT and t.get("effect", "NoSchedule") == "NoSchedule"
+        and not t.get("value")
+        for t in _tolerations(0, settings)
+    )
+
+
+def _cordon_reason(nodes: list[dict], settings: Settings) -> str:
+    if _tolerates_cordon(settings):
+        return ""
+    blocked = [_node_name(n) for n in nodes if (n.get("spec") or {}).get("unschedulable")
+               and _node_ready(n)]
+    if not blocked:
+        return ""
+    return (f"{blocked[0]} is cordoned and AutoTune cluster settings lack the "
+            f"{CORDON_TAINT}:NoSchedule toleration")
 
 
 def _node_takes_pods(node: dict, settings: Settings | None = None) -> bool:
@@ -1221,7 +1232,9 @@ class K8sDriver(DeploymentDriver):
                 reason = f"no nodes match {pool}"
                 waiting_for = WaitingFor.PLACEMENT
             elif not ready:
-                reason = f"no Ready, schedulable nodes in {pool}"
+                reason = _cordon_reason(nodes, self.settings) or (
+                    f"no Ready, schedulable nodes in {pool}"
+                )
             elif unbound:
                 reason = (f"{pool} has {unbound} GPU(s) requested by pods not yet assigned "
                           "to a node; capacity is unknown until Kubernetes schedules them")
@@ -1834,7 +1847,12 @@ class K8sDriver(DeploymentDriver):
         try:
             nodes = self.api.list("nodes", label_selector=selector.strip())
         except Exception as exc:
-            return self._quota_capacity(f"could not read nodes: {exc}")
+            probe = self._quota_capacity(f"could not read nodes: {exc}")
+            if not probe.get("quota"):
+                probe["capacity_issue"] = (
+                    "tls" if "certificate_verify_failed" in str(exc).lower() else "unreachable"
+                )
+            return probe
 
         resource = self.settings.k8s_gpu_resource
         held: dict[str, int] | None = None
@@ -1892,10 +1910,19 @@ class K8sDriver(DeploymentDriver):
                 "schedulable": schedulable, "gpu_used": used, "gpu_free": free,
             })
 
+        issue = None
         if not nodes:
+            issue = "no_match"
             warnings.append(f"selector {selector!r} matched no nodes")
         elif not total:
-            warnings.append("no matched node takes new pods (cordoned or not Ready)")
+            if _cordon_reason(nodes, self.settings):
+                issue = "cordon"
+            elif not any(_node_ready(n) for n in nodes):
+                issue = "not_ready"
+                warnings.append("no matched node is Ready")
+            else:
+                issue = "no_resource"
+                warnings.append(f"no schedulable node reports {resource}")
         gpu_free = None if held is None else free_total
         # The namespace's quota bounds what our pods may hold at once, however
         # many cards the nodes have.
@@ -1903,6 +1930,8 @@ class K8sDriver(DeploymentDriver):
         if limit is not None and limit[0] < total:
             warnings.append(f"capped at the namespace's GPU quota ({limit[0]} of {total} cards)")
             total = limit[0]
+            if not total:
+                issue = "quota"
             spare = max(limit[0] - limit[1], 0)
             gpu_free = spare if gpu_free is None else min(gpu_free, spare)
         if len(types) > 1:
@@ -1919,6 +1948,7 @@ class K8sDriver(DeploymentDriver):
             # The widest pod that could ever be placed here: the biggest node
             # that takes new pods.
             "node_gpu_max": largest,
+            "capacity_issue": issue,
             "gpu_free": gpu_free,
             "nodes": detail,
             "warnings": warnings,
@@ -2067,7 +2097,7 @@ class K8sDriver(DeploymentDriver):
                      ("create", "services", ""), ("delete", "services", "")]
         needs.append(("get", "pods/log", ""))
         if probe_pod:
-            needs += [("create", "pods", ""), ("delete", "pods", "")]
+            needs += [("create", "pods", ""), ("get", "pods", ""), ("delete", "pods", "")]
         missing, unknown = [], 0
         # One round trip each, so asked together rather than one after another.
         with ThreadPoolExecutor(max_workers=len(needs)) as pool:
@@ -2110,7 +2140,7 @@ class K8sDriver(DeploymentDriver):
             )
         if not nodes:
             return [], smoke_check("node", "fail", f"selector {selector!r} matches no node")
-        parts, worst = [], "pass"
+        parts = []
         for node in nodes:
             spec = node.get("spec") or {}
             count = _node_gpu_count(node, self.settings.k8s_gpu_resource)
@@ -2118,13 +2148,20 @@ class K8sDriver(DeploymentDriver):
             gpus = f"{count} × {card_type or 'accelerator'} allocatable"
             if not _node_ready(node):
                 parts.append(f"{_node_name(node)}: NotReady")
-                worst = "fail"
             elif spec.get("unschedulable"):
-                parts.append(f"{_node_name(node)}: cordoned, {gpus}")
-                worst = "fail" if worst == "fail" else "warn"
+                reason = _cordon_reason([node], self.settings)
+                if reason:
+                    parts.append(f"{reason}, {gpus}")
+                else:
+                    parts.append(f"{_node_name(node)}: cordon tolerated, {gpus}")
             else:
                 parts.append(f"{_node_name(node)}: Ready, {gpus}")
-        return nodes, smoke_check("node", worst, "; ".join(parts))
+        usable = sum(_node_takes_pods(n, self.settings) for n in nodes)
+        status = "pass" if usable == len(nodes) else "warn" if usable else "fail"
+        check = smoke_check("node", status, "; ".join(parts))
+        if not usable and _cordon_reason(nodes, self.settings):
+            check["blocker"] = "cordon"
+        return nodes, check
 
     def _smoke_endpoint_host(self, nodes: list[dict]) -> dict:
         """A deployment-mode run is reached at <host>:<nodePort>. The host is
@@ -2174,6 +2211,8 @@ class K8sDriver(DeploymentDriver):
         """Place a pod that asks for nothing, with the engine's node selector
         and tolerations, and see where the scheduler puts it. Always deleted."""
         s = self.settings
+        if api.can_i("delete", "pods") is False:
+            return smoke_check("probe pod", "fail", "cannot delete a probe pod, none created")
         name = f"autotune-smoke-{secrets.token_hex(4)}"
         pod_spec: dict[str, Any] = {
             "restartPolicy": "Never",
@@ -2192,6 +2231,8 @@ class K8sDriver(DeploymentDriver):
         selector = _node_selector_pairs(machine.node_selector, s)
         if selector:
             pod_spec["nodeSelector"] = selector
+        if s.k8s_workload_kind == "llmservice" and s.k8s_scheduler_name.strip():
+            pod_spec["schedulerName"] = s.k8s_scheduler_name.strip()
         # The tolerations an ENGINE pod would carry (it asks for cards), so the
         # answer is about where a run would go, not where this pod may go.
         tolerations = _tolerations(1, s)
@@ -2219,7 +2260,10 @@ class K8sDriver(DeploymentDriver):
                 if node:
                     host_ip = (pod.get("status") or {}).get("hostIP") or ""
                     at = f" ({host_ip})" if host_ip else ""
-                    return smoke_check("probe pod", "pass", f"scheduled onto {node}{at}")
+                    return {
+                        **smoke_check("probe pod", "pass", f"scheduled onto {node}{at}"),
+                        "scheduled_node": node,
+                    }
                 for cond in (pod.get("status") or {}).get("conditions") or []:
                     if cond.get("type") == "PodScheduled" and cond.get("status") == "False":
                         unschedulable = cond.get("message") or cond.get("reason") or ""
@@ -2275,12 +2319,13 @@ class K8sDriver(DeploymentDriver):
         checks.append(pf.Check("node", "Node", node["status"], node["detail"]))
         if widest_candidate_cards and nodes:
             resource = self.card_request_resource()
-            biggest = max(_node_gpu_count(n, resource) for n in nodes)
+            biggest = max((_node_gpu_count(n, resource) for n in nodes
+                           if _node_takes_pods(n, self.settings)), default=0)
             if widest_candidate_cards > biggest:
                 checks.append(pf.Check(
                     "gpus", "GPUs", pf.FAIL,
                     f"the widest candidate needs {widest_candidate_cards} cards, "
-                    f"{machine.name} has {biggest}",
+                    f"{machine.name} has {biggest} on a schedulable node",
                     "Narrow the search space or pick a bigger machine.",
                 ))
             else:
@@ -2354,8 +2399,8 @@ class K8sDriver(DeploymentDriver):
             return unknown("no node selector set, so the machine's nodes are unknown")
         try:
             api = self.api
-            listed = [n for n in api.list("nodes", label_selector=selector)
-                      if _node_takes_pods(n, self.settings)]
+            matched = api.list("nodes", label_selector=selector)
+            listed = [n for n in matched if _node_takes_pods(n, self.settings)]
             names = [_node_name(n) for n in listed]
             # What each node offers of the resource a run's pods ask for: a
             # node can hold the weights and none of the cards.
@@ -2364,7 +2409,8 @@ class K8sDriver(DeploymentDriver):
         except Exception as exc:  # noqa: BLE001 — a probe reports, never raises
             return unknown(f"could not read the machine's nodes: {str(exc)[:300]}")
         if not names:
-            return unknown(f"no schedulable node matches {selector}")
+            return unknown(_cordon_reason(matched, self.settings)
+                           or f"no schedulable node matches {selector}")
         shared = bool((self.settings.k8s_model_pvc or "").strip())
         targets = names[:1] if shared else names
         s = self.settings
