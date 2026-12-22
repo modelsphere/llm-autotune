@@ -306,11 +306,33 @@ async def test_only_admins_open_tracks_and_the_benchmark_is_made_from_the_templa
     assert defaults["gate"]["ttft_ms"] == 8000 and defaults["max_run_minutes"] == 900
 
 
-async def test_a_track_needs_a_registered_machine_of_its_card_type(stack):
+async def test_machine_registration_gates_entries_not_track_creation(stack):
+    http, factory, as_user = stack
+    track = await _open_track(http, gpu_type="H100")
+    assert track["status"] == "open"
+    url = "/api/baseline-hub/tracks/" + track["slug"]
+    assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is False
+    body = {"name": "test", "command": COMMAND}
+    blocked = await http.post(url + "/submissions", json=body, headers=as_user)
+    assert blocked.status_code == 409 and "H100" in blocked.json()["detail"]
+    async with factory() as session:
+        session.add(Machine(name="new", host="10.0.0.6", ssh_user="root",
+                            gpu_type="H100", gpu_count=8))
+        await session.commit()
+    assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is True
+    accepted = await http.post(url + "/submissions", json=body, headers=as_user)
+    assert accepted.status_code == 201
+    async with factory() as session:
+        machine = await session.scalar(select(Machine).where(Machine.name == "new"))
+        await session.delete(machine)
+        await session.commit()
+    assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is False
+    retry = f"/api/baseline-hub/submissions/{accepted.json()['id']}/resubmit"
+    assert (await http.post(retry, json={}, headers=as_user)).status_code == 409
+
+
+async def test_duplicate_track_images_are_rejected(stack):
     http, _, _ = stack
-    r = await http.post("/api/baseline-hub/tracks", json=_track(gpu_type="H100"))
-    assert r.status_code == 422
-    assert "no registered machine has H100" in r.json()["detail"]
     dup = await http.post("/api/baseline-hub/tracks", json=_track(images=[
         {"engine": "sglang", "image": IMAGE}, {"engine": "sglang", "image": IMAGE}]))
     assert dup.status_code == 422

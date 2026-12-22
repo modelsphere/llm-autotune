@@ -254,7 +254,10 @@ async def get_track(
     entries = (await session.execute(
         select(func.count(BaselineSubmission.id)).where(BaselineSubmission.track_id == track.id)
     )).scalar_one()
-    return _track(track, entries)
+    return {
+        **_track(track, entries),
+        "has_registered_machine": await submissions_api._has_track_machine(session, track),
+    }
 
 
 @router.get("/tracks/{slug}/entries", summary="A track's entries, newest first")

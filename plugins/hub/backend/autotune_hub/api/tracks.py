@@ -56,9 +56,11 @@ from autotune_hub import configs as hub_configs
 from autotune_hub import weights as hub_weights
 from autotune_hub.api.contest_token import set_token_enc, token_enc_of
 from autotune_hub.api.submissions import (
+    _has_track_machine,
     _llmbench_url,
     _out,
     _require_benchmark_can_report,
+    _require_track_machine,
     _resolved_args,
     _runner_statuses,
     _track_resources,
@@ -419,10 +421,18 @@ async def track_defaults(
 ):
     """What a new track starts from: the same defaults the API applies when a
     field is left out."""
+    name = await default_template(session)
+    ranking = DEFAULT_RANKING_METRIC
+    if name:
+        try:
+            ranking = summarize(name, await saved_templates(session))["ranking_metric"]
+        except TemplateError:
+            # A broken default must not prevent choosing another template.
+            pass
     return TrackDefaultsOut(
-        template=await default_template(session),
+        template=name,
         gate=DEFAULT_GATE,
-        ranking_metric=DEFAULT_RANKING_METRIC,
+        ranking_metric=ranking,
         max_run_minutes=DEFAULT_RUN_MINUTES,
     )
 
@@ -497,6 +507,7 @@ async def get_track(
         **base.model_dump(),
         board=rows,
         pair=pair_of(rows, track.ranking_metric or ""),
+        has_registered_machine=await _has_track_machine(session, track),
         weights=await _weights_of(session, track),
         entries=[
             _out(s, statuses.get(s.id, ""), None, latest.get(s.id),
@@ -577,16 +588,6 @@ async def create_track(
             load_template(body.template, custom)
         except TemplateError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    have_cards = (
-        await session.execute(
-            select(func.count()).select_from(Machine).where(Machine.gpu_type == body.gpu_type)
-        )
-    ).scalar() or 0
-    if not have_cards:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"no registered machine has {body.gpu_type} cards; register one first",
-        )
     if body.pinned_machine_id:
         await _pinnable(session, body.pinned_machine_id, body.gpu_type)
 
@@ -1872,6 +1873,7 @@ async def enter_track(
     it ran, a TuningAgent result. `source` records where it came from."""
     track = await _track_or_404(session, slug)
     _require_open(track)
+    await _require_track_machine(session, track)
 
     entry = await _read_entry(session, track, body)
     entry_recipe, engine, verified = entry.recipe, entry.engine, {"image": entry.image}
@@ -2349,6 +2351,7 @@ async def preflight_entry(
         per_node, nodes_wanted, recipe_dict = 1, 1, {}
         try:
             _require_open(track)
+            await _require_track_machine(session, track)
             if has_entry:
                 raw.setdefault("name", "preflight")
                 entry = await _read_entry(session, track, TrackEntryCreate.model_validate(raw))

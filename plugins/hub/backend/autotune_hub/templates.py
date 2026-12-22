@@ -130,6 +130,20 @@ def parse_template(text: str, name: str = "") -> dict[str, Any]:
     for mod in doc["modules"]:
         if mod.get("module_name") == "replay":
             mod["module_name"] = replay
+    # Hub metadata. Metric names can include derived values outside metric_configs.
+    if "ranking_metric" in doc:
+        raw = doc["ranking_metric"]
+        ranking = raw.strip() if isinstance(raw, str) else ""
+        key, _, metric = ranking.partition(".")
+        if not metric or len(ranking) > 128 or not re.fullmatch(r"[\w.-]+", metric):
+            raise TemplateError(
+                f"{label}: ranking_metric must be module.metric (at most 128 characters)"
+            )
+        if key.split("#")[0] == "replay":
+            key = replay + key[len("replay"):]
+        if key not in module_keys(doc) or len(key) + 1 + len(metric) > 128:
+            raise TemplateError(f"{label}: invalid ranking_metric for module {key!r}")
+        doc["ranking_metric"] = f"{key}.{metric}"
     return doc
 
 
@@ -244,6 +258,7 @@ def summarize_doc(name: str, doc: dict[str, Any]) -> dict[str, Any]:
     instance key its metrics are filed under, which is how the form tells the
     module the ranking metric reads from the others."""
     modules = []
+    timed_ranking = None
     for key, mod in modules_by_key(doc).items():
         params = mod.get("params") or {}
         kind = "bfcl" if mod.get("module_name") == "bfcl_v4" else _kind(params)
@@ -266,6 +281,10 @@ def summarize_doc(name: str, doc: dict[str, Any]) -> dict[str, Any]:
                 "knobs": {k: params.get(k) for k in SWEEP_KNOBS},
             }
         elif kind == "replay":
+            if not timed_ranking and params.get("schedule") == "timed" and any(
+                metric.get("key") == "equivalent_tpm" for metric in mod.get("metric_configs") or []
+            ):
+                timed_ranking = f"{key}.equivalent_tpm"
             fixed = params.get("dataset_source") == "fixed" and params.get("dataset_path")
             out |= {
                 "dataset": Path(str(params["dataset_path"])).name if fixed
@@ -296,7 +315,7 @@ def summarize_doc(name: str, doc: dict[str, Any]) -> dict[str, Any]:
         "name": name,
         "title": doc.get("name", name),
         "description": str(doc.get("description") or ""),
-        "ranking_metric": ranking,
+        "ranking_metric": doc.get("ranking_metric") or timed_ranking or ranking,
         "takes_gate": takes_gate,
         "modules": modules,
     }
@@ -635,6 +654,7 @@ def fill(
     exactly which knobs the platform set. Refuses a template no module of
     which takes the gate — the gate would then be decoration."""
     doc = deepcopy(template)
+    doc.pop("ranking_metric", None)  # Hub chooses the board metric, LLMBench runs the tests.
     doc["slug"] = slug
     doc["name"] = name
     doc["description"] = description

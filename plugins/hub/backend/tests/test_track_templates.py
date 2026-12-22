@@ -22,6 +22,7 @@ from autotune_hub.templates import (
     seed_names,
     seed_template,
     seed_templates,
+    summarize_doc,
     to_yaml,
 )
 
@@ -323,3 +324,12 @@ def test_a_replay_reads_as_a_scenario_on_the_board_and_not_as_quality():
     assert s["input_tpm_card_norm"] == 800.0 and s["ttft_ms"] == 800.0
     assert s["meets_gate"] is None
     assert [q["key"] for q in board.quality_of(metrics, reports)] == ["opencompass"]
+
+
+def test_timed_replay_ranks_before_bfcl_when_equivalent_tpm_is_reported():
+    replay = {"module_name": "replay", "params": {"dataset_source": "fixed", "schedule": "timed"},
+              "metric_configs": [{"key": "equivalent_tpm", "role": "display"}]}
+    doc = {"modules": [replay, {"module_name": "bfcl_v4"}]}
+    assert summarize_doc("compare", doc)["ranking_metric"] == "replay.equivalent_tpm"
+    replay["metric_configs"] = []
+    assert summarize_doc("compare", doc)["ranking_metric"] == "bfcl_v4.total_tpm_card_norm"
