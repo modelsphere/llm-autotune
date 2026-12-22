@@ -746,7 +746,8 @@ def test_an_answer_for_an_old_path_does_not_count_and_could_not_tell_does_not_bl
 def test_a_k8s_pool_runs_only_on_the_nodes_that_hold_the_weights():
     from autotune_hub.models import TrackWeights
     pool = _machine(driver="k8s", node_selector="nvidia.com/gpu.product=A100")
-    row = TrackWeights(track_id=7, machine_id=1, model_path="/m", present=True, nodes=[
+    row = TrackWeights(track_id=7, machine_id=1, node_selector=pool.node_selector,
+                       model_path="/m", present=True, nodes=[
         {"node": "a", "present": True}, {"node": "b", "present": False},
         {"node": "c", "present": True}])
     ctrl, factory = _stack([pool, _track(), _submission(track_id=7), row])
@@ -788,7 +789,8 @@ def test_the_worker_checks_new_tracks_and_records_what_the_driver_says(monkeypat
 
 def _pool_answer(nodes, checked_ago_min=0):
     from autotune_hub.models import TrackWeights
-    return TrackWeights(track_id=7, machine_id=1, model_path="/m", present=any(
+    return TrackWeights(track_id=7, machine_id=1, node_selector=_pool().node_selector,
+                        model_path="/m", present=any(
         n.get("present") for n in nodes), nodes=nodes,
         checked_at=datetime.now(UTC) - timedelta(minutes=checked_ago_min))
 
@@ -985,3 +987,24 @@ def test_queue_explains_why_cordoned_cards_are_unavailable():
         reason = machine_unusable(s, _submission(), s.get(Machine, 1))
         assert "cordoned" in reason
         assert "node.kubernetes.io/unschedulable:NoSchedule" in reason
+
+
+def test_changing_node_scope_invalidates_cached_and_inflight_weights(monkeypatch):
+    from autotune_hub import weights
+    from autotune_hub.models import BaselineTrack
+
+    _, factory = _stack([_machine(driver="k8s"), _track(), *_weights(7, {1: True})])
+    monkeypatch.setattr(weights, "probe", lambda *args: [{"node": "old", "present": True}])
+    checker = weights.WeightsChecker()
+    with factory() as s:
+        machine, track = s.get(Machine, 1), s.get(BaselineTrack, 7)
+        assert weights.verdict(s, track, machine).state == "present"
+        machine.node_selector = "kubernetes.io/hostname=old"
+        assert weights.verdict(s, track, machine).state == "checking"
+        checker.start(s)
+        for future in checker.inflight.values():
+            future.result()
+        machine.node_selector = "kubernetes.io/hostname=new"
+        checker.collect(s)
+        assert weights.row_of(s, track, machine) is None
+        assert checker.wanted(s) == [(track, machine)]

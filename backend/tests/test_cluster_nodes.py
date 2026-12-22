@@ -272,3 +272,53 @@ async def test_a_checked_add_keeps_only_a_cluster_it_can_reach(client, monkeypat
     added = await client.post("/api/clusters?check=true", json=body)
     assert added.status_code == 201, added.text
     assert added.json()["last_probe"]["crd_present"] is False
+
+
+async def test_adjust_pool_in_place_preserves_lease_and_rejects_overlap(
+    client, cluster_nodes, monkeypatch,  # noqa: F811
+):
+    from sqlalchemy import select
+
+    class Api:
+        def list(self, kind, label_selector=""):
+            if kind != "nodes":
+                return []
+            if not label_selector:
+                return cluster_nodes
+            key, value = label_selector.split("=")
+            return [n for n in cluster_nodes if n["metadata"]["labels"].get(key) == value]
+
+    monkeypatch.setattr(clusters_api, "get_k8s_api", lambda cluster: Api())
+    cluster_nodes[1]["spec"] = {}
+    cluster_nodes[0]["metadata"]["labels"]["kubernetes.io/hostname"] = "host-one"
+    cid = (await _add(client))["id"]
+    base = f"/api/clusters/{cid}"
+    product = "NVIDIA-H800"
+    reg = await client.post(base + "/pools", json={"products": [product]})
+    name, = reg.json()["registered"]
+    async with client.factory() as session:
+        m = await session.scalar(select(Machine).where(Machine.name == name))
+        m.state, m.lease_state, m.lease_holder = "available", "active", "owner"
+        url = f"{base}/machines/{m.id}/scope"
+        body = {"current_selector": m.node_selector, "product": product}
+        await session.commit()
+    assert (await client.put(url, json={**body, "hostname": "a100-5"})).status_code == 422
+    pinned = await client.put(url, json={**body, "hostname": "host-one"})
+    assert pinned.status_code == 200, pinned.text
+    assert pinned.json()["gpu_count"] == 8
+    assert pinned.json()["selector"] == "kubernetes.io/hostname=host-one"
+    assert (await client.put(url, json=body)).status_code == 409  # stale editor
+    widened = await client.put(url, json={**body, "current_selector": pinned.json()["selector"]})
+    assert widened.status_code == 200 and widened.json()["gpu_count"] == 16
+    assert (await client.put(url, json={**body, "hostname": "host-one"})).status_code == 200
+    assert (await client.post(base + "/nodes", json={"nodes": ["gpu-node-2"]})).is_success
+    conflict = await client.put(url, json={**body, "current_selector": pinned.json()["selector"]})
+    assert conflict.status_code == 409
+    async with client.factory() as session:
+        m = await session.get(Machine, pinned.json()["id"])
+        assert (m.name, m.lease_state, m.lease_holder) == (name, "active", "owner")
+        assert m.node_selector == pinned.json()["selector"]
+        m.state = "reserved"
+        await session.commit()
+    locked = await client.put(url, json={**body, "current_selector": pinned.json()["selector"]})
+    assert locked.status_code == 409 and "live run" in locked.text

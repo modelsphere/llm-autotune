@@ -2122,14 +2122,11 @@ async def _weights_of(session: AsyncSession, track: BaselineTrack) -> list[Machi
         out = []
         for machine in hub_weights.machines_for(sync, track, away=True):
             found = hub_weights.verdict(sync, track, machine)
-            row = sync.scalars(select(TrackWeights).where(
-                TrackWeights.track_id == track.id, TrackWeights.machine_id == machine.id,
-            )).first()
-            current = row is not None and row.model_path == track.model_path
+            row = hub_weights.row_of(sync, track, machine)
             out.append(MachineWeights(
                 machine_id=machine.id, machine=machine.name, state=found.state,
-                nodes=[WeightsNode(**n) for n in (row.nodes or [])] if current else [],
-                checked_at=row.checked_at if current else None,
+                nodes=[WeightsNode(**n) for n in (row.nodes or [])] if row else [],
+                checked_at=row.checked_at if row else None,
             ))
         return out
 
@@ -2432,7 +2429,10 @@ async def preflight_entry(
                     machine.cluster_id, image, track.model_path)
                 async with lock:
                     def write(sync):
-                        hub_weights.record(sync, track.id, machine.id, track.model_path, nodes)
+                        hub_weights.record(
+                            sync, track.id, machine.id, track.model_path, nodes,
+                            node_selector=machine.node_selector or "",
+                        )
                         sync.flush()
                         return _weights_check(sync, track, machine, per_node, machine.name)
                     found = await session.run_sync(write)

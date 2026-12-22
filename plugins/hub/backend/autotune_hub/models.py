@@ -446,6 +446,7 @@ class TrackWeights(HubBase):
         ForeignKey("baseline_tracks.id", ondelete="CASCADE"), index=True
     )
     machine_id: Mapped[int] = mapped_column(ForeignKey(Machine.id, ondelete="CASCADE"))
+    node_selector: Mapped[str] = mapped_column(String(512), default="", server_default="")
     # The path that was checked: a row for an older path answers nothing.
     model_path: Mapped[str] = mapped_column(String(255), default="")
     # True: on the machine (on at least one of its nodes). False: on none.
