@@ -153,10 +153,17 @@ def test_readable_nodes_report_readiness_and_capacity():
     assert "10.0.0.81" in checks["endpoint"]["detail"]
 
 
-def test_a_cordoned_node_warns_and_a_missing_one_fails():
+def test_a_cordoned_node_blocks_placement_unless_another_node_is_usable():
     api = SmokeApi()
     api.nodes = [_node(cordoned=True)]
-    assert _by_name(_driver(api).smoke_test(_machine()))["node"]["status"] == "warn"
+    driver = _driver(api, k8s_tolerations="")
+    result = driver.smoke_test(_machine())
+    assert not result["ok"]
+    assert _by_name(result)["node"]["blocker"] == "cordon"
+    api.nodes.append(_node("gpu-node-2"))
+    mixed = driver.smoke_test(_machine(node_selector="pool=test"))
+    assert mixed["ok"] and _by_name(mixed)["node"]["status"] == "warn"
+    assert "blocker" not in _by_name(mixed)["node"]
     api.nodes = []
     result = _driver(api).smoke_test(_machine())
     assert result["ok"] is False
@@ -327,3 +334,45 @@ def test_k8s_steps_after_the_credential_run_side_by_side():
     assert [c["name"] for c in result["checks"]] == [
         "cluster", "credential", "permissions", "node", "endpoint"]
     assert events[0]["event"] == "plan"
+
+
+def test_cordoned_node_with_toleration_requires_confirmed_probe_placement():
+    api = SmokeApi()
+    api.nodes = [_node(cordoned=True)]
+    driver = _driver(api, k8s_workload_kind="llmservice", k8s_scheduler_name="gpu-scheduler",
+                     k8s_tolerations="node.kubernetes.io/unschedulable:NoSchedule")
+    apply = api.apply
+
+    def check_placement(manifest):
+        spec = manifest["spec"]
+        assert spec["schedulerName"] == "gpu-scheduler"
+        assert spec["nodeSelector"] == {"kubernetes.io/hostname": "gpu-node-1"}
+        assert {"key": "node.kubernetes.io/unschedulable", "operator": "Exists",
+                "effect": "NoSchedule"} in spec["tolerations"]
+        apply(manifest)
+
+    api.apply = check_placement
+    events = []
+    result = driver.smoke_test(_machine(), probe_pod=True, progress=events.append)
+    assert result["ok"]
+    assert _by_name(result)["node"]["status"] == "pass"
+    assert _by_name(result)["probe pod"]["scheduled_node"] == "gpu-node-1"
+    assert any(e.get("scheduled_node") == "gpu-node-1" for e in events)
+    assert not api.objects
+
+    api.schedule_onto = None
+    api.unschedulable_message = "Insufficient cpu"
+    result = driver.smoke_test(_machine(), probe_pod=True)
+    assert not result["ok"]
+    assert "Insufficient cpu" in _by_name(result)["probe pod"]["detail"]
+    assert not api.objects
+
+
+def test_probe_is_not_created_when_cleanup_is_forbidden():
+    api = SmokeApi()
+    api.nodes = [_node()]
+    api.denied.add("delete pods")
+    result = _driver(api).smoke_test(_machine(), probe_pod=True)
+    assert not result["ok"]
+    assert "none created" in _by_name(result)["probe pod"]["detail"]
+    assert not api.objects and not api.deleted

@@ -1034,7 +1034,7 @@ def _cordon_reason(nodes: list[dict], settings: Settings) -> str:
                and _node_ready(n)]
     if not blocked:
         return ""
-    return (f"{blocked[0]} is cordoned and the cluster lacks the "
+    return (f"{blocked[0]} is cordoned and AutoTune cluster settings lack the "
             f"{CORDON_TAINT}:NoSchedule toleration")
 
 
@@ -2097,7 +2097,7 @@ class K8sDriver(DeploymentDriver):
                      ("create", "services", ""), ("delete", "services", "")]
         needs.append(("get", "pods/log", ""))
         if probe_pod:
-            needs += [("create", "pods", ""), ("delete", "pods", "")]
+            needs += [("create", "pods", ""), ("get", "pods", ""), ("delete", "pods", "")]
         missing, unknown = [], 0
         # One round trip each, so asked together rather than one after another.
         with ThreadPoolExecutor(max_workers=len(needs)) as pool:
@@ -2140,7 +2140,7 @@ class K8sDriver(DeploymentDriver):
             )
         if not nodes:
             return [], smoke_check("node", "fail", f"selector {selector!r} matches no node")
-        parts, worst = [], "pass"
+        parts = []
         for node in nodes:
             spec = node.get("spec") or {}
             count = _node_gpu_count(node, self.settings.k8s_gpu_resource)
@@ -2148,17 +2148,20 @@ class K8sDriver(DeploymentDriver):
             gpus = f"{count} × {card_type or 'accelerator'} allocatable"
             if not _node_ready(node):
                 parts.append(f"{_node_name(node)}: NotReady")
-                worst = "fail"
             elif spec.get("unschedulable"):
                 reason = _cordon_reason([node], self.settings)
                 if reason:
                     parts.append(f"{reason}, {gpus}")
-                    worst = "fail" if worst == "fail" else "warn"
                 else:
                     parts.append(f"{_node_name(node)}: cordon tolerated, {gpus}")
             else:
                 parts.append(f"{_node_name(node)}: Ready, {gpus}")
-        return nodes, smoke_check("node", worst, "; ".join(parts))
+        usable = sum(_node_takes_pods(n, self.settings) for n in nodes)
+        status = "pass" if usable == len(nodes) else "warn" if usable else "fail"
+        check = smoke_check("node", status, "; ".join(parts))
+        if not usable and _cordon_reason(nodes, self.settings):
+            check["blocker"] = "cordon"
+        return nodes, check
 
     def _smoke_endpoint_host(self, nodes: list[dict]) -> dict:
         """A deployment-mode run is reached at <host>:<nodePort>. The host is
@@ -2208,6 +2211,8 @@ class K8sDriver(DeploymentDriver):
         """Place a pod that asks for nothing, with the engine's node selector
         and tolerations, and see where the scheduler puts it. Always deleted."""
         s = self.settings
+        if api.can_i("delete", "pods") is False:
+            return smoke_check("probe pod", "fail", "cannot delete a probe pod, none created")
         name = f"autotune-smoke-{secrets.token_hex(4)}"
         pod_spec: dict[str, Any] = {
             "restartPolicy": "Never",
@@ -2226,6 +2231,8 @@ class K8sDriver(DeploymentDriver):
         selector = _node_selector_pairs(machine.node_selector, s)
         if selector:
             pod_spec["nodeSelector"] = selector
+        if s.k8s_workload_kind == "llmservice" and s.k8s_scheduler_name.strip():
+            pod_spec["schedulerName"] = s.k8s_scheduler_name.strip()
         # The tolerations an ENGINE pod would carry (it asks for cards), so the
         # answer is about where a run would go, not where this pod may go.
         tolerations = _tolerations(1, s)
@@ -2253,7 +2260,10 @@ class K8sDriver(DeploymentDriver):
                 if node:
                     host_ip = (pod.get("status") or {}).get("hostIP") or ""
                     at = f" ({host_ip})" if host_ip else ""
-                    return smoke_check("probe pod", "pass", f"scheduled onto {node}{at}")
+                    return {
+                        **smoke_check("probe pod", "pass", f"scheduled onto {node}{at}"),
+                        "scheduled_node": node,
+                    }
                 for cond in (pod.get("status") or {}).get("conditions") or []:
                     if cond.get("type") == "PodScheduled" and cond.get("status") == "False":
                         unschedulable = cond.get("message") or cond.get("reason") or ""
@@ -2309,12 +2319,13 @@ class K8sDriver(DeploymentDriver):
         checks.append(pf.Check("node", "Node", node["status"], node["detail"]))
         if widest_candidate_cards and nodes:
             resource = self.card_request_resource()
-            biggest = max(_node_gpu_count(n, resource) for n in nodes)
+            biggest = max((_node_gpu_count(n, resource) for n in nodes
+                           if _node_takes_pods(n, self.settings)), default=0)
             if widest_candidate_cards > biggest:
                 checks.append(pf.Check(
                     "gpus", "GPUs", pf.FAIL,
                     f"the widest candidate needs {widest_candidate_cards} cards, "
-                    f"{machine.name} has {biggest}",
+                    f"{machine.name} has {biggest} on a schedulable node",
                     "Narrow the search space or pick a bigger machine.",
                 ))
             else:
