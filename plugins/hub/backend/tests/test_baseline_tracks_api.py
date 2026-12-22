@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import count
 
 import httpx
+import pytest
 import pytest_asyncio
 import yaml
 from app.core.auth import create_token
@@ -2116,6 +2117,7 @@ async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monke
         name = "k8s"
 
         def preflight(self, info, *, image, model_path, widest_candidate_cards):
+            assert model_path == ""  # do not re-probe an arbitrary node of this pool
             pulled.append((info.name, image, widest_candidate_cards))
             return [pf.Check("image", "Container image", pf.PASS, f"pulled {image}")]
 
@@ -2459,3 +2461,55 @@ async def test_reentry_resources_and_final_image_follow_initial_entry_checks(sta
     assert preview.status_code == 422
     dup = [*_track()["images"], {"image": f" {IMAGE} ", "engine": "vllm"}]
     assert (await http.patch(track, json={"images": dup})).status_code == 422
+
+
+@pytest.mark.parametrize(("present", "fallback", "expected"), [
+    (True, None, "pass"), (False, None, "fail"), (None, "fail", "fail"),
+    (None, "pass", "pass"), (None, "skip", "warn"),
+])
+async def test_preflight_one_weights_result(stack, monkeypatch, present, fallback, expected):
+    from app.plugin_api import preflight as pf
+
+    from autotune_hub import weights
+
+    http, factory, as_user = stack
+    track = await _open_track(http)
+    async with factory() as session:
+        (await session.get(Machine, 1)).state = MachineState.AVAILABLE.value
+        await session.commit()
+
+    monkeypatch.setattr(weights, "probe", lambda *a: [
+        {"node": "gpu-5", "present": present, "detail": "mount result", "cards": 8}])
+    monkeypatch.setattr(tracks_api, "_benchmark_check", lambda track: tracks_api._check(
+        "benchmark", "Benchmark", "pass"))
+    paths = []
+
+    class Node:
+        def preflight(self, info, *, image, model_path, widest_candidate_cards):
+            paths.append(model_path)
+            checks = [pf.Check("image", "Container image", pf.PASS, "pulled")]
+            if model_path:
+                checks.append(pf.Check("model_path", "Model path", fallback, "mount retry"))
+            return checks
+
+    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
+    url = "/api/baseline-hub/tracks/qwen-a100/preflight"
+    for stream in (False, True):
+        response = await http.post(url, params={"stream": stream}, json={}, headers=as_user)
+        assert response.status_code == 200, response.text
+        if stream:
+            events = [json.loads(line) for line in response.text.splitlines()]
+            report = events[-1]
+            assert [e["key"] for e in events if e["event"] == "step"] == [
+                c["key"] for c in report["steps"]]
+        else:
+            report = response.json()
+        assert paths.pop() == (track["model_path"] if present is None else "")
+        assert report["runs_on"] == ([] if expected == "fail" else ["gpu-5"])
+        assert report["ok"] == (expected != "fail")
+        steps = report["steps"]
+        assert any(c["key"] == "image:1" for c in steps)
+        check, = [c for c in steps if c["label"] in ("Weights", "Model path")]
+        assert (check["key"], check["status"]) == ("weights:1", expected)
+        if present is False:
+            assert check["detail"] == "mount result"
