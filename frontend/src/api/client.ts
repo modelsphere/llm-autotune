@@ -92,6 +92,8 @@ export interface Machine {
   node_count: number
   node_gpu_max: number
   gpu_free: number | null
+  node_gpu_total?: number | null
+  capacity_issue?: string | null
   capacity_checked_at: string | null
   /** Who lent us this machine and until when. `none` = never leased. */
   lease_state: LeaseState

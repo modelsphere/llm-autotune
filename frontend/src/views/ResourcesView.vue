@@ -406,10 +406,8 @@ async function registerNamespacePool() {
 const nodesClusterRow = computed(() =>
   clusters.value.find((c) => c.id === nodesCluster.value?.id) ?? null)
 const CORDON = 'node.kubernetes.io/unschedulable'
-const tolerated = computed(() =>
-  (nodesClusterRow.value?.tolerations ?? '').split(',').some((x) => x.trim().startsWith(CORDON)))
 const cordonedNodes = computed(() =>
-  (nodesView.value?.nodes ?? []).filter((n) => n.ready && !n.schedulable))
+  (nodesView.value?.nodes ?? []).filter((n) => n.ready && !n.schedulable && !n.takes_pods))
 
 /** Cordoned nodes an admin set aside for us: tolerate the cordon on this
  *  cluster, then read the nodes again so they count. */
@@ -711,7 +709,9 @@ async function probeCluster(c: Cluster) {
     const summary = probe.reachable
       ? t('resources.reachable', { n: probe.node_count })
       : t('resources.unreachable')
-    if (warnings.length) ElMessage.warning(`${c.name}: ${summary} — ${warnings.join('; ')}`)
+    const issue = capacityWarning(data.machine)
+    if (issue) ElMessage.warning(issue)
+    else if (warnings.length) ElMessage.warning(`${c.name}: ${summary} — ${warnings.join('; ')}`)
     else ElMessage.success(`${c.name}: ${summary}`)
     await load()
   } catch (error: any) {
@@ -845,6 +845,12 @@ const showSmoke = ref(false)
 function openSmoke(machine: Machine) {
   smokeMachine.value = machine
   showSmoke.value = true
+}
+
+function capacityWarning(m: Machine): string {
+  if (m.driver !== 'k8s') return ''
+  if (m.capacity_issue) return t(`resources.capacity.${m.capacity_issue}`)
+  return m.gpu_count ? '' : t('resources.capacity.unknown')
 }
 
 /** Re-read a machine's GPU count and card type from the machine itself
@@ -1020,7 +1026,9 @@ onMounted(() => {
             {{ launchLook(m.launch_kind).text }}
           </el-tag>
           <el-tag :type="(leaseLook(m).type as any)" size="small">{{ leaseLook(m).text }}</el-tag>
-          <el-tag v-if="stageOf(m) && (m.lease_state === 'active' || m.lease_state === 'draining')"
+          <el-tag v-if="capacityWarning(m) && stageOf(m)?.readiness === 'idle'"
+            type="warning" size="small" effect="plain">{{ t('resources.capacity.check') }}</el-tag>
+          <el-tag v-else-if="stageOf(m) && (m.lease_state === 'active' || m.lease_state === 'draining')"
             size="small" effect="plain"
             :type="(readinessLook[stageOf(m)!.readiness]?.type as any) ?? 'info'"
             :title="t('resources.readinessTip')">
@@ -1060,9 +1068,14 @@ onMounted(() => {
       </div>
 
       <div class="meta muted tiny">
-        <span>{{ t('resources.cardsInUse', { busy: m.gpus_busy, n: m.gpu_count }) }}<template
+        <span>
+          <template v-if="capacityWarning(m)">{{ t('resources.platformBusy', { busy: m.gpus_busy }) }}</template>
+          <template v-else>{{ t('resources.cardsInUse', { busy: m.gpus_busy, n: m.gpu_count }) }}</template><template
           v-if="m.gpu_type"> · {{ m.gpu_type }}</template></span>
-        <span v-if="m.driver === 'k8s' && m.gpu_free != null" :title="t('resources.freeTip')
+        <span v-if="m.node_gpu_total != null && m.node_gpu_total !== m.gpu_count">
+          {{ t('resources.nodeCapacity', { total: m.node_gpu_total, n: m.gpu_count }) }}
+        </span>
+        <span v-if="m.driver === 'k8s' && !capacityWarning(m) && m.gpu_free != null" :title="t('resources.freeTip')
           + (m.capacity_checked_at ? ` (${relativeTime(m.capacity_checked_at)})` : '')">
           {{ t('resources.freeOnCluster', { n: m.gpu_free }) }}</span>
         <span v-if="m.pool"
@@ -1077,6 +1090,7 @@ onMounted(() => {
           : t('resources.rankOf', { group: m.group, rank: m.group_rank })">
           {{ m.group }} · {{ m.group_rank === 0 ? 'master' : `rank ${m.group_rank}` }}</span>
       </div>
+      <div v-if="capacityWarning(m)" class="tiny capacity-warning">{{ capacityWarning(m) }}</div>
       <div v-if="m.notes" class="notes muted tiny">{{ m.notes }}</div>
 
       <div v-if="m.lease_state === 'active' || m.lease_state === 'draining'" class="lease">
@@ -1534,7 +1548,7 @@ onMounted(() => {
             <InfoHint v-if="registerAs === 'pools'">{{ t('resources.poolsHint') }}</InfoHint>
             <InfoHint v-else>{{ t('resources.nodesHint') }}</InfoHint>
             <span class="spacer" />
-            <el-tooltip v-if="cordonedNodes.length && !tolerated" :content="t('resources.wizard.useCordonedTip')"
+            <el-tooltip v-if="cordonedNodes.length" :content="t('resources.wizard.useCordonedTip')"
               placement="top">
               <el-button size="small" :loading="busy" @click="useCordoned">
                 <el-icon><Lock /></el-icon>&nbsp;{{ t('resources.wizard.useCordoned') }} ({{ cordonedNodes.length }})
@@ -1595,8 +1609,8 @@ onMounted(() => {
             <el-table-column :label="t('resources.node')" min-width="160">
               <template #default="{ row }">
                 <span class="mono">{{ row.node }}</span>
-                <el-icon v-if="row.ready && !row.schedulable" class="cordon-icon"
-                  :title="t('resources.cordoned')"><Lock /></el-icon>
+                <el-icon v-if="row.ready && !row.takes_pods" class="cordon-icon"
+                  :title="t('resources.capacity.cordon')"><Lock /></el-icon>
               </template>
             </el-table-column>
             <el-table-column label="GPUs" min-width="130">
@@ -1834,6 +1848,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.capacity-warning { color: var(--el-color-warning-dark-2); overflow-wrap: anywhere; }
 .dialog-advanced {
   border-top: none;
 }

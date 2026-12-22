@@ -427,6 +427,9 @@ class Machine(Base):
     node_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     node_gpu_max: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     gpu_free: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Node allocatable before readiness, cordon and quota filters. Display only.
+    node_gpu_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capacity_issue: Mapped[str | None] = mapped_column(String(32), nullable=True)
     capacity_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

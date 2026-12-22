@@ -109,6 +109,13 @@ def machine_unusable(
     if sub.recipe and not runs_recipes(db, machine):
         return "not on an LLMService cluster, where a recipe entry runs as written"
     if machine.gpu_count < cards:
+        if machine.capacity_issue == "cordon":
+            return ("node cordoned and the cluster lacks the "
+                    "node.kubernetes.io/unschedulable:NoSchedule toleration")
+        if machine.capacity_issue == "tls":
+            return "cannot verify the Kubernetes API certificate to read card capacity"
+        if machine.capacity_issue in {"unreachable", "no_match"}:
+            return "could not read card capacity for the selected nodes"
         return f"holds {machine.gpu_count} card(s), needs {cards}"
     if machine.state == MachineState.AWAY.value:
         return "not owned by the platform yet (machine is away)"
