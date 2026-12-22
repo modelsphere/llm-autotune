@@ -1,6 +1,6 @@
 [project]
 name = "llm-autotune-backend"
-version = "0.3.0"
+version = "0.4.0"
 description = "LLM Autotune platform — API server and orchestrator worker"
 requires-python = ">=3.12"
 dependencies = [

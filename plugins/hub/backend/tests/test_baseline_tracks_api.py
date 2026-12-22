@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from autotune_hub.api import submissions as hub_api
 from autotune_hub.api import tracks as tracks_api
 from autotune_hub.benchmark_binding import Binding, BindingError, BindingRefused
-from autotune_hub.models import BaselineMeasurement, BaselineTrack
+from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineTrack
 from autotune_hub.templates import apply_floors, apply_params
 from tests.db import create_all
 
@@ -205,6 +205,62 @@ async def _open_track(http, **overrides) -> dict:
     r = await http.post("/api/baseline-hub/tracks", json=_track(**overrides))
     assert r.status_code == 201, r.text
     return r.json()
+
+
+async def test_hub_index_reads_only_membership_and_paged_legacy_summaries(stack):
+    http, factory, as_user = stack
+    track = await _open_track(http)
+    other = await _open_track(http, slug="second", name="Second track")
+    async with factory() as session:
+        def submission(name, track_id, creator):
+            return BaselineSubmission(
+                name=name, served_model_name="model", model_path="/model", engine="sglang",
+                image=IMAGE,
+                track_id=track_id, created_by=creator, status="measured", engine_args={"tp": 2},
+            )
+
+        free = submission("free-form", None, 1)
+        orphan = submission("orphaned", 999, 1)
+        session.add_all([
+            free, orphan, submission("dev entry", track["id"], 2),
+            submission("dev retry", track["id"], 2), submission("admin entry", other["id"], 1),
+        ])
+        await session.flush()
+        session.add_all([
+            BaselineMeasurement(submission_id=orphan.id, served_model_name="model",
+                                passed=False, objective_value=1),
+            BaselineMeasurement(submission_id=orphan.id, served_model_name="model",
+                                passed=True, objective_value=2, metrics={"extra": 42}),
+        ])
+        await session.commit()
+
+    base = "/api/baseline-hub"
+    assert (await http.get(f"{base}/my-track-slugs", headers=as_user)).json() == {
+        "track_slugs": [track["slug"]],
+    }
+    assert (await http.get(f"{base}/my-track-slugs")).json() == {"track_slugs": [other["slug"]]}
+    count_response = await http.get(f"{base}/legacy-submission-count", headers=as_user)
+    assert count_response.json() == {"count": 2}
+    response = await http.get(f"{base}/legacy-submissions", params={"limit": 1}, headers=as_user)
+    assert response.status_code == 200, response.text
+    page = response.json()
+    row, = page["items"]
+    assert row["id"] == page["next_cursor"] == orphan.id
+    assert "engine_args" not in row
+    assert row["latest_measurement"] == {"passed": True, "objective_value": 2, "score": None}
+    second = (await http.get(f"{base}/legacy-submissions", params={"before": orphan.id})).json()
+    assert [row["id"] for row in second["items"]] == [free.id]
+    assert second["next_cursor"] is None
+    options = await http.get(f"{base}/submission-options", params={"q": f"#{free.id}"})
+    assert options.json() == [
+        {"id": free.id, "name": free.name, "version": 1, "status": "measured"},
+    ]
+    scoped = await http.get(
+        f"{base}/submission-options", params={"track_id": track["id"], "q": "DEV"},
+    )
+    assert [item["name"] for item in scoped.json()] == ["dev retry", "dev entry"]
+    detail = await http.get(f"{base}/submissions/{free.id}")
+    assert detail.json()["engine_args"] == {"tp": 2}
 
 
 async def test_only_admins_open_tracks_and_the_benchmark_is_made_from_the_template(stack):

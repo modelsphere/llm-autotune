@@ -416,6 +416,7 @@ class Supervisor:
                 info = self._machine_info(machine)
                 record_capacity(machine, self._driver_for(info).probe_capacity(info))
             except Exception:
+                record_capacity(machine, {"supported": False})
                 logger.exception("reading the nodes of %s failed", machine.name)
 
     def _refresh_datasets(self, session: Session) -> None:

@@ -159,6 +159,8 @@ class MachineOut(BaseModel):
     node_count: int = 0
     node_gpu_max: int = 0
     gpu_free: int | None = None
+    node_gpu_total: int | None = None
+    capacity_issue: str | None = None
     capacity_checked_at: datetime | None = None
     # Which node group this machine belongs to, and its rank in it (0 = master).
     # Empty / None = not grouped, which is the ordinary single-node machine.

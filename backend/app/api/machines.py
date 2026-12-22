@@ -251,7 +251,9 @@ async def probe_capacity(
             f"could not read {machine.name}'s cards: "
             + ("; ".join(probe.get("warnings") or []) or "the machine did not answer"),
         )
-    _apply_probe(machine, probe)
+    # An existing node can become unschedulable. Save that observation even
+    # when a new registration with the same capacity would be rejected.
+    record_capacity(machine, probe)
     session.add(
         Event(
             actor=user.username,

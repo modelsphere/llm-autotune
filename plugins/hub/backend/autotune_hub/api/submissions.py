@@ -49,8 +49,8 @@ from app.plugin_api import (
     sort_key,
 )
 from app.plugin_api import preflight as pf
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autotune_hub import configs as hub_configs
@@ -475,6 +475,115 @@ async def _track_slugs(session: AsyncSession, subs: list) -> dict[int, str]:
         )
     ).all()
     return dict(rows)
+
+
+@router.get("/my-track-slugs")
+async def my_track_slugs(
+    principal: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    query = (
+        select(BaselineTrack.slug)
+        .join(BaselineSubmission, BaselineSubmission.track_id == BaselineTrack.id)
+        .where(BaselineSubmission.created_by == principal.user.id)
+        .distinct()
+        .order_by(BaselineTrack.slug)
+    )
+    return {"track_slugs": (await session.scalars(query)).all()}
+
+
+# Keep the old drawer's `!track_slug` semantics for pre-existing orphaned rows.
+_WITHOUT_TRACK = ~select(BaselineTrack.id).where(
+    BaselineTrack.id == BaselineSubmission.track_id
+).exists()
+
+
+@router.get("/legacy-submission-count")
+async def legacy_submission_count(
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    count = await session.scalar(select(func.count(BaselineSubmission.id)).where(_WITHOUT_TRACK))
+    return {"count": count}
+
+
+@router.get("/legacy-submissions")
+async def list_legacy_submissions(
+    before: int | None = Query(None, gt=0, le=2**31 - 1),
+    limit: int = Query(25, ge=1, le=100),
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    sub = BaselineSubmission
+    query = (
+        select(sub.id, sub.name, sub.version, sub.notes, sub.served_model_name, sub.engine,
+               sub.benchmark_slug, sub.gpu_type, sub.gpu_count, sub.status,
+               sub.created_at, sub.created_by_name)
+        .where(_WITHOUT_TRACK)
+        .order_by(sub.id.desc())
+    )
+    if before is not None:
+        query = query.where(sub.id < before)
+    found = (await session.execute(query.limit(limit + 1))).mappings().all()
+    rows = found[:limit]
+    if not rows:
+        return {"items": [], "next_cursor": None}
+    queued_ids = [row.id for row in rows if row.status == BaselineSubmissionStatus.QUEUED.value]
+    reasons = {}
+    if queued_ids:
+        queued = (await session.scalars(select(sub).where(sub.id.in_(queued_ids)))).all()
+        reasons = await _queued_reasons(session, list(queued))
+    measurement = BaselineMeasurement
+    latest_ids = (
+        select(func.max(measurement.id))
+        .where(measurement.submission_id.in_([row.id for row in rows]))
+        .group_by(measurement.submission_id)
+    )
+    latest = {
+        row.submission_id: {
+            "passed": row.passed, "objective_value": row.objective_value, "score": row.score,
+        }
+        for row in await session.execute(
+            select(measurement.submission_id, measurement.passed,
+                   measurement.objective_value, measurement.score)
+            .where(measurement.id.in_(latest_ids))
+        )
+    }
+    return {
+        "items": [
+            {
+                **row,
+                "queued_reason": "", "queue_ahead": [],
+                **reasons.get(row.id, {}),
+                "latest_measurement": latest.get(row.id),
+            }
+            for row in rows
+        ],
+        "next_cursor": rows[-1].id if len(found) > limit else None,
+    }
+
+
+@router.get("/submission-options")
+async def submission_options(
+    q: str = Query("", max_length=128),
+    track_id: int | None = Query(None, gt=0, le=2**31 - 1),
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    sub = BaselineSubmission
+    query = select(sub.id, sub.name, sub.version, sub.status).order_by(sub.id.desc()).limit(50)
+    if track_id is not None:
+        query = query.where(sub.track_id == track_id)
+    q = q.strip()
+    if q:
+        name_matches = sub.name.icontains(q, autoescape=True)
+        ident = q.removeprefix("#")
+        if ident.isascii() and ident.isdecimal() and len(ident) <= 10 and int(ident) <= 2**31 - 1:
+            id_matches = sub.id == int(ident)
+            query = query.where(id_matches if q.startswith("#") else or_(id_matches, name_matches))
+        else:
+            query = query.where(name_matches)
+    return [dict(row) for row in (await session.execute(query)).mappings()]
 
 
 @router.get("/submissions", response_model=list[BaselineSubmissionOut])

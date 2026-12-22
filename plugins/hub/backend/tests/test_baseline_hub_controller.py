@@ -974,3 +974,14 @@ def test_partial_bfcl_scan_can_rank_but_user_cancellation_cannot(cancellation):
             assert selected.metrics["bfcl_v4.c3.error"] == "Point timeout"
             assert board.unranked_reason(
                 selected, [], 1000, "bfcl_v4.total_tpm") == ""
+
+
+def test_queue_explains_why_cordoned_cards_are_unavailable():
+    from autotune_hub.orchestrator.controller import machine_unusable
+
+    row = _machine(gpu_count=0, node_gpu_total=8, capacity_issue="cordon")
+    _, factory = _stack([row])
+    with factory() as s:
+        reason = machine_unusable(s, _submission(), s.get(Machine, 1))
+        assert "cordoned" in reason
+        assert "node.kubernetes.io/unschedulable:NoSchedule" in reason
