@@ -2219,8 +2219,8 @@ def _weights_check(sync, track: BaselineTrack, machine: Machine, per_node: int,
 
     lines = "; ".join(node_line(n) for n in nodes)
     if found.state == "absent":
-        return _check(key, label, "fail", found.detail, "Copy the weights to the machine's "
-                      "nodes, then check again.", group)
+        return _check(key, label, "fail", found.detail, "Check the track model path or "
+                      "copy the weights to the selected nodes, then check again.", group)
     if found.state == "nocards":
         return _check(key, label, "fail", f"{found.detail} ({lines})", "Copy the weights to "
                       "a node that offers the cards.", group)
@@ -2281,9 +2281,8 @@ def _benchmark_check(track: BaselineTrack) -> dict[str, Any]:
 
 def _node_checks(machine: Machine, image: str, model_path: str, cards: int,
                  port: int) -> list[dict[str, Any]]:
-    """The node as a run meets it: reachable, the cards there, the image
-    pulled and the weights mounted the way a run does — the platform's own
-    campaign preflight, on this machine."""
+    """Run the platform preflight. An empty model_path skips a mount already
+    checked by the Hub's per-node probe, without skipping the image pull."""
     info = MachineInfo.of(machine)
     driver = get_driver(machine.driver or "ssh_docker", cluster_id=machine.cluster_id)
     try:
@@ -2425,6 +2424,7 @@ async def preflight_entry(
                     _render_check, recipe_dict, machine, track.model_path)
                 mine.append(await step({**found, "key": f"render:{machine.id}",
                                         "group": machine.name}))
+            pending_weights = None
             if track.model_path:
                 await start(f"weights:{machine.id}", "Weights", machine.name)
                 nodes = await anyio.to_thread.run_sync(
@@ -2437,14 +2437,29 @@ async def preflight_entry(
                         return _weights_check(sync, track, machine, per_node, machine.name)
                     found = await session.run_sync(write)
                     await session.commit()
+                # A generic mount on an arbitrary pool node must not override a
+                # definitive per-node answer. Only retry an inconclusive probe.
+                if hub_weights.summarize(nodes) is None:
+                    pending_weights = found
+                else:
+                    mine.append(await step(found))
+            await start(f"node:{machine.id}", "Node and image", machine.name)
+            checks = await anyio.to_thread.run_sync(
+                _node_checks, machine, image, track.model_path if pending_weights else "",
+                per_node, int(raw.get("service_port") or 28200),
+            )
+            for found in checks:
+                if found["key"] == f"model_path:{machine.id}":
+                    if pending_weights and found["status"] in ("pass", "fail"):
+                        pending_weights = _check(
+                            pending_weights["key"], "Weights", found["status"], found["detail"],
+                            found.get("hint", ""), machine.name,
+                        )
+                    continue
                 mine.append(await step(found))
-            await start(f"node:{machine.id}", "Node, image and weights mount", machine.name)
-            for found in await anyio.to_thread.run_sync(
-                _node_checks, machine, image, track.model_path, per_node,
-                int(raw.get("service_port") or 28200),
-            ):
-                mine.append(await step(found))
-            # Its checks came back under their own keys (node, image, model...).
+            if pending_weights:
+                mine.append(await step(pending_weights))
+            # Its checks came back under their own keys (node, image...).
             await emit({"event": "end", "key": f"node:{machine.id}"})
             if not any(s["status"] == "fail" for s in mine):
                 runs_on.append(machine.name)
