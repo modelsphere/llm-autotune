@@ -128,7 +128,12 @@ def row_of(db: Session, track: BaselineTrack, machine: Machine) -> TrackWeights 
             TrackWeights.track_id == track.id, TrackWeights.machine_id == machine.id
         )
     ).first()
-    return row if row is not None and row.model_path == track.model_path else None
+    return row if _current(row, track, machine) else None
+
+
+def _current(row: TrackWeights | None, track: BaselineTrack, machine: Machine) -> bool:
+    return (row is not None and row.model_path == track.model_path
+            and row.node_selector == (machine.node_selector or ""))
 
 
 def _no_cards(node: dict[str, Any]) -> bool:
@@ -220,7 +225,7 @@ def node_names(db: Session, track: BaselineTrack | None, machine: Machine) -> li
 
 
 def record(db: Session, track_id: int, machine_id: int, model_path: str,
-           nodes: list[dict[str, Any]]) -> TrackWeights:
+           nodes: list[dict[str, Any]], *, node_selector: str) -> TrackWeights:
     row = db.scalars(
         select(TrackWeights).where(
             TrackWeights.track_id == track_id, TrackWeights.machine_id == machine_id
@@ -229,6 +234,7 @@ def record(db: Session, track_id: int, machine_id: int, model_path: str,
     if row is None:
         row = TrackWeights(track_id=track_id, machine_id=machine_id)
         db.add(row)
+    row.node_selector = node_selector
     row.model_path = model_path
     row.nodes = nodes
     row.present = summarize(nodes)
@@ -241,21 +247,22 @@ class WeightsChecker:
 
     def __init__(self) -> None:
         self.pool = ThreadPoolExecutor(max_workers=_PARALLEL, thread_name_prefix="hub-weights")
-        self.inflight: dict[tuple[int, int, str], Future] = {}
+        self.inflight: dict[tuple[int, int, str, str], Future] = {}
 
     def collect(self, db: Session) -> None:
         for key, future in list(self.inflight.items()):
             if not future.done():
                 continue
             del self.inflight[key]
-            track_id, machine_id, path = key
+            track_id, machine_id, path, selector = key
             track = db.get(BaselineTrack, track_id)
-            if track is None or db.get(Machine, machine_id) is None:
+            machine = db.get(Machine, machine_id)
+            if track is None or machine is None or (machine.node_selector or "") != selector:
                 continue
             if track.model_path != path:
                 continue  # moved while it was being checked; a new check follows
             nodes = future.result()
-            record(db, track_id, machine_id, path, nodes)
+            record(db, track_id, machine_id, path, nodes, node_selector=selector)
             logger.info("weights of track %s on machine %d: %s", track.slug, machine_id,
                         summarize(nodes))
 
@@ -277,7 +284,7 @@ class WeightsChecker:
                 continue
             for machine in machines_for(db, track):
                 row = rows.get((track.id, machine.id))
-                fresh = row is not None and row.model_path == track.model_path
+                fresh = _current(row, track, machine)
                 stale = fresh and track.id in waiting and (
                     now() - as_utc(row.checked_at) > RECHECK_AFTER
                 )
@@ -287,7 +294,7 @@ class WeightsChecker:
 
     def start(self, db: Session) -> None:
         for track, machine in self.wanted(db):
-            key = (track.id, machine.id, track.model_path)
+            key = (track.id, machine.id, track.model_path, machine.node_selector or "")
             if key in self.inflight:
                 continue
             self.inflight[key] = self.pool.submit(

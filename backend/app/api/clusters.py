@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.control.launch.base import MachineInfo
 from app.control.launch.clusters import K8sClusterSettings, invalidate_cluster
 from app.control.launch.k8s import K8sDriver, _node_takes_pods
 from app.control.launch.k8s_api import forget_transport, get_k8s_api
@@ -42,14 +43,16 @@ from app.db.models import (
     MachineState,
     PolicySession,
     Run,
+    RunNode,
     User,
 )
-from app.hardware import normalize_gpu_type
+from app.hardware import normalize_gpu_type, record_capacity
 from app.schemas.clusters import (
     ClusterIn,
     ClusterOut,
     LocalityIn,
     LocalityOut,
+    MachineScope,
     RegisterNodes,
     RegisterPools,
 )
@@ -107,8 +110,8 @@ async def _counts(session: AsyncSession) -> dict[int, int]:
     return {cid: n for cid, n in rows}
 
 
-async def _get(cluster_id: int, session: AsyncSession) -> Cluster:
-    row = await session.get(Cluster, cluster_id)
+async def _get(cluster_id: int, session: AsyncSession, *, lock: bool = False) -> Cluster:
+    row = await session.get(Cluster, cluster_id, with_for_update=lock)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such cluster")
     return row
@@ -600,6 +603,73 @@ async def cluster_nodes(
     return await _nodes_view(await _get(cluster_id, session), session)
 
 
+@router.put("/{cluster_id}/machines/{machine_id}/scope")
+async def change_machine_scope(
+    cluster_id: int,
+    machine_id: int,
+    body: MachineScope,
+    user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Retarget a registered machine in place, keeping its identity and lease."""
+    from app.api.machines import _blocking_campaigns, _guard_in_use
+
+    # Registration and scope changes must agree on who owns each node.
+    row = await _get(cluster_id, session, lock=True)
+    machine = await session.get(Machine, machine_id, with_for_update=True)
+    if not machine or machine.cluster_id != cluster_id or machine.driver != "k8s":
+        raise HTTPException(404, "no such Kubernetes machine on this cluster")
+    if machine.node_selector != body.current_selector:
+        raise HTTPException(409, "machine scope changed, refresh the cluster and try again")
+    _guard_in_use(machine, await _blocking_campaigns(session, machine), "edit")
+    live = await session.scalar(
+        select(Run.id).join(RunNode, RunNode.run_id == Run.id).where(
+            RunNode.machine_id == machine_id,
+            or_(Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]), Run.teardown_pending),
+        ).limit(1)
+    )
+    policy = await session.scalar(select(PolicySession.id).where(
+        PolicySession.machine_id == machine_id,
+        PolicySession.status.not_in([s.value for s in TERMINAL_SESSION_STATES]),
+    ).limit(1))
+    if live or policy:
+        raise HTTPException(409, "finish the machine's runs, cleanup and policy sessions first")
+
+    view = await _nodes_view(row, session)
+    members = [n for n in view["nodes"] if n["gpu_product"] == body.product]
+    if not any((n["machine"] or n["pool"] or {}).get("id") == machine_id for n in members):
+        raise HTTPException(409, "machine no longer belongs to this product, refresh the cluster")
+    targets = [n for n in members if body.hostname is None or n["hostname"] == body.hostname]
+    if not targets:
+        raise HTTPException(422, "choose a node of the same GPU product")
+    for node in targets:
+        for owner in (node["machine"], node["pool"]):
+            if owner and owner["id"] != machine_id:
+                raise HTTPException(409, f"{node['node']} already belongs to {owner['name']}")
+    if not any(n["takes_pods"] and n["gpu_count"] for n in targets):
+        raise HTTPException(409, "no schedulable cards in the selected scope")
+    settings = K8sClusterSettings.from_row(row, get_settings())
+    selector = (f"{_HOSTNAME_LABEL}={body.hostname}" if body.hostname else
+                _pool_selector(body.product, settings.k8s_gpu_product_label))
+    info = MachineInfo.of(machine).model_copy(update={"node_selector": selector})
+    driver = K8sDriver(api=get_k8s_api(settings), settings=settings)
+    probe = await anyio.to_thread.run_sync(driver.probe_capacity, info)
+    if not probe.get("node_count") or not probe.get("gpu_count"):
+        raise HTTPException(409, "could not confirm capacity on the selected nodes")
+    if {n["node"] for n in probe["nodes"]} != {n["node"] for n in targets}:
+        raise HTTPException(409, "cluster nodes changed, refresh and try again")
+    if machine.gpu_type and probe["gpu_type"] != machine.gpu_type:
+        raise HTTPException(409, "cannot change the machine's GPU type")
+    machine.node_selector = selector
+    record_capacity(machine, probe)
+    session.add(Event(actor=user.username, kind="machine_scope_changed", payload={
+        "cluster": row.name, "machine": machine.name, "before": body.current_selector,
+        "after": selector, "gpu_count": machine.gpu_count,
+    }))
+    await session.commit()
+    return {"id": machine_id, "selector": selector, "gpu_count": machine.gpu_count}
+
+
 @router.post("/{cluster_id}/nodes")
 async def register_nodes(
     cluster_id: int,
@@ -610,7 +680,7 @@ async def register_nodes(
     """Register GPU nodes as machines: one per node, pinned by hostname, with
     its card count and type, not yet leased. A node already registered is
     skipped."""
-    row = await _get(cluster_id, session)
+    row = await _get(cluster_id, session, lock=True)
     view = await _nodes_view(row, session)
     nodes = {n["hostname"]: n for n in view["nodes"]}
     unknown = sorted(set(body.nodes) - set(nodes))
@@ -673,7 +743,7 @@ async def register_pools(
     every node with that configured product label, not yet leased. A run
     on it goes to whichever of those nodes has room. A product already
     registered as a pool is skipped."""
-    row = await _get(cluster_id, session)
+    row = await _get(cluster_id, session, lock=True)
     view = await _nodes_view(row, session)
     taken = set((await session.execute(select(Machine.name))).scalars().all())
     if body.namespace:
