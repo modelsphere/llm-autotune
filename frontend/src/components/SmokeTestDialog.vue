@@ -18,6 +18,8 @@ interface Step {
   status: 'waiting' | 'running' | 'pass' | 'warn' | 'fail' | 'skip'
   detail: string
   ms: number | null
+  blocker?: string
+  scheduled_node?: string
 }
 
 const open = defineModel<boolean>({ required: true })
@@ -49,13 +51,13 @@ function onEvent(event: any) {
   } else if (event.event === 'start') {
     step(event.name).status = 'running'
   } else if (event.event === 'step') {
-    Object.assign(step(event.name), { status: event.status, detail: event.detail, ms: event.ms })
+    Object.assign(step(event.name), event)
   } else if (event.event === 'done') {
     ok.value = event.ok
     // The report is the record: every step, in order, with its answer.
     for (const check of event.checks ?? []) {
       Object.assign(step(check.name), {
-        status: check.status, detail: check.detail, ms: check.ms ?? step(check.name).ms,
+        ...check, ms: check.ms ?? step(check.name).ms,
       })
     }
   }
@@ -89,7 +91,7 @@ async function run() {
 
 watch(open, (now) => {
   if (now) {
-    pod.value = false
+    pod.value = props.machine?.driver === 'k8s'
     void run()
   } else {
     abort?.abort()
@@ -100,6 +102,22 @@ onBeforeUnmount(() => {
   clearInterval(timer)
 })
 
+// Describe the completed report even when the checkbox for the next run changes.
+const placement = computed(() => {
+  if (props.machine?.driver !== 'k8s' || ok.value === null) return null
+  const node = steps.value.find((s) => s.name === 'node')
+  const probe = steps.value.find((s) => s.name === 'probe pod')
+  if (node?.blocker === 'cordon') return { type: 'error', text: t('resources.smokeCordon') } as const
+  if (probe?.status === 'pass') {
+    return {
+      type: ok.value ? 'success' : 'warning',
+      text: t('resources.smokePlaced', { node: probe.scheduled_node ?? probe.detail }),
+    } as const
+  }
+  if (probe?.status === 'fail') return { type: 'error', text: t('resources.smokeNotPlaced') } as const
+  return { type: 'warning', text: t('resources.smokeUnverified') } as const
+})
+
 const seconds = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`)
 const finished = computed(() => steps.value.filter((s) => !['waiting', 'running'].includes(s.status)).length)
 </script>
@@ -107,6 +125,9 @@ const finished = computed(() => steps.value.filter((s) => !['waiting', 'running'
 <template>
   <el-dialog v-model="open" :title="`${t('resources.smokeTest')} · ${machine?.name ?? ''}`" width="640px">
     <el-alert v-if="error" type="error" :closable="false" :title="error" style="margin-bottom: 12px" />
+    <el-alert v-else-if="placement" :type="placement.type" :closable="false" show-icon
+      :title="placement.text" :description="ok ? t('resources.smokeScope') : t('resources.smokeFailed')"
+      style="margin-bottom: 12px" />
     <el-alert v-else-if="ok === true" type="success" :closable="false" show-icon
       :title="t('resources.smokeOk')" style="margin-bottom: 12px" />
     <el-alert v-else-if="ok === false" type="error" :closable="false" show-icon

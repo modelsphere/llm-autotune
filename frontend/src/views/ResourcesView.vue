@@ -5,6 +5,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type Cluster, type Machine, type MachineGroup, type MachineGroupPreflight, type MachineLifecycle } from '../api/client'
 import InfoHint from '../components/InfoHint.vue'
+import CordonCheckbox from '../components/CordonCheckbox.vue'
+import { setCordon, toleratesCordon } from '../utils/cordon'
 import ClusterEndpointFields from '../components/ClusterEndpointFields.vue'
 import ClusterHealth from '../components/ClusterHealth.vue'
 import ClusterLocation from '../components/ClusterLocation.vue'
@@ -405,7 +407,6 @@ async function registerNamespacePool() {
 /** The cluster row behind the Register step: its probe and tolerations. */
 const nodesClusterRow = computed(() =>
   clusters.value.find((c) => c.id === nodesCluster.value?.id) ?? null)
-const CORDON = 'node.kubernetes.io/unschedulable'
 const cordonedNodes = computed(() =>
   (nodesView.value?.nodes ?? []).filter((n) => n.ready && !n.schedulable && !n.takes_pods))
 
@@ -417,8 +418,9 @@ async function useCordoned() {
   busy.value = true
   try {
     const form = clusterFormOf(row)
-    form.tolerations = [form.tolerations, `${CORDON}:NoSchedule`].filter((x) => x.trim()).join(',')
+    form.tolerations = setCordon(form.tolerations, true)
     await api.put(`/clusters/${row.id}`, form)
+    await refreshClusterCapacity(row.id)
     await load()
     await loadNodes(row)
   } catch (error: any) {
@@ -655,12 +657,33 @@ function clusterFormOf(c: Cluster) {
   }
 }
 
+// A changed toleration can make a previously zero-capacity machine usable
+// immediately. Refresh only machines on this cluster, without a burst of reads.
+async function refreshClusterCapacity(id: number) {
+  const failed: string[] = []
+  for (const m of machines.value.filter((m) => m.driver === 'k8s' && m.cluster_id === id)) {
+    try {
+      await api.post(`/machines/${m.id}/probe-capacity`)
+    } catch {
+      failed.push(m.name)
+    }
+  }
+  if (failed.length) ElMessage.warning(t('resources.refreshFailed', { names: failed.join(', ') }))
+}
+
 async function saveCluster() {
   busy.value = true
   try {
     const payload = { ...clusterForm.value }
     if (editingClusterId.value === null) await api.post('/clusters', payload)
-    else await api.put(`/clusters/${editingClusterId.value}`, payload)
+    else {
+      const id = editingClusterId.value
+      const before = clusters.value.find((c) => c.id === id)?.tolerations ?? ''
+      await api.put(`/clusters/${id}`, payload)
+      if (toleratesCordon(before) !== toleratesCordon(payload.tolerations)) {
+        await refreshClusterCapacity(id)
+      }
+    }
     ElMessage.success(t('resources.msg.saved', { name: payload.name }))
     showClusters.value = false
     editingClusterId.value = null
@@ -1403,6 +1426,7 @@ onMounted(() => {
           v-model:port="newCluster.service_nodeport" v-model:endpoint="newCluster.endpoint"
           :workload-kind="newCluster.workload_kind"
           :same-cluster="addLocality.same.value" :detecting="addLocality.detecting.value" />
+        <CordonCheckbox v-model="newCluster.tolerations" />
         <el-collapse v-model="clusterAdvanced" class="dialog-advanced">
           <el-collapse-item name="advanced" :title="t('resources.advanced')">
             <div class="grid-2">
@@ -1695,6 +1719,7 @@ onMounted(() => {
         <el-form-item :label="t('resources.notes')">
           <el-input v-model="clusterForm.notes" />
         </el-form-item>
+        <CordonCheckbox v-model="clusterForm.tolerations" />
         <el-collapse v-model="editAdvanced" class="dialog-advanced">
           <el-collapse-item name="advanced" :title="t('resources.advanced')">
             <div class="grid-2">
