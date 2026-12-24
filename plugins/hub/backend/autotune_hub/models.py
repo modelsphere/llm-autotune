@@ -432,6 +432,7 @@ class BaselineTrack(HubBase):
     metric_rules = _spec_field("metrics", dict)
     benchmark_snapshot = _spec_field("benchmark", dict)
     benchmark_digest = _spec_field("benchmark_digest", str)
+    metric_catalog = _spec_field("metric_catalog", dict)
     benchmark_origins = _spec_field("benchmark_origins", dict)
 
     def benchmark_ref(self) -> dict:

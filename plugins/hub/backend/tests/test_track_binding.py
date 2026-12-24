@@ -6,6 +6,7 @@ created by the account the platform runs as, for this very track (the marker
 in the description). Binding an existing benchmark never mutates it.
 """
 
+import hashlib
 import json
 import re
 
@@ -134,6 +135,65 @@ def binder_over(handler, attempts=1) -> BenchmarkBinder:
 
 
 YAML = "name: N\nslug: bh-t\ndescription: 'x [{marker}]'\nstatus: active\nmodules: []\n"
+
+
+def _catalog_bench():
+    catalog = {
+        "version": 1, "definitions": [],
+        "instances": [{"module_name": "legacy", "instance": "legacy", "axes": {},
+                       "capabilities": None, "benchmark_module_id": 11}],
+    }
+    payload = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
+    return dict(id=100, slug="example", config_hash="foo", sealed_digest="a" * 64, is_locked=True,
+                modules=[dict(id=11, order_index=0, module_name="legacy")],
+                metric_catalog=catalog, metric_catalog_digest=hashlib.sha256(payload).hexdigest())
+
+
+async def test_catalog_follows_exact_revision_even_after_replacement():
+    from unittest.mock import AsyncMock
+
+    from autotune_hub.api.tracks import _apply_binding, _record_replacement, revision_metric_catalog
+    from autotune_hub.models import BaselineTrack, TrackRevision
+    from autotune_hub.revisions import track_revision_id, track_snapshot
+
+    bench = _catalog_bench()
+    fake = FakeLLMBench({"example": bench})
+    binding = binder_over(fake).bind_existing("example")
+    track = BaselineTrack(slug="t", ranking_metric="legacy.score")
+    _apply_binding(track, {"ok": True, "binding": binding})
+    snap = track_snapshot(track)
+    rev = TrackRevision(id=track_revision_id(snap), document=snap)
+    assert track.metric_catalog["metric_catalog_digest"] == bench["metric_catalog_digest"]
+    assert "metric_catalog" not in track.benchmark_ref()
+    old = _create(FakeLLMBench())
+    _record_replacement(track, {"binding": old})
+    assert not track.metric_catalog
+    session = AsyncMock()
+    session.get.return_value = rev
+    answer = await revision_metric_catalog(rev.id, session=session)
+    assert answer["catalog_receipt"] == binding.metric_catalog
+    assert answer["catalog_receipt"]["benchmark_digest"] == bench["sealed_digest"]
+    bench["metric_catalog_digest"] = "bad"
+    with pytest.raises(BindingRefused, match="catalog"):
+        binder_over(fake).bind_existing("example")
+
+
+def test_created_track_records_catalog_from_seal_response():
+    fake = FakeLLMBench()
+
+    def handler(request):
+        response = fake(request)
+        if request.url.path.endswith("/seal"):
+            sealed = response.json()
+            fixture = _catalog_bench()
+            for key in ("modules", "metric_catalog", "metric_catalog_digest"):
+                sealed[key] = fixture[key]
+            return httpx.Response(200, json=sealed)
+        return response
+
+    binding = _create(handler)
+    assert binding.metric_catalog["benchmark_digest"] == binding.digest
+    assert binding.metric_catalog["metric_catalog"] == _catalog_bench()["metric_catalog"]
 
 
 def test_create_imports_the_yaml_then_locks_what_it_made():

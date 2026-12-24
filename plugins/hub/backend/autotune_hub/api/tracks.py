@@ -81,6 +81,7 @@ from autotune_hub.models import (
     BaselineSubmissionStatus,
     BaselineTrack,
     BaselineTrackStatus,
+    TrackRevision,
     TrackWeights,
 )
 from autotune_hub.pair import pair_of
@@ -336,6 +337,8 @@ def _apply_binding(track: BaselineTrack, outcome: dict[str, Any]) -> None:
         track.reference = {}
     track.benchmark_snapshot = binding.document
     track.benchmark_digest = binding.digest
+    if binding.metric_catalog or track.metric_catalog:
+        track.metric_catalog = binding.metric_catalog
     track.benchmark_slug = binding.slug
     track.benchmark_id = binding.benchmark_id
     track.benchmark_config_hash = binding.config_hash
@@ -573,6 +576,25 @@ async def get_track(
             for s in subs
         ],
     )
+
+
+@router.get("/track-revisions/{revision_id}/metric-catalog")
+async def revision_metric_catalog(
+    revision_id: str,
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Return only this revision's public definitions, never a live export or private params."""
+    revision = await session.get(TrackRevision, revision_id)
+    if revision is None:
+        raise HTTPException(404, "Unknown Track revision")
+    document = revision.document
+    evaluation = document["evaluation"]
+    receipt = evaluation.get("metric_catalog")
+    if receipt and (receipt["benchmark_id"] != document["benchmark_id"]
+                    or receipt["benchmark_digest"] != evaluation["benchmark_digest"]):
+        raise HTTPException(409, "Metric catalog does not match the Track revision")
+    return {"revision_id": revision_id, "catalog_receipt": receipt or None}
 
 
 @router.get("/tracks/{slug}/benchmark", response_model=TrackBenchmarkLive)
@@ -979,6 +1001,8 @@ def _record_replacement(track: BaselineTrack, outcome: dict[str, Any]) -> None:
     track.benchmark_id = binding.benchmark_id
     track.benchmark_slug = binding.slug
     track.benchmark_digest = binding.digest
+    if binding.metric_catalog or track.metric_catalog:
+        track.metric_catalog = binding.metric_catalog
     track.benchmark_locked = binding.locked
 
 

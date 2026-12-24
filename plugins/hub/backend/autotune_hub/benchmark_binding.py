@@ -27,6 +27,7 @@ import httpx
 import yaml
 from app.plugin_api import (
     LLMBenchClient,
+    checked_metric_catalog,
 )
 
 from autotune_hub import board
@@ -79,6 +80,14 @@ class Binding:
     notes: list[str] = field(default_factory=list)
     document: dict = field(default_factory=dict)
     digest: str = ""
+    metric_catalog: dict = field(default_factory=dict)
+
+
+def _catalog(bench: dict) -> dict:
+    try:
+        return checked_metric_catalog(bench) or {}
+    except ValueError as exc:
+        raise BindingRefused("LLMBench returned an inconsistent metric catalog") from exc
 
 
 def marker_for(track_id: int) -> str:
@@ -253,6 +262,7 @@ class BenchmarkBinder:
             status=bench.get("status") or "",
             managed=ours,
             digest=bench.get("sealed_digest") or "",
+            metric_catalog=_catalog(bench),
             notes=(
                 ["re-bound to the benchmark this platform made for this track"]
                 if ours
@@ -308,7 +318,7 @@ class BenchmarkBinder:
                     or [_module_update(m) for m in current["modules"]]
                     != [_module_update(m) for m in wanted["modules"]]):
                 raise BindingRefused("Existing benchmark has a different definition")
-        digest = self._seal(bench)
+        sealed = self._seal(bench)
         locked = True
         notes = ["adopted the benchmark created earlier for this track"] if adopted else []
         return Binding(
@@ -320,7 +330,8 @@ class BenchmarkBinder:
             managed=True,
             adopted=adopted,
             document=wanted,
-            digest=digest,
+            digest=sealed["sealed_digest"],
+            metric_catalog=_catalog(sealed),
             notes=notes,
         )
 
@@ -529,9 +540,9 @@ class BenchmarkBinder:
             and marker_for(track_id) in str(bench.get("description") or "")
         )
 
-    def _seal(self, bench: dict[str, Any]) -> str:
+    def _seal(self, bench: dict[str, Any]) -> dict[str, Any]:
         if bench.get("sealed_digest") and bench.get("is_locked"):
-            return bench["sealed_digest"]
+            return bench
         response = self._call(
             "PUT", f"{ADMIN_BENCHMARKS}/{bench['id']}/seal",
             params={"expected_config_hash": bench["config_hash"]},
@@ -543,7 +554,7 @@ class BenchmarkBinder:
                 or sealed.get("id") != bench["id"]
                 or sealed.get("config_hash") != bench["config_hash"]):
             raise BindingError("LLMBench did not confirm the sealed definition")
-        return sealed["sealed_digest"]
+        return sealed
 
     def _call(self, method: str, path: str, **kwargs) -> httpx.Response:
         try:
