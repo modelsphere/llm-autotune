@@ -26,7 +26,11 @@ _counter = count()
 
 
 @pytest_asyncio.fixture
-async def stack():
+async def stack(monkeypatch):
+    monkeypatch.setattr(
+        "autotune_hub.benchmark_binding.BenchmarkBinder.get",
+        lambda self, slug: {"id": 64, "slug": slug, "config_hash": "abc12345"},
+    )
     name = f"bh_{next(_counter)}"
     db = f"sqlite+aiosqlite:///file:{name}?mode=memory&cache=shared&uri=true"
     engine = create_async_engine(db)

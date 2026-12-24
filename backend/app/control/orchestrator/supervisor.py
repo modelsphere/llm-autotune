@@ -129,6 +129,7 @@ from app.evaluation import (
     HealthEvaluator,
     LLMBenchEvaluator,
 )
+from app.evaluation.benchmark_pin import apply_pin, checked_outcome
 from app.hardware import is_node_pool, record_capacity
 from app.ledger import configs as ledger_configs
 from app.staging import (
@@ -1646,10 +1647,11 @@ class Supervisor:
                 self._transition(session, run, RunStatus.SERVING)
                 return
             try:
+                context = self._bench_context(run)
                 bench_ref = self.bench.start(
                     run.endpoint_url,
                     campaign.served_model_name,
-                    self._bench_context(run),
+                    context,
                 )
             except EvaluatorBusy as exc:
                 # Quota/cordon — the config is fine, the platform is busy.
@@ -1662,6 +1664,7 @@ class Supervisor:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
             run.llmbench_submission_id = bench_ref
+            run.benchmark_receipt = context.get("receipt") or None
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
@@ -1669,6 +1672,7 @@ class Supervisor:
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
+            outcome = checked_outcome(run, outcome)
             self._record_result(session, run, "llmbench", outcome)
             if outcome.status == EvalStatus.PASSED:
                 self._finish(session, run, RunStatus.SUCCEEDED)
@@ -1776,8 +1780,9 @@ class Supervisor:
                 self._fail(session, run, "endpoint_unhealthy", outcome.error)
                 return
             try:
+                context = self._bench_context(run)
                 bench_ref = self.bench.start(
-                    run.endpoint_url, served_model, self._bench_context(run)
+                    run.endpoint_url, served_model, context
                 )
             except EvaluatorBusy as exc:
                 logger.info("baseline run %d waiting for the platform: %s", run.id, exc)
@@ -1786,6 +1791,7 @@ class Supervisor:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
             run.llmbench_submission_id = bench_ref
+            run.benchmark_receipt = context.get("receipt") or None
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
@@ -1793,6 +1799,7 @@ class Supervisor:
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
+            outcome = checked_outcome(run, outcome)
             self._record_result(session, run, "llmbench", outcome)
             if outcome.status == EvalStatus.PASSED:
                 self._finish(session, run, RunStatus.SUCCEEDED)
@@ -1905,6 +1912,12 @@ class Supervisor:
                     if key in extra:
                         context[key] = extra.pop(key)
                 context.setdefault("extra_body", {}).update(extra)
+        if run.job is not None:
+            if isinstance(self.bench, LLMBenchEvaluator) and not (
+                (run.job.benchmark_pin or {}).get("benchmark_hash")
+            ):
+                raise EvaluatorRejected("Unverified benchmark. Please re-submit this job.")
+            apply_pin(context, run.job.benchmark_pin or {})
         return context
 
     def _node_assignments(self, session: Session, run: Run) -> list[NodeAssignment]:

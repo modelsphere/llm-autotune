@@ -181,6 +181,7 @@ class LLMBenchClient:
         contributor: str | None = None,
         source_url: str | None = None,
         extra_body: dict[str, Any] | None = None,
+        receipt: dict[str, Any] | None = None,
     ) -> str:
         body: dict[str, Any] = {
             "endpoint_url": endpoint_url,
@@ -221,8 +222,22 @@ class LLMBenchClient:
             # (the supervisor keeps the run in HEALTH_CHECK) rather than fail it.
             raise EvaluatorBusy(f"LLMBench unreachable after retries: {exc}") from exc
         self._raise_if_busy(response)
+        if response.status_code == 409:
+            raise EvaluatorRejected("LLMBench refused the queued benchmark version or dataset")
         response.raise_for_status()  # 202 on success
-        return str(response.json()["id"])
+        result = response.json()
+        if receipt is not None:
+            from app.evaluation.benchmark_pin import verify_response
+
+            params = extra_params or {}
+            verify_response(result, params)
+            if (not result.get("execution_digest") or not result.get("benchmark_digest")
+                    or (result.get("extra_params") or {}) != params):
+                raise EvaluatorRejected("LLMBench did not confirm the requested execution snapshot")
+            receipt.update({k: result.get(k) for k in (
+                "execution_digest", "benchmark_digest", "extra_params",
+            )})
+        return str(result["id"])
 
     def request(self, method: str, path: str, **kwargs) -> httpx.Response:
         """One authenticated call, retried through transient faults and
@@ -262,6 +277,14 @@ class LLMBenchClient:
         )
         response.raise_for_status()
         self._benchmarks = None          # the catalog just changed
+        return response.json()
+
+    def seal_benchmark(self, benchmark_id: int, config_hash: str) -> dict[str, Any]:
+        response = self._send(
+            "PUT", f"/benchmarks/admin/benchmarks/{benchmark_id}/seal",
+            params={"expected_config_hash": config_hash},
+        )
+        response.raise_for_status()
         return response.json()
 
     def lock_benchmark(self, benchmark_id: int) -> dict[str, Any]:
@@ -709,6 +732,7 @@ class LLMBenchEvaluator(Evaluator):
             contributor=context.get("contributor"),
             source_url=context.get("source_url"),
             extra_body=context.get("extra_body"),
+            **({"receipt": context["receipt"]} if "receipt" in context else {}),
         )
 
     def _preflight_or_reject(self, endpoint_url: str, model_name: str, api_key: str) -> None:

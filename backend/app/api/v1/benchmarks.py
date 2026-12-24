@@ -17,6 +17,7 @@ from app.api.v1 import ApiError
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import Workspace
+from app.evaluation.benchmark_pin import reference
 from app.evaluation.benchmark_spec import QUALITY_MODULE, SWEEP_MODULE, replay_module
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_document
 from app.evaluation.llmbench import LLMBenchClient
@@ -50,9 +51,8 @@ def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled 
     }
     keys = forms.module_keys(doc)
     return {
-        "id": held.get("slug"),
+        **reference(held),
         "status": "locked" if held.get("is_locked") else "unlocked",
-        "benchmark_hash": held.get("config_hash") or "",
         "spec": compiled.spec if compiled is not None else forms.to_spec(doc, client),
         "params": compiled.params if compiled is not None else {},
         "llmbench_yaml": yaml.safe_dump(doc, sort_keys=False, allow_unicode=True),
@@ -87,6 +87,12 @@ def lock(body: dict[str, Any], client: LLMBenchClient | None = None) -> dict[str
             f"LLMBench already holds another benchmark as {slug}",
             [{"path": "", "message": d} for d in drift],
         )
+    if not held.get("sealed_digest"):
+        sealed = client.seal_benchmark(held["id"], held["config_hash"])
+        if (not sealed.get("sealed_digest") or sealed.get("id") != held["id"]
+                or sealed.get("config_hash") != held["config_hash"]):
+            raise ApiError(409, "conflict", "LLMBench did not seal the requested benchmark")
+        held = sealed
     return _out(held, client, compiled)
 
 

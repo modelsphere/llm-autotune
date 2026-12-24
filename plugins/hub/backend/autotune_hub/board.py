@@ -90,8 +90,11 @@ def scenarios_of(
 
 
 
-def benchmark_slug_differs(m: Any, benchmark_slug: str) -> bool:
-    return bool(benchmark_slug and (m.benchmark_slug or "") != benchmark_slug)
+def benchmark_slug_differs(
+    m: Any, benchmark_slug: str, origins: dict | None = None,
+) -> bool:
+    previous = (origins or {}).get(getattr(m, "benchmark_config_hash", "") or "")
+    return bool(benchmark_slug and (m.benchmark_slug or "") != (previous or benchmark_slug))
 
 
 def bfcl_accuracy_calibration_hashes(track: Any) -> set[str]:
@@ -378,6 +381,7 @@ def _ranking_failure(
     benchmark_config_hash: str = "",
     accepted_hashes: list[str] | None = None,
     quality_floors: dict[str, float] | None = None,
+    origins: dict | None = None,
 ) -> RankingFailure | None:
     """Return the first reason a measurement cannot rank.
 
@@ -390,7 +394,7 @@ def _ranking_failure(
     two incomparable rows share a board. The config hash catches that. Rows
     harvested before the platform recorded a hash carry none, and are judged
     on the slug rather than invalidated for something they cannot answer."""
-    if benchmark_slug_differs(m, benchmark_slug):
+    if benchmark_slug_differs(m, benchmark_slug, origins):
         return RankingFailure(
             f"measured under {m.benchmark_slug or 'no benchmark'}, "
             f"not the track's {benchmark_slug}", {"code": "stale_benchmark"},
@@ -472,6 +476,7 @@ def ranking_for(
     benchmark_slug: str = "", benchmark_config_hash: str = "",
     accepted_hashes: list[str] | None = None, quality_floors: dict[str, float] | None = None,
     metric_rules: dict | None = None, verdict: dict | None = None,
+    origins: dict | None = None,
 ) -> tuple[list[dict], float | None, RankingFailure | None]:
     scenarios = scenarios_of(
         measurement.metrics or {}, measurement.module_reports or [], ttft_percentile,
@@ -480,7 +485,7 @@ def ranking_for(
     value = value_of(measurement, ranking_metric)
     failure = _ranking_failure(
         measurement, scenarios, value, ranking_metric, benchmark_slug, benchmark_config_hash,
-        accepted_hashes, quality_floors,
+        accepted_hashes, quality_floors, origins,
     )
     if metric_rules and any(r.get("min") is not None or r.get("max") is not None
                             for r in metric_rules.values()):
@@ -516,6 +521,7 @@ def rank(
     metric_rules: dict | None = None,
     direction: str | None = None,
     include_metrics: bool = False,
+    origins: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Every measurement as a board row; rankable ones first in rank order,
     the rest newest-first with rank None and the reason."""
@@ -541,7 +547,7 @@ def rank(
             m, ranking_metric=ranking_metric, ttft_percentile=ttft_percentile,
             benchmark_slug=benchmark_slug, benchmark_config_hash=benchmark_config_hash,
             accepted_hashes=accepted_hashes, quality_floors=quality_floors,
-            metric_rules=metric_rules, verdict=verdict,
+            metric_rules=metric_rules, verdict=verdict, origins=origins,
         )
         reason = failure.message if failure else ""
         rows.append({

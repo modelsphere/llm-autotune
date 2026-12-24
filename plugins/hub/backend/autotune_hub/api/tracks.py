@@ -160,6 +160,7 @@ def _rank_rules(track: BaselineTrack) -> dict[str, Any]:
         "benchmark_slug": track.benchmark_slug,
         "benchmark_config_hash": track.benchmark_config_hash,
         "accepted_hashes": list(track.benchmark_config_hashes or []),
+        "origins": track.benchmark_origins,
         "quality_floors": dict(track.quality_floors or {}),
         "reference_measurement_id": (track.reference or {}).get("measurement_id"),
         "columns": list(track.board_columns or []),
@@ -260,7 +261,7 @@ def _bind(snapshot: dict[str, Any]) -> dict[str, Any]:
                 binding.slug, binding.benchmark_id, binding.config_hash
             )
         else:
-            binding.document = doc
+            binding.document = binding.document or doc
         return {"ok": True, "binding": binding}
     except (TemplateError, BindingError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -330,9 +331,11 @@ def _apply_binding(track: BaselineTrack, outcome: dict[str, Any]) -> None:
         # A different benchmark: nothing measured under the old one compares,
         # and the floors confirmed on it are not on this one.
         track.benchmark_config_hashes = []
+        track.benchmark_origins = {}
         track.quality_floors = {}
         track.reference = {}
     track.benchmark_snapshot = binding.document
+    track.benchmark_digest = binding.digest
     track.benchmark_slug = binding.slug
     track.benchmark_id = binding.benchmark_id
     track.benchmark_config_hash = binding.config_hash
@@ -957,6 +960,28 @@ async def update_track(
     return await _track_out(session, track, stats.get(track.id))
 
 
+def _replacement(track: BaselineTrack) -> dict[str, Any]:
+    if track.contest_benchmark_id:
+        raise HTTPException(409, "Unbind the external contest before changing its benchmark ID")
+    return {"id": track.id, "benchmark_slug": track.benchmark_slug,
+            "expected_config_hash": track.benchmark_config_hash}
+
+
+def _record_replacement(track: BaselineTrack, outcome: dict[str, Any]) -> None:
+    binding = outcome["binding"]
+    # Carry the previous slug only for hashes that may enter the comparable lineage.
+    origins = track.benchmark_origins
+    for key in [track.benchmark_config_hash, *(track.benchmark_config_hashes or [])]:
+        if key:
+            origins.setdefault(key, track.benchmark_slug)
+    track.benchmark_origins = origins
+    track.benchmark_snapshot = binding.document
+    track.benchmark_id = binding.benchmark_id
+    track.benchmark_slug = binding.slug
+    track.benchmark_digest = binding.digest
+    track.benchmark_locked = binding.locked
+
+
 def _regate(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Rewrite a track's benchmark to a new gate. Never raises."""
     binder = BenchmarkBinder()
@@ -965,9 +990,10 @@ def _regate(snapshot: dict[str, Any]) -> dict[str, Any]:
             slug=snapshot["benchmark_slug"],
             gate=Gate.from_dict(snapshot["slo"]),
             track_id=snapshot["id"],
+            expected_config_hash=snapshot["expected_config_hash"],
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
-                "document": getattr(binder, "written_document", {})}
+                "binding": binder.written_binding}
     except (TemplateError, BindingError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1021,7 +1047,7 @@ async def set_track_gate(
     previous = gate_of(track).describe()
     track.slo = wanted
     outcome = await anyio.to_thread.run_sync(
-        _regate, {"id": track.id, "benchmark_slug": track.benchmark_slug, "slo": wanted},
+        _regate, {**_replacement(track), "slo": wanted},
     )
     if not outcome["ok"]:
         # LLMBench still holds the old gate, so the track must too — otherwise
@@ -1029,7 +1055,7 @@ async def set_track_gate(
         await session.rollback()
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
 
-    track.benchmark_snapshot = outcome.get("document", {})
+    _record_replacement(track, outcome)
     if unchanged:
         # Putting a hand-edited benchmark back: what it measures did not move,
         # so the hash it had (and its rows) stay comparable.
@@ -1067,7 +1093,7 @@ def _set_floors(snapshot: dict[str, Any]) -> dict[str, Any]:
             expected_config_hash=snapshot.get("expected_config_hash") or "",
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
-                "document": getattr(binder, "written_document", {})}
+                "binding": binder.written_binding}
     except BfclUptimeFloorError as exc:
         return {"ok": False, "error": str(exc), "status_code": status.HTTP_422_UNPROCESSABLE_ENTITY}
     except (TemplateError, BindingError) as exc:
@@ -1272,14 +1298,13 @@ async def confirm_reference(
     compatible = board.bfcl_accuracy_calibration_hashes(track)
     outcome = await anyio.to_thread.run_sync(
         _set_floors, {
-            "id": track.id, "benchmark_slug": track.benchmark_slug, "floors": wanted,
-            "expected_config_hash": prior_hash if accuracy_only else "",
+            **_replacement(track), "floors": wanted,
         },
     )
     if not outcome["ok"]:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
 
-    track.benchmark_snapshot = outcome.get("document", {})
+    _record_replacement(track, outcome)
     _keep_hash_in_lineage(track, outcome["config_hash"])
     track.quality_floors = {**dict(track.quality_floors or {}), **wanted}
     reference = {
@@ -1365,13 +1390,13 @@ async def set_track_redlines(
         )
     outcome = await anyio.to_thread.run_sync(
         _set_floors,
-        {"id": track.id, "benchmark_slug": track.benchmark_slug, "floors": dict(body.floors)},
+        {**_replacement(track), "floors": dict(body.floors)},
     )
     if not outcome["ok"]:
         raise HTTPException(
             outcome.get("status_code", status.HTTP_502_BAD_GATEWAY), outcome["error"],
         )
-    track.benchmark_snapshot = outcome.get("document", {})
+    _record_replacement(track, outcome)
     _keep_hash_in_lineage(track, outcome["config_hash"])
     confirmed = dict(track.quality_floors or {})
     moved = {k: float(v) for k, v in body.floors.items() if k in confirmed}
@@ -1402,9 +1427,10 @@ def _set_params(snapshot: dict[str, Any]) -> dict[str, Any]:
             slug=snapshot["benchmark_slug"],
             params=snapshot["params"],
             track_id=snapshot["id"],
+            expected_config_hash=snapshot["expected_config_hash"],
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
-                "document": getattr(binder, "written_document", {})}
+                "binding": binder.written_binding}
     except (TemplateError, BindingError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1448,11 +1474,11 @@ async def set_track_params(
             )
     outcome = await anyio.to_thread.run_sync(
         _set_params,
-        {"id": track.id, "benchmark_slug": track.benchmark_slug, "params": dict(body.params)},
+        {**_replacement(track), "params": dict(body.params)},
     )
     if not outcome["ok"]:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
-    track.benchmark_snapshot = outcome.get("document", {})
+    _record_replacement(track, outcome)
     if body.comparable:
         _keep_hash_in_lineage(track, outcome["config_hash"])
     else:
@@ -1659,7 +1685,7 @@ async def params_rollout(
         for track in targets:
             outcome = await anyio.to_thread.run_sync(
                 _preview_params,
-                {"id": track.id, "benchmark_slug": track.benchmark_slug, "params": params},
+                {**_replacement(track), "params": params},
             )
             rows.append(ParamsRolloutTrackOut(
                 slug=track.slug, ok=outcome["ok"],
@@ -1675,7 +1701,7 @@ async def params_rollout(
     for track in targets:
         outcome = await anyio.to_thread.run_sync(
             _set_params,
-            {"id": track.id, "benchmark_slug": track.benchmark_slug, "params": params},
+            {**_replacement(track), "params": params},
         )
         if not outcome["ok"]:
             rows.append(ParamsRolloutTrackOut(
@@ -1685,7 +1711,7 @@ async def params_rollout(
             ))
             stopped_at = track.slug
             break
-        track.benchmark_snapshot = outcome.get("document", {})
+        _record_replacement(track, outcome)
         if body.comparable:
             _keep_hash_in_lineage(track, outcome["config_hash"])
         else:
@@ -1985,6 +2011,7 @@ async def enter_track(
     sub = BaselineSubmission(
         name=body.name,
         bfcl_sweep=scan,
+        benchmark_pin=track.entry_pin(scan),
         is_baseline=body.is_baseline,
         served_model_name=(
             entry_recipe.served_name if entry_recipe is not None else track.served_model_name

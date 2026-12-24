@@ -33,6 +33,7 @@ from app.db.models import (
     Workspace,
     WorkspaceStatus,
 )
+from app.evaluation.benchmark_pin import reference, selected
 from app.ledger import configs as ledger
 from app.workspaces import datasets as dataset_book
 from app.workspaces import measurement as measure
@@ -288,8 +289,9 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
     except target_book.TargetRefused as exc:
         _fail(step, str(exc), exc.problems)
         return
+    document["benchmark"] = selected(search, dataset)
     if final is not None:
-        document["final_benchmark"] = {"id": final["id"], "benchmark_hash": final["benchmark_hash"]}
+        document["final_benchmark"] = selected(final, dataset)
     if dataset is not None:
         document["validation_dataset"] = str(dataset.id)
     target = target_book.create(session, document, actor=f"setup:workspace {ws.id}")
@@ -324,7 +326,7 @@ def _lock_search_on(session: Session, ws: Workspace, validation: DatasetRecord |
         row = session.get(DatasetRecord, int(ref))
         spec, _ = measure.specs(row, raw)
         locked = lock({"spec": spec})
-        out[ref] = {"id": locked["id"], "benchmark_hash": locked["benchmark_hash"]}
+        out[ref] = selected(locked, row)
     return out
 
 
@@ -346,7 +348,7 @@ def _locked(benchmark_id: str) -> dict[str, Any]:
         raise ApiError(404, "not_found", f"no benchmark {benchmark_id}")
     if not held.get("is_locked"):
         raise ApiError(409, "conflict", f"benchmark {benchmark_id} is not locked")
-    return {"id": held.get("slug"), "benchmark_hash": held.get("config_hash") or ""}
+    return reference({**held, "slug": benchmark_id})
 
 
 def _preflight(session: Session, ws: Workspace, step: dict[str, Any]) -> None:

@@ -31,7 +31,9 @@ async def test_a_track_reads_as_its_target(stack):  # noqa: F811
     assert track["has_registered_machine"] is True
     target = track["target"]
     assert target["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and target["card_type"] == "A100"
-    assert target["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}
+    assert target["benchmark"] == {
+        "id": "bh-qwen-a100", "benchmark_hash": "abc12345", "benchmark_id": 64,
+    }
     assert target["objective"]["metric"] == "perf_guidellm_sweep.total_tpm_card_norm"
     assert {r["metric"] for r in target["redlines"]} == {"ttft_ms@p50", "request_output_tps"}
     assert target["images"][0]["tag"] == IMAGE
@@ -61,7 +63,11 @@ async def test_an_entry_is_submitted_by_config_and_followed_through_its_job(stac
     async with factory() as session:
         def admit(s):
             sub = s.get(BaselineSubmission, int(entry["id"]))
+            assert sub.benchmark_pin["benchmark_id"] == 64
+            assert sub.benchmark_pin["benchmark_hash"] == "abc12345"
+            assert sub.benchmark_pin["track_revision"]
             job = create_job(s, config=s.get(ConfigRecord, int(config_id)),
+                             benchmark_pin=sub.benchmark_pin,
                              benchmark_slug="bh-qwen-a100", pool_id=1, node_ids=[1],
                              origin_kind="hub_entry", origin_ref=f"entry {sub.id}")
             sub.job_id, sub.status = job.id, "running"
@@ -128,7 +134,10 @@ async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
     config_id = await _known_config(http)
     async with factory() as session:
         doc = await session.run_sync(lambda s: track_target(s, "qwen-a100"))
-        assert doc["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}
+        assert doc["benchmark"] == {
+            "id": "bh-qwen-a100", "benchmark_hash": "abc12345", "benchmark_id": 64,
+        }
+        assert doc["track_revision"]
         assert doc["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and doc["card_type"] == "A100"
         assert doc["model_path"] == "/mnt/disk0/models/Qwen3.8-27B-FP8"
         assert await session.run_sync(lambda s: track_target(s, "nope")) is None

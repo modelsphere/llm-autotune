@@ -130,6 +130,12 @@ class FakeLLMBench:
         self.held[doc["slug"]] = held
         return held
 
+    def seal_benchmark(self, benchmark_id, config_hash):
+        held = next(b for b in self.held.values() if b["id"] == benchmark_id)
+        assert held["config_hash"] == config_hash
+        held["sealed_digest"] = "f" * 64
+        return held
+
     def lock_benchmark(self, benchmark_id):
         held = next(b for b in self.held.values() if b["id"] == benchmark_id)
         held["is_locked"] = True

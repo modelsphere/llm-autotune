@@ -783,6 +783,7 @@ class Run(Base):
     # two nights that both say "sglang:latest" can be different builds, and
     # without this the difference reads as measurement noise.
     env_snapshot: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    benchmark_receipt: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
     llmbench_submission_id: Mapped[str] = mapped_column(String(64), default="")
     failure_class: Mapped[str] = mapped_column(String(64), default="")
     error: Mapped[str] = mapped_column(Text, default="")
@@ -1943,6 +1944,7 @@ class Job(Base):
     config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"), index=True)
     # The locked LLMBench benchmark it runs, by slug; its hash is LLMBench's
     # own, stamped on each result and copied here from the first one.
+    benchmark_pin: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
     benchmark_slug: Mapped[str] = mapped_column(String(100))
     benchmark_hash: Mapped[str] = mapped_column(String(16), default="", server_default="")
     method: Mapped[str] = mapped_column(String(16), default="llmbench", server_default="llmbench")

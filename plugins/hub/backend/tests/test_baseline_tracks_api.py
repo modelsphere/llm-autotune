@@ -60,7 +60,12 @@ class FakeBinder:
         FakeBinder.contest.append((slug, track_id, contest_benchmark_id))
         return list(FakeBinder.contest_notes)
 
-    def reapply_gate(self, *, slug, gate, track_id):
+    def replacement(self, slug, config_hash, pk=65):
+        self.written_binding = Binding(benchmark_id=pk, slug=slug, config_hash=config_hash,
+                                       locked=True, managed=True, status="active")
+
+    def reapply_gate(self, *, slug, gate, track_id, expected_config_hash=""):
+        self.replacement(slug + "-v1", FakeBinder.regate_hash)
         FakeBinder.regated.append((slug, track_id, gate.to_dict()))
         return FakeBinder.regate_hash, [f"redline ttft_{gate.ttft_percentile}_ms"]
 
@@ -68,13 +73,15 @@ class FakeBinder:
     floor_hash = "f100f100"
 
     def set_floors(self, *, slug, floors, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.floor_hash, 64)
         FakeBinder.floored.append((slug, track_id, dict(floors)))
         return FakeBinder.floor_hash, [f"redline {k} >= {v:g}" for k, v in floors.items()]
 
     paramed: list[tuple[str, int, dict]] = []
     param_hash = "9a9a9a9a"
 
-    def set_params(self, *, slug, params, track_id):
+    def set_params(self, *, slug, params, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.param_hash, 64)
         FakeBinder.paramed.append((slug, track_id, dict(params)))
         return FakeBinder.param_hash, [f"{k} = {v!r}" for k, v in params.items()]
 
@@ -135,6 +142,10 @@ class FakeBinder:
 
 @pytest_asyncio.fixture
 async def stack(monkeypatch):
+    monkeypatch.setattr(
+        "autotune_hub.benchmark_binding.BenchmarkBinder.get",
+        lambda self, slug: {"id": 64, "slug": slug, "config_hash": "abc12345"},
+    )
     FakeBinder.created = []
     FakeBinder.existing = set()
     FakeBinder.refuse = False
@@ -1164,7 +1175,7 @@ async def test_a_new_version_keeps_being_forwarded_like_the_one_it_supersedes(st
 NEW_GATE = {"ttft_ms": 8000, "ttft_percentile": "p50", "min_request_output_tps": 20}
 
 
-async def test_changing_the_gate_rewrites_the_benchmark_in_place(stack):
+async def test_changing_the_gate_binds_the_new_sealed_benchmark(stack):
     http, _, _ = stack
     track = await _open_track(http)
     assert track["benchmark_config_hash"] == "abc12345"
@@ -1177,9 +1188,8 @@ async def test_changing_the_gate_rewrites_the_benchmark_in_place(stack):
     assert body["slo"] == {"ttft_ms": 8000, "ttft_percentile": "p50",
                            "min_request_output_tps": 20}
     assert body["gate_text"] == "TTFT p50 ≤ 8000 ms, ≥ 20 tok/s per request"
-    # Same benchmark, new hash — the id an external board binds to is kept.
-    assert body["benchmark_slug"] == "bh-qwen-a100"
-    assert body["benchmark_id"] == 64
+    assert body["benchmark_slug"] == "bh-qwen-a100-v1"
+    assert body["benchmark_id"] == 65
     assert body["benchmark_config_hash"] == "beef9999"
     assert FakeBinder.regated == [("bh-qwen-a100", track["id"], NEW_GATE)]
 
@@ -1836,7 +1846,8 @@ async def test_a_rollout_stops_where_it_broke(stack, monkeypatch):
     await _open_track(http, slug="ds-a100", model_name="deepseek-ai/DeepSeek-V4")
     base, edited = await _edited(http, sample_cap_gpqa=0)
 
-    def explode(self, *, slug, params, track_id):
+    def explode(self, *, slug, params, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.param_hash, 64)
         if slug == "bh-glm-a100":
             raise BindingError("LLMBench refused the new params (503)")
         FakeBinder.paramed.append((slug, track_id, dict(params)))
@@ -2230,6 +2241,7 @@ async def test_gated_bfcl_uptime_below_minimum_returns_422(stack, monkeypatch):
     doc = yaml.safe_load(FakeBinder.created[-1][2])
 
     def set_floors(self, *, slug, floors, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.floor_hash, 64)
         notes = apply_floors(doc, floors)
         return FakeBinder.floor_hash, notes
 

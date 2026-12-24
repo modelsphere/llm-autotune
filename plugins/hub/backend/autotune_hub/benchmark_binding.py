@@ -16,11 +16,15 @@ adoption exact: only the benchmark this platform made for this very track.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import yaml
 from app.plugin_api import (
     LLMBenchClient,
 )
@@ -74,6 +78,7 @@ class Binding:
     adopted: bool = False
     notes: list[str] = field(default_factory=list)
     document: dict = field(default_factory=dict)
+    digest: str = ""
 
 
 def marker_for(track_id: int) -> str:
@@ -92,6 +97,7 @@ class BenchmarkBinder:
     def __init__(self, client: LLMBenchClient | None = None):
         self.client = client or LLMBenchClient()
         self._me: dict[str, Any] | None = None
+        self.written_binding: Binding | None = None
 
     # -- reads ----------------------------------------------------------------
 
@@ -246,6 +252,7 @@ class BenchmarkBinder:
             locked=bool(bench.get("is_locked")),
             status=bench.get("status") or "",
             managed=ours,
+            digest=bench.get("sealed_digest") or "",
             notes=(
                 ["re-bound to the benchmark this platform made for this track"]
                 if ours
@@ -261,6 +268,11 @@ class BenchmarkBinder:
         between create and lock); anything else is refused, never touched.
         """
         me = self.whoami()
+        wanted = yaml.safe_load(yaml_text)
+        group = f"llm-autotune/track-{track_id}"
+        wanted["group_tags"] = list(dict.fromkeys([*(wanted.get("group_tags") or []), group]))
+        wanted.setdefault("version", "v0")
+        yaml_text = yaml.safe_dump(wanted, sort_keys=False, allow_unicode=True)
         response = self._call(
             "POST",
             f"{ADMIN_BENCHMARKS}/import",
@@ -287,7 +299,17 @@ class BenchmarkBinder:
                 f"LLMBench refused the benchmark ({response.status_code}): "
                 f"{response.text[:300]}"
             )
-        locked = self._ensure_locked(bench, me, track_id)
+        if not self._ours(bench, me, track_id) or bench.get("slug") != slug:
+            raise BindingRefused("LLMBench returned an unexpected benchmark owner or slug")
+        if adopted:
+            current = self.verified_export(slug, bench["id"], bench.get("config_hash") or "")
+            if (not current or str(current.get("version")) != str(wanted["version"])
+                    or current.get("status") != wanted.get("status", "draft")
+                    or [_module_update(m) for m in current["modules"]]
+                    != [_module_update(m) for m in wanted["modules"]]):
+                raise BindingRefused("Existing benchmark has a different definition")
+        digest = self._seal(bench)
+        locked = True
         notes = ["adopted the benchmark created earlier for this track"] if adopted else []
         return Binding(
             benchmark_id=int(bench["id"]),
@@ -297,75 +319,37 @@ class BenchmarkBinder:
             status=bench.get("status") or "",
             managed=True,
             adopted=adopted,
+            document=wanted,
+            digest=digest,
             notes=notes,
         )
 
-    # -- rewriting an existing benchmark in place -----------------------------
-
-    def reapply_gate(self, *, slug: str, gate: Gate, track_id: int) -> tuple[str, list[str]]:
-        """Rewrite the track's EXISTING benchmark to a new gate, in place.
-
-        In place, not a replacement, for two reasons. The benchmark id is what
-        an external contest board is bound to, and a track that swapped ids
-        mid-season would silently stop forwarding. And the platform already
-        knows how to handle the consequence: the config hash changes, so rows
-        measured under the old gate keep their recorded hash and stop ranking,
-        which is exactly what "the rules changed" should mean.
-
-        Works off the benchmark's own export rather than the track's template,
-        so a benchmark that was hand-tuned after creation keeps its params, and
-        a track whose template is no longer recorded can still be re-gated.
-
-        Returns (config_hash, notes). Raises BindingRefused for a benchmark
-        this platform did not create.
-        """
+    def reapply_gate(self, *, slug: str, gate: Gate, track_id: int,
+                     expected_config_hash: str = "") -> tuple[str, list[str]]:
         return self._rewrite(
             slug=slug, track_id=track_id, mutate=lambda doc: apply_gate(doc, gate),
-            what="the new gate",
+            what="the new gate", expected_config_hash=expected_config_hash,
         )
 
     def set_floors(
         self, *, slug: str, floors: dict[str, float], track_id: int,
         expected_config_hash: str = "",
     ) -> tuple[str, list[str]]:
-        """Move (or add) minimum redlines on the track's existing benchmark,
-        in place — `floors` maps `<module key>.<metric>` to the least passing
-        value. Same mechanics as re-gating; the difference is what it means
-        for the board, and that is the track's business, not this one's: a
-        floor changes who passes, not what is measured, so the caller keeps
-        the old hash in the track's lineage instead of un-ranking rows.
-
-        Returns (config_hash, notes). Raises BindingRefused for a benchmark
-        this platform did not create.
-        """
         return self._rewrite(
             slug=slug, track_id=track_id, mutate=lambda doc: apply_floors(doc, floors),
             what="the new floors", expected_config_hash=expected_config_hash,
         )
 
     def set_params(
-        self, *, slug: str, params: dict[str, Any], track_id: int
+        self, *, slug: str, params: dict[str, Any], track_id: int, expected_config_hash: str = "",
     ) -> tuple[str, list[str]]:
-        """Change module params on the track's existing benchmark, in place —
-        `params` maps `<module key>.<param>` to its new value. What the
-        benchmark measures moves, so unlike a floor this is only comparable
-        with what came before if the admin says it is; the track decides that,
-        not this class.
-
-        The names are checked against LLMBench's live module schema first.
-        Its params model ignores extras, so an unknown name would be accepted
-        with a 200 and then silently not applied — the one failure mode worth
-        spending a round trip to rule out.
-
-        Returns (config_hash, notes). Raises BindingRefused for a benchmark
-        this platform did not create.
-        """
         def mutate(doc: dict[str, Any]) -> list[str]:
             self._check_param_names(doc, params)
             return apply_params(doc, params)
 
         return self._rewrite(
             slug=slug, track_id=track_id, mutate=mutate, what="the new params",
+            expected_config_hash=expected_config_hash,
         )
 
     def module_param_names(self, module_name: str) -> set[str] | None:
@@ -449,49 +433,30 @@ class BenchmarkBinder:
     def _rewrite(
         self, *, slug: str, track_id: int, mutate, what: str, expected_config_hash: str = "",
     ) -> tuple[str, list[str]]:
-        """Export the benchmark, let `mutate(doc)` edit its modules, and write
-        them back under a momentarily lifted lock. Only ever on a benchmark
-        this platform created for this track."""
+        """Publish a sibling from the exact export. Never open the old lock."""
         bench, doc = self._open(slug=slug, track_id=track_id)
         if expected_config_hash and bench.get("config_hash") != expected_config_hash:
-            raise BindingRefused(
-                f"benchmark {slug!r} changed since it was recorded on the track"
-            )
-        benchmark_id = int(bench["id"])
+            raise BindingRefused(f"benchmark {slug!r} changed since it was recorded on the track")
+        if bench.get("contest_benchmark_id"):
+            raise BindingRefused("External contest forwarding must be unbound before replacement")
+        if not bench.get("config_hash") or not bench.get("is_locked"):
+            raise BindingRefused(f"Cannot verify the previous definition for {what}")
         notes = mutate(doc)
-
-        # The lock blocks module edits, so it comes off for exactly this write
-        # and goes back on even if the write fails — an unlocked track
-        # benchmark is editable by anyone with an LLMBench admin account.
-        was_locked = bool(bench.get("is_locked"))
-        if was_locked:
-            self._toggle_lock(benchmark_id, slug)
-        try:
-            response = self._call(
-                "PUT",
-                f"{ADMIN_BENCHMARKS}/{benchmark_id}",
-                json={"modules": [_module_update(m) for m in doc["modules"]]},
-            )
-            if response.status_code != 200:
-                raise BindingError(
-                    f"LLMBench refused {what} ({response.status_code}): "
-                    f"{response.text[:300]}"
-                )
-            self.written_document = doc
-            return str(response.json().get("config_hash") or ""), notes
-        finally:
-            if was_locked:
-                self._toggle_lock(benchmark_id, slug)
-
-    def _toggle_lock(self, benchmark_id: int, slug: str) -> None:
-        response = self._call("PUT", f"{ADMIN_BENCHMARKS}/{benchmark_id}/lock")
-        if response.status_code != 200:
-            raise BindingError(
-                f"could not toggle the lock on benchmark {slug!r} "
-                f"({response.status_code}): {response.text[:200]}"
-            )
-
-    # -- contest binding ------------------------------------------------------
+        version = str(doc.get("version") or "0").removeprefix("v")
+        number = int(version) + 1 if version.isdecimal() else 1
+        doc["version"] = f"v{number}"
+        suffix = hashlib.sha256(json.dumps(
+            [bench["id"], bench["config_hash"], doc["modules"]], sort_keys=True,
+        ).encode()).hexdigest()[:12]
+        stem = re.sub(r"-v[0-9]+-[0-9a-f]{12}$", "", slug)
+        doc["slug"] = f"{stem[:72]}-v{number}-{suffix}"
+        current = self.live(slug)
+        if (not current or current["id"] != bench["id"]
+                or current["config_hash"] != bench["config_hash"] or not current["is_locked"]):
+            raise BindingRefused("Benchmark changed during export")
+        binding = self.create(slug=doc["slug"], yaml_text=yaml.safe_dump(doc), track_id=track_id)
+        self.written_binding = binding
+        return binding.config_hash, notes
 
     def set_contest(
         self, *, slug: str, contest_benchmark_id: int | None, track_id: int
@@ -564,23 +529,21 @@ class BenchmarkBinder:
             and marker_for(track_id) in str(bench.get("description") or "")
         )
 
-    def _ensure_locked(self, bench: dict[str, Any], me: dict[str, Any], track_id: int) -> bool:
-        if bench.get("is_locked"):
-            return True
-        if not self._ours(bench, me, track_id):
-            raise BindingRefused(
-                f"refusing to lock benchmark {bench.get('slug')!r}: not created by this "
-                "platform for this track"
-            )
-        # The lock endpoint TOGGLES; it is only ever called on a benchmark
-        # just read as unlocked, so one call means "lock".
-        response = self._call("PUT", f"{ADMIN_BENCHMARKS}/{bench['id']}/lock")
+    def _seal(self, bench: dict[str, Any]) -> str:
+        if bench.get("sealed_digest") and bench.get("is_locked"):
+            return bench["sealed_digest"]
+        response = self._call(
+            "PUT", f"{ADMIN_BENCHMARKS}/{bench['id']}/seal",
+            params={"expected_config_hash": bench["config_hash"]},
+        )
         if response.status_code != 200:
-            raise BindingError(
-                f"benchmark {bench.get('slug')!r} was created but could not be locked "
-                f"({response.status_code}): {response.text[:200]}"
-            )
-        return bool(response.json().get("is_locked"))
+            raise BindingError(f"LLMBench could not seal the definition ({response.status_code})")
+        sealed = response.json()
+        if (not sealed.get("is_locked") or not sealed.get("sealed_digest")
+                or sealed.get("id") != bench["id"]
+                or sealed.get("config_hash") != bench["config_hash"]):
+            raise BindingError("LLMBench did not confirm the sealed definition")
+        return sealed["sealed_digest"]
 
     def _call(self, method: str, path: str, **kwargs) -> httpx.Response:
         try:

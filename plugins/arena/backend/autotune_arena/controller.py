@@ -17,6 +17,7 @@ from app.plugin_api import (
     WorkspaceStatus,
     arena_hosting_ready,
     arena_settings,
+    benchmark_reference,
     confirm_workspace,
     create_target,
     create_workspace,
@@ -266,7 +267,7 @@ def smoke_placement(session: Session, tournament: ArenaTournament) -> dict[str, 
 _CHECK_BENCHMARK = "autotune-quickstart-v1"
 
 
-def _smoke_benchmark_hash() -> str:
+def _smoke_benchmark() -> dict:
     client = LLMBenchClient(max_attempts=1)
     try:
         if get_settings().llmbench_ensure_benchmarks:
@@ -276,7 +277,7 @@ def _smoke_benchmark_hash() -> str:
         raise ValueError("could not load the built-in check benchmark from LLMBench") from exc
     if not benchmark or not benchmark.get("is_locked") or not benchmark.get("config_hash"):
         raise ValueError(f"LLMBench needs a locked {_CHECK_BENCHMARK} benchmark")
-    return str(benchmark["config_hash"])
+    return benchmark
 
 
 def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> Workspace:
@@ -310,6 +311,7 @@ def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> W
         session, recipe, model="mock/quickstart", origin_kind="arena_smoke_check"
     )
 
+    benchmark = _smoke_benchmark()
     doc = target_document_from_input(
         {
             "model": {"hf_id": "mock/quickstart", "served_name": "mock-model"},
@@ -317,8 +319,9 @@ def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> W
             "benchmark": _CHECK_BENCHMARK,
             "objective": "perf_guidellm_sweep.output_tps",
         },
-        benchmark_hash=_smoke_benchmark_hash(),
+        benchmark_hash=benchmark["config_hash"],
     )
+    doc["benchmark"] = benchmark_reference({**benchmark, "slug": _CHECK_BENCHMARK})
     target = create_target(session, doc, actor="plugin:arena")
     agent_spec = {
         "kind": kind_row.kind,

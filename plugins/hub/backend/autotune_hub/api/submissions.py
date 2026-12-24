@@ -29,6 +29,7 @@ from app.plugin_api import (
     Principal,
     Run,
     baseline_engine_args,
+    benchmark_reference,
     cards_used,
     catalog_payload,
     config_hash,
@@ -178,6 +179,20 @@ async def _track_resources(
     return nodes, per_node
 
 
+async def _standalone_pin(slug: str) -> dict:
+    """Resolve the configured default once, before a free-form entry waits for hardware."""
+    from autotune_hub.benchmark_binding import BenchmarkBinder, BindingError
+
+    slug = slug or get_settings().llmbench_benchmark_slug
+    try:
+        held = await anyio.to_thread.run_sync(BenchmarkBinder().get, slug)
+    except BindingError as exc:
+        raise HTTPException(502, "Cannot verify the LLMBench definition") from exc
+    if not held or not held.get("config_hash") or not held.get("id"):
+        raise HTTPException(409, "No verifiable benchmark for this entry")
+    return benchmark_reference({**held, "slug": slug})
+
+
 def _benchmark_catalog() -> dict[str, list[str]] | None:
     return pf.benchmark_catalog(LLMBenchClient())
 
@@ -316,7 +331,9 @@ async def create_submission(
     _require_cards_match(engine_args, body.gpu_count, body.machine_count)
     await _require_benchmark_can_report(body.benchmark_slug, body.target_metric)
 
+    pin = await _standalone_pin(body.benchmark_slug)
     submission = BaselineSubmission(
+        benchmark_pin=pin,
         name=body.name,
         served_model_name=body.served_model_name,
         model_path=body.model_path,
@@ -331,7 +348,7 @@ async def create_submission(
         gpu_count=body.gpu_count,
         machine_count=body.machine_count,
         share_machine=body.share_machine,
-        benchmark_slug=body.benchmark_slug,
+        benchmark_slug=pin["id"],
         objective=_objective_of(body.target_metric),
         max_run_minutes=body.max_run_minutes,
         notes=body.notes,
@@ -782,9 +799,11 @@ async def resubmit(
             **{k: scan[k] for k in ("mode", "min", "max", "points")})
         scan = await bfcl_sweep_snapshot(plan, track, session)
 
+    pin = track.entry_pin(scan) if track else await _standalone_pin(benchmark_slug)
     sub = BaselineSubmission(
         name=pick(body.name, old.name),
         bfcl_sweep=scan,
+        benchmark_pin=pin,
         is_baseline=pick(body.is_baseline, old.is_baseline),
         served_model_name=(
             entry_recipe.served_name if entry_recipe is not None else old.served_model_name
@@ -818,7 +837,7 @@ async def resubmit(
         gpu_count=gpu_count,
         machine_count=machine_count,
         share_machine=pick(body.share_machine, old.share_machine),
-        benchmark_slug=benchmark_slug,
+        benchmark_slug=pin["id"],
         objective=_objective_of(target),
         max_run_minutes=fixed["max_run_minutes"],
         notes=pick(body.notes, old.notes),

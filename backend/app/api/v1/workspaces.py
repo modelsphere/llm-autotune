@@ -51,6 +51,7 @@ from app.db.models import (
     WorkspaceMessage,
     WorkspaceResult,
 )
+from app.evaluation.benchmark_pin import reference
 from app.evaluation.llmbench import LLMBenchClient
 from app.reporting.run_log import read_run_log
 from app.workspaces import agent_manifest as portable
@@ -405,6 +406,7 @@ async def create_target(body: dict[str, Any] = Body(...),
                            [{"path": "/benchmark", "message": "not locked"}])
     try:
         document = target_book.document_from_input(body, (held or {}).get("config_hash") or "")
+        document["benchmark"] = reference({**(held or {}), "slug": slug})
     except target_book.TargetRefused as exc:
         raise _refused(exc) from exc
 

@@ -52,6 +52,8 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
     engine = sa.create_engine(url)
     table = _old_table(engine)
     with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE baseline_submissions (id INTEGER PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO baseline_submissions VALUES (7)")
         conn.exec_driver_sql(
             "CREATE TABLE baseline_track_weights (id INTEGER PRIMARY KEY, node_id INTEGER)"
         )
@@ -130,6 +132,9 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
         assert conn.exec_driver_sql(
             "SELECT id,node_id,node_selector FROM baseline_track_weights"
         ).one() == (1, 5, "")
+    with engine.connect() as conn:
+        pins = conn.exec_driver_sql("SELECT benchmark_pin FROM baseline_submissions")
+        assert pins.one() == (None,)
     command.downgrade(cfg, "hub_013_track_pool_node_pin")
     with engine.connect() as conn:
         assert conn.execute(sa.select(table)).mappings().all() == before

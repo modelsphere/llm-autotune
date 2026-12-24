@@ -128,6 +128,7 @@ from app.db.models import (
 from app.db.models import JsonCol as JsonType
 from app.evaluation import scenarios
 from app.evaluation.aggregate import ResultSummary, summary_of
+from app.evaluation.benchmark_pin import reference as benchmark_reference
 from app.evaluation.benchmark_spec import BenchmarkSpec, ensure_spec, metric_problem
 from app.evaluation.benchmark_spec import document as benchmark_document
 from app.evaluation.benchmarks import GROUP_TAG as BENCHMARK_GROUP_TAG
@@ -397,6 +398,7 @@ __all__ = [
     "DatasetProfileError",
     "Gate",
     "LLMBenchClient",
+    "benchmark_reference",
     "ResultSummary",
     "direction",
     "improvement_pct",

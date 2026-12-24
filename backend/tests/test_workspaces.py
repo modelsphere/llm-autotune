@@ -39,9 +39,11 @@ class ByConfig(StubEvaluator):
     def __init__(self):
         super().__init__()
         self.refs: dict[str, float] = {}
+        self.benchmark_hashes: dict[str, str] = {}
 
     def start(self, endpoint_url, served_model_name, context) -> str:
         ref = f"b{len(self.refs)}"
+        self.benchmark_hashes[ref] = context["extra_params"]["expected_benchmark_config_hash"]
         summary = context.get("description_summary", "")
         self.refs[ref] = 120.0 if self.better and self.better in summary else 100.0
         return ref
@@ -49,7 +51,7 @@ class ByConfig(StubEvaluator):
     def poll(self, ref) -> EvalOutcome:
         return EvalOutcome(status=EvalStatus.PASSED, metrics={
             METRIC: self.refs[ref], "perf_guidellm_sweep.ttft_p99_ms": 300.0},
-            raw={"status": "done", "benchmark_config_hash": "abcd1234"})
+            raw={"status": "done", "benchmark_config_hash": self.benchmark_hashes[ref]})
 
 
 class FakeLLMBench:

@@ -34,6 +34,7 @@ from app.db.models import (
     RunStatus,
     Workspace,
 )
+from app.evaluation.benchmark_pin import reference
 from app.evaluation.llmbench import LLMBenchClient, module_reports
 from app.ledger import refs
 from app.measures import measures_of
@@ -128,6 +129,7 @@ def out(session: Session, job: Job, known: list | None = None, *,
         "mode": job.mode,
         "config": {"id": str(job.config_id), "config_hash": job.config.config_hash},
         "benchmark": job.benchmark_slug,
+        "benchmark_pin": job.benchmark_pin,
         "benchmark_hash": job.benchmark_hash,
         "target_revision": None,
         "dataset": job.dataset or ("validation" if job.workspace_id else ""),
@@ -236,7 +238,7 @@ def _resolve_job_placement(
     return pool.id, [n.id for n in nodes], nodes_count, gang_name
 
 
-def _locked(slug: str) -> None:
+def _locked(slug: str) -> dict:
     """The benchmark must be one LLMBench holds, locked: a job measures on
     something that cannot change under it."""
     held = LLMBenchClient().get_benchmark(slug)
@@ -248,6 +250,7 @@ def _locked(slug: str) -> None:
             409, "conflict", f"benchmark {slug} is not locked; POST /benchmarks locks it",
             [{"path": "/benchmark", "message": "not locked"}],
         )
+    return reference({**held, "slug": slug})
 
 
 @router.post("", status_code=202, summary="A one-off measurement outside any workspace")
@@ -283,14 +286,14 @@ async def create_job(
     again = await db.run_sync(_again)
     if again is not None:
         return await db.run_sync(lambda s: out(s, s.get(Job, again.id)))
-    await anyio.to_thread.run_sync(_locked, slug)
+    pin = await anyio.to_thread.run_sync(_locked, slug)
 
     def _create(session: Session) -> int:
         config = _config_ref(session, body["config"])
         pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(session, body)
         try:
             job = job_book.create_job(
-                session, config=config, benchmark_slug=slug, pool_id=pool_id,
+                session, config=config, benchmark_slug=slug, benchmark_pin=pin, pool_id=pool_id,
                 node_ids=node_ids, nodes_count=nodes_count, gang_name=gang_name,
                 model_path=str(body.get("model_path") or ""),
                 share_machine=bool(body.get("share_machine", False)), max_minutes=minutes,

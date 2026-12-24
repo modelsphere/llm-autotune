@@ -30,6 +30,7 @@ from app.api.v1 import ApiError
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
+from app.evaluation.benchmark_pin import reference
 from app.workspaces import brief as brief_book
 from app.workspaces import core, discovery
 from app.workspaces import datasets as dataset_book
@@ -256,6 +257,8 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
                 merged, held_hash if held_hash is not None else doc["benchmark"]["benchmark_hash"])
         except target_book.TargetRefused as exc:
             raise ApiError(422, "invalid", str(exc), exc.problems) from exc
+        new["benchmark"] = (reference({**held, "slug": body["benchmark"]})
+                            if held_hash is not None else doc["benchmark"])
         for key in ("final_benchmark", "validation_dataset"):
             if doc.get(key) is not None:
                 new[key] = doc[key]

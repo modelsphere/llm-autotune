@@ -443,6 +443,7 @@ class BaselineHubController:
                 db,
                 config=config,
                 benchmark_slug=sub.benchmark_slug or get_settings().llmbench_benchmark_slug,
+                benchmark_pin=sub.benchmark_pin,
                 pool_id=target_pool_id,
                 node_ids=pin_ids,
                 nodes_count=len(pin_ids),

@@ -49,11 +49,13 @@ class _ScoringEvaluator(StubEvaluator):
     def __init__(self):
         super().__init__()
         self.refs: dict[str, float] = {}
+        self.expected = {}
         self.next_val: float = 150.0
 
     def start(self, endpoint_url, served_model_name, context) -> str:
         ref = f"eval-{len(self.refs)}"
         self.refs[ref] = self.next_val
+        self.expected[ref] = context["extra_params"]
         return ref
 
     def poll(self, ref) -> EvalOutcome:
@@ -65,7 +67,9 @@ class _ScoringEvaluator(StubEvaluator):
                 "perf_guidellm_sweep.request_output_tps": 40.0,
                 "opencompass.gpqa": 0.65,
             },
-            raw={"status": "done", "benchmark_config_hash": "hash_v1"},
+            raw={"status": "done",
+                 "benchmark_id": self.expected[ref].get("expected_benchmark_id"),
+                 "benchmark_config_hash": self.expected[ref]["expected_benchmark_config_hash"]},
         )
 
 
@@ -499,7 +503,7 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(stack, monkeypa
         sm_ws = chk.workspace_id
         workspace = s.get(Workspace, sm_ws)
         assert target_document(s, workspace)["benchmark"] == {
-            "id": "autotune-quickstart-v1", "benchmark_hash": "checked_hash",
+            "id": "autotune-quickstart-v1", "benchmark_hash": "checked_hash", "benchmark_id": 11,
         }
         assert workspace.grant["cards_per_node"] == 0
         assert workspace.grant["pool_id"] == 2

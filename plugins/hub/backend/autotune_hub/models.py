@@ -132,6 +132,7 @@ class BaselineSubmission(HubBase):
     # (resolved at submit) so the existing pipeline scores the result.
     benchmark_slug: Mapped[str] = mapped_column(String(100), default="")
     objective: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    benchmark_pin: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
     bfcl_sweep: Mapped[dict] = mapped_column(JsonCol, default=dict)
     max_run_minutes: Mapped[int] = mapped_column(Integer, default=150)
 
@@ -430,6 +431,22 @@ class BaselineTrack(HubBase):
     reference = _spec_field("reference", dict)
     metric_rules = _spec_field("metrics", dict)
     benchmark_snapshot = _spec_field("benchmark", dict)
+    benchmark_digest = _spec_field("benchmark_digest", str)
+    benchmark_origins = _spec_field("benchmark_origins", dict)
+
+    def benchmark_ref(self) -> dict:
+        ref = {"id": self.benchmark_slug, "benchmark_hash": self.benchmark_config_hash or ""}
+        if self.benchmark_id:
+            ref["benchmark_id"] = self.benchmark_id
+        if self.benchmark_digest:
+            ref["benchmark_digest"] = self.benchmark_digest
+        return ref
+
+    def entry_pin(self, scan: dict) -> dict:
+        pin = {**self.benchmark_ref(), "track_revision": self.current_revision_id}
+        if scan:
+            pin["bfcl_concurrency_grid"] = list(scan["resolved_concurrencies"])
+        return pin
 
     @property
     def metric_keys(self) -> list[str]:

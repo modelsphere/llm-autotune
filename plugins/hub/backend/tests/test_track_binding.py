@@ -54,16 +54,25 @@ class FakeLLMBench:
         if path == "/auth/me":
             return httpx.Response(200, json=ME)
         if path == "/benchmarks/admin/benchmarks/import" and method == "POST":
-            slug = _field(request.content, "slug")
+            doc = yaml.safe_load(request.content.split(b"\r\n\r\n", 1)[1].split(b"\r\n--")[0])
+            slug = doc["slug"]
             description = _field(request.content, "description").strip("'\"")
             if slug in self.benchmarks:
                 return httpx.Response(409, json={"detail": f"Slug '{slug}' already exists"})
             bench = {"id": self.next_id, "slug": slug, "config_hash": "abc12345",
                      "is_locked": False, "status": "active", "created_by_user_id": ME["id"],
                      "description": description, "modules": []}
+            bench.update(description=doc["description"], export_modules=doc["modules"],
+                         version=doc["version"], group_tags=doc["group_tags"])
             self.next_id += 1
             self.benchmarks[slug] = bench
             return httpx.Response(201, json=bench)
+        if path.endswith("/seal") and method == "PUT":
+            pk = int(path.split("/")[-2])
+            bench = next(b for b in self.benchmarks.values() if b["id"] == pk)
+            assert request.url.params["expected_config_hash"] == bench["config_hash"]
+            bench.update(sealed_digest="b" * 64, is_locked=True)
+            return httpx.Response(200, json=bench)
         m = re.match(r"^/benchmarks/admin/benchmarks/(\d+)/lock$", path)
         if m and method == "PUT":
             bench = next(b for b in self.benchmarks.values() if b["id"] == int(m.group(1)))
@@ -73,7 +82,10 @@ class FakeLLMBench:
         if m and method == "GET":
             bench = next(b for b in self.benchmarks.values() if b["id"] == int(m.group(1)))
             return httpx.Response(200, text=yaml.safe_dump(
-                {"slug": bench["slug"], "modules": bench.get("export_modules") or []}))
+                {"slug": bench["slug"], "modules": bench.get("export_modules") or [],
+                 "name": "N", "description": bench["description"],
+                 "version": bench.get("version", "v0"),
+                 "group_tags": bench.get("group_tags", []), "status": bench["status"]}))
         m = re.match(r"^/benchmarks/admin/benchmarks/(\d+)$", path)
         if m and method == "PUT":
             bench = next(b for b in self.benchmarks.values() if b["id"] == int(m.group(1)))
@@ -131,7 +143,7 @@ def test_create_imports_the_yaml_then_locks_what_it_made():
     assert binding.managed and binding.locked and not binding.adopted
     assert fake.benchmarks["bh-t"]["is_locked"] is True
     assert ("POST", "/benchmarks/admin/benchmarks/import") in fake.calls
-    assert ("PUT", "/benchmarks/admin/benchmarks/100/lock") in fake.calls
+    assert ("PUT", "/benchmarks/admin/benchmarks/100/seal") in fake.calls
 
 
 def test_a_slug_clash_with_someone_elses_benchmark_is_refused_untouched():
@@ -166,6 +178,7 @@ def test_an_already_locked_benchmark_is_not_toggled_back_open():
     fake = FakeLLMBench({"bh-t": {"id": 5, "slug": "bh-t", "config_hash": "h5", "is_locked": True,
                                   "status": "active", "created_by_user_id": ME["id"],
                                   "description": f"ours [{marker_for(7)}]"}})
+    fake.benchmarks["bh-t"]["sealed_digest"] = "c" * 64
     binding = _create(fake)
     assert binding.locked
     assert not any(m == "PUT" for m, _ in fake.calls)
@@ -295,16 +308,20 @@ def _quality_bench(locked=True):
     }
 
 
-def test_set_floors_rewrites_the_export_under_a_lifted_lock_and_relocks():
+def test_set_floors_publishes_a_sibling_without_unlocking_the_original():
     fake = FakeLLMBench(existing={"bh-t": _quality_bench()})
     binder = binder_over(fake)
     config_hash, notes = binder.set_floors(
         slug="bh-t", floors={"opencompass.gpqa_diamond": 0.874}, track_id=7
     )
-    assert config_hash == "f100f100"
+    assert config_hash == "abc12345"
     assert notes == ["opencompass: redline gpqa_diamond >= 0.874"]
-    bench = fake.benchmarks["bh-t"]
-    assert bench["is_locked"] is True  # lifted for the write, put back after
+    bench = next(v for k, v in fake.benchmarks.items() if k != "bh-t")
+    assert fake.benchmarks["bh-t"] == _quality_bench()
+    assert bench["id"] != 64 and bench["sealed_digest"]
+    assert bench["group_tags"] == ["llm-autotune/track-7"]
+    assert bench["version"] == "v1"
+    assert bench["is_locked"] is True
     quality = bench["export_modules"][1]
     assert quality["metric_configs"][0]["min_val"] == 0.874
     # The other module went back exactly as exported: params and redline kept.
@@ -312,7 +329,7 @@ def test_set_floors_rewrites_the_export_under_a_lifted_lock_and_relocks():
     assert sweep["params"]["slo_max_ttft_ms"] == 60000
     assert sweep["metric_configs"][0]["min_val"] == 0.9
     lock_calls = [c for c in fake.calls if c[1].endswith("/lock")]
-    assert len(lock_calls) == 2
+    assert not lock_calls
 
 
 def test_set_floors_refuses_to_rewrite_an_unexpected_benchmark_version():
@@ -333,12 +350,16 @@ def test_set_params_rewrites_only_the_named_module_and_adds_a_brand_new_knob():
                 "perf_guidellm_sweep.warmup_fraction": 0.1},
         track_id=7,
     )
-    assert config_hash == "f100f100"
+    assert config_hash == "abc12345"
     assert notes == [
         "perf_guidellm_sweep: requests_per_concurrency = 20 (was '<unset>')",
         "perf_guidellm_sweep: warmup_fraction = 0.1 (was '<unset>')",
     ]
-    bench = fake.benchmarks["bh-t"]
+    bench = next(v for k, v in fake.benchmarks.items() if k != "bh-t")
+    assert fake.benchmarks["bh-t"] == _quality_bench()
+    assert bench["id"] != 64 and bench["sealed_digest"]
+    assert bench["group_tags"] == ["llm-autotune/track-7"]
+    assert bench["version"] == "v1"
     assert bench["is_locked"] is True
     sweep = bench["export_modules"][0]
     assert sweep["params"]["warmup_fraction"] == 0.1
@@ -363,7 +384,7 @@ def test_a_param_this_llmbench_has_never_heard_of_is_refused_not_dropped():
     config_hash, _ = binder_over(quiet).set_params(
         slug="bh-t", params={"perf_guidellm_sweep.warmup_fraction": 0.1}, track_id=7
     )
-    assert config_hash == "f100f100"
+    assert config_hash == "abc12345"
 
 
 def test_set_params_is_never_written_onto_someone_elses_benchmark():
@@ -385,3 +406,15 @@ def test_set_floors_is_never_written_onto_someone_elses_benchmark():
         binder_over(fake).set_floors(slug="bh-t", floors={"opencompass.gpqa_diamond": 0.8},
                                      track_id=7)
     assert not any(m == "PUT" for m, _ in fake.calls)
+
+
+def test_repeated_edit_reuses_only_the_exact_sibling():
+    fake = FakeLLMBench(existing={"bh-t": _quality_bench()})
+    binder = binder_over(fake)
+    change = {"perf_guidellm_sweep.requests_per_concurrency": 20}
+    for _ in range(2):
+        binder.set_params(slug="bh-t", params=change, track_id=7)
+    assert len(fake.benchmarks) == 2 and binder.written_binding.adopted
+    fake.benchmarks[binder.written_binding.slug]["export_modules"][0]["params"]["input_tokens"] = 1
+    with pytest.raises(BindingRefused, match="different definition"):
+        binder.set_params(slug="bh-t", params=change, track_id=7)

@@ -56,6 +56,7 @@ from app.db.models import (
     WorkspaceResult,
     WorkspaceStatus,
 )
+from app.evaluation.benchmark_pin import workspace_pin
 from app.evaluation.llmbench import module_reports
 from app.evaluation.track_metrics import only_metric_rejection, quality_key, target_verdict
 from app.measures import Reader
@@ -989,6 +990,7 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     ]
     job = job_book.create_job(
         session, config=config, benchmark_slug=bench["id"],
+        benchmark_pin=workspace_pin(ws, doc, bench, label),
         pool_id=allocation.pool_id,
         node_ids=held_node_ids or list(allocation.node_ids or []),
         nodes_count=max(1, int(allocation.nodes_count or 1)),
@@ -1098,6 +1100,7 @@ def add_benchmark(session: Session, ws: Workspace, deployment: Job, *, actor: st
     label, bench = search_benchmark(session, ws, dataset)
     job = job_book.create_job(
         session, config=deployment.config, benchmark_slug=bench["id"],
+        benchmark_pin=workspace_pin(ws, target_document(session, ws), bench, label),
         pool_id=deployment.pool_id,
         node_ids=list(deployment.node_ids or []),
         nodes_count=max(1, int(deployment.nodes_count or 1)),

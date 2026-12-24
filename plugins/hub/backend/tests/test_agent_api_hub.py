@@ -22,6 +22,7 @@ from app.main import app
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from autotune_hub.benchmark_binding import Binding
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineTrack
 from tests.db import create_all
 
@@ -999,6 +1000,7 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
 
     monkeypatch.setattr(tracks, "_regate", lambda _: {
         "ok": True, "config_hash": "rewritten-gate", "notes": [],
+        "binding": Binding(64, SLUG, "rewritten-gate", True, "active", True),
     })
     regated = await http.post(f"{track_url}/gate", json={
         "gate": {"ttft_ms": 1500, "ttft_percentile": "p99", "min_request_output_tps": 30},
@@ -1073,7 +1075,8 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
 
     def calibrate(snapshot):
         assert snapshot["expected_config_hash"] == "abc12345"
-        return {"ok": True, "config_hash": "calibrated", "notes": []}
+        return {"ok": True, "config_hash": "calibrated", "notes": [],
+                "binding": Binding(64, SLUG, "calibrated", True, "active", True)}
 
     monkeypatch.setattr(tracks, "_set_floors", calibrate)
     confirmed = await http.post("/api/baseline-hub/tracks/glm-h100/reference", json={

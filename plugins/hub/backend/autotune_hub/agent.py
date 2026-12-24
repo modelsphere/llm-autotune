@@ -118,7 +118,9 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
             if isinstance(r, dict) and board.is_bfcl(r)
         }
         stale = bool(bfcl_keys and track and (
-            board.benchmark_slug_differs(measurement, track.benchmark_slug)
+            board.benchmark_slug_differs(
+                measurement, track.benchmark_slug, track.benchmark_origins,
+            )
             or board.stale_benchmark(
                 measurement, track.benchmark_config_hash, track.benchmark_config_hashes,
             )
@@ -138,6 +140,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
                 benchmark_slug=track.benchmark_slug,
                 benchmark_config_hash=track.benchmark_config_hash,
                 accepted_hashes=track.benchmark_config_hashes,
+                origins=track.benchmark_origins,
                 quality_floors=floors, metric_rules=None if stale else track.metric_rules,
             )
             reason = failure.message if failure else ""

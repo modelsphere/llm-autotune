@@ -44,6 +44,7 @@ TARGET_DOCUMENT_KEYS: frozenset[str] = frozenset({
     "quality",
     "metric_rules",
     "accepted_benchmark_hashes",
+    "track_revision",
     "model_path",
 })
 
@@ -95,6 +96,7 @@ def document_from_input(body: dict[str, Any], benchmark_hash: str) -> dict[str, 
         "images": [{"tag": str(i), "digest": ""} for i in body.get("images") or []],
         "benchmark": {"id": body["benchmark"], "benchmark_hash": benchmark_hash},
         "validation_dataset": None,
+        "track_revision": None,
         "objective": _objective(body["objective"]),
         "redlines": _redlines(body.get("redlines")),
         "metric_rules": {},

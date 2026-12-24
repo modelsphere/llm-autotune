@@ -125,8 +125,8 @@ def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
             "card_type": track.gpu_type,
             "images": [{"tag": str(i.get("image") or ""), "digest": str(i.get("digest") or "")}
                        for i in track.images or [] if isinstance(i, dict)],
-            "benchmark": {"id": track.benchmark_slug, "benchmark_hash":
-                          track.benchmark_config_hash or ""},
+            "benchmark": track.benchmark_ref(),
+            "track_revision": track.current_revision_id,
             "validation_dataset": None,
             "objective": {"metric": metric,
                           "direction": (track.metric_rules.get(metric, {}).get("direction")
