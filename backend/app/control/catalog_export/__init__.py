@@ -105,6 +105,7 @@ VENDORS = ("nvidia", "ascend", "cambricon", "hygon", "amd")
 # gets no gpuProduct and a warning, never a guessed name that matches no node.
 GPU_PRODUCTS: dict[str, list[str]] = {
     "A100": ["NVIDIA-A100-SXM4-80GB"],
+    "RTX3090": ["NVIDIA-GeForce-RTX-3090"],
     "H100": ["NVIDIA-H100-80GB-HBM3"],
     "H800": ["NVIDIA-H800"],
     "B300": ["NVIDIA-B300-SXM6-AC"],

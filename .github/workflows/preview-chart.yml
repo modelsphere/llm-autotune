@@ -1,0 +1,108 @@
+name: Preview chart
+
+on:
+  push:
+    branches: [poc/campaign, develop]
+  pull_request:
+    paths:
+      - .github/workflows/preview-chart.yml
+      - .github/workflows/e2e-images.yml
+      - deploy/helm/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.17.0
+      - name: Check both channels without publishing
+        run: |
+          set -euo pipefail
+          shellcheck deploy/helm/package-preview.sh deploy/helm/preview-version.sh
+          for branch in poc/campaign develop; do
+            bash deploy/helm/package-preview.sh "refs/heads/$branch" "$GITHUB_SHA" 1 dist
+          done
+          (cd dist && sha256sum -c ./*.sha256)
+          if bash deploy/helm/package-preview.sh refs/heads/main "$GITHUB_SHA" 1 dist; then
+            echo "::error::main must never produce preview packages"
+            exit 1
+          fi
+
+  images:
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.repository == 'modelsphere/llm-autotune' &&
+      (github.ref == 'refs/heads/poc/campaign' || github.ref == 'refs/heads/develop')
+    uses: ./.github/workflows/e2e-images.yml
+    with:
+      ref: ${{ github.sha }}
+      preview: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  chart:
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.17.0
+      - name: Package the chart for the exact image revision
+        id: package
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash deploy/helm/package-preview.sh "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" dist >> "$GITHUB_OUTPUT"
+      - name: Publish the preview without replacing previous assets
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.package.outputs.version }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          set -euo pipefail
+          cd dist
+          # A non-v tag cannot trigger the production image workflow.
+          tag="chart-$VERSION"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$ARCHIVE"
+          {
+            echo "Source: $GITHUB_REF_NAME at $GITHUB_SHA"
+            echo "Chart: $VERSION"
+            echo "Both application images use $VERSION and also carry the full commit SHA tag."
+            echo
+            echo '~~~sh'
+            echo "helm pull $url"
+            echo '~~~'
+          } > notes.md
+          if published=$(gh release view "$tag" --json isPrerelease,isDraft \
+              --jq '.isPrerelease and (.isDraft | not)'); then
+            # Never replace a published package. A partial upload must fail visibly.
+            test "$published" = true
+            test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+            gh release download "$tag" --pattern "$ARCHIVE*" --dir existing
+            (cd existing && sha256sum "$ARCHIVE" | cmp - "$ARCHIVE.sha256")
+            meta=$(helm show chart "existing/$ARCHIVE")
+            grep -Fx "version: $VERSION" <<< "$meta"
+            grep -Fx "appVersion: $VERSION" <<< "$meta"
+          else
+            gh release create "$tag" "$ARCHIVE" "$ARCHIVE.sha256" \
+              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "llm-autotune $VERSION" --notes-file notes.md
+          fi
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"

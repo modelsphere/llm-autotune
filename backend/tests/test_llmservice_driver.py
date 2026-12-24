@@ -262,8 +262,12 @@ def test_the_environment_comes_from_the_engine_container():
         {"name": "hang-watcher", "imageID": "docker.io/x/hw@sha256:" + "b" * 64},
         {"name": "sglang", "imageID": "docker.io/lmsysorg/sglang@sha256:" + "a" * 64},
     ]
+    api.nodes = [{"metadata": {"name": "n1", "labels": {
+        "nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-3090",
+    }}}]
     api.pods = [pod]
     env = driver.environment(handle)
+    assert env["card_type"] == "RTX3090"
     assert env["image_digest"].endswith("a" * 64)
     assert env["k8s_node"] == "n1"
 

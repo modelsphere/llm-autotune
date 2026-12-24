@@ -20,6 +20,7 @@ reconciliation is owed and pretending otherwise would hide it.
 """
 
 import logging
+import os
 import sys
 import time
 
@@ -174,6 +175,9 @@ def main(argv: list[str] | None = None) -> None:
     if "--schema-only" in args:
         return
     _seed(engine)
+    # Explicit credentials are a deployment contract. Fail the Job on a bad
+    # reference instead of reporting a successful but unusable integration.
+    _seed_console_key(engine)
     for plugin in enabled:
         if plugin.on_bootstrap is None:
             continue
@@ -240,6 +244,7 @@ def _seed(engine) -> None:
     someone may have edited.
     """
     _seed_admin(engine)
+    _seed_example_space(engine)
     _seed_objectives(engine)
     _seed_policies(engine)
     _register_local_cluster(engine)
@@ -284,6 +289,82 @@ def _seed_admin(engine) -> None:
         logger.info("seeded the first admin user %r", settings.admin_username)
     except Exception:  # noqa: BLE001 — a seed must never block a deploy
         logger.exception("admin seeding failed — no user was created")
+
+
+def _seed_example_space(engine) -> None:
+    """A reusable two-candidate example. Leave edits and existing owners alone."""
+    from sqlalchemy.orm import Session
+
+    from app.db.models import SearchSpace, User, UserRole
+
+    name = "sglang-smoke-v1"
+    try:
+        with Session(engine) as session:
+            if session.query(SearchSpace.id).filter_by(name=name).first():
+                return
+            admins = session.query(User).filter_by(role=UserRole.ADMIN.value)
+            owner = admins.order_by(User.id).first()
+            if owner is None:
+                return
+            session.add(SearchSpace(
+                owner_id=owner.id, name=name, engine="sglang",
+                description="Single GPU, two memory settings for a first throughput comparison.",
+                base={"tp": 1}, grid={"mem_fraction_static": [0.8, 0.85]},
+            ))
+            session.commit()
+    except Exception:
+        logger.exception("could not seed the example search space")
+
+
+def _seed_console_key(engine) -> None:
+    """Register a Console key, optionally provisioning a dedicated ordinary user."""
+    import re
+    import secrets
+
+    from sqlalchemy.orm import Session
+
+    from app.core import apikeys
+    from app.core.auth import hash_password
+    from app.db.models import ApiKey, Event, User, UserRole
+
+    username = os.environ.get("BOOTSTRAP_CONSOLE_USERNAME")
+    token = os.environ.get("BOOTSTRAP_CONSOLE_API_KEY")
+    if username is None and token is None:
+        return
+    if not username or not token:
+        raise ValueError("Console bootstrap requires an existing username and a nonempty key")
+    prefix = apikeys.split(token)
+    if not prefix or not re.fullmatch(r"atk_[0-9a-f]{8}_[A-Za-z0-9_-]{43,}", token):
+        raise ValueError("Invalid Console API key format. Use app.core.apikeys.mint()")
+    with Session(engine) as session:
+        owner = session.query(User).filter_by(username=username).one_or_none()
+        if os.getenv("BOOTSTRAP_CONSOLE_CREATE_USER") == "true":
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{2,63}", username):
+                raise ValueError("Invalid Console username")
+            if owner is None:
+                if not session.query(User.id).filter_by(role=UserRole.ADMIN.value).first():
+                    raise ValueError("Create an administrator before provisioning a Console user")
+                owner = User(username=username, role=UserRole.USER.value,
+                             password_hash=hash_password(secrets.token_urlsafe(32)))
+                session.add(owner)
+                session.flush()
+            elif owner.role != UserRole.USER.value:
+                raise ValueError("Console provisioning requires an ordinary user")
+        if owner is None:
+            raise ValueError("Console API key owner does not exist")
+        existing = session.query(ApiKey).filter_by(prefix=prefix).one_or_none()
+        if existing is not None:
+            if (existing.owner_id != owner.id or not existing.active
+                    or existing.policy_session_id is not None or existing.expires_at is not None
+                    or not apikeys.matches(token, existing.key_hash)):
+                raise ValueError("Console API key prefix is in use or revoked")
+            return
+        name = "console-proxy"
+        session.add(ApiKey(name=name, owner_id=owner.id, prefix=prefix,
+                           key_hash=apikeys.digest(token)))
+        session.add(Event(actor="bootstrap", kind="api_key_created",
+                          payload={"name": name, "prefix": prefix, "owner": owner.username}))
+        session.commit()
 
 
 def _seed_objectives(engine) -> None:

@@ -108,6 +108,11 @@ envFrom:
        value as a string; a valueFrom entry is left alone, except that a null
        value beside it is dropped (the API refuses an entry carrying both). */}}
 {{- $env := list }}
+{{- if and .Values.postgresql.enabled .Values.postgresql.existingSecret }}
+{{- /* Both asyncpg and libpq read PGPASSWORD when the URL omits the password. */}}
+{{- $dbRef := dict "name" .Values.postgresql.existingSecret "key" "POSTGRES_PASSWORD" }}
+{{- $env = mustAppend $env (dict "name" "PGPASSWORD" "valueFrom" (dict "secretKeyRef" $dbRef)) }}
+{{- end }}
 {{- with .Values.llmbench.apiKeySecret }}
 {{- if .name }}
 {{- /* LLMBench's service key, read from the Secret LLMBench keeps it in, so
@@ -126,6 +131,9 @@ envFrom:
 {{- end }}
 {{- end }}
 {{- $env = mustAppend $env $e }}
+{{- end }}
+{{- if and .seedJob (or .Values.consoleApiKey.username .Values.consoleApiKey.existingSecret) }}
+{{- $env = concat $env (include "llm-autotune.consoleEnv" . | fromYamlArray) }}
 {{- end }}
 {{- with $env }}
 env: {{- toYaml . | nindent 2 }}
@@ -177,3 +185,25 @@ covers both with (values.yaml).
 {{- define "llm-autotune.publicUiUrl" -}}
 {{- .Values.publicUiUrl | default .Values.publicUrl -}}
 {{- end -}}
+
+{{- define "llm-autotune.consoleEnv" -}}
+{{- $cfg := .Values.consoleApiKey -}}
+{{- if or $cfg.username $cfg.existingSecret $cfg.createUser -}}
+{{- range .Values.extraEnv -}}
+{{- if hasPrefix "BOOTSTRAP_CONSOLE_" .name -}}
+{{- fail "do not combine consoleApiKey with BOOTSTRAP_CONSOLE_* in extraEnv" -}}
+{{- end -}}
+{{- end -}}
+{{- if $cfg.createUser }}
+- name: BOOTSTRAP_CONSOLE_CREATE_USER
+  value: "true"
+{{- end }}
+- name: BOOTSTRAP_CONSOLE_USERNAME
+  value: {{ required "consoleApiKey.username is required" $cfg.username | quote }}
+- name: BOOTSTRAP_CONSOLE_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "consoleApiKey.existingSecret is required" $cfg.existingSecret | quote }}
+      key: {{ required "consoleApiKey.key is required" $cfg.key | quote }}
+{{- end -}}
+{{- end }}

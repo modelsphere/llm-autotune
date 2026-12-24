@@ -10,8 +10,8 @@ one person writes "A100" and another "A100-SXM4-80GB".
 
 So there is one vocabulary here, one function that maps a configured cluster product
 label (e.g. `nvidia.com/gpu.product` = "NVIDIA-H100-80GB-HBM3") or a legacy hand-typed
-value onto it, and one list the forms offer. Teaching the platform a new card the
-cluster grows into (B300 today, whatever is next) is a single line in GPU_TYPES.
+value onto it, and one list the forms offer. When adding a card, also check its
+hardware tags, product labels and catalog export mapping.
 """
 
 import re
@@ -22,6 +22,7 @@ import re
 # the cluster uses a different spelling (e.g. Ascend's bare chip name).
 GPU_TYPES: tuple[str, ...] = (
     "A100",
+    "RTX3090",
     "A800",
     "H100",
     "H800",
@@ -46,6 +47,10 @@ def normalize_gpu_type(raw: str) -> str:
     if not raw:
         return ""
     s = raw.upper().replace("NVIDIA-", "").replace("NVIDIA ", "").replace("_", "-")
+    # Kubernetes uses GeForce-RTX-3090, nvidia-smi uses GeForce RTX 3090.
+    # Keep Ti attached to the model number so it cannot match the base card.
+    s = re.sub(r"\bRTX[- ]+(?=\d)", "RTX", s)
+    s = re.sub(r"\b(RTX\d+)[- ]+TI\b", r"\1TI", s)
     # Cluster chip labels omit the vendor; accept common qualified spellings too.
     if s in {"910B4-1", "ASCEND910B4-1", "ASCEND 910B4-1", "HUAWEI-ASCEND910B4-1"}:
         return "ASCEND-910B4-1"
@@ -58,6 +63,7 @@ def normalize_gpu_type(raw: str) -> str:
 # What a card is, in the words engine docs use when a switch only applies to
 # some hardware ("AMD only", "Hopper and newer"): vendor and architecture.
 _HARDWARE_TAGS: dict[str, frozenset[str]] = {
+    "RTX3090": frozenset({"nvidia", "ampere"}),
     "A100": frozenset({"nvidia", "ampere"}),
     "A800": frozenset({"nvidia", "ampere"}),
     "H100": frozenset({"nvidia", "hopper"}),

@@ -1,0 +1,117 @@
+suite: Campaign installation
+release:
+  name: llm-autotune
+set:
+  postgresql.existingSecret: poc-database
+  llmbench.url: http://llm-bench-backend:8000
+  llmbench.apiKeySecret.name: integration
+  llmbench.apiKeySecret.key: bench-key
+  image.pullSecrets:
+    - name: registry-pull
+tests:
+  - it: keeps the database password and LLMBench key in their original Secrets
+    template: templates/secret.yaml
+    asserts:
+      - notExists:
+          path: stringData.POSTGRES_PASSWORD
+      - notExists:
+          path: stringData.AUTOTUNE_LLMBENCH_API_KEY
+      - equal:
+          path: stringData.AUTOTUNE_DATABASE_URL
+          value: postgresql+asyncpg://autotune@llm-autotune-postgresql:5432/autotune
+      - equal:
+          path: stringData.AUTOTUNE_SYNC_DATABASE_URL
+          value: postgresql+psycopg2://autotune@llm-autotune-postgresql:5432/autotune
+
+  - it: sets the PostgreSQL client password for the API
+    template: templates/api.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains: &pgPassword
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGPASSWORD
+            valueFrom:
+              secretKeyRef: {name: poc-database, key: POSTGRES_PASSWORD}
+
+  - it: sets the PostgreSQL client password for the worker
+    template: templates/worker.yaml
+    asserts:
+      - contains: *pgPassword
+
+  - it: sets the PostgreSQL client password in both database jobs
+    templates:
+      - templates/migrate-job.yaml
+      - templates/schema-job.yaml
+    asserts:
+      - contains: *pgPassword
+
+  - it: supplies the same credentials to the PostgreSQL server
+    template: templates/postgresql.yaml
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POSTGRES_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: poc-database, key: POSTGRES_PASSWORD}
+      - contains:
+          path: spec.template.spec.imagePullSecrets
+          content: {name: registry-pull}
+
+  - it: lets helm test use the configured LLMBench key without the admin Secret
+    template: templates/test-connection.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: test
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTOTUNE_LLMBENCH_API_KEY
+            valueFrom:
+              secretKeyRef: {name: integration, key: bench-key}
+      - notExists:
+          path: spec.template.spec.containers[0].envFrom[0].secretRef
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: gives only the bootstrap and test jobs a reference to the Console key
+    templates:
+      - templates/migrate-job.yaml
+      - templates/test-connection.yaml
+    set:
+      consoleApiKey.username: reader
+      consoleApiKey.existingSecret: proxy
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BOOTSTRAP_CONSOLE_API_KEY
+            valueFrom:
+              secretKeyRef: {name: proxy, key: AUTOTUNE_TOKEN}
+
+  - it: requires an explicit Console account
+    template: templates/test-connection.yaml
+    set:
+      consoleApiKey.existingSecret: proxy
+    asserts:
+      - failedTemplate:
+          errorMessage: consoleApiKey.username is required
+
+  - it: supports a dedicated ordinary Console account on a clean installation
+    template: templates/migrate-job.yaml
+    set:
+      consoleApiKey.username: pocreader
+      consoleApiKey.existingSecret: console-credential
+      consoleApiKey.createUser: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BOOTSTRAP_CONSOLE_CREATE_USER, value: "true"}

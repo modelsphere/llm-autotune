@@ -56,6 +56,7 @@ spec:
               exec:
                 command: ["sleep", "8"]
           readinessProbe:
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
             httpGet:
               path: /
               port: 80

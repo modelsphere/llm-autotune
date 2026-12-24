@@ -77,7 +77,7 @@ jobs:
           echo "$rendered" | grep -q 'AUTOTUNE_PUBLIC_UI_URL: "http://10.0.0.5:30080"' \
             || { echo "publicUrl did not fill publicUiUrl"; exit 1; }
           jobs=$(echo "$rendered" | grep -c "ttlSecondsAfterFinished")
-          test "$jobs" = 2 || { echo "expected 2 collected hook Jobs, rendered $jobs"; exit 1; }
+          test "$jobs" = 3 || { echo "expected 3 collected hook Jobs, rendered $jobs"; exit 1; }
           # A setting of its own still wins over publicUrl.
           helm template t deploy/helm/llm-autotune \
             --set jwtSecret=ci --set adminPassword=ci \

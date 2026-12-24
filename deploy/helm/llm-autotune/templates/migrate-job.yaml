@@ -40,7 +40,7 @@ spec:
           image: {{ include "llm-autotune.backendImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["python", "-m", "app.db.bootstrap"]
-          {{- include "llm-autotune.env" . | nindent 10 }}
+          {{- include "llm-autotune.env" (merge (dict "seedJob" true) .) | nindent 10 }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

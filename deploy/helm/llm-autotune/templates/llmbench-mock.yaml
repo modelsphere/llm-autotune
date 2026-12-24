@@ -34,6 +34,9 @@ spec:
         {{- include "llm-autotune.stableLabels" . | nindent 8 }}
         app.kubernetes.io/component: llmbench-mock
     spec:
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: llmbench-mock
           image: {{ include "llm-autotune.backendImage" . }}

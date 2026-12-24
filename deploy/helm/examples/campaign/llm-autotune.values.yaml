@@ -1,0 +1,23 @@
+# Public Campaign deployment, release llm-autotune in namespace tuning.
+# These UI links assume the two local port-forwards in the guide.
+allowSignup: false
+publicUiUrl: http://127.0.0.1:8080
+publicApiUrl: http://llm-autotune-api.tuning:8000
+frontend:
+  service:
+    type: ClusterIP
+
+llmbench:
+  url: http://llm-bench-backend.tuning:8000
+  webUrl: http://127.0.0.1:8081
+  apiKeySecret:
+    name: llm-bench
+    key: SERVICE_API_KEY
+  benchmarkSlug: autotune-screen-v1
+
+# Complete logs require a shared filesystem. Keep log tails in Postgres.
+runLogs:
+  enabled: false
+# Register a scoped GPU cluster separately, or enable in-cluster RBAC explicitly.
+gpuCluster:
+  inCluster: false

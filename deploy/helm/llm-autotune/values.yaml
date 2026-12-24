@@ -7,8 +7,23 @@
 # deploy/quickstart.sh installs it next to LLMBench in one command. For a
 # try-out on a cluster without GPUs, add `-f values-demo.yaml` (deploy/demo.sh).
 
+# Optional Console integration. Set both username and existingSecret.
+# Only the seed and test Jobs need the key.
+consoleApiKey:
+  # Create the named ordinary user if missing, with a randomly discarded password.
+  # Set false to require an existing user. Never changes roles or passwords.
+  createUser: false
+  username: ""
+  existingSecret: ""
+  key: AUTOTUNE_TOKEN
+
 nameOverride: ""
 fullnameOverride: ""
+
+# A busy node can exceed the Kubernetes default of one second even when healthy.
+probes:
+  timeoutSeconds: 5
+  apiStartupFailureThreshold: 30  # checks every ten seconds
 
 image:
   registry: docker.io/4pdosc
@@ -150,7 +165,9 @@ postgresql:
   user: autotune
   database: autotune
   password: ""                 # empty = generated once and kept; or existingSecret below
-  existingSecret: ""           # a Secret with key POSTGRES_PASSWORD
+  # When set, PostgreSQL and all clients use this Secret's POSTGRES_PASSWORD.
+  # It takes precedence over password. Restart clients after changing the Secret.
+  existingSecret: ""
   storage:
     # false = an emptyDir: the database is lost when the pod restarts. Right
     # for a trial, and for a cluster whose storage class is too slow for a

@@ -1,6 +1,21 @@
 name: E2E images
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit for the chart and images
+        type: string
+        required: true
+      preview:
+        description: Also publish the versioned preview tag for this branch
+        type: boolean
+        default: false
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       ref:
@@ -16,12 +31,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.source.outputs.commit }}
+      preview: ${{ steps.version.outputs.preview }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: source
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+
+      - name: Resolve the chart version for the calling workflow
+        if: inputs.preview
+        id: version
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(bash deploy/helm/preview-version.sh "$GITHUB_REF" "$GITHUB_RUN_NUMBER")
+          echo "preview=$version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: revision
@@ -82,3 +107,29 @@ jobs:
           digest=$(awk '/^Digest:/ { print $2; exit }' manifest.txt)
           test -n "$digest"
           printf '%s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the same multi-platform digest under the preview version
+        if: needs.revision.outputs.preview != ''
+        env:
+          VERSION: ${{ needs.revision.outputs.preview }}
+        run: |
+          set -euo pipefail
+          repository=${IMAGE%:*}
+          alias_tag="$repository:$VERSION"
+          digest=$(awk '/^Digest:/ { print $2; exit }' manifest.txt)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if ! docker buildx imagetools inspect "$alias_tag" > preview.txt 2> lookup.err; then
+            if ! grep -Eiq 'manifest unknown|not found' lookup.err; then
+              cat lookup.err >&2
+              exit 1
+            fi
+            docker buildx imagetools create --tag "$alias_tag" "$repository@$digest"
+            docker buildx imagetools inspect "$alias_tag" > preview.txt
+          fi
+          test "$(awk '/^Digest:/ { print $2; exit }' preview.txt)" = "$digest" || {
+            echo "::error::Preview tag already points to a different manifest"
+            exit 1
+          }
+          for arch in amd64 arm64; do
+            grep -Eq "Platform:[[:space:]]+linux/$arch(/|$)" preview.txt
+          done
+          printf '%s@%s\n' "$alias_tag" "$digest" >> "$GITHUB_STEP_SUMMARY"

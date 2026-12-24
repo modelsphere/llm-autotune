@@ -1,0 +1,17 @@
+# Public Campaign deployment, release llm-bench in namespace tuning.
+# Keep the generated service key on upgrades. No keys belong in this file.
+secrets:
+  serviceAccount: true
+  serviceUsername: autotune
+
+# Start small for acceptance. Increase replicas and processes for load tests.
+replicaCount:
+  worker: 1
+app:
+  worker:
+    processes: 2
+    threads: 1
+
+service:
+  frontend:
+    type: ClusterIP

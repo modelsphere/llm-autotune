@@ -9,7 +9,7 @@ type from the cluster), and the run's actual-card snapshot.
 import pytest
 
 from app.control.launch.base import MachineInfo
-from app.hardware import GPU_TYPES, coerce_gpu_type, normalize_gpu_type
+from app.hardware import GPU_TYPES, coerce_gpu_type, hardware_tags, normalize_gpu_type
 from app.schemas.core import BaselineIn, MachineCreate
 from tests.test_k8s_driver import FakeK8sApi, _clone, _driver, _spec
 
@@ -34,6 +34,14 @@ def _node(name: str, product: str | None, gpus: int) -> dict:
         ("NVIDIA-A100-SXM4-80GB", "A100"),
         ("A100-SXM4-80GB", "A100"),  # legacy hand-typed value
         ("NVIDIA-H800", "H800"),
+        ("NVIDIA-GeForce-RTX-3090", "RTX3090"),
+        ("NVIDIA GeForce RTX 3090", "RTX3090"),
+        ("rtx_3090", "RTX3090"),
+        ("RTX3090", "RTX3090"),
+        ("NVIDIA-GeForce-RTX-3090-Ti", ""),
+        ("RTX 3090 Ti", ""),
+        ("RTX3090Ti", ""),
+        ("RTX-30900", ""),
         ("nvidia-h100", "H100"),  # case-insensitive
         ("NVIDIA-B300", "B300"),
         ("NVIDIA H200 80GB", "H200"),  # space separator, not "H20"
@@ -91,6 +99,16 @@ def test_probe_reads_count_and_type_of_a_single_pinned_node():
     assert result["gpu_type"] == "H100"
     assert result["node_count"] == 1
     assert result["warnings"] == []
+
+
+def test_geforce_capacity_and_catalog_use_the_same_product():
+    from app.control.catalog_export import GPU_PRODUCTS
+
+    label = "NVIDIA-GeForce-RTX-3090"
+    result = _probe([_node("gpu-1", label, 8)], "kubernetes.io/hostname=gpu-1")
+    assert (result["gpu_type"], result["gpu_count"], result["warnings"]) == ("RTX3090", 8, [])
+    assert hardware_tags(result["gpu_type"]) == {"nvidia", "ampere"}
+    assert GPU_PRODUCTS[result["gpu_type"]] == [label]
 
 
 def test_probe_sums_a_type_pool_and_reports_the_shared_type():

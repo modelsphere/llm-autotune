@@ -30,6 +30,9 @@ spec:
         {{- include "llm-autotune.stableLabels" . | nindent 8 }}
         app.kubernetes.io/component: postgresql
     spec:
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: postgresql
           image: {{ .Values.postgresql.image | quote }}
@@ -54,6 +57,7 @@ spec:
             - name: data
               mountPath: /var/lib/postgresql/data
           readinessProbe:
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
             exec:
               command: ["pg_isready", "-U", {{ .Values.postgresql.user | quote }}]
             periodSeconds: 5

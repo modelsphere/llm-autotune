@@ -57,12 +57,21 @@ spec:
             preStop:
               exec:
                 command: ["sleep", "8"]
+          startupProbe:
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: {{ .Values.probes.apiStartupFailureThreshold }}
           readinessProbe:
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
             httpGet:
               path: /api/health
               port: 8000
             periodSeconds: 10
           livenessProbe:
+            timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
             httpGet:
               path: /api/health
               port: 8000

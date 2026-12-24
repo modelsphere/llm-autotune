@@ -1,0 +1,87 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "llm-autotune.fullname" . }}-test
+  labels:
+    {{- include "llm-autotune.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  activeDeadlineSeconds: 240
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: check
+          image: {{ include "llm-autotune.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            {{- include "llm-autotune.consoleEnv" . | nindent 12 }}
+            - name: FRONTEND
+              value: "http://{{ include "llm-autotune.fullname" . }}-frontend"
+            {{- if and .Values.llmbench.url (not .Values.mock.enabled) }}
+            - name: AUTOTUNE_LLMBENCH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  {{- if .Values.llmbench.apiKeySecret.name }}
+                  name: {{ .Values.llmbench.apiKeySecret.name | quote }}
+                  key: {{ .Values.llmbench.apiKeySecret.key | default "SERVICE_API_KEY" | quote }}
+                  {{- else }}
+                  name: {{ include "llm-autotune.fullname" . }}-secrets
+                  key: AUTOTUNE_LLMBENCH_API_KEY
+                  {{- end }}
+            {{- if .Values.llmbench.email }}
+            - name: AUTOTUNE_LLMBENCH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "llm-autotune.fullname" . }}-secrets
+                  key: AUTOTUNE_LLMBENCH_PASSWORD
+            {{- end }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "llm-autotune.fullname" . }}-config
+          command: ["python", "-c"]
+          args:
+            - |
+              import json, os, urllib.request
+
+              with urllib.request.urlopen(os.environ["FRONTEND"] + "/api/health", timeout=15) as response:
+                  if json.load(response).get("status") != "ok":
+                      raise SystemExit("AutoTune health check failed")
+              {{- if and .Values.llmbench.url (not .Values.mock.enabled) }}
+              from app.evaluation.llmbench import LLMBenchClient
+
+              client = LLMBenchClient(max_attempts=1)
+              user = client.whoami()
+              slug = os.environ["AUTOTUNE_LLMBENCH_BENCHMARK_SLUG"]
+              bench = client.get_benchmark(slug)
+              if not bench or bench["status"] != "active":
+                  raise SystemExit(f"Missing or inactive LLMBench benchmark: {slug}")
+              if slug == "autotune-screen-v1":
+                  if not bench["is_locked"] or bench["created_by_user_id"] != user["id"]:
+                      raise SystemExit("Screen benchmark must be locked and owned by this account")
+                  if "perf_guidellm_sweep" not in client.modules_by_benchmark().get(slug, []):
+                      raise SystemExit("Missing throughput module on the screen benchmark")
+              print(f"LLMBench benchmark {slug} is ready")
+              {{- end }}
+              if "BOOTSTRAP_CONSOLE_USERNAME" in os.environ:
+                  headers = {"X-API-Key": os.environ["BOOTSTRAP_CONSOLE_API_KEY"]}
+                  req = urllib.request.Request(os.environ["FRONTEND"] + "/api/auth/me", headers=headers)
+                  with urllib.request.urlopen(req, timeout=15) as response:
+                      if json.load(response)["username"] != os.environ["BOOTSTRAP_CONSOLE_USERNAME"]:
+                          raise SystemExit("Unexpected Console account")
+              print("AutoTune checks passed")

@@ -1,5 +1,8 @@
 # Deploying LLM AutoTune
 
+For a versioned PoC or development build, use the [preview chart](../deploy/helm/PREVIEWS.md).
+See [paired installation](../deploy/helm/examples/campaign/README.md) for the LLMBench values and installation order.
+
 One Helm chart deploys the API, the orchestrator worker, the UI and
 Postgres. Most values follow from two questions: where the GPUs are, and what
 benchmarks the runs.
