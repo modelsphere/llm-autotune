@@ -894,6 +894,7 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "kubernetes" },
+    { name = "llm-metric-schema" },
     { name = "psycopg2-binary" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -924,6 +925,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "jsonschema", specifier = ">=4.21" },
     { name = "kubernetes", specifier = ">=36.0.3" },
+    { name = "llm-metric-schema", path = "vendor/llm_metric_schema-0.1.0-py3-none-any.whl" },
     { name = "psycopg2-binary", specifier = ">=2.9" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.3" },
@@ -936,6 +938,20 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
 ]
 provides-extras = ["dev"]
+
+[[package]]
+name = "llm-metric-schema"
+version = "0.1.0"
+source = { path = "vendor/llm_metric_schema-0.1.0-py3-none-any.whl" }
+dependencies = [
+    { name = "pydantic" },
+]
+wheels = [
+    { filename = "llm_metric_schema-0.1.0-py3-none-any.whl", hash = "sha256:681f63e05bd98813f44459cc9c2eacf79af01d377260ca8093e7e7ed192c78d2" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pydantic", specifier = ">=2.7,<3" }]
 
 [[package]]
 name = "mako"

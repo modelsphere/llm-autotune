@@ -33,6 +33,7 @@ WORKDIR /app
 # Dependencies first, code second: the lockfile layer is the expensive one and
 # survives every code-only rebuild. --frozen = the lock IS the resolution; a
 # build must never quietly resolve different versions than the dev box tested.
+COPY vendor/ /app/vendor/
 COPY pyproject.toml uv.lock ./
 # The lock pins each wheel's URL, so an index mirror does not apply; on a slow
 # link, raise the per-request timeout: --build-arg UV_HTTP_TIMEOUT=600.
