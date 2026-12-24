@@ -279,10 +279,22 @@ class LLMBenchClient:
         self._benchmarks = None          # the catalog just changed
         return response.json()
 
-    def seal_benchmark(self, benchmark_id: int, config_hash: str) -> dict[str, Any]:
+    def preview_metrics(self, modules: list[dict]) -> dict[str, Any]:
+        response = self._send(
+            "POST", "/benchmarks/admin/benchmarks/metric-preview", json={"modules": modules},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def seal_benchmark(
+        self, benchmark_id: int, config_hash: str, *, preview_digest: str | None = None,
+    ) -> dict[str, Any]:
+        params = {"expected_config_hash": config_hash}
+        if preview_digest is not None:
+            params["expected_preview_digest"] = preview_digest
         response = self._send(
             "PUT", f"/benchmarks/admin/benchmarks/{benchmark_id}/seal",
-            params={"expected_config_hash": config_hash},
+            params=params,
         )
         response.raise_for_status()
         return response.json()

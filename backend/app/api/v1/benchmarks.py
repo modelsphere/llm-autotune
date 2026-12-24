@@ -9,8 +9,11 @@ from __future__ import annotations
 from typing import Any
 
 import anyio
+import httpx
 import yaml
 from fastapi import APIRouter, Body, Depends
+from llm_metric_schema import MetricRef
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import ApiError
@@ -22,6 +25,12 @@ from app.evaluation.benchmark_spec import QUALITY_MODULE, SWEEP_MODULE, replay_m
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_document
 from app.evaluation.llmbench import LLMBenchClient
 from app.ledger import benchmarks as forms
+from app.measures.capabilities import (
+    checked_metric_catalog,
+    checked_preview,
+    metric_options,
+    metric_ref_problem,
+)
 from app.workspaces import core
 
 router = APIRouter(prefix="/benchmarks", tags=["Setup"])
@@ -37,6 +46,13 @@ def _kind(module_name: str) -> str:
     return "other"
 
 
+def _receipt(held: dict) -> dict | None:
+    try:
+        return checked_metric_catalog(held)
+    except ValueError as exc:
+        raise ApiError(502, "invalid_catalog", "Invalid LLMBench metric catalog") from exc
+
+
 def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled | None = None):
     doc = {
         "slug": held.get("slug"),
@@ -50,8 +66,10 @@ def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled 
         ],
     }
     keys = forms.module_keys(doc)
+    catalog = _receipt(held)
     return {
         **reference(held),
+        **(catalog or {"metric_catalog": None, "metric_catalog_digest": None}),
         "status": "locked" if held.get("is_locked") else "unlocked",
         "spec": compiled.spec if compiled is not None else forms.to_spec(doc, client),
         "params": compiled.params if compiled is not None else {},
@@ -64,7 +82,10 @@ def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled 
     }
 
 
-def lock(body: dict[str, Any], client: LLMBenchClient | None = None) -> dict[str, Any]:
+def lock(
+    body: dict[str, Any], client: LLMBenchClient | None = None, *,
+    preview_digest: str | None = None,
+) -> dict[str, Any]:
     """Compile a benchmark in any form, create it on LLMBench and lock it.
     Blocking; ApiError says why not."""
     client = client or LLMBenchClient()
@@ -87,26 +108,67 @@ def lock(body: dict[str, Any], client: LLMBenchClient | None = None) -> dict[str
             f"LLMBench already holds another benchmark as {slug}",
             [{"path": "", "message": d} for d in drift],
         )
-    if not held.get("sealed_digest"):
-        sealed = client.seal_benchmark(held["id"], held["config_hash"])
+    if not held.get("sealed_digest") or preview_digest is not None:
+        kwargs = {"preview_digest": preview_digest} if preview_digest is not None else {}
+        try:
+            sealed = client.seal_benchmark(held["id"], held["config_hash"], **kwargs)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                raise ApiError(409, "conflict", "Benchmark changed. Preview it again.") from exc
+            raise
+        if preview_digest is not None and not sealed.get("metric_catalog"):
+            raise ApiError(409, "conflict", "LLMBench did not confirm the metric preview")
         if (not sealed.get("sealed_digest") or sealed.get("id") != held["id"]
                 or sealed.get("config_hash") != held["config_hash"]):
             raise ApiError(409, "conflict", "LLMBench did not seal the requested benchmark")
-        held = sealed
+        # The admin seal response may contain unmasked judge credentials. Keep
+        # the public module data, checking the catalog against those exact rows.
+        for key in ("sealed_digest", "is_locked", "metric_catalog", "metric_catalog_digest"):
+            if key in sealed:
+                held[key] = sealed[key]
     return _out(held, client, compiled)
 
 
 @router.post("", summary="S4: compile a benchmark and lock it")
 async def create_benchmark(
     body: dict[str, Any] = Body(...),
+    preview_digest: str | None = None,
     _: Principal = Depends(get_principal),
 ):
-    return await anyio.to_thread.run_sync(lambda: lock(body))
+    return await anyio.to_thread.run_sync(lambda: lock(body, preview_digest=preview_digest))
 
 
-@router.get("/{slug}", summary="A benchmark, in every form")
-async def get_benchmark(slug: str, principal: Principal = Depends(get_principal),
-                        db: AsyncSession = Depends(get_async_session)):
+class PreviewModule(BaseModel):
+    module_name: str
+    params_json: dict[str, Any]
+    order_index: int = Field(ge=0)
+    metric_configs: list[dict] = Field(default_factory=list)
+    weight: float = Field(default=0, ge=0, le=1)
+
+
+class PreviewRequest(BaseModel):
+    modules: list[PreviewModule] = Field(min_length=1)
+
+
+@router.post("/metric-preview")
+def preview_metrics(body: PreviewRequest, principal: Principal = Depends(get_principal)):
+    if principal.managed:
+        raise ApiError(403, "forbidden", "Managed agents cannot preview benchmark drafts")
+    modules = body.model_dump()["modules"]
+    try:
+        return checked_preview(LLMBenchClient().preview_metrics(modules), modules)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (400, 422):
+            raise ApiError(422, "invalid", "Invalid benchmark modules") from exc
+        raise ApiError(502, "preview_failed", "LLMBench could not preview this draft") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ApiError(502, "preview_failed", "Cannot read LLMBench metric preview") from exc
+
+
+async def _allow_read(
+    slug: str, principal: Principal = Depends(get_principal),
+    db: AsyncSession = Depends(get_async_session),
+) -> Principal:
     if principal.is_agent:
         ws = await db.get(Workspace, principal.workspace_id)
         if not ws:
@@ -117,16 +179,44 @@ async def get_benchmark(slug: str, principal: Principal = Depends(get_principal)
                        *(ws.search.get("benchmarks") or {}).values()]
             if slug not in {b.get("id") for b in allowed if isinstance(b, dict)}:
                 raise ApiError(404, "not_found", "unknown workspace benchmark")
+    return principal
 
 
-    def _read() -> dict[str, Any]:
-        client = LLMBenchClient()
-        held = client.get_benchmark(slug)
-        if held is None:
-            raise ApiError(404, "not_found", f"LLMBench has no benchmark {slug}")
-        result = _out(held, client)
-        if principal.managed:
-            return {k: result[k] for k in ("id", "status", "benchmark_hash", "modules")}
-        return result
+def _get(client: LLMBenchClient, slug: str) -> dict:
+    held = client.get_benchmark(slug)
+    if held is None:
+        raise ApiError(404, "not_found", f"LLMBench has no benchmark {slug}")
+    return held
 
-    return await anyio.to_thread.run_sync(_read)
+
+@router.get("/{slug}", summary="A benchmark, in every form")
+def get_benchmark(slug: str, principal: Principal = Depends(_allow_read)):
+    client = LLMBenchClient()
+    result = _out(_get(client, slug), client)
+    if principal.managed:
+        return {k: result[k] for k in ("id", "status", "benchmark_hash", "modules")}
+    return result
+
+
+def _catalog(slug: str, principal: Principal = Depends(_allow_read)) -> dict:
+    # No spec compilation or live module lookups for historical catalog reads.
+    receipt = None if principal.managed else _receipt(_get(LLMBenchClient(), slug))
+    if receipt is None:
+        raise ApiError(404, "no_catalog", "No sealed metric catalog available")
+    return receipt["metric_catalog"]
+
+
+@router.get("/{slug}/metrics")
+def instance_metrics(instance: str, catalog: dict = Depends(_catalog)):
+    options = metric_options(catalog, instance)
+    if options is None:
+        raise ApiError(404, "not_found", "Unknown module instance")
+    return options
+
+
+@router.post("/{slug}/metrics/validate")
+def validate_metric(ref: MetricRef, catalog: dict = Depends(_catalog)):
+    problem = metric_ref_problem(catalog, ref.model_dump())
+    if problem:
+        raise ApiError(422, "invalid", "Unsupported metric reference", [problem])
+    return ref
