@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.control.launch.pod_keys import normalize_pod_keys
 
+DriverKind = Literal["k8s", "ssh_docker"]
 ApiMode = Literal["client", "kubectl", "unavailable"]
 # "deployment" and "custom" are deprecated: kept running, no new features.
 WorkloadKind = Literal["llmservice", "deployment", "custom"]
@@ -23,6 +24,7 @@ class ClusterIn(BaseModel):
     one rather than erasing it — the form never has the plaintext to re-send."""
 
     name: str = Field(..., min_length=1, max_length=64)
+    driver: DriverKind = "k8s"
     notes: str = ""
     api_mode: ApiMode = "client"
     # The scoped kubeconfig YAML. Stored encrypted; "" on edit = keep existing.
@@ -144,6 +146,7 @@ class ClusterOut(BaseModel):
 
     id: int
     name: str
+    driver: str = "k8s"
     notes: str
     api_mode: str
     has_kubeconfig: bool = False
@@ -187,9 +190,6 @@ class ClusterOut(BaseModel):
     last_probe: dict[str, Any] = {}
     last_probe_at: datetime | None = None
     created_at: datetime | None = None
-    # How many machines name this cluster — the UI's "in use" signal, and what
-    # makes a delete worth refusing.
-    machine_count: int = 0
-    # Whether this is the cluster AutoTune itself runs in (locality.py), which
-    # decides whether a run's Service name resolves. None = cannot tell.
+    pool_count: int = 0
+    node_count: int = 0
     same_cluster: bool | None = None

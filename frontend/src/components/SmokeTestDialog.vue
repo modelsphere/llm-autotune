@@ -10,7 +10,7 @@ import {
   CircleCheckFilled, CircleCloseFilled, Loading, Remove, WarningFilled,
 } from '@element-plus/icons-vue'
 import InfoHint from './InfoHint.vue'
-import { postLines, type Machine } from '../api/client'
+import { api, type Machine } from '../api/client'
 import { useI18n } from '../i18n'
 
 interface Step {
@@ -35,34 +35,6 @@ const elapsed = ref(0)
 let timer: ReturnType<typeof setInterval> | undefined
 let abort: AbortController | undefined
 
-function step(name: string): Step {
-  let row = steps.value.find((s) => s.name === name)
-  if (!row) {
-    row = { name, status: 'waiting', detail: '', ms: null }
-    steps.value.push(row)
-  }
-  return row
-}
-
-function onEvent(event: any) {
-  if (event.event === 'plan') {
-    steps.value = event.steps.map((name: string) => (
-      { name, status: 'waiting', detail: '', ms: null }))
-  } else if (event.event === 'start') {
-    step(event.name).status = 'running'
-  } else if (event.event === 'step') {
-    Object.assign(step(event.name), event)
-  } else if (event.event === 'done') {
-    ok.value = event.ok
-    // The report is the record: every step, in order, with its answer.
-    for (const check of event.checks ?? []) {
-      Object.assign(step(check.name), {
-        ...check, ms: check.ms ?? step(check.name).ms,
-      })
-    }
-  }
-}
-
 async function run() {
   const machine = props.machine
   if (!machine) return
@@ -77,9 +49,11 @@ async function run() {
   clearInterval(timer)
   timer = setInterval(() => { elapsed.value = performance.now() - started }, 100)
   try {
-    await postLines(
-      `/machines/${machine.id}/smoke-test?stream=true&pod=${pod.value}`, onEvent, abort.signal)
-    if (ok.value === null) error.value = t('resources.err.smoke')
+    const { data } = await api.post(
+      `/v1/nodes/${machine.id}/smoke-test`, {}, { params: { probe_pod: pod.value }, signal: abort.signal },
+    )
+    ok.value = data.ok
+    steps.value = data.checks ?? []
   } catch (err: any) {
     if (err?.name !== 'AbortError') error.value = err?.message || t('resources.err.smoke')
   } finally {

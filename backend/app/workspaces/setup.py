@@ -28,8 +28,8 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     ConfigRecord,
     DatasetRecord,
-    Machine,
-    MachineState,
+    NodeState,
+    Pool,
     Workspace,
     WorkspaceStatus,
 )
@@ -95,7 +95,7 @@ def create_draft(session: Session, body: dict[str, Any], *, owner, actor: str,
     """A draft workspace; Setup builds the rest. `target_id` is set when the
     target already exists and only the start config needs importing."""
     given = _check_input(body)
-    grant = _grant(body.get("grant"))
+    grant = _grant(body.get("grant"), session)
     steps = {name: {"status": PENDING} for name in STEPS}
     if target_id is not None:
         for name in ("workload", "measurement", "lock"):
@@ -233,10 +233,11 @@ def _measurement(session: Session, ws: Workspace, step: dict[str, Any],
 
 
 def _card_type(session: Session, ws: Workspace) -> str:
-    for card in ws.grant.get("cards") or []:
-        machine = session.scalars(select(Machine).where(Machine.name == card["machine"])).first()
-        if machine is not None and machine.gpu_type:
-            return machine.gpu_type
+    pool_id = (ws.grant or {}).get("pool_id")
+    if pool_id:
+        pool = session.get(Pool, pool_id)
+        if pool is not None and pool.gpu_type:
+            return pool.gpu_type
     return ""
 
 
@@ -349,20 +350,36 @@ def _locked(benchmark_id: str) -> dict[str, Any]:
 
 
 def _preflight(session: Session, ws: Workspace, step: dict[str, Any]) -> None:
+    from app.control import pools as pool_book
+
+    grant = ws.grant or {}
+    pool_id = grant.get("pool_id")
+    node_ids = [int(i) for i in (grant.get("node_ids") or [])]
+    cards_needed = int(grant.get("cards_per_node") or 0)
+    nodes_count = max(1, int(grant.get("nodes_count") or 1))
+    candidates = pool_book.resolve_placement_nodes(
+        session, pool_id=pool_id, node_ids=node_ids or None, include_away=True
+    )
     problems = []
-    for i, card in enumerate(ws.grant.get("cards") or []):
-        machine = session.scalars(select(Machine).where(Machine.name == card["machine"])).first()
-        path = f"/grant/cards/{i}"
-        if machine is None:
-            problems.append({"path": path, "message": f"no machine {card['machine']}"})
-        elif card["count"] > (machine.gpu_count or 0):
-            problems.append({"path": path, "message": f"{card['machine']} has "
-                             f"{machine.gpu_count} cards, not {card['count']}"})
-        elif machine.state == MachineState.AWAY.value:
-            problems.append({"path": path, "message": f"{card['machine']} is away (in "
-                             "production): lease it to the platform first"})
+    if not candidates:
+        problems.append({"path": "/grant/pool", "message": "pool has no registered nodes"})
+    else:
+        ready = [
+            n for n in candidates
+            if n.state != NodeState.AWAY.value
+            and not n.needs_attention
+            and (n.gpu_count <= 0 or n.gpu_count >= cards_needed)
+        ]
+        if len(ready) < nodes_count:
+            problems.append({
+                "path": "/grant",
+                "message": (
+                    f"only {len(ready)} ready node(s) in pool with >= {cards_needed} cards "
+                    f"(needs {nodes_count})"
+                ),
+            })
     if problems:
-        _fail(step, "the grant's machines are not ready", problems)
+        _fail(step, "the grant's pool/nodes are not ready", problems)
     else:
         step.update(status=DONE, notes=["weights and image presence are checked at launch"])
 

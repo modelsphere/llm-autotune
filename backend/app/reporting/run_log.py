@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.control.launch import MachineInfo, get_driver
 from app.control.launch.base import DeploymentHandle
-from app.db.models import TERMINAL_RUN_STATES, Event, Machine, Run, RunKind
+from app.db.models import TERMINAL_RUN_STATES, Event, Node, Run, RunKind
 
 _TERMINAL = {s.value for s in TERMINAL_RUN_STATES}
 
@@ -22,10 +22,10 @@ async def read_run_log(session: AsyncSession, run: Run) -> str:
     live_run = run.status not in _TERMINAL
     # A running engine's log comes from its container: what the worker saved
     # is a copy from a few minutes ago.
-    if live_run and run.container_name and run.machine_id:
-        machine = await session.get(Machine, run.machine_id)
-        if machine is not None:
-            live = await anyio.to_thread.run_sync(_live_log, machine, run.container_name)
+    if live_run and run.container_name and run.node_id:
+        node = await session.get(Node, run.node_id)
+        if node is not None:
+            live = await anyio.to_thread.run_sync(_live_log, node, run.container_name)
             if live:
                 return live
     if run.log_path and os.path.exists(run.log_path):
@@ -84,13 +84,13 @@ def _why_no_log(run: Run, waiting: str = "") -> str:
     )
 
 
-def _live_log(machine: Machine, container_name: str) -> str:
+def _live_log(node: Node, container_name: str) -> str:
     """Best-effort read of a running engine's log, straight from its container."""
     try:
-        driver = get_driver(machine.driver or "ssh_docker", cluster_id=machine.cluster_id)
+        driver = get_driver(node.driver or "ssh_docker", cluster_id=node.cluster_id)
         handle = DeploymentHandle(
             driver=getattr(driver, "name", ""), container_name=container_name,
-            machine=MachineInfo.of(machine), endpoint_url="",
+            machine=MachineInfo.of(node), endpoint_url="",
         )
         return driver.logs(handle, tail=2000) or ""
     except Exception:

@@ -20,7 +20,7 @@ from app.control.orchestrator.supervisor import Supervisor
 from app.control.recipe.legacy import from_fields
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Allocation, Machine, MachineState, Run, User
+from app.db.models import Allocation, Cluster, Node, NodeState, Pool, Run, User
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from app.main import app
@@ -77,8 +77,12 @@ async def stack(monkeypatch, tmp_path):
     app.dependency_overrides[get_async_session] = _session
     with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="node-1", host="10.0.0.1", gpu_count=8, gpu_type="H100",
-                      state=MachineState.AVAILABLE.value))
+        s.add(Cluster(id=1, name="test", driver="ssh_docker"))
+        s.flush()
+        s.add(Pool(id=1, name="test", cluster_id=1, gpu_type="H100"))
+        s.flush()
+        s.add(Node(id=1, name="node-1", host="10.0.0.1", gpu_count=8, pool_id=1,
+                   state=NodeState.AVAILABLE.value))
         configs = []
         for fraction in (0.85, 0.9, 0.8):
             recipe = from_fields(engine="sglang", image="img:1", served_model_name="qwen",
@@ -120,7 +124,7 @@ async def _workspace(http, configs, *, card_type="H100", **search):
     r = await http.post("/workspaces", json={
         "name": "thin", "target": {"id": target["id"]},
         "search": {"start": {"config": configs[0]}, **search},
-        "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
+        "grant": {"pool":"test","nodes":["node-1"],"cards_per_node":4, "hours": 2},
         "agent": {"kind": "minimal", "params": {"configs": configs[1:]}}})
     assert r.status_code == 201, r.text
     return r.json()
@@ -225,7 +229,7 @@ async def test_a_workspace_token_reaches_its_own_workspace_only(stack):
     assert (await http.post("/jobs", json={}, headers=agent)).status_code == 403
     assert (await http.post(f"/workspaces/{ws['id']}/confirm",
                             headers=agent)).status_code == 403, "a person starts it"
-    for path in ("/api/runs", "/api/machines", "/api/auth/me"):
+    for path in ("/api/runs", "/api/v1/nodes", "/api/auth/me"):
         outside = await http.get(f"http://t{path}", headers=agent)
         assert outside.status_code in (401, 403), (path, "never the owner anywhere else")
     person = await http.post(f"/workspaces/{ws['id']}/agent/heartbeat", json={})
@@ -257,7 +261,7 @@ async def test_stop_gives_the_agent_its_grace_then_releases_what_is_left(stack, 
     assert (done["status"], done["outcome"]) == ("stopped", "stopped")
     with factory() as s:
         assert s.get(Allocation, int(done["allocation"]["id"])).status == "released"
-        assert s.get(Machine, 1).state == MachineState.AVAILABLE.value, \
+        assert s.get(Node, 1).state == NodeState.AVAILABLE.value, \
             "the machine the allocation reserved is offered again"
 
 
@@ -269,11 +273,11 @@ async def test_what_v1_does_not_take_is_refused_by_name(stack):
         ({"target": {"id": "1"}, "search": {"start": {"live": {}}}}, "invalid",
          "/search/start/live/endpoint"),
         ({"target": {"id": "1"}, "search": {"start": {"config": configs[0]}},
-          "grant": {"cards": [{"machine": "node-1", "count": 2}], "hours": 1},
+          "grant": {"pool":"test","nodes":["node-1"],"cards_per_node":2, "hours": 1},
           "agent": {"kind": "nope"}}, "invalid", "/agent/kind"),
     ):
         r = await http.post("/workspaces", json={
-            "grant": {"cards": [{"machine": "node-1", "count": 2}], "hours": 1},
+            "grant": {"pool":"test","nodes":["node-1"],"cards_per_node":2, "hours": 1},
             "agent": {"kind": "minimal"}, **body})
         assert r.status_code == 422 and r.json()["error"]["code"] == code, r.text
         assert r.json()["error"]["problems"][0]["path"] == path
@@ -288,14 +292,14 @@ async def test_a_quarantined_machine_takes_no_new_job_of_the_allocation(stack):
     token = (await http.post(f"/workspaces/{wid}/agent/token")).json()["token"]
     agent = {"Authorization": f"Bearer {token}"}
     with factory() as s:
-        s.get(Machine, 1).needs_attention = True
+        s.get(Node, 1).needs_attention = True
         s.commit()
     job = (await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]},
                            headers=agent)).json()
     _ticks(sup, 2)
     assert (await http.get(f"/jobs/{job['id']}")).json()["status"] == "queued"
     with factory() as s:
-        s.get(Machine, 1).needs_attention = False
+        s.get(Node, 1).needs_attention = False
         s.commit()
     _ticks(sup, 1)
     assert (await http.get(f"/jobs/{job['id']}")).json()["status"] != "queued"
@@ -308,24 +312,24 @@ async def test_a_grant_larger_than_its_machine_is_refused_or_given_up(stack):
     ws = await _workspace(http, configs)
     wid = ws["id"]
     with factory() as s:
-        s.get(Machine, 1).gpu_count = 2
+        s.get(Node, 1).gpu_count = 2
         s.commit()
     r = await http.post(f"/workspaces/{wid}/confirm")
     assert r.status_code == 422, r.text
-    assert r.json()["error"]["problems"][0]["path"] == "/grant/cards/0"
+    assert r.json()["error"]["problems"][0]["path"] == "/grant/cards_per_node"
     with factory() as s:
-        s.get(Machine, 1).gpu_count = 8
+        s.get(Node, 1).gpu_count = 8
         s.commit()
     assert (await http.post(f"/workspaces/{wid}/confirm")).status_code < 300
     with factory() as s:
-        s.get(Machine, 1).gpu_count = 2  # probed again while waiting
+        s.get(Node, 1).gpu_count = 2  # probed again while waiting
         s.commit()
     _ticks(sup, 2)
     done = (await http.get(f"/workspaces/{wid}")).json()
     assert (done["status"], done["outcome"]) == ("stopped", "unplaceable"), done
     with factory() as s:
         row = s.get(Allocation, int(done["allocation"]["id"]))
-        assert row.status == "released" and "node-1 has 2 cards" in row.release_reason
+        assert row.status == "released" and "no pool node has 4 cards" in row.release_reason
 
 
 async def test_an_allocation_waits_for_a_policy_session_on_its_machine(stack, monkeypatch):
@@ -333,7 +337,7 @@ async def test_an_allocation_waits_for_a_policy_session_on_its_machine(stack, mo
 
     http, sup, factory, configs = stack
     held = {"session": True}
-    monkeypatch.setattr(supervisor_mod, "machine_has_live_session",
+    monkeypatch.setattr(supervisor_mod, "node_has_live_session",
                         lambda session, machine: held["session"])
     ws = await _workspace(http, configs)
     wid = ws["id"]

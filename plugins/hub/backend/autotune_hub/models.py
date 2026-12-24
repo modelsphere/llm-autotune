@@ -6,12 +6,13 @@ never on the platform's. A table here points at a platform table only by its
 primary key, and the platform's tables never point here.
 """
 
+from copy import deepcopy
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
 from app.plugin_api import JsonType as JsonCol
-from app.plugin_api import Machine, User
+from app.plugin_api import Node, User
 from sqlalchemy import (
     Boolean,
     DateTime,
@@ -21,9 +22,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, attributes, mapped_column, relationship
 
 
 class HubBase(DeclarativeBase):
@@ -302,6 +304,31 @@ class BaselineTrackStatus(StrEnum):
     RETIRED = "retired"
 
 
+class TrackRevision(HubBase):
+    """Content-addressed, append-only evaluation contracts shared by readers."""
+    __tablename__ = "baseline_track_revisions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    document: Mapped[dict] = mapped_column(JsonCol)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+@event.listens_for(TrackRevision, "before_update")
+@event.listens_for(TrackRevision, "before_delete")
+def _immutable_revision(mapper, connection, revision):
+    raise ValueError("published Track revisions are immutable")
+
+
+def _spec_field(name, default):
+    def get(track):
+        return deepcopy(track._rules().get(name, default()))
+
+    def put(track, value):
+        track.evaluation_spec = {**track.evaluation_spec, name: value}
+
+    return property(get, put)
+
+
 class BaselineTrack(HubBase):
     """One leaderboard: a model on a card type, with the rules fixed by an
     admin so an entry is nothing but a pasted cookbook command.
@@ -341,12 +368,10 @@ class BaselineTrack(HubBase):
 
     # -- the fixed card side --------------------------------------------------
     gpu_type: Mapped[str] = mapped_column(String(64))
-    # Legacy single-machine pin (kept for backward compatibility).
-    pinned_machine_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Unified homogeneous machine pool (loose int FK to Core machine_pools.id)
-    # or an inline homogeneous list of machine IDs.
-    machine_pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    pinned_machine_ids: Mapped[list] = mapped_column(JsonCol, default=list)
+    # Unified Cluster -> Pool -> Node placement pin:
+    # pool_id (loose int to Core pools.id) + optional restrictive pinned_node_ids inside that pool.
+    pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    pinned_node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
 
     # -- what the submitter may pick from, and what every entry is held to ----
     # images: [{engine, image, label}] — exact references; mirrors of one
@@ -354,7 +379,6 @@ class BaselineTrack(HubBase):
     # min_request_output_tps} (app.evaluation.gate.Gate).
     images: Mapped[list] = mapped_column(JsonCol, default=list)
     allow_custom_image: Mapped[bool] = mapped_column(Boolean, default=False)
-    slo: Mapped[dict] = mapped_column(JsonCol, default=dict)
 
     # -- the LLMBench binding -------------------------------------------------
     template: Mapped[str] = mapped_column(String(64), default="")
@@ -372,18 +396,50 @@ class BaselineTrack(HubBase):
     benchmark_managed: Mapped[bool] = mapped_column(Boolean, default=False)
     benchmark_error: Mapped[str] = mapped_column(Text, default="")
 
-    # -- the confirmed baseline -----------------------------------------------
-    # quality_floors: {"<module>.<metric>": min} — the floors the platform
-    # wrote onto the benchmark from the confirmed baseline's own scores. Held
-    # here as well as on the benchmark because the board re-judges EVERY row
-    # against them: the benchmark only judged rows measured after the floor
-    # existed, and an older row below it must not lead a board whose point is
-    # comparing speed among configs that are all still correct.
-    # reference: {measurement_id, submission_id, name, version, margin_percent,
-    # scores: {key: score}, confirmed_by, confirmed_at} — which entry the
-    # floors came from. Empty until an admin confirms one.
-    quality_floors: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    reference: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    current_revision_id: Mapped[str] = mapped_column(String(32))
+    current_revision: Mapped[TrackRevision] = relationship(
+        primaryjoin="foreign(BaselineTrack.current_revision_id) == TrackRevision.id",
+        lazy="joined", viewonly=True,
+    )
+
+    __mapper_args__ = {"version_id_col": current_revision_id, "version_id_generator": False}
+
+    def _rules(self) -> dict:
+        if "_pending_rules" in self.__dict__:
+            return self._pending_rules
+        if self.current_revision is None:
+            if self.current_revision_id:
+                raise ValueError("Track revision does not exist")
+            return {}
+        return self.current_revision.document["evaluation"]
+
+    @property
+    def evaluation_spec(self) -> dict:
+        return deepcopy(self._rules())
+
+    @evaluation_spec.setter
+    def evaluation_spec(self, spec: dict) -> None:
+        self._pending_rules = deepcopy(spec)
+        attributes.flag_dirty(self)
+
+    # The original HTTP fields are projections. There are no legacy DB columns.
+    ranking_metric = _spec_field("ranking_metric", str)
+    quality_floors = _spec_field("quality_floors", dict)
+    slo = _spec_field("search_gate", dict)
+    board_columns = _spec_field("columns", list)
+    reference = _spec_field("reference", dict)
+    metric_rules = _spec_field("metrics", dict)
+    benchmark_snapshot = _spec_field("benchmark", dict)
+
+    @property
+    def metric_keys(self) -> list[str]:
+        from autotune_hub.revisions import metric_keys
+        return metric_keys(self.benchmark_snapshot)
+
+    @property
+    def metric_categories(self) -> dict:
+        from autotune_hub.revisions import categories
+        return categories(self.evaluation_spec)
 
     # -- the external contest binding -----------------------------------------
     # The leaderboard id on the external contest platform. Set here, pushed to
@@ -400,11 +456,6 @@ class BaselineTrack(HubBase):
     contest_error: Mapped[str] = mapped_column(Text, default="")
 
     # -- board + entry defaults -----------------------------------------------
-    ranking_metric: Mapped[str] = mapped_column(String(128), default="")
-    # Which of the benchmark's metrics the board shows as columns, as
-    # [{key: "<module>.<metric>", label}]. Empty = automatic (every redline on
-    # a module that is not a throughput scenario).
-    board_columns: Mapped[list] = mapped_column(JsonCol, default=list)
     max_run_minutes: Mapped[int] = mapped_column(Integer, default=150)
     cookbook_url: Mapped[str] = mapped_column(String(512), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
@@ -440,13 +491,13 @@ class TrackWeights(HubBase):
     the weights are, and on a k8s machine only on the nodes that hold them."""
 
     __tablename__ = "baseline_track_weights"
-    __table_args__ = (UniqueConstraint("track_id", "machine_id"),)
+    __table_args__ = (UniqueConstraint("track_id", "node_id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     track_id: Mapped[int] = mapped_column(
         ForeignKey("baseline_tracks.id", ondelete="CASCADE"), index=True
     )
-    machine_id: Mapped[int] = mapped_column(ForeignKey(Machine.id, ondelete="CASCADE"))
+    node_id: Mapped[int] = mapped_column(ForeignKey(Node.id, ondelete="CASCADE"))
     node_selector: Mapped[str] = mapped_column(String(512), default="", server_default="")
     # The path that was checked: a row for an older path answers nothing.
     model_path: Mapped[str] = mapped_column(String(255), default="")
@@ -544,3 +595,40 @@ def entry_of_run(session, run):
     if getattr(run, "job_id", None) is not None:
         return entry_by(session, job_id=run.job_id)
     return entry_by(session, campaign_id=getattr(run, "campaign_id", None))
+
+
+@event.listens_for(BaselineTrack, "expire")
+def _discard_pending_rules(track, attrs):
+    if attrs is None:
+        track.__dict__.pop("_pending_rules", None)
+
+
+@event.listens_for(Session, "before_flush")
+def _publish_revisions(session, flush_context, instances):
+    """Publish inside the writer's transaction. A rollback also removes the revision."""
+    from autotune_hub.revisions import track_reference_summary, track_revision_id, track_snapshot
+
+    pending = {}
+    for track in list(session.new) + list(session.dirty):
+        if not isinstance(track, BaselineTrack):
+            continue
+        ref = track_reference_summary(session, track)
+        snap = track_snapshot(
+            track, reference_objective_value=(ref or {}).get("objective_value"),
+            reference_config_id=(ref or {}).get("config_id"),
+        )
+        key = track_revision_id(snap)
+        if key != track.current_revision_id:
+            row = pending.get(key) or session.get(TrackRevision, key)
+            if row is None:
+                row = TrackRevision(id=key, document=snap)
+                session.add(row)
+                pending[key] = row
+            elif row.document != snap:
+                raise ValueError("conflicting track revision")
+            old = track.current_revision_id
+            track.current_revision_id = key
+            attributes.set_committed_value(track, "current_revision", row)
+            if old and not track.benchmark_config_hash and track.benchmark_snapshot:
+                raise ValueError("cannot attach a benchmark without a hash")
+        track.__dict__.pop("_pending_rules", None)

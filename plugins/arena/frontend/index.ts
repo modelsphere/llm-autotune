@@ -19,7 +19,13 @@ const plugin: FrontendPlugin = {
       component: () => import('./views/TournamentDetailView.vue'),
     },
   ],
-  nav: [{ path: '/arena', label: 'nav.arena', group: 'top', order: 15 }],
+  nav: [{
+    path: '/arena', label: 'nav.arena', group: 'top', order: 15,
+    children: [
+      { path: '/arena', label: 'arena.home.title' },
+      { path: '/arena/agents', label: 'arena.agents.title' },
+    ],
+  }],
   messages: { en, zh },
 }
 

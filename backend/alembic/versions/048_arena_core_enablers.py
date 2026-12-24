@@ -23,7 +23,7 @@ def upgrade() -> None:
     tables = _tables()
 
     # 1. Machine pools
-    if "machine_pools" not in tables:
+    if "machines" in tables and "machine_pools" not in tables:
         op.create_table(
             "machine_pools",
             sa.Column("id", sa.Integer(), primary_key=True),
@@ -53,7 +53,7 @@ def upgrade() -> None:
         )
         op.create_index("ix_machine_pools_name", "machine_pools", ["name"], unique=True)
 
-    if "machine_pool_members" not in tables:
+    if "machines" in tables and "machine_pool_members" not in tables:
         op.create_table(
             "machine_pool_members",
             sa.Column(
@@ -99,13 +99,13 @@ def upgrade() -> None:
 
     # 3. Allocation pool & selection mode
     alloc_cols = _cols("allocations")
-    if "machine_pool_id" not in alloc_cols:
+    if "machines" in tables and "machine_pool_id" not in alloc_cols:
         op.add_column(
             "allocations",
             sa.Column("machine_pool_id", sa.Integer(), nullable=True),
         )
         op.create_index("ix_allocations_machine_pool_id", "allocations", ["machine_pool_id"])
-    if "selection_mode" not in alloc_cols:
+    if "machines" in tables and "selection_mode" not in alloc_cols:
         op.add_column(
             "allocations",
             sa.Column("selection_mode", sa.String(16), nullable=False, server_default="all"),

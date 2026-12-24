@@ -13,7 +13,7 @@ import pytest_asyncio
 import yaml
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Machine, MachineState, User
+from app.db.models import Cluster, Node, NodeState, Pool, User
 from app.main import app
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -111,6 +111,9 @@ class FakeBinder:
         taken = {made[0] for made in FakeBinder.created} | FakeBinder.existing
         return {"id": 64, "slug": slug, "config_hash": "abc12345"} if slug in taken else None
 
+    def verified_export(self, slug, benchmark_id, config_hash):
+        return {**copy.deepcopy(self.doc), "slug": slug}
+
     def live(self, slug):
         return {"id": 64, "config_hash": FakeBinder.live_hash, "is_locked": True,
                 "status": "active"}
@@ -162,8 +165,14 @@ async def stack(monkeypatch):
     async with factory() as session:
         session.add(User(id=1, username="admin", password_hash="x", role="admin"))
         session.add(User(id=2, username="dev", password_hash="x", role="user"))
-        session.add(Machine(name="gpu-5", host="10.0.0.5", ssh_user="root",
-                            gpu_type="A100", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        session.add(cl)
+        await session.flush()
+        pool = Pool(id=1, name="pool-a100", cluster_id=cl.id, gpu_type="A100")
+        session.add(pool)
+        await session.flush()
+        session.add(Node(name="gpu-5", pool_id=pool.id, host="10.0.0.5", ssh_user="root",
+                         gpu_count=8))
         await session.commit()
         admin_token = create_token(await session.get(User, 1))
         user_token = create_token(await session.get(User, 2))
@@ -317,14 +326,14 @@ async def test_machine_registration_gates_entries_not_track_creation(stack):
     blocked = await http.post(url + "/submissions", json=body, headers=as_user)
     assert blocked.status_code == 409 and "H100" in blocked.json()["detail"]
     async with factory() as session:
-        session.add(Machine(name="new", host="10.0.0.6", ssh_user="root",
-                            gpu_type="H100", gpu_count=8))
+        session.add(Node(name="new", host="10.0.0.6", ssh_user="root", gpu_count=8,
+                         pool=Pool(cluster_id=1, name="h100", gpu_type="H100")))
         await session.commit()
     assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is True
     accepted = await http.post(url + "/submissions", json=body, headers=as_user)
     assert accepted.status_code == 201
     async with factory() as session:
-        machine = await session.scalar(select(Machine).where(Machine.name == "new"))
+        machine = await session.scalar(select(Node).where(Node.name == "new"))
         await session.delete(machine)
         await session.commit()
     assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is False
@@ -1878,27 +1887,32 @@ async def test_un_ranking_several_boards_needs_saying_out_loud_once(stack):
 async def test_a_track_can_be_pinned_to_one_machine_of_its_card_type(stack):
     http, _, _ = stack
     track = await _open_track(http)
-    assert track["pinned_machine_id"] is None and track["pinned_machine_name"] == ""
-    # The fixture's machine gpu-5 is an A100 box; the track is A100.
-    machines = (await http.get("/api/machines")).json()
-    a100 = next(m for m in machines if m["gpu_type"] == "A100")
+    assert track["pool_id"] is None and track["pinned_node_ids"] == []
+    # The fixture's node gpu-5 is an A100 box in pool-a100; the track is A100.
+    nodes = (await http.get("/api/v1/nodes")).json()["items"]
+    a100 = next(n for n in nodes if n["gpu_type"] == "A100")
     r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}",
-                         json={"pinned_machine_id": a100["id"]})
+                         json={"pool_id": a100["pool_id"], "pinned_node_ids": [a100["id"]]})
     assert r.status_code == 200, r.text
-    assert r.json()["pinned_machine_id"] == a100["id"]
-    assert r.json()["pinned_machine_name"] == a100["name"]
-    # A machine of another card type is refused: the pin would queue every entry forever.
-    r = await http.post("/api/machines", json={
-        "name": "gpu-h9", "host": "10.0.0.9", "ssh_user": "root", "gpu_count": 8,
-        "gpu_type": "H100",
-    })
-    assert r.status_code in (200, 201), r.text
+    assert r.json()["pool_id"] == a100["pool_id"]
+    assert r.json()["pinned_node_ids"] == [a100["id"]]
+    assert r.json()["pinned_node_names"] == [a100["name"]]
+    # A pool/node of another card type is refused: the pin would queue every entry forever.
+    p_h100 = (await http.post("/api/v1/pools", json={
+        "name": "pool-h100", "cluster_id": 1, "gpu_type": "H100",
+    })).json()
+    n_h100 = (await http.post("/api/v1/nodes", json={
+        "name": "gpu-h9", "pool_id": p_h100["id"], "host": "10.0.0.9", "ssh_user": "root",
+        "gpu_count": 8,
+    })).json()
     r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}",
-                         json={"pinned_machine_id": r.json()["id"]})
+                         json={"pool_id": p_h100["id"], "pinned_node_ids": [n_h100["id"]]})
     assert r.status_code == 422, r.text
-    # 0 clears it.
-    r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}", json={"pinned_machine_id": 0})
-    assert r.status_code == 200 and r.json()["pinned_machine_id"] is None
+    # Clearing pool_id + pinned_node_ids unpins.
+    r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}",
+                         json={"pool_id": None, "pinned_node_ids": []})
+    assert r.status_code == 200
+    assert r.json()["pool_id"] is None and r.json()["pinned_node_ids"] == []
 
 
 async def test_moving_the_weights_moves_queued_entries_with_them(stack):
@@ -1916,14 +1930,15 @@ async def test_moving_the_weights_moves_queued_entries_with_them(stack):
 
 
 async def _llmservice_pool(factory, gpu_type="A100"):
-    """A k8s machine of the track's card type on an LLMService cluster: where a
+    """A k8s node of the track's card type on an LLMService cluster: where a
     recipe runs as written."""
-    from app.db.models import Cluster
-
     async with factory() as s:
-        s.add(Cluster(id=5, name="pool", workload_kind="llmservice"))
-        s.add(Machine(name="pool-a100", host="pool", ssh_user="", driver="k8s", cluster_id=5,
-                      gpu_type=gpu_type, gpu_count=8))
+        s.add(Cluster(id=5, name="pool", driver="k8s", workload_kind="llmservice"))
+        await s.flush()
+        p = Pool(name=f"k8s-{gpu_type.lower()}", cluster_id=5, gpu_type=gpu_type)
+        s.add(p)
+        await s.flush()
+        s.add(Node(name="pool-a100", pool_id=p.id, host="pool", ssh_user="", gpu_count=8))
         await s.commit()
 
 
@@ -1939,7 +1954,7 @@ async def test_a_tuned_run_enters_a_track_with_its_exact_config(stack):
                        model_path=track["model_path"] + "/", served_model_name="q",
                        search_space={"base": {"tp": 2}}, extra_env={"A": "1"}))
         s.add(Candidate(id=400, campaign_id=40, config=args, config_hash="h"))
-        s.add(Run(id=4000, campaign_id=40, candidate_id=400, machine_id=1,
+        s.add(Run(id=4000, campaign_id=40, candidate_id=400, node_id=1, pool_id=1,
                   status="succeeded", gpu_indices=[0, 1], service_port=28200))
         await s.commit()
 
@@ -1987,7 +2002,7 @@ async def test_a_run_enters_with_its_own_image_and_files(stack):
                        model_path=track["model_path"], served_model_name="q",
                        search_space={"base": {"tp": 2}}))
         s.add(Candidate(id=410, campaign_id=41, config={"tp": 2}, config_hash="h"))
-        s.add(Run(id=4100, campaign_id=41, candidate_id=410, machine_id=1,
+        s.add(Run(id=4100, campaign_id=41, candidate_id=410, node_id=1, pool_id=1,
                   status="succeeded", gpu_indices=[0, 1], service_port=28200,
                   image=IMAGE, files=files))
         await s.commit()
@@ -2073,7 +2088,7 @@ async def test_the_track_says_where_its_weights_are_and_can_check_again(stack, m
     detail = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()
     assert [(w["machine"], w["state"]) for w in detail["weights"]] == [("gpu-5", "checking")]
     async with factory() as session:
-        session.add(TrackWeights(track_id=track["id"], machine_id=1, model_path=track["model_path"],
+        session.add(TrackWeights(track_id=track["id"], node_id=1, model_path=track["model_path"],
                                  present=True, nodes=[{"node": "gpu-5", "present": True,
                                                        "detail": "exists"}]))
         await session.commit()
@@ -2101,7 +2116,7 @@ async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monke
     http, factory, as_user = stack
     await _open_track(http)
     async with factory() as session:
-        (await session.get(Machine, 1)).state = MachineState.AVAILABLE.value
+        (await session.get(Node, 1)).state = NodeState.AVAILABLE.value
         await session.commit()
 
     monkeypatch.setattr(weights, "probe", lambda info, driver, cluster, image, path: [
@@ -2113,7 +2128,7 @@ async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monke
         "hint": "", "group": ""})
     pulled = []
 
-    class Node:
+    class FakeDriver:
         name = "k8s"
 
         def preflight(self, info, *, image, model_path, widest_candidate_cards):
@@ -2121,7 +2136,7 @@ async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monke
             pulled.append((info.name, image, widest_candidate_cards))
             return [pf.Check("image", "Container image", pf.PASS, f"pulled {image}")]
 
-    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
+    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: FakeDriver())
     base = "/api/baseline-hub/tracks/qwen-a100/preflight"
 
     bad = (await http.post(base, json={"command": COMMAND.replace(IMAGE, "nope:1")},
@@ -2162,7 +2177,7 @@ async def test_submitting_an_entry_asks_again_where_the_weights_are(stack):
     track = await _open_track(http)
     async with factory() as session:
         session.add(TrackWeights(
-            track_id=track["id"], machine_id=1, model_path=track["model_path"], present=False,
+            track_id=track["id"], node_id=1, model_path=track["model_path"], present=False,
             nodes=[{"node": "gpu-5", "present": False}],
             checked_at=datetime.now(UTC) - timedelta(minutes=5)))
         await session.commit()
@@ -2415,7 +2430,7 @@ async def test_weights_and_preflight_pass_empty_image_to_core_driver(stack, monk
         row = await session.get(BaselineTrack, track["id"])
         assert weights.image_of(row) == ""
         assert row.images == []
-        (await session.get(Machine, 1)).state = MachineState.AVAILABLE.value
+        (await session.get(Node, 1)).state = NodeState.AVAILABLE.value
         await session.commit()
 
     monkeypatch.setattr(tracks_api, "_benchmark_check", lambda track: {
@@ -2475,7 +2490,7 @@ async def test_preflight_one_weights_result(stack, monkeypatch, present, fallbac
     http, factory, as_user = stack
     track = await _open_track(http)
     async with factory() as session:
-        (await session.get(Machine, 1)).state = MachineState.AVAILABLE.value
+        (await session.get(Node, 1)).state = NodeState.AVAILABLE.value
         await session.commit()
 
     monkeypatch.setattr(weights, "probe", lambda *a: [
@@ -2484,7 +2499,7 @@ async def test_preflight_one_weights_result(stack, monkeypatch, present, fallbac
         "benchmark", "Benchmark", "pass"))
     paths = []
 
-    class Node:
+    class Driver:
         def preflight(self, info, *, image, model_path, widest_candidate_cards):
             paths.append(model_path)
             checks = [pf.Check("image", "Container image", pf.PASS, "pulled")]
@@ -2492,7 +2507,7 @@ async def test_preflight_one_weights_result(stack, monkeypatch, present, fallbac
                 checks.append(pf.Check("model_path", "Model path", fallback, "mount retry"))
             return checks
 
-    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
+    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Driver())
     url = "/api/baseline-hub/tracks/qwen-a100/preflight"
     for stream in (False, True):
         response = await http.post(url, params={"stream": stream}, json={}, headers=as_user)
@@ -2513,3 +2528,33 @@ async def test_preflight_one_weights_result(stack, monkeypatch, present, fallbac
         assert (check["key"], check["status"]) == ("weights:1", expected)
         if present is False:
             assert check["detail"] == "mount result"
+
+
+async def test_multi_module_rules_bind_instances_and_validate_limits(stack):
+    http, factory, _ = stack
+    first = "perf_guidellm_sweep.total_tpm_card_norm"
+    second = "perf_guidellm_sweep#2.request_output_tps"
+    task = "opencompass.gpqa_diamond"
+    rules = {
+        first: {"category": "performance", "direction": "maximize"},
+        second: {"category": "performance", "min": 14, "display": True},
+        task: {"category": "quality", "min": 0.8},
+    }
+    track = await _open_track(http, metric_rules=rules)
+    assert track["benchmark_captured"] and track["metric_categories"][task] == "quality"
+    assert track["metric_rules"][second]["min"] == 14
+    url = "/api/baseline-hub/tracks/" + track["slug"]
+    async with factory() as session:
+        session.add(_measurement(1, track["id"], "A", tpm=6000))
+        await session.commit()
+    board = (await http.get(url)).json()["board"]
+    assert board[0]["rank"] is None and second in board[0]["unranked_reason"]
+    for k, v in [(second, {"min": 20, "max": 1}), ("opencompass#2.gpqa", {"min": .1})]:
+        bad = await http.patch(url, json={"metric_rules": {k: {"category": "quality", **v}}})
+        assert bad.status_code == 422
+    assert (await http.get(url)).json()["current_revision_id"] == track["current_revision_id"]
+    rules[second]["min"] = 12
+    updated = await http.patch(url, json={"metric_rules": rules})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["current_revision_id"] != track["current_revision_id"]
+    assert (await http.get(url)).json()["board"][0]["rank"] == 1

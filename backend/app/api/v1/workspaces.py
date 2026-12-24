@@ -10,15 +10,20 @@ their routes answer `not_supported` until then.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import shlex
 import sqlite3
+from datetime import timedelta
 from typing import Any, Literal
 
 import anyio
 import httpx
+import yaml
 from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import or_, select
+from jsonschema import ValidationError as SchemaError
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -29,7 +34,7 @@ from app.control.engines import references
 from app.control.launch import MachineInfo, get_driver
 from app.control.launch.base import DeploymentHandle
 from app.control.orchestrator import jobs as job_book
-from app.core.auth import Principal, get_principal
+from app.core.auth import Principal, contestant_access, get_principal
 from app.db.base import get_async_session
 from app.db.models import (
     AgentKindRow,
@@ -37,9 +42,10 @@ from app.db.models import (
     Event,
     Job,
     JobMode,
-    Machine,
+    Node,
     Run,
     Target,
+    User,
     UserRole,
     Workspace,
     WorkspaceMessage,
@@ -47,6 +53,7 @@ from app.db.models import (
 )
 from app.evaluation.llmbench import LLMBenchClient
 from app.reporting.run_log import read_run_log
+from app.workspaces import agent_manifest as portable
 from app.workspaces import artifacts, core, engines, hosting, insights, vitals
 from app.workspaces import targets as target_book
 
@@ -91,7 +98,15 @@ def _normalize_hosted_pod(body: dict[str, Any]) -> dict[str, Any] | None:
             "name": "agent",
             "image": str(body["image"]),
             "command": list(body.get("command") or []),
-            "env": dict(body.get("env") or {}),
+            "env": {
+                "AUTOTUNE_API": "{api}",
+                "AUTOTUNE_WORKSPACE": "{workspace}",
+                "AUTOTUNE_TOKEN": "{token}",
+                "LLM_BASE_URL": "{llm.base_url}",
+                "LLM_MODEL": "{llm.model}",
+                "LLM_API_KEY": "{llm.api_key}",
+                **dict(body.get("env") or {}),
+            },
             "mounts": dict(body.get("mounts") or {}),
             "workdir": str(body.get("workdir") or ""),
             "memory": str(body.get("memory") or "2Gi"),
@@ -103,19 +118,42 @@ def _normalize_hosted_pod(body: dict[str, Any]) -> dict[str, Any] | None:
 
 
 @router.get("/agents", tags=["Agent hosting"], summary="The registered agent kinds")
+@contestant_access
 async def list_agents(
+    mine: bool = False,
     owner: str | None = None,
     status: str | None = None,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
+    from app.core import platform_settings as ps
+
     query = select(AgentKindRow).order_by(AgentKindRow.kind, AgentKindRow.id)
+    owned = AgentKindRow.owner_id == principal.user.id
+    if mine or principal.user.role == UserRole.CONTESTANT.value:
+        query = query.where(owned)
     if owner:
         query = query.where(AgentKindRow.owner == owner)
     if status:
         query = query.where(AgentKindRow.status == status)
     rows = (await db.execute(query)).scalars()
-    return {"items": [_kind_out(r) for r in rows]}
+    result: dict[str, Any] = {"items": [_kind_out(r) for r in rows]}
+    if mine and principal.user.role != UserRole.ADMIN.value:
+        limits = await db.run_sync(ps.agent_hosting_settings)
+        # Match registration even when list filters hide archived or external versions.
+        # An administrator may have added a version to a user-owned kind.
+        counts = await db.execute(
+            select(AgentKindRow.kind, func.count(AgentKindRow.id))
+            .where(AgentKindRow.kind.in_(select(AgentKindRow.kind).where(owned)))
+            .group_by(AgentKindRow.kind)
+        )
+        result["registration"] = {
+            "enabled": limits["allow_self_service_registration"],
+            "max_agent_kinds_per_user": limits["max_agent_kinds_per_user"],
+            "max_versions_per_kind": limits["max_versions_per_kind"],
+            "versions_by_kind": dict(counts.all()),
+        }
+    return result
 
 
 SUPPORTED_CONTRACTS = ("1",)
@@ -123,6 +161,7 @@ SUPPORTED_CONTRACTS = ("1",)
 
 @router.post("/agents", status_code=201, tags=["Agent hosting"],
              summary="Register an agent kind, or a new version of one")
+@contestant_access
 async def register_agent(body: dict[str, Any] = Body(...),
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
@@ -141,6 +180,11 @@ async def register_agent(body: dict[str, Any] = Body(...),
                        [{"path": f"/{k}", "message": "required"} for k in missing])
     kind_name = str(body["kind"]).strip()
     version_name = str(body["version"]).strip()
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
+               for value in (kind_name, version_name)):
+        raise ApiError(422, "invalid", "invalid agent kind or version")
+    if kind_name == "tuning-agent" and principal.user.role == UserRole.CONTESTANT.value:
+        raise ApiError(403, "forbidden", "the product default agent name is reserved")
     if kind_name == "hosting":
         raise ApiError(422, "invalid", "'hosting' is a reserved route name",
                        [{"path": "/kind", "message": "reserved"}])
@@ -151,6 +195,28 @@ async def register_agent(body: dict[str, Any] = Body(...),
         raise ApiError(422, "invalid", "hosting is hosted or external",
                        [{"path": "/hosting", "message": "unknown"}])
 
+    if principal.user.role == UserRole.CONTESTANT.value:
+        if body["hosting"] != "hosted":
+            raise ApiError(422, "invalid", "contestants register hosted agents only")
+        limits = {**limits, "require_digest_pin": True}
+    if not isinstance(body.get("params_schema", {}), dict) or not isinstance(
+        body.get("capabilities", []), list
+    ):
+        raise ApiError(422, "invalid", "expected a params_schema object and capabilities array")
+    if not all(isinstance(c, str) for c in body.get("capabilities", [])):
+        raise ApiError(422, "invalid", "capabilities must be strings")
+    if "params" in body and "params_schema" in body:
+        raise ApiError(422, "invalid", "provide one parameter declaration")
+    try:
+        if "params" in body:
+            body = {**body, "params_schema": portable.definitions(body["params"])}
+        if body.get("params_schema") or "params" in body:
+            portable.validate_spec(body.get("params_schema", {}), {})
+    except (ValueError, TypeError, KeyError, AttributeError, SchemaError) as exc:
+        raise ApiError(422, "invalid", "invalid agent parameter declaration") from exc
+    if not is_admin:
+        # Serialize registration and quota checks for the same owner.
+        await db.scalar(select(User.id).where(User.id == principal.user.id).with_for_update())
     # Namespace ownership: only the original owner or an admin may register new versions.
     existing_kind = (
         await db.execute(
@@ -177,26 +243,52 @@ async def register_agent(body: dict[str, Any] = Body(...),
     pod: dict[str, Any] = {}
     digest_map: dict[str, str] = {}
     if body["hosting"] == "hosted":
-        raw_pod = _normalize_hosted_pod(body)
         try:
+            raw_pod = _normalize_hosted_pod(body)
             pod = hosting.check_pod(raw_pod, limits=limits)
-        except hosting.HostingRefused as exc:
+        except (hosting.HostingRefused, ValueError, TypeError) as exc:
             raise ApiError(422, "invalid", str(exc),
                            [{"path": "/pod", "message": str(exc)}]) from exc
+        if body.get("params_schema") or "params" in body:
+            try:
+                portable.validate_spec(body.get("params_schema", {}), pod)
+            except (ValueError, SchemaError) as exc:
+                raise ApiError(422, "invalid", "invalid agent parameter binding") from exc
         digest_map = hosting.extract_digests(pod)
-        body = {**body, "image": body.get("image") or pod["containers"][0]["image"]}
+        if body.get("image") and body["image"] != pod["containers"][0]["image"]:
+            raise ApiError(422, "invalid", "image must match the first container")
+        body = {**body, "image": pod["containers"][0]["image"]}
 
     taken = (await db.execute(select(AgentKindRow).where(
         AgentKindRow.kind == kind_name, AgentKindRow.version == version_name,
     ))).scalars().first()
     if taken is not None:
-        if _kind_out(taken)["capabilities"] == list(body.get("capabilities") or []) and \
+        if sorted(taken.capabilities or []) == sorted(body.get("capabilities") or []) and \
+                taken.contract == str(body["contract"]) and \
                 taken.hosting == body["hosting"] and taken.image == (body.get("image") or "") \
-                and dict(taken.pod or {}) == pod:
+                and dict(taken.manifest_extensions or {}) == body.get("extensions", {}) \
+                and dict(taken.pod or {}) == pod \
+                and dict(taken.params_schema or {}) == (body.get("params_schema") or {}):
             return _kind_out(taken)  # registered already, the same
         raise ApiError(409, "conflict", f"{kind_name} {version_name} is registered "
                        "differently; register a new version")
+    if not is_admin:
+        if existing_kind is None:
+            kinds = await db.scalar(select(func.count(AgentKindRow.kind.distinct())).where(
+                AgentKindRow.owner_id == principal.user.id))
+            if kinds >= limits["max_agent_kinds_per_user"]:
+                raise ApiError(429, "quota_exceeded", "agent registration quota reached")
+        versions = await db.scalar(select(func.count(AgentKindRow.id)).where(
+            AgentKindRow.kind == kind_name))
+        if versions >= limits["max_versions_per_kind"]:
+            raise ApiError(429, "quota_exceeded", "agent version quota reached")
+    if "extensions" in body:
+        try:
+            portable.validate_extensions(body["extensions"])
+        except (ValueError, TypeError, SchemaError) as exc:
+            raise ApiError(422, "invalid", "invalid manifest metadata") from exc
     row = AgentKindRow(
+        manifest_extensions=body.get("extensions", {}),
         kind=kind_name,
         version=version_name,
         image=str(body.get("image") or ""),
@@ -218,10 +310,52 @@ async def register_agent(body: dict[str, Any] = Body(...),
     return _kind_out(row)
 
 
+@router.post("/agents/import", status_code=201, tags=["Agent hosting"])
+@contestant_access
+async def import_agent(request: Request, db: AsyncSession = Depends(get_async_session),
+                       principal: Principal = Depends(get_principal)):
+    """Import one complete YAML or JSON document through normal registration policy."""
+    _person(principal)
+    data = bytearray()
+    async for part in request.stream():
+        if len(data) + len(part) > portable.MAX_BYTES:
+            raise ApiError(413, "too_large", "agent manifest exceeds 64 KiB")
+        data.extend(part)
+    try:
+        doc = portable.parse(bytes(data))
+        spec, values = portable.inspect_manifest(doc)
+    except (ValueError, TypeError, RecursionError, yaml.YAMLError, SchemaError) as exc:
+        path = exc.json_path if isinstance(exc, SchemaError) else "$"
+        raise ApiError(422, "invalid", f"invalid agent manifest at {path}") from exc
+    registration = {k: v for k, v in doc.items() if k not in {"schema_version", "params", "values"}}
+    registration["params_schema"] = spec
+    item = await register_agent(registration, db, principal)
+    # Instance values belong to the enrollment/Workspace, never to the shared kind.
+    agent = {"kind": item["kind"], "version": item["version"]}
+    if values is not None:
+        agent["params"] = values
+    return {"registered": item, "agent": agent}
+
+
+@router.get("/agents/{kind}/{version}/export", tags=["Agent hosting"])
+@contestant_access
+async def export_kind(kind: str, version: str, db: AsyncSession = Depends(get_async_session),
+                      principal: Principal = Depends(get_principal)):
+    _person(principal)
+    row = await db.scalar(select(AgentKindRow).filter_by(kind=kind, version=version))
+    if row is None or (principal.user.role != UserRole.ADMIN.value
+                       and principal.user.id != row.owner_id):
+        raise ApiError(404, "not_found", "no such agent")
+    try:
+        return portable.export_agent(row)
+    except ValueError as exc:
+        raise ApiError(422, "invalid_agent", str(exc)) from exc
+
+
 def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
     raw = raw or {}
     kind = str(raw.get("kind") or "tuning-agent")
-    query = select(AgentKindRow).where(AgentKindRow.kind == kind)
+    query = select(AgentKindRow).where(AgentKindRow.kind == kind, AgentKindRow.status == "active")
     if raw.get("version"):
         query = query.where(AgentKindRow.version == str(raw["version"]))
     row = session.scalars(query.order_by(AgentKindRow.id.desc())).first()
@@ -229,18 +363,25 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
         raise ApiError(422, "invalid", f"no agent kind {kind}"
                        + (f" {raw['version']}" if raw.get("version") else ""),
                        [{"path": "/agent/kind", "message": "not registered"}])
-    if row.hosting == "hosted" and not hosting.settings(session):
+    conf = hosting.settings(session)
+    if row.hosting == "hosted" and not (conf.get("cluster") and conf.get("api_url")):
         raise ApiError(422, "not_supported", "this install hosts no agents yet: an admin sets "
                        "PUT /api/v1/agents/hosting first, or use an external kind",
                        [{"path": "/agent/kind", "message": "hosted"}])
+    try:
+        values = portable.registered_params(row, raw.get("params", {}), strict=False)
+    except (ValueError, TypeError) as exc:
+        raise ApiError(422, "invalid", "invalid agent parameters") from exc
     out: dict[str, Any] = {
-        "kind": row.kind, "version": row.version, "params": dict(raw.get("params") or {}),
+        "kind": row.kind, "version": row.version, "params": values,
         "contract": row.contract, "hosting": row.hosting,
         "capabilities": list(row.capabilities or []),
         "image": {"tag": row.image, "digest": ""} if row.image else None,
     }
     if isinstance(raw.get("llm"), dict):
         out["llm"] = dict(raw["llm"])
+    if row.hosting == "hosted" and row.owner_id is not None:
+        out["llm"] = {**out.get("llm", {}), "metered": True}
     return out
 
 
@@ -290,7 +431,15 @@ def _target_out(session: Session, target_id: int, revision: int | None) -> dict[
 @router.get("/targets/{target_id}", tags=["Setup"], summary="A target, at a revision")
 async def get_target(target_id: int, revision: int | None = None,
                      db: AsyncSession = Depends(get_async_session),
-                     _: Principal = Depends(get_principal)):
+                     principal: Principal = Depends(get_principal)):
+    if principal.is_agent:
+        ws = await db.get(Workspace, principal.workspace_id)
+        if not ws or (ws.isolated and (
+            target_id != ws.target_id or revision not in (None, ws.target_revision)
+        )):
+            raise ApiError(404, "not_found", "unknown workspace target")
+        if ws.isolated:
+            revision = ws.target_revision
     return await db.run_sync(lambda s: _target_out(s, target_id, revision))
 
 
@@ -329,6 +478,8 @@ async def create_workspace(body: dict[str, Any] = Body(...),
             if again is not None:
                 return again.id
         agent = _agent_of(session, body.get("agent"))
+        if body.get("isolated") and body.get("hands_off") and agent["hosting"] == "hosted":
+            raise ApiError(403, "forbidden", "managed evaluations are dispatched by the scheduler")
         try:
             return core.create(session, body, owner=principal.user, actor=principal.actor,
                                agent=agent, idempotency_key=idempotency_key).id
@@ -374,7 +525,19 @@ async def list_workspaces(status: str | None = None, label: str | None = None,
 @router.get("/workspaces/{workspace_id}", summary="A workspace")
 async def get_workspace(workspace_id: int, db: AsyncSession = Depends(get_async_session),
                         principal: Principal = Depends(get_principal)):
-    return await db.run_sync(lambda s: core.out(s, _visible(s, workspace_id, principal)))
+    item = await db.run_sync(lambda s: core.out(s, _visible(s, workspace_id, principal)))
+    return _workspace_view(item, principal)
+
+
+def _workspace_view(item: dict, principal: Principal) -> dict:
+    if principal.managed:
+        for k in ("owner", "allocation", "annotations"):
+            item.pop(k, None)
+        for k in ("pod", "llm"):
+            item["agent"].pop(k, None)
+        for k in ("nodes", "pool", "pool_id", "node_ids"):
+            item["grant"].pop(k, None)
+    return item
 
 
 async def _act(db: AsyncSession, workspace_id: int, principal: Principal, fn) -> dict[str, Any]:
@@ -387,7 +550,8 @@ async def _act(db: AsyncSession, workspace_id: int, principal: Principal, fn) ->
 
     await db.run_sync(_do)
     await db.commit()
-    return await db.run_sync(lambda s: core.out(s, s.get(Workspace, workspace_id)))
+    item = await db.run_sync(lambda s: core.out(s, s.get(Workspace, workspace_id)))
+    return _workspace_view(item, principal)
 
 
 @router.post("/workspaces/{workspace_id}/confirm",
@@ -459,7 +623,8 @@ async def workspace_jobs(workspace_id: int, db: AsyncSession = Depends(get_async
             Job.workspace_id == workspace_id, Job.mode != JobMode.DEPLOY.value,
         ).order_by(Job.id.desc())).all()
         known = insights.measurements(session, ws)
-        return {"items": [job_out(session, j, known) for j in jobs], "next_cursor": None}
+        return {"items": [job_out(session, j, known, managed=principal.managed) for j in jobs],
+                "next_cursor": None}
 
     return await db.run_sync(_list)
 
@@ -490,12 +655,12 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
 
     job_id = await db.run_sync(_add)
     await db.commit()
-    return await db.run_sync(lambda s: _with_note(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: _with_note(s, s.get(Job, job_id), principal))
 
 
-def _with_note(session: Session, job: Job) -> dict[str, Any]:
+def _with_note(session: Session, job: Job, principal: Principal) -> dict[str, Any]:
     """A new measurement, and a note when its config's mean is already known."""
-    out = job_out(session, job)
+    out = job_out(session, job, managed=principal.managed)
     note = insights.note_for(session, session.get(Workspace, job.workspace_id), job.config_id)
     if note:
         out["note"] = note
@@ -600,6 +765,10 @@ async def usage(workspace_id: int, body: dict[str, Any] = Body(...),
 
     def _report(session: Session) -> int | None:
         ws = _visible(session, workspace_id, principal)
+        if principal.managed or (ws.agent.get("llm") or {}).get("metered"):
+            # Preserve the usage response for clients that also report proxy traffic.
+            limit = (ws.grant.get("llm") or {}).get("tokens")
+            return None if limit is None else max(0, int(limit) - core.total_llm_tokens(ws))
         return core.report_usage(
             session, ws, counts[0], counts[1], cached_input_tokens=cached
         )
@@ -643,6 +812,10 @@ async def inbox(workspace_id: int, after: str | None = None,
 
 def _config_of(session: Session, ref: Any, ws: Workspace | None = None,
                actor: str = "") -> ConfigRecord:
+    if ws is not None and ws.isolated:
+        from app.api.v1.configs import check_workspace_ref
+
+        check_workspace_ref(session, ws, ref)
     return config_ref(session, ref, actor=actor, origin_kind="workspace" if ws else "agent",
                       origin_ref=f"workspace {ws.id}" if ws else "")
 
@@ -739,6 +912,7 @@ async def workspace_check(workspace_id: int, body: dict[str, Any] = Body(...),
     def preview(session: Session):
         ws = _with_target(session, workspace_id, principal)
         ref = body.get("config")
+        configs.check_workspace_ref(session, ws, ref)
         try:
             recipe, files, row = refs.build(session, ref)
             if row is None:
@@ -766,6 +940,16 @@ async def workspace_check(workspace_id: int, body: dict[str, Any] = Body(...),
     return await db.run_sync(preview)
 
 
+def _deployment_view(session, job, principal):
+    item = core.deployment_out(session, job)
+    if principal.managed:
+        for k in ("address", "machine", "gpus"):
+            item.pop(k, None)
+        if item.get("failure"):
+            item["failure"].pop("message", None)
+    return item
+
+
 @router.get("/workspaces/{workspace_id}/deployments", summary="Engines kept up on the allocation")
 async def list_deployments(workspace_id: int, live: bool = False,
                            db: AsyncSession = Depends(get_async_session),
@@ -773,7 +957,7 @@ async def list_deployments(workspace_id: int, live: bool = False,
     def _list(session: Session) -> dict[str, Any]:
         ws = _visible(session, workspace_id, principal)
         rows = core.deployments(session, ws, live_only=live)
-        return {"items": [core.deployment_out(session, d) for d in reversed(rows)],
+        return {"items": [_deployment_view(session, d, principal) for d in reversed(rows)],
                 "next_cursor": None}
 
     return await db.run_sync(_list)
@@ -809,7 +993,7 @@ async def create_deployment(workspace_id: int, body: dict[str, Any] = Body(...),
 
     job_id = await db.run_sync(_add)
     await db.commit()
-    return await db.run_sync(lambda s: core.deployment_out(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: _deployment_view(s, s.get(Job, job_id), principal))
 
 
 @router.get("/workspaces/{workspace_id}/deployments/{deployment_id}", summary="A deployment")
@@ -818,7 +1002,7 @@ async def get_deployment(workspace_id: int, deployment_id: str,
                          principal: Principal = Depends(get_principal)):
     def _get(session: Session) -> dict[str, Any]:
         ws = _visible(session, workspace_id, principal)
-        return core.deployment_out(session, _deployment(session, ws, deployment_id))
+        return _deployment_view(session, _deployment(session, ws, deployment_id), principal)
 
     return await db.run_sync(_get)
 
@@ -836,7 +1020,7 @@ async def release_deployment(workspace_id: int, deployment_id: str,
 
     job_id = await db.run_sync(_release)
     await db.commit()
-    return await db.run_sync(lambda s: core.deployment_out(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: _deployment_view(s, s.get(Job, job_id), principal))
 
 
 @router.post("/workspaces/{workspace_id}/deployments/{deployment_id}/benchmarks",
@@ -874,7 +1058,7 @@ async def benchmark_deployment(workspace_id: int, deployment_id: str,
 
     job_id = await db.run_sync(_add)
     await db.commit()
-    return await db.run_sync(lambda s: _with_note(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: _with_note(s, s.get(Job, job_id), principal))
 
 
 async def _engine(db: AsyncSession, workspace_id: int, deployment_id: str,
@@ -934,12 +1118,12 @@ async def deployment_exec(workspace_id: int, deployment_id: str,
     run = await _engine(db, workspace_id, deployment_id, principal, serving=True)
     run.tainted = True
     await db.commit()
-    machine = await db.get(Machine, run.machine_id)
-    driver = get_driver(machine.driver or "ssh_docker", cluster_id=machine.cluster_id)
+    node = await db.get(Node, run.node_id)
+    driver = get_driver(node.driver or "ssh_docker", cluster_id=node.cluster_id)
     handle = DeploymentHandle(
         driver=getattr(driver, "name", ""),
         container_name=run.container_name or f"autotune-run-{run.id}",
-        machine=MachineInfo.of(machine), endpoint_url=run.endpoint_url or "",
+        machine=MachineInfo.of(node), endpoint_url=run.endpoint_url or "",
     )
     try:
         code, output = await anyio.to_thread.run_sync(driver.exec_in, handle, line, timeout)
@@ -1106,6 +1290,11 @@ async def workspace_events(workspace_id: int, after: str | None = None,
             query = query.where(Event.kind == kind.replace(".", "_", 1))
         rows = session.scalars(query.order_by(Event.id).limit(limit + 1)).all()
         items = [_event_out(e) for e in rows[:limit]]
+        if principal.managed:
+            for item in items:
+                if item.pop("actor") != "agent":
+                    item["data"] = {k: v for k, v in item["data"].items()
+                                    if k in ("status", "reason", "deadline", "result")}
         return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
 
     return await db.run_sync(_list)
@@ -1143,6 +1332,18 @@ async def post_agent_event(workspace_id: int, body: dict[str, Any] = Body(...),
     def _post(session: Session) -> int:
         ws = _visible(session, workspace_id, principal)
         data = body.get("data") or {}
+        if principal.managed:
+            if len(json.dumps(body).encode()) > 32768 or not re.fullmatch(
+                r"agent\.[a-zA-Z0-9_.-]{1,54}", str(body.get("kind") or "")
+            ) or (isinstance(data, dict) and {"workspace", "text"} & data.keys()):
+                raise ApiError(422, "invalid", "invalid or oversized agent event")
+            session.scalar(select(Workspace.id).where(Workspace.id == ws.id).with_for_update())
+            recent = session.scalar(select(func.count(Event.id)).where(
+                Event.workspace_id == ws.id, Event.actor == "agent",
+                Event.ts >= core.now() - timedelta(minutes=1),
+            ))
+            if recent >= 60:
+                raise ApiError(429, "quota_exceeded", "agent event rate exceeded")
         if not isinstance(data, dict):
             raise ApiError(422, "invalid", "data is an object",
                            [{"path": "/data", "message": "expected an object"}])
@@ -1266,6 +1467,7 @@ async def get_agent_kind_version(
     tags=["Agent hosting"],
     summary="Update description or archive status of an agent kind version",
 )
+@contestant_access
 async def patch_agent_kind_version(
     kind: str,
     version: str,
@@ -1319,7 +1521,8 @@ async def restart_agent(workspace_id: int, db: AsyncSession = Depends(get_async_
 
     await db.run_sync(_restart)
     await db.commit()
-    return await db.run_sync(lambda s: core.out(s, s.get(Workspace, workspace_id)))
+    item = await db.run_sync(lambda s: core.out(s, s.get(Workspace, workspace_id)))
+    return _workspace_view(item, principal)
 
 
 @router.get("/workspaces/{workspace_id}/agent/logs", response_class=PlainTextResponse,

@@ -28,6 +28,8 @@ export interface NavItem {
   hint?: string
   /** Position among the entries of its group; the app's own are 10, 20, 30… */
   order: number
+  /** A top-level menu may expose multiple independently routable pages. */
+  children?: { path: string; label: string }[]
 }
 
 export interface FrontendPlugin {

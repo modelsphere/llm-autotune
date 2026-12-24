@@ -1,7 +1,8 @@
 /** Typed API wrapper for Arena (/api/v1/arena/*), Agents (/api/v1/agents),
- *  Machine Pools (/api/v1/machine-pools), and Hub Tracks (/api/v1/hub/tracks).
+ *  Pools (/api/v1/pools), and Hub Tracks (/api/v1/hub/tracks).
  *  Imports ONLY from `@/plugins/api`. */
-import { api, type LlmEndpoint, type MachinePool, type MachinePoolPreflight } from '@/plugins/api'
+import { api, type LlmEndpoint } from '@/plugins/api'
+import type { ArenaPool, ArenaPoolPreflight } from './types'
 
 import type {
   ArenaEnrollment,
@@ -13,6 +14,7 @@ import type {
   LeaderboardResponse,
   MatrixResponse,
   RegisteredAgent,
+  RegistrationQuota,
   SmokeCheckHistory,
   SmokeCheckItem,
   SyncPreview,
@@ -21,6 +23,24 @@ import type {
 const BASE = '/v1/arena'
 
 export const arenaApi = {
+  async importAgent(file: File) {
+    const { data } = await api.post<{
+      agent: { kind: string; version: string; params?: Record<string, unknown> }
+    }>('/v1/agents/import', file, { headers: { 'Content-Type': 'application/yaml' } })
+    return data.agent
+  },
+  async exportAgent(name: string, version: string, enrollment?: { slug: string; id: number }) {
+    const url = enrollment
+      ? `${BASE}/tournaments/${encodeURIComponent(enrollment.slug)}/enrollments/${enrollment.id}/export`
+      : `/v1/agents/${encodeURIComponent(name)}/${encodeURIComponent(version)}/export`
+    const { data } = await api.get(url)
+    const blob = new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' })
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = `${name}-${version}${enrollment ? '-instance' : ''}.json`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  },
   // -- Tournaments -----------------------------------------------------------
   async listTournaments(status?: string): Promise<ArenaTournament[]> {
     const params = status ? { status } : undefined
@@ -94,8 +114,8 @@ export const arenaApi = {
     )
     return data
   },
-  async preflightTrack(slug: string, trackSlug: string): Promise<MachinePoolPreflight> {
-    const { data } = await api.post<MachinePoolPreflight>(
+  async preflightTrack(slug: string, trackSlug: string): Promise<ArenaPoolPreflight> {
+    const { data } = await api.post<ArenaPoolPreflight>(
       `${BASE}/tournaments/${encodeURIComponent(slug)}/tracks/${encodeURIComponent(trackSlug)}/preflight`,
     )
     return data
@@ -118,7 +138,7 @@ export const arenaApi = {
   async enrollmentAction(
     slug: string,
     enrollmentId: number,
-    action: 'archive' | 'withdraw',
+    action: 'archive' | 'withdraw' | 'reinstate',
   ): Promise<ArenaEnrollment> {
     const { data } = await api.post<ArenaEnrollment>(
       `${BASE}/tournaments/${encodeURIComponent(slug)}/enrollments/${enrollmentId}/${action}`,
@@ -188,6 +208,12 @@ export const arenaApi = {
   },
 
   // -- Agents & 0-GPU Smoke Checks -------------------------------------------
+  async registry(mine: boolean) {
+    const { data } = await api.get<{ items: RegisteredAgent[]; registration?: RegistrationQuota }>(
+      '/v1/agents', { params: { mine } },
+    )
+    return data
+  },
   async listAgents(): Promise<RegisteredAgent[]> {
     const { data } = await api.get<{ items?: RegisteredAgent[] } | RegisteredAgent[]>('/v1/agents')
     return Array.isArray(data) ? data : (data.items ?? [])
@@ -196,9 +222,10 @@ export const arenaApi = {
     const { data } = await api.post<RegisteredAgent>('/v1/agents', body)
     return data
   },
-  async triggerSmokeCheck(kind: string, version: string): Promise<SmokeCheckItem> {
+  async triggerSmokeCheck(kind: string, version: string, tournament: string): Promise<SmokeCheckItem> {
     const { data } = await api.post<SmokeCheckItem>(
       `${BASE}/agents/${encodeURIComponent(kind)}/${encodeURIComponent(version)}/check`,
+      null, { params: { tournament } },
     )
     return data
   },
@@ -210,8 +237,8 @@ export const arenaApi = {
   },
 
   // -- Shared Platform Lookups -----------------------------------------------
-  async listPools(): Promise<MachinePool[]> {
-    const { data } = await api.get<{ items: MachinePool[] }>('/v1/machine-pools')
+  async listPools(): Promise<ArenaPool[]> {
+    const { data } = await api.get<{ items: ArenaPool[] }>('/v1/pools')
     return data.items ?? []
   },
   async listHubTracks(): Promise<HubTrackSummary[]> {

@@ -238,3 +238,17 @@ def test_client_load_runs_once_and_sets_core_last(monkeypatch):
         t.join()
     assert loads == [1]
     assert api._apps is not None
+
+
+def test_transport_cache_isolated_by_namespace(monkeypatch):
+    import dataclasses
+
+    from app.control.launch import k8s_api
+    from app.control.launch.clusters import K8sClusterSettings
+
+    monkeypatch.setattr(k8s_api, "_transports", {})
+    primary = K8sClusterSettings(cluster_id=1, k8s_api_mode="client", k8s_namespace="ordinary")
+    managed = dataclasses.replace(primary, k8s_namespace="arena-agents")
+    client = k8s_api.get_k8s_api(managed)
+    assert client is k8s_api.get_k8s_api(managed)
+    assert client is not k8s_api.get_k8s_api(primary)

@@ -62,11 +62,14 @@ AGENT_REGISTRATION_DEFAULTS: dict[str, object] = {
     "max_pod_cpu_cores": 8.0,
     "allowed_image_registries": [],
     "require_digest_pin": False,
+    "max_agent_kinds_per_user": 5,
+    "max_versions_per_kind": 10,
 }
 
 ARENA_DEFAULTS: dict[str, object] = {
-    "smoke_check_machine": "",
-    "smoke_check_benchmark_slug": "autotune-quickstart-v1",
+    "smoke_check_image": "llm-autotune-mock-engine:0.3.0",
+    "max_enrollments_per_user": 3,
+    "max_concurrent_per_user": 2,
     "smoke_check_timeout_minutes": 10,
     "smoke_check_max_concurrent": 2,
     "default_max_concurrent_runs": 4,

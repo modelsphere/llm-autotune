@@ -77,6 +77,8 @@ async def _categories(db: AsyncSession) -> tuple[ps.Resolved, SettingsCategories
     llm_cat = LlmCategorySettingsOut(reports_llm_endpoint_id=resolved.reports_llm_endpoint_id)
     ah = dict(resolved.agent_hosting or {})
     agent_hosting = AgentHostingSettingsOut(
+        max_agent_kinds_per_user=ah["max_agent_kinds_per_user"],
+        max_versions_per_kind=ah["max_versions_per_kind"],
         cluster=ah.get("cluster"),
         namespace=str(ah.get("namespace") or ""),
         llm_endpoint=ah.get("llm_endpoint"),
@@ -96,10 +98,9 @@ async def _categories(db: AsyncSession) -> tuple[ps.Resolved, SettingsCategories
     )
     ar = dict(resolved.arena or {})
     arena = ArenaSettingsOut(
-        smoke_check_machine=str(ar.get("smoke_check_machine") or ""),
-        smoke_check_benchmark_slug=str(
-            ar.get("smoke_check_benchmark_slug") or "autotune-quickstart-v1"
-        ),
+        smoke_check_image=ar["smoke_check_image"],
+        max_enrollments_per_user=ar["max_enrollments_per_user"],
+        max_concurrent_per_user=ar["max_concurrent_per_user"],
         smoke_check_timeout_minutes=int(ar.get("smoke_check_timeout_minutes") or 10),
         smoke_check_max_concurrent=int(ar.get("smoke_check_max_concurrent") or 2),
         default_max_concurrent_runs=int(ar.get("default_max_concurrent_runs") or 4),
@@ -134,7 +135,7 @@ async def _apply_agent_hosting(
 ) -> None:
     resolved = await ps.resolve(db)
     cur = dict(resolved.agent_hosting or {})
-    data = body.model_dump(exclude_unset=True)
+    data = body.model_dump(exclude_unset=True, exclude_none=True)
     if data.pop("clear_llm_endpoint", False):
         cur["llm_endpoint"] = None
         data.pop("llm_endpoint", None)
@@ -155,7 +156,16 @@ async def _apply_agent_hosting(
         data["allowed_image_registries"] = [
             str(r).strip() for r in data["allowed_image_registries"] if str(r).strip()
         ]
+    if cur.get("arena") and data.get("cluster", cur["cluster"]) != cur["cluster"]:
+        raise HTTPException(422, "reconfigure Arena isolation for the new hosting cluster")
     cur.update(data)
+    if cur.get("arena"):
+        from app.workspaces import hosting
+
+        try:
+            await db.run_sync(hosting.check_settings, cur)
+        except hosting.HostingRefused as exc:
+            raise HTTPException(422, str(exc)) from exc
     if float(cur.get("max_pod_memory_gi", 16.0)) < float(cur.get("max_container_memory_gi", 8.0)):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -172,10 +182,7 @@ async def _apply_agent_hosting(
 async def _apply_arena(db: AsyncSession, body: ArenaSettingsIn, admin: User) -> None:
     resolved = await ps.resolve(db)
     cur = dict(resolved.arena or {})
-    data = body.model_dump(exclude_unset=True)
-    for k in ("smoke_check_machine", "smoke_check_benchmark_slug"):
-        if k in data and data[k] is not None:
-            data[k] = str(data[k]).strip()
+    data = body.model_dump(exclude_unset=True, exclude_none=True)
     cur.update(data)
     await ps.put(db, ps.ARENA_SETTINGS, json.dumps(cur), admin.id)
 
@@ -441,7 +448,11 @@ async def check_platform(
 
 async def _used_by(db: AsyncSession) -> dict[int, list[str]]:
     used: dict[int, list[str]] = {}
-    reports = (await ps.resolve(db)).reports_llm_endpoint_id
+    resolved = await ps.resolve(db)
+    hosting = resolved.agent_hosting.get("llm_endpoint")
+    if hosting is not None:
+        used.setdefault(int(hosting), []).append("agent_hosting")
+    reports = resolved.reports_llm_endpoint_id
     if reports is not None:
         used.setdefault(reports, []).append("reports")
     for name, endpoint_id in (

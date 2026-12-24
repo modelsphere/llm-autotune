@@ -51,6 +51,8 @@ class AgentHostingSettingsOut(BaseModel):
     max_pod_cpu_cores: float = 8.0
     allowed_image_registries: list[str] = Field(default_factory=list)
     require_digest_pin: bool = False
+    max_agent_kinds_per_user: int = 5
+    max_versions_per_kind: int = 10
 
 
 class AgentHostingSettingsIn(BaseModel):
@@ -71,11 +73,14 @@ class AgentHostingSettingsIn(BaseModel):
     max_pod_cpu_cores: float | None = Field(default=None, gt=0, le=128)
     allowed_image_registries: list[str] | None = None
     require_digest_pin: bool | None = None
+    max_agent_kinds_per_user: int | None = Field(default=None, ge=1)
+    max_versions_per_kind: int | None = Field(default=None, ge=1)
 
 
 class ArenaSettingsOut(BaseModel):
-    smoke_check_machine: str = ""
-    smoke_check_benchmark_slug: str = "autotune-quickstart-v1"
+    smoke_check_image: str = "llm-autotune-mock-engine:0.3.0"
+    max_enrollments_per_user: int = 3
+    max_concurrent_per_user: int = 2
     smoke_check_timeout_minutes: int = 10
     smoke_check_max_concurrent: int = 2
     default_max_concurrent_runs: int = 4
@@ -83,8 +88,9 @@ class ArenaSettingsOut(BaseModel):
 
 
 class ArenaSettingsIn(BaseModel):
-    smoke_check_machine: str | None = None
-    smoke_check_benchmark_slug: str | None = None
+    smoke_check_image: str | None = Field(default=None, min_length=1, max_length=512)
+    max_enrollments_per_user: int | None = Field(default=None, ge=1)
+    max_concurrent_per_user: int | None = Field(default=None, ge=1)
     smoke_check_timeout_minutes: int | None = Field(default=None, ge=1, le=120)
     smoke_check_max_concurrent: int | None = Field(default=None, ge=1, le=32)
     default_max_concurrent_runs: int | None = Field(default=None, ge=1, le=100)

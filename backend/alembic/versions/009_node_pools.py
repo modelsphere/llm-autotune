@@ -28,6 +28,8 @@ _COLUMNS = (
 
 
 def upgrade() -> None:
+    if not sa.inspect(op.get_bind()).has_table("machines"):
+        return  # 001 materializes the current schema on an empty database
     # 001_initial materializes today's models, so a database created by this
     # chain from empty already has the columns; one created by 0.2.x does not.
     have = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("machines")}

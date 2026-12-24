@@ -42,6 +42,10 @@ def default_scoring(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+def _score_value(run: ArenaRun) -> float | None:
+    return run.judged_objective if run.judgement else run.raw_objective
+
+
 def slot_direction(slot: ArenaTrackSlot) -> str:
     snap = slot.pinned_snapshot or {}
     explicit = snap.get("direction")
@@ -130,8 +134,8 @@ def _latest_valid_runs(
             continue
         if (
             slot.pinned_revision_id
-            and run.pinned_revision_id
-            and (run.pinned_revision_id != slot.pinned_revision_id)
+            and (run.scoring_revision_id or run.pinned_revision_id)
+            and (run.scoring_revision_id or run.pinned_revision_id) != slot.pinned_revision_id
         ):
             continue
         chosen[(run.enrollment_id, run.track_slot_id)] = run
@@ -178,7 +182,7 @@ def rank_tournament(
 
     active_slots = [s for s in slots if s.status == TrackSlotStatus.ACTIVE.value]
     slots_by_id = {s.id: s for s in active_slots}
-    statuses = {EnrollmentStatus.ACTIVE.value}
+    statuses = {EnrollmentStatus.ACTIVE.value, EnrollmentStatus.WITHDRAWN.value}
     if include_archived:
         statuses |= {EnrollmentStatus.ARCHIVED.value, EnrollmentStatus.SUPERSEDED.value}
     enr_list = [e for e in enrollments if e.status in statuses]
@@ -188,10 +192,28 @@ def rank_tournament(
     track_ranks: dict[int, dict[int, int]] = {}
     track_ratios: dict[int, dict[int, float]] = {}
 
+    ranked_statuses = {EnrollmentStatus.ACTIVE.value, EnrollmentStatus.WITHDRAWN.value}
+    # Visibility of provisional rows must never change points, opponents or SOTA.
+    eligible = set()
+    for enr in enr_list:
+        finished = [
+            run
+            for slot in active_slots
+            if (run := latest.get((enr.id, slot.id))) is not None
+            and run.status in (ArenaRunStatus.COMPLETED.value, ArenaRunStatus.FAILED.value)
+        ]
+        if (
+            enr.status in ranked_statuses
+            and len(finished) >= min_cov * len(active_slots)
+            and any(r.status == ArenaRunStatus.COMPLETED.value and r.feasible for r in finished)
+        ):
+            eligible.add(enr.id)
     for slot in active_slots:
         d = slot_direction(slot)
         entries: list[_TrackEntry] = []
         for enr in enr_list:
+            if enr.id not in eligible:
+                continue
             run = latest.get((enr.id, slot.id))
             if run is None or run.status not in (
                 ArenaRunStatus.COMPLETED.value,
@@ -204,8 +226,8 @@ def rank_tournament(
                 if run.reference_value is not None
                 else slot.pinned_reference_value
             )
-            r = raw_ratio(run.raw_objective, ref, direction=d, feasible=ok, failure_policy=fail_pol)
-            entries.append(_TrackEntry(enr.id, run.raw_objective, r, ok))
+            r = raw_ratio(_score_value(run), ref, direction=d, feasible=ok, failure_policy=fail_pol)
+            entries.append(_TrackEntry(enr.id, _score_value(run), r, ok))
         feas_raws = [e.raw for e in entries if e.feasible and e.raw is not None]
         track_best[slot.id] = (
             (min(feas_raws) if d == "minimize" else max(feas_raws)) if feas_raws else None
@@ -231,8 +253,20 @@ def rank_tournament(
 
         for slot in active_slots:
             run = latest.get((enr.id, slot.id))
+            w = float(slot.weight or 1.0)
             if run is None:
                 cells[slot.track_slug] = {"status": "missing", "run_id": None}
+                no_gain = normalize_single(
+                    None,
+                    slot.pinned_reference_value,
+                    direction=slot_direction(slot),
+                    feasible=False,
+                    normalizer=norm_kind,
+                    failure_policy="clamp_1x",
+                )
+                if no_gain is not None:
+                    w_scores.append((no_gain, w))
+                w_ratios.append((1.0, w))
                 continue
             u = dict(run.usage or {})
             gpu_h += float(u.get("gpu_hours") or 0.0)
@@ -248,8 +282,20 @@ def rank_tournament(
                 cells[slot.track_slug] = {
                     "status": run.status,
                     "run_id": run.id,
-                    "workspace_id": run.workspace_id,
+                    "workspace_id": str(run.workspace_id) if run.workspace_id else None,
+                    "error": run.error or "",
                 }
+                no_gain = normalize_single(
+                    None,
+                    slot.pinned_reference_value,
+                    direction=slot_direction(slot),
+                    feasible=False,
+                    normalizer=norm_kind,
+                    failure_policy="clamp_1x",
+                )
+                if no_gain is not None:
+                    w_scores.append((no_gain, w))
+                w_ratios.append((1.0, w))
                 continue
             done += 1
             ok = run.status == ArenaRunStatus.COMPLETED.value and bool(run.feasible)
@@ -263,7 +309,7 @@ def rank_tournament(
             )
             trank = track_ranks[slot.id].get(enr.id)
             norm = normalize_single(
-                run.raw_objective,
+                _score_value(run),
                 ref,
                 direction=d,
                 feasible=ok,
@@ -274,7 +320,7 @@ def rank_tournament(
                 track_count=len(track_ranks[slot.id]),
             )
             ratio = raw_ratio(
-                run.raw_objective, ref, direction=d, feasible=ok, failure_policy=fail_pol
+                _score_value(run), ref, direction=d, feasible=ok, failure_policy=fail_pol
             )
             w = float(slot.weight or 1.0)
             if norm is not None:
@@ -286,16 +332,20 @@ def rank_tournament(
             cells[slot.track_slug] = {
                 "status": run.status,
                 "run_id": run.id,
-                "workspace_id": run.workspace_id,
+                "workspace_id": str(run.workspace_id) if run.workspace_id else None,
                 "final_config_id": run.final_config_id,
                 "feasible": ok,
                 "raw_objective": run.raw_objective,
+                "judged_objective": _score_value(run),
                 "reference_value": ref,
                 "ratio": round(ratio, 6) if ratio is not None else None,
                 "normalized_score": norm,
                 "track_rank": trank,
                 "gpu_hours": round(float(u.get("gpu_hours") or 0.0), 4),
                 "llm_cost_usd": round(float(u.get("llm_cost_usd") or 0.0), 6),
+                "hub_handoff_status": run.hub_handoff_status,
+                "hub_entry_id": run.hub_entry_id,
+                "error": run.error or "",
             }
 
         cov = (done / len(active_slots)) if active_slots else 0.0
@@ -354,23 +404,26 @@ def rank_tournament(
     if agg_kind == "pairwise_win_rate":
         for row in rows:
             eid = row["enrollment_id"]
+            if eid not in eligible:
+                continue
             wins = matches = 0.0
             for other in rows:
                 oid = other["enrollment_id"]
-                if oid == eid:
+                if oid == eid or oid not in eligible:
                     continue
                 for slot in active_slots:
-                    ra, rb = track_ratios[slot.id].get(eid), track_ratios[slot.id].get(oid)
-                    if ra is None or rb is None:
-                        continue
+                    ra = track_ratios[slot.id].get(eid, 1.0)
+                    rb = track_ratios[slot.id].get(oid, 1.0)
                     w = float(slot.weight or 1.0)
                     matches += w
                     wins += w if ra > rb else (0.5 * w if ra == rb else 0.0)
             row["score"] = round(wins / matches, 6) if matches > 0 else None
 
     def _sort_key(row: dict[str, Any]) -> tuple:
+        historical = 1 if row["status"] not in ranked_statuses else 0
         parts: list[Any] = [
-            1 if row["provisional"] else 0,
+            historical,
+            int(row["provisional"] or not row["feasible_tracks"]),
             1 if row["score"] is None else 0,
             -(row["score"] if row["score"] is not None else 0.0),
         ]
@@ -387,7 +440,7 @@ def rank_tournament(
     rows.sort(key=_sort_key)
     rank_num = 0
     for row in rows:
-        if not row["provisional"] and row["score"] is not None:
+        if row["enrollment_id"] in eligible and row["score"] is not None:
             rank_num += 1
             row["rank"] = rank_num
         else:

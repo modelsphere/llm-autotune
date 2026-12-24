@@ -62,6 +62,9 @@ export async function postLines(
 // -- typed helpers -----------------------------------------------------------
 
 export interface Machine {
+  pool_id: number
+  pool_name: string
+  ready: boolean
   id: number
   name: string
   host: string
@@ -85,10 +88,6 @@ export interface Machine {
   state: 'away' | 'available' | 'reserved'
   notes: string
   gpus_busy: number
-  /** k8s: a pool of nodes (a GPU type, not one hostname); runs go to any of
-   *  them with room. The rest is read from the cluster for display: nodes,
-   *  the most cards one node takes, cards free now (null = unknown). */
-  pool: boolean
   node_count: number
   node_gpu_max: number
   gpu_free: number | null
@@ -104,11 +103,6 @@ export interface Machine {
   lease_end_mode: '' | 'polite' | 'eager'
   lease_deadline_at: string | null
   lease_released_at: string | null
-  /** Node group this machine belongs to, and its rank in it (0 = master).
-   *  '' = not grouped. Membership is a topology, not a reservation: a grouped
-   *  machine is still schedulable for single-node work. */
-  group: string
-  group_rank: number | null
   /** k8s only: which cluster row this machine lands in. null = the platform
    *  default cluster (the AUTOTUNE_K8S_* env). */
   cluster_id: number | null
@@ -182,8 +176,10 @@ export interface Cluster {
   last_probe: Record<string, any>
   last_probe_at: string | null
   created_at: string | null
-  /** How many machines name this cluster. */
-  machine_count: number
+  /** Resources registered in this cluster. */
+  node_count: number
+  pool_count: number
+  driver: string
   /** Whether this is the cluster AutoTune runs in (told apart by its CA);
    *  null when it cannot tell. A run's Service name resolves only there. */
   same_cluster: boolean | null
@@ -230,108 +226,7 @@ export interface ClusterInput {
   engine_memory_limit?: string
 }
 
-/** A node group: the multi-node resource. A named, ordered set of machines that
- *  can be deployed as ONE gang, with `members[0]` the master. */
-export interface MachineGroupMember {
-  name: string
-  rank: number
-  is_master: boolean
-  host: string
-  /** The address the engine uses for inter-node traffic; falls back to `host`. */
-  data_host: string
-  gpu_count: number
-  gpu_type: string
-  driver: string
-  leased: boolean
-  state: string
-  needs_attention: boolean
-  gpus_busy: number
-  /** When this member's lease is promised back. */
-  lease_due_at: string | null
-}
-
-export interface MachineGroup {
-  id: number
-  name: string
-  driver: string
-  nccl_env: Record<string, string>
-  dist_port: number
-  extra_env: Record<string, string>
-  extra_volumes: Record<string, string>
-  notes: string
-  members: MachineGroupMember[]
-  node_count: number
-  /** Every member leased, usable and cleared — i.e. deployable right now.
-   *  Advisory: the scheduler re-checks at launch. */
-  deployable: boolean
-  /** One line per reason it is not deployable ("node-26 is not leased"). */
-  blockers: string[]
-  /** Non-blocking: a member's lease runs out soon, so a gang could be cut short. */
-  warnings: string[]
-  created_at: string | null
-}
-
-/** One machine's preflight row, from `POST /machine-groups/{id}/preflight`. */
-export interface PreflightRow {
-  machine: string
-  ok: boolean
-  failed: number
-  warnings: number
-  checks: {
-    key: string
-    label: string
-    status: 'pass' | 'warn' | 'fail' | 'skip'
-    detail: string
-    hint: string
-  }[]
-}
-
-export interface MachineGroupPreflight {
-  machines: PreflightRow[]
-  ok: boolean
-  note: string
-}
-
-export interface MachineGroupInput {
-  name?: string
-  members: string[]
-  driver?: string
-  nccl_env?: Record<string, string>
-  dist_port?: number
-  extra_env?: Record<string, string>
-  extra_volumes?: Record<string, string>
-  notes?: string
-}
-
 export type LeaseState = 'none' | 'active' | 'draining' | 'released'
-
-/** The external view of a machine, from `/machines/{name}/lease`. Shaped for a
- *  fleet manager rather than for this UI, which is why `readiness` collapses
- *  several of our internal states into the one word a caller acts on. */
-export interface LeaseStatus {
-  machine: string
-  host: string
-  gpu_count: number
-  gpus_in_use: number
-  state: string
-  lease_state: LeaseState
-  lease_holder: string
-  leased_at: string | null
-  lease_due_at: string | null
-  lease_end_mode: string
-  lease_deadline_at: string | null
-  lease_released_at: string | null
-  readiness: 'busy' | 'idle' | 'returnable'
-  returnable_at: string | null
-  live_runs: {
-    run_id: number
-    campaign_id: number | null
-    status: string
-    gpus: number[]
-    started_at: string | null
-  }[]
-  stage: { headline: string; detail: string; step: number; state: string }
-}
 
 export interface ApiKey {
   id: number
@@ -367,10 +262,10 @@ export interface CampaignSchedule {
   finished: boolean
 }
 
-/** Where a machine is in its lease, from `/machines/lifecycle` — the same
+/** Where a machine is in its lease, from `/v1/nodes/lifecycle` — the same
  *  predicates the worker acts on, so the page never guesses. */
 export interface MachineLifecycle {
-  machine_id: number
+  node_id: number
   /** Index into the `steps` array the same endpoint returns. */
   step: number
   state: 'waiting' | 'working' | 'blocked' | 'done'
@@ -1083,9 +978,7 @@ export interface Candidate {
   is_baseline?: boolean
 }
 
-/** A production reference config, keyed by (served model, engine, card type).
- *  Campaigns compare their candidates against it. Managed on the Baselines
- *  page or upserted automatically when a machine is handed over. */
+/** Legacy campaign reference returned by the Baselines API. */
 export interface Baseline {
   id: number
   served_model_name: string
@@ -1138,29 +1031,27 @@ export interface Policy {
 // -- settings (admin) -----------------------------------------------------------
 
 export interface AgentHostingSettings {
-  self_service_registration: boolean
-  default_cpu_cores: number
-  max_cpu_cores: number
-  default_memory_gib: number
-  max_memory_gib: number
-  default_storage_gib: number
-  max_storage_gib: number
-  default_timeout_hours: number
-  max_timeout_hours: number
-  allowed_registries: string[]
-  require_digest_pinning: boolean
-  allow_external_agents: boolean
-  max_agents_per_user: number
+  llm_endpoint: number | null
+  allow_self_service_registration: boolean
+  allowed_image_registries: string[]
+  require_digest_pin: boolean
+  max_agent_kinds_per_user: number
+  max_versions_per_kind: number
+  max_containers_per_agent: number
+  max_container_cpu_cores: number
+  max_container_memory_gi: number
+  max_pod_cpu_cores: number
+  max_pod_memory_gi: number
+  volume_gi: number
 }
 
 export interface ArenaSettings {
-  smoke_check_machine: string
-  smoke_check_benchmark_slug: string
+  max_enrollments_per_user: number
+  max_concurrent_per_user: number
   smoke_check_timeout_minutes: number
   smoke_check_max_concurrent: number
   default_max_concurrent_runs: number
   default_max_concurrent_per_agent: number
-  require_smoke_check_to_enroll: boolean
 }
 
 export interface PlatformSettingsCategories {
@@ -1224,48 +1115,30 @@ export interface LlmEndpoint {
   updated_at: string | null
 }
 
-export interface MachinePoolMember {
-  id: number
-  name: string
-  gpu_type: string
-  gpu_count: number
-  gpus_free: number
-  driver: string
-  state: string
-  ready: boolean
-  needs_attention: boolean
-}
-
-export interface MachinePool {
+export interface ResourcePool {
   id: string
+  pool_id: number
+  cluster_id: number
+  cluster_name: string
   name: string
   description: string
   gpu_type: string
   driver: string
-  cluster_id: number | null
-  machine_count: number
   ready_count: number
-  machines: MachinePoolMember[]
-  created_by: string
-  created_at: string | null
-  updated_at: string | null
+  nodes: Machine[]
+  gang_mode: 'dynamic' | 'explicit'
+  gang_groups: { name: string; nodes: string[] }[]
 }
 
-export interface MachinePoolPreflightMachine {
-  machine: string
-  gpu_type: string
-  gpu_count: number
-  driver: string
-  ok: boolean
-  checks: { key: string; status: 'pass' | 'warn' | 'fail'; detail: string }[]
-}
-
-export interface MachinePoolPreflight {
+export interface PoolPreflight {
   ok: boolean
   all_ok: boolean
-  homogeneous: boolean
   homogeneity_error: string
-  machines: MachinePoolPreflightMachine[]
+  nodes: {
+    node: string
+    ok: boolean
+    checks: { key: string; status: string; detail: string }[]
+  }[]
 }
 
 export interface LlmTest {

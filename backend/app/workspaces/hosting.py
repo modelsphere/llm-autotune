@@ -26,17 +26,20 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import ipaddress
 import json
 import logging
 import re
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.control.orchestrator.lifecycle import now
 from app.core import platform_settings as ps
+from app.core.auth import managed_evaluation
 from app.db.models import AgentKindRow, Cluster, LlmEndpoint, PlatformSetting, Workspace
 from app.db.models import WorkspaceStatus as St
 
@@ -82,18 +85,95 @@ def check_settings(session: Session, raw: dict[str, Any]) -> dict[str, Any]:
     selector = raw.get("node_selector") or {}
     if not isinstance(tolerations, list) or not isinstance(selector, dict):
         raise HostingRefused("node_selector is an object and tolerations a list")
-    return {
+    conf = {
         "cluster": int(str(cluster)), "namespace": str(raw.get("namespace") or ""),
         "llm_endpoint": int(str(endpoint)) if endpoint is not None else None,
         "api_url": api, "node_selector": {str(k): str(v) for k, v in selector.items()},
         "tolerations": tolerations, "storage_class": str(raw.get("storage_class") or ""),
         "volume_gi": int(raw.get("volume_gi") or 10),
     }
+    if raw.get("arena") is not None:
+        conf["arena"] = _arena_settings(session, conf, raw["arena"])
+    return conf
+
+
+def _arena_settings(session: Session, conf: dict, raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise HostingRefused("arena hosting must be an object")
+    cluster = session.get(Cluster, conf["cluster"])
+    namespace = str(raw.get("namespace") or "")
+    if (not cluster or cluster.driver != "k8s"
+            or not re.fullmatch(r"[a-z][a-z0-9-]{0,61}[a-z0-9]|[a-z]", namespace)
+            or namespace in (cluster.namespace, conf.get("namespace"), "default")
+            or namespace.startswith("kube-")):
+        raise HostingRefused("use a dedicated Arena namespace on a Kubernetes cluster")
+    api = str(raw.get("api_url") or "").rstrip("/")
+    try:
+        ip = ipaddress.IPv4Address(str(raw.get("gateway_ip")))
+        host = urlsplit(api).hostname
+        product_host = urlsplit(conf["api_url"]).hostname
+    except ValueError as exc:
+        raise HostingRefused("invalid Arena gateway") from exc
+    if (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified
+            or ip.is_reserved or not host or host == product_host
+            or not re.fullmatch(r"[a-z][a-z0-9.-]*[.][a-z][a-z0-9-]*", host)
+            or api != f"https://{host}/api/v1"):
+        raise HostingRefused("use a dedicated Arena HTTPS gateway and a fixed IPv4 address")
+    return {"namespace": namespace, "api_url": api, "gateway_ip": str(ip),
+            "cni_verified": raw.get("cni_verified") is True}
+
+
+def arena_policies(ip: str) -> dict:
+    """Expected full set of policy specs. Kubernetes combines all allowances."""
+    return {
+        "arena-deny": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]},
+        "arena-gateway": {
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "autotune-agent"}},
+            "policyTypes": ["Egress"],
+            "egress": [{"to": [{"ipBlock": {"cidr": f"{ip}/32"}}],
+                        "ports": [{"protocol": "TCP", "port": 443}]}],
+        },
+    }
+
+
+def _arena_host(session: Session, conf: dict):
+    if not conf.get("cluster") or not conf.get("arena"):
+        raise HostingRefused("configure isolated Arena hosting")
+    isolated = _arena_settings(session, conf, conf["arena"])
+    if not isolated["cni_verified"]:
+        raise HostingRefused("verify Arena CNI enforcement before dispatch")
+    merged = {**conf, **isolated}
+    kube = kube_for(session, merged)
+    expected = arena_policies(isolated["gateway_ip"])
+    policies = kube.list("networkpolicies")
+    if len(policies) != len(expected) or any(
+        item["metadata"].get("deletionTimestamp")
+        or item["metadata"]["name"] not in expected
+        or item["spec"] != expected[item["metadata"]["name"]] for item in policies
+    ):
+        raise HostingRefused("Arena network policies missing, changed or additive")
+    return kube, merged
+
+
+def arena_hosting_ready(session: Session) -> bool:
+    conf = settings(session)
+    if not conf.get("arena"):
+        return False
+    try:
+        _arena_host(session, conf)
+    except Exception as exc:
+        logger.warning("Arena dispatch suspended (%s)", type(exc).__name__)
+        return False
+    return True
 
 
 def put_settings(session: Session, value: dict[str, Any], user_id: int | None) -> dict:
     existing = settings(session)
-    checked = check_settings(session, value)
+    checked = check_settings(session, {"arena": existing.get("arena"), **value})
+    if existing.get("arena") and "arena" not in value and (
+        existing.get("cluster") != checked["cluster"]
+    ):
+        raise HostingRefused("reconfigure Arena isolation for the new hosting cluster")
     # Preserve admin-configured registration envelope keys when updated via /agents/hosting.
     preserved = {
         k: existing[k]
@@ -153,7 +233,7 @@ def _check_image_policy(image: str, limits: dict[str, Any]) -> str:
     ]
     if allowlist:
         matched = any(
-            image.startswith(prefix) or fnmatch.fnmatchcase(image, prefix)
+            image.startswith(prefix.rstrip("/") + "/") or fnmatch.fnmatchcase(image, prefix)
             for prefix in allowlist
         )
         if not matched:
@@ -161,7 +241,7 @@ def _check_image_policy(image: str, limits: dict[str, Any]) -> str:
                 f"image {image!r} is not in allowed_image_registries ({', '.join(allowlist)})"
             )
     m = _DIGEST_RE.search(image)
-    if limits.get("require_digest_pin") and not m:
+    if limits.get("require_digest_pin") and not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image):
         raise HostingRefused(
             f"image {image!r} must be pinned by @sha256:<64-hex> digest (require_digest_pin is on)"
         )
@@ -189,6 +269,8 @@ def check_pod(raw: Any, *, limits: dict[str, Any] | None = None) -> dict[str, An
         if not isinstance(c, dict) or not c.get("name") or not c.get("image"):
             raise HostingRefused(f"container {i} needs a name and an image")
         cname = str(c["name"]).strip()
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", cname) or cname == "volume":
+            raise HostingRefused(f"invalid or reserved container name {cname!r}")
         if cname in seen_names:
             raise HostingRefused(f"duplicate container name {cname!r}")
         seen_names.add(cname)
@@ -199,15 +281,19 @@ def check_pod(raw: Any, *, limits: dict[str, Any] | None = None) -> dict[str, An
         mounts = c.get("mounts") or {}
         if not isinstance(env, dict) or not isinstance(mounts, dict):
             raise HostingRefused(f"container {cname}: env and mounts are objects")
-        for _, sub in mounts.items():
+        if not isinstance(c.get("command") or [], list):
+            raise HostingRefused("command must be an array")
+        for path, sub in mounts.items():
+            if not str(path).startswith("/") or ".." in PurePosixPath(str(path)).parts:
+                raise HostingRefused(f"invalid mount path {path!r}")
             sub_str = str(sub).strip()
             p = PurePosixPath(sub_str)
-            if not sub_str or p.is_absolute() or ".." in p.parts:
+            if not p.parts or p.is_absolute() or ".." in p.parts:
                 raise HostingRefused(
                     f"container {cname}: mount subPath {sub_str!r} must be a safe relative path"
                 )
         mem = str(c.get("memory") or "2Gi").strip()
-        cpu = str(c.get("cpu") or "").strip()
+        cpu = str(c.get("cpu") or "1").strip()
         if lim:
             mem_gi = _parse_memory_gi(mem)
             max_c_mem = lim.get("max_container_memory_gi")
@@ -217,6 +303,8 @@ def check_pod(raw: Any, *, limits: dict[str, Any] | None = None) -> dict[str, An
                 )
             total_mem_gi += mem_gi
             cpu_cores = _parse_cpu_cores(cpu) if cpu else 1.0
+            if cpu_cores < 0.1 or mem_gi < 0.25:
+                raise HostingRefused("containers require at least 100m CPU and 256Mi memory")
             max_c_cpu = lim.get("max_container_cpu_cores")
             if max_c_cpu is not None and cpu_cores > float(max_c_cpu):
                 raise HostingRefused(
@@ -272,7 +360,8 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
     """The pod's Secret and its StatefulSet."""
     name = name_of(ws)
     llm = _llm(session, conf, ws)
-    metered = bool((ws.agent.get("llm") or {}).get("metered"))
+    managed = managed_evaluation(ws)
+    metered = managed or bool((ws.agent.get("llm") or {}).get("metered"))
     llm_base = (
         f"{conf['api_url'].rstrip('/')}/llm-proxy"
         if metered
@@ -297,8 +386,8 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
                 env.append({"name": key, "valueFrom": {"secretKeyRef": {
                     "name": name, "key": SECRET_FIELDS[value]}}})
             else:
-                env.append({"name": key, "value": _PLACEHOLDER.sub(
-                    lambda m: values.get(m.group(1), ""), value)})
+                bound = _PLACEHOLDER.sub(lambda m: values.get(m.group(1), ""), value)
+                env.append({"name": key, "value": bound.replace("$", "$$") if managed else bound})
         mounts = [{"name": "data", "mountPath": path, "subPath": sub}
                   for path, sub in c["mounts"].items()]
         mounts_needed.update(c["mounts"].values())
@@ -310,10 +399,12 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
             **({"command": c["command"]} if c["command"] else {}),
             **({"workingDir": c["workdir"]} if c["workdir"] else {}),
             "env": env, "volumeMounts": mounts,
+            "securityContext": {"allowPrivilegeEscalation": False,
+                                "capabilities": {"drop": ["ALL"]}},
             "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
                           "limits": limits_spec},
         })
-    dirs = " ".join(f"/data/{d}" for d in sorted(mounts_needed)) or "/data"
+    dirs = [f"/data/{d}" for d in sorted(mounts_needed)] or ["/data"]
     labels = _labels(ws)
     statefulset = {
         "apiVersion": "apps/v1", "kind": "StatefulSet",
@@ -324,9 +415,12 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
                      "nodeSelector": conf.get("node_selector") or {},
                      "tolerations": conf.get("tolerations") or [],
                      "securityContext": {"runAsNonRoot": True, "runAsUser": 1000,
-                                         "runAsGroup": 1000, "fsGroup": 1000},
+                                         "runAsGroup": 1000, "fsGroup": 1000,
+                                         "seccompProfile": {"type": "RuntimeDefault"}},
                      "initContainers": [{"name": "volume", "image": containers[0]["image"],
-                                         "command": ["sh", "-c", f"mkdir -p {dirs}"],
+                                         "command": ["mkdir", "-p", *dirs],
+                                         "securityContext": containers[0]["securityContext"],
+                                         "resources": containers[0]["resources"],
                                          "volumeMounts": [{"name": "data",
                                                            "mountPath": "/data"}]}],
                      "containers": containers}},
@@ -336,6 +430,11 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
                         if conf.get("storage_class") else {}),
                      "resources": {"requests": {"storage": f"{conf.get('volume_gi', 10)}Gi"}}}}]},
     }
+    if managed:
+        pod = statefulset["spec"]["template"]["spec"]
+        pod.update(dnsPolicy="None", dnsConfig={"nameservers": ["127.0.0.1"]},
+                   hostAliases=[{"ip": conf["gateway_ip"],
+                                 "hostnames": [urlsplit(conf["api_url"]).hostname]}])
     return secret, statefulset
 
 
@@ -399,23 +498,62 @@ def reconcile(session: Session) -> None:
     if not live:
         return
     conf = settings(session)
-    if not conf:
-        for ws in live:
-            _set(ws, error="agent hosting is not set up (PUT /api/v1/agents/hosting)")
-        return
-    try:
-        kube = kube_for(session, conf)
-    except Exception as exc:  # noqa: BLE001 - said on each workspace, tried next tick
-        for ws in live:
-            _set(ws, error=f"the agents' cluster: {exc}"[:500])
-        return
     for ws in live:
         try:
             with session.begin_nested():
-                _one(session, kube, conf, ws)
-        except Exception as exc:  # noqa: BLE001
+                if managed_evaluation(ws):
+                    _managed_tick(session, conf, ws)
+                elif conf:
+                    _one(session, kube_for(session, conf), conf, ws)
+                else:
+                    _set(ws, error="agent hosting is not set up (PUT /api/v1/agents/hosting)")
+        except Exception as exc:
             logger.exception("hosting workspace %d failed", ws.id)
             _set(ws, error=str(exc)[:500])
+
+
+def _managed_tick(session: Session, conf: dict, ws: Workspace) -> None:
+    from app.workspaces import core
+
+    pinned = _state(ws).get("location")
+    if ws.status == St.RUNNING.value:
+        try:
+            kube, isolated = _arena_host(session, conf)
+            location = {key: isolated[key] for key in (
+                "namespace", "cluster", "gateway_ip", "api_url"
+            )}
+            if (pinned or ws.pod_applied) and pinned != location:
+                raise HostingRefused("Arena host changed during a run")
+        except Exception:
+            core.request_stop(session, ws, by="platform", reason="isolation")
+            _set(ws, error="Arena isolation unavailable")
+        else:
+            _set(ws, location=location)
+            try:
+                _one(session, kube, isolated, ws)
+            except Exception:
+                # A partial apply can leave a Secret or StatefulSet behind.
+                ws.pod_applied = True
+                core.request_stop(session, ws, by="platform", reason="hosting")
+                _set(ws, error="Arena hosting failed")
+                logger.exception("managed host failed for workspace %d", ws.id)
+            return
+    if not ws.pod_applied:
+        return
+    if not pinned:
+        _set(ws, error="untracked legacy pod; clean up on the original host")
+        return
+    # Continue cleanup against the original destination even after a settings change.
+    try:
+        kube = kube_for(session, pinned)
+        kube.delete("statefulset", name_of(ws))
+        kube.delete("secret", name_of(ws))
+    except Exception:
+        logger.exception("retry managed cleanup for workspace %d", ws.id)
+        return
+    _set(ws, applied=False, pod=None, removed_at=now().isoformat())
+    ws.pod_applied = False
+    core._event(session, ws, "agent_removed", status=ws.status)
 
 
 def _one(session: Session, kube, conf: dict[str, Any], ws: Workspace) -> None:
@@ -429,6 +567,12 @@ def _one(session: Session, kube, conf: dict[str, Any], ws: Workspace) -> None:
             if kind is None or not (kind.pod or {}).get("containers"):
                 _set(ws, error="the agent kind declares no pod")
                 return
+            if managed_evaluation(ws):
+                from app.workspaces.agent_manifest import export_agent
+
+                export_agent(kind, ws.agent.get("params", {}))
+                limits = {**ps.agent_hosting_settings(session), "require_digest_pin": True}
+                check_pod(kind.pod, limits=limits)
             token = core.issue_token(session, ws)
             secret, statefulset = manifests(session, ws, kind, conf, token)
             kube.apply([secret, statefulset])
@@ -466,9 +610,23 @@ def restart(session: Session, ws: Workspace) -> None:
     """The pod is deleted; its StatefulSet makes a new one on the same volume."""
     if not _state(ws).get("applied"):
         raise HostingRefused("the agent has no pod running")
+    if managed_evaluation(ws):
+        from app.workspaces import core
+
+        kube, conf = _arena_host(session, settings(session))
+        pinned = _state(ws).get("location")
+        if not pinned or any(conf[k] != v for k, v in pinned.items()):
+            raise HostingRefused("Arena host changed")
+        secret, _ = manifests(session, ws, _kind(session, ws), conf, core.issue_token(session, ws))
+        kube.apply([secret])
+        kube.delete("pod", f"{name_of(ws)}-0")
+        return
     kube_for(session, settings(session)).delete("pod", f"{name_of(ws)}-0")
 
 
 def logs(session: Session, ws: Workspace, tail: int = 200) -> str:
-    return kube_for(session, settings(session)).logs(
+    conf = _state(ws).get("location") if managed_evaluation(ws) else settings(session)
+    if not conf:
+        raise HostingRefused("no hosted pod location")
+    return kube_for(session, conf).logs(
         f"autotune/workspace={ws.id}", tail=tail)

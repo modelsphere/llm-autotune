@@ -673,6 +673,10 @@ class ClientApi(K8sApi):
                 resp = self._core.list_namespaced_service(self._ns, **kwargs)
             elif resource == "nodes":
                 resp = self._core.list_node(**kwargs)
+            elif resource == "networkpolicies":
+                return self._custom.list_namespaced_custom_object(
+                    "networking.k8s.io", "v1", self._ns, resource, **kwargs
+                )["items"]
             elif resource == "resourcequotas":
                 resp = self._core.list_namespaced_resource_quota(self._ns, **kwargs)
             elif resource == LLMSVC_RESOURCE:
@@ -874,7 +878,7 @@ def get_k8s_api(cluster: K8sClusterSettings | Any | None = None) -> K8sApi:
         )
     if cfg.is_default:
         return ClientApi(cfg) if mode == "client" else KubectlApi(cfg)
-    key = f"{mode}:{cfg.cache_key}"
+    key = f"{mode}:{cfg.cache_key}:{cfg.k8s_namespace}"
     hit = _transports.get(key)
     if hit is None:
         hit = ClientApi(cfg) if mode == "client" else KubectlApi(cfg)

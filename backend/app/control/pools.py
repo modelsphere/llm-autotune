@@ -1,0 +1,803 @@
+"""Strict Cluster -> Pool -> Node containment, unified placement pinning,
+multi-node / PP gang resolution, and shared pool preflight.
+
+Containment invariant:
+- Every Cluster owns a substrate `driver` ("k8s" | "ssh_docker").
+- Every Pool belongs to exactly one Cluster (`pool.cluster_id NOT NULL`) and
+  defines a homogeneous `gpu_type` plus shared multi-node interconnect settings
+  (`nccl_env`, `dist_port`, `extra_env`, `extra_volumes`) and PP gang topology
+  (`gang_mode`: "dynamic" | "explicit", `gang_groups`: ordered node lists).
+- Every Node belongs to exactly one Pool (`node.pool_id NOT NULL`). Moving a
+  node between pools in the same cluster is live-safe: in-flight runs finish
+  undisturbed while newly queued work picks from current pool membership.
+
+Unified placement pin:
+- `{pool_id, node_ids}`: `node_ids=[]` means any eligible node(s) in `pool_id`;
+  non-empty `node_ids` restricts placement to those exact nodes inside `pool_id`
+  (in rank order for multi-node / PP).
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.control.launch import MachineInfo, get_driver
+from app.control.orchestrator import allocations as alloc_book
+from app.control.orchestrator.lifecycle import (
+    accepts_new_work,
+    lease_expired,
+    node_has_live_session,
+    now,
+)
+from app.control.run_nodes import node_hosts_live_gang
+from app.db.models import (
+    TERMINAL_RUN_STATES,
+    Cluster,
+    Event,
+    GangMode,
+    Node,
+    NodeState,
+    Pool,
+    Run,
+    RunNode,
+)
+
+_DEFAULT_DRIVER = "ssh_docker"
+LEASE_WARNING_HORIZON = timedelta(hours=24)
+
+
+class PlacementRefused(ValueError):
+    def __init__(
+        self,
+        message: str,
+        problems: list[dict[str, str]] | None = None,
+        *,
+        code: str = "invalid",
+        status: int = 422,
+    ):
+        super().__init__(message)
+        self.problems = problems or []
+        self.code = code
+        self.status = status
+
+
+def effective_driver(node_or_pool: Node | Pool | Cluster) -> str:
+    if isinstance(node_or_pool, Cluster):
+        return (node_or_pool.driver or _DEFAULT_DRIVER).strip()
+    if isinstance(node_or_pool, Pool):
+        return (node_or_pool.driver or _DEFAULT_DRIVER).strip()
+    return (node_or_pool.driver or _DEFAULT_DRIVER).strip()
+
+
+# -- Lookup helpers ----------------------------------------------------------
+
+
+def resolve_cluster(session: Session, ref: int | str) -> Cluster | None:
+    if isinstance(ref, int) or str(ref).isdigit():
+        found = session.get(Cluster, int(str(ref)))
+        if found is not None:
+            return found
+    return session.scalars(select(Cluster).where(Cluster.name == str(ref))).first()
+
+
+def resolve_pool(session: Session, ref: int | str) -> Pool | None:
+    if isinstance(ref, int) or str(ref).isdigit():
+        found = session.get(Pool, int(str(ref)))
+        if found is not None:
+            return found
+    return session.scalars(select(Pool).where(Pool.name == str(ref))).first()
+
+
+def resolve_node(session: Session, ref: int | str) -> Node | None:
+    if isinstance(ref, int) or str(ref).isdigit():
+        found = session.get(Node, int(str(ref)))
+        if found is not None:
+            return found
+    return session.scalars(select(Node).where(Node.name == str(ref))).first()
+
+
+def load_nodes(session: Session, refs: list[int | str]) -> list[Node]:
+    """Resolve an ordered, deduplicated list of node IDs or names."""
+    seen: list[int | str] = []
+    for r in refs:
+        if isinstance(r, int):
+            if r not in seen:
+                seen.append(r)
+        else:
+            s = str(r).strip()
+            if s and s not in seen:
+                seen.append(s)
+    if not seen:
+        return []
+    out: list[Node] = []
+    missing: list[str] = []
+    seen_ids: set[int] = set()
+    for r in seen:
+        node = resolve_node(session, r)
+        if node is None:
+            missing.append(str(r))
+        elif node.id not in seen_ids:
+            seen_ids.add(node.id)
+            out.append(node)
+    if missing:
+        raise PlacementRefused(
+            f"unknown node(s): {', '.join(missing)}",
+            [{"path": "/nodes", "message": f"unknown: {', '.join(missing)}"}],
+            code="not_found",
+            status=404,
+        )
+    return out
+
+
+def pool_nodes(session: Session, pool_id: int, *, include_away: bool = True) -> list[Node]:
+    query = select(Node).where(Node.pool_id == pool_id).order_by(Node.name, Node.id)
+    if not include_away:
+        query = query.where(Node.state != NodeState.AWAY.value)
+    return list(session.scalars(query).all())
+
+
+# -- Unified placement resolution & hierarchical narrowing -------------------
+
+
+def resolve_placement(
+    session: Session,
+    *,
+    pool_ref: int | str | None = None,
+    node_refs: list[int | str] | None = None,
+    parent_pool_id: int | None = None,
+    parent_node_ids: list[int] | None = None,
+    allow_empty: bool = False,
+) -> tuple[Pool | None, list[Node]]:
+    """Validate and resolve a unified `{pool, nodes}` placement pin.
+
+    Enforces:
+    1. Strict containment: every pinned node must belong to `pool`.
+    2. Single-pool inference: if only `node_refs` is passed, every node must
+       belong to the same pool, which becomes the resolved `pool`.
+    3. Child narrowing: if `parent_pool_id` (and optionally `parent_node_ids`)
+       is set, the resolved placement may only match or narrow the parent pin.
+    """
+    pool: Pool | None = None
+    if pool_ref is not None and str(pool_ref).strip() != "":
+        pool = resolve_pool(session, pool_ref)
+        if pool is None:
+            raise PlacementRefused(
+                f"no pool {pool_ref!r}",
+                [{"path": "/pool", "message": "unknown"}],
+                code="not_found",
+                status=404,
+            )
+
+    nodes = load_nodes(session, list(node_refs or []))
+
+    if nodes:
+        node_pool_ids = {n.pool_id for n in nodes}
+        if len(node_pool_ids) > 1:
+            raise PlacementRefused(
+                "pinned nodes must all belong to the same pool",
+                [{"path": "/nodes", "message": "spans multiple pools"}],
+            )
+        inferred_pool_id = next(iter(node_pool_ids))
+        if pool is not None and pool.id != inferred_pool_id:
+            raise PlacementRefused(
+                f"pinned node(s) do not belong to pool {pool.name!r}",
+                [{"path": "/nodes", "message": f"outside pool {pool.name}"}],
+            )
+        if pool is None:
+            pool = session.get(Pool, inferred_pool_id)
+
+    if pool is None and parent_pool_id is not None:
+        pool = session.get(Pool, parent_pool_id)
+
+    if pool is None:
+        if allow_empty:
+            return None, []
+        raise PlacementRefused(
+            "placement requires a pool (or node(s) belonging to a pool)",
+            [{"path": "/pool", "message": "required"}],
+        )
+
+    # Hierarchical narrowing check
+    if parent_pool_id is not None and pool.id != parent_pool_id:
+        parent_pool = session.get(Pool, parent_pool_id)
+        pname = parent_pool.name if parent_pool else str(parent_pool_id)
+        raise PlacementRefused(
+            f"placement cannot widen outside parent pool {pname!r}",
+            [{"path": "/pool", "message": f"must be inside pool {pname}"}],
+        )
+    if parent_node_ids:
+        allowed = set(int(i) for i in parent_node_ids)
+        if not nodes:
+            # Inherit parent's node restriction when child did not narrow further
+            nodes = load_nodes(session, list(parent_node_ids))
+        else:
+            outside = [n.name for n in nodes if n.id not in allowed]
+            if outside:
+                raise PlacementRefused(
+                    f"node(s) {', '.join(outside)} are outside the parent's pinned node set",
+                    [{"path": "/nodes", "message": "outside parent pin"}],
+                )
+
+    return pool, nodes
+
+
+def resolve_placement_nodes(
+    session: Session,
+    *,
+    pool_id: int | None = None,
+    node_ids: list[int] | None = None,
+    gpu_type: str = "",
+    include_away: bool = False,
+) -> list[Node]:
+    """Resolve live candidate `Node` rows for a placement pin or GPU type.
+
+    Preserves explicit rank order when `node_ids` is non-empty. Deleted nodes
+    or nodes moved out of `pool_id` are skipped cleanly so live fleet edits
+    never break scheduling.
+    """
+    if node_ids:
+        ids = [int(i) for i in node_ids]
+        by_id = {
+            n.id: n
+            for n in session.scalars(select(Node).where(Node.id.in_(ids))).all()
+        }
+        nodes = [
+            by_id[i]
+            for i in ids
+            if i in by_id and (pool_id is None or by_id[i].pool_id == pool_id)
+        ]
+    elif pool_id is not None:
+        nodes = pool_nodes(session, pool_id, include_away=True)
+    else:
+        query = select(Node).join(Pool, Pool.id == Node.pool_id).order_by(Node.name, Node.id)
+        if gpu_type:
+            query = query.where(Pool.gpu_type == gpu_type)
+        nodes = list(session.scalars(query).all())
+
+    if gpu_type:
+        nodes = [n for n in nodes if (n.gpu_type or "") == gpu_type]
+    if not include_away:
+        nodes = [n for n in nodes if n.state != NodeState.AWAY.value]
+    return nodes
+
+
+# -- Multi-node / PP gang topology helpers -----------------------------------
+
+
+def validate_gang_groups(
+    session: Session,
+    pool_id: int | None,
+    gang_groups: list[dict[str, Any]],
+    *,
+    allowed_node_names: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Validate and normalize a pool's `gang_groups` list.
+
+    Each entry: `{"name": str, "nodes": list[str]}` with >= 2 unique nodes in
+    rank order (rank 0 = master), all belonging to this pool.
+    """
+    if allowed_node_names is None and pool_id is not None:
+        allowed_node_names = {n.name for n in pool_nodes(session, pool_id, include_away=True)}
+
+    cleaned: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(gang_groups or []):
+        if not isinstance(entry, dict):
+            raise PlacementRefused(
+                "each gang_group must be an object with 'name' and 'nodes'",
+                [{"path": f"/gang_groups/{idx}", "message": "invalid object"}],
+            )
+        gname = str(entry.get("name") or "").strip()
+        if not gname:
+            raise PlacementRefused(
+                "each gang_group requires a non-empty name",
+                [{"path": f"/gang_groups/{idx}/name", "message": "required"}],
+            )
+        if gname in seen_names:
+            raise PlacementRefused(
+                f"duplicate gang name {gname!r} in pool",
+                [{"path": f"/gang_groups/{idx}/name", "message": "duplicate"}],
+            )
+        seen_names.add(gname)
+
+        raw_nodes = [str(n).strip() for n in (entry.get("nodes") or []) if str(n).strip()]
+        deduped = list(dict.fromkeys(raw_nodes))
+        if len(deduped) != len(raw_nodes):
+            raise PlacementRefused(
+                f"gang {gname!r} lists a node more than once",
+                [{"path": f"/gang_groups/{idx}/nodes", "message": "duplicate node"}],
+            )
+        if len(deduped) < 2:
+            raise PlacementRefused(
+                f"gang {gname!r} needs at least 2 nodes",
+                [{"path": f"/gang_groups/{idx}/nodes", "message": "min 2 nodes"}],
+            )
+        if allowed_node_names is not None:
+            outside = [n for n in deduped if n not in allowed_node_names]
+            if outside:
+                raise PlacementRefused(
+                    f"gang {gname!r} references node(s) not in this pool: {', '.join(outside)}",
+                    [{"path": f"/gang_groups/{idx}/nodes", "message": "outside pool"}],
+                )
+        cleaned.append({"name": gname, "nodes": deduped})
+    return cleaned
+
+
+def pool_gangs(
+    session: Session, pool: Pool, *, size: int | None = None
+) -> list[tuple[str, list[Node]]]:
+    """Return declared `(gang_name, [Node, ...])` topologies in rank order."""
+    by_name = {n.name: n for n in pool_nodes(session, pool.id, include_away=True)}
+    out: list[tuple[str, list[Node]]] = []
+    for entry in pool.gang_groups or []:
+        gname = str(entry.get("name") or "").strip()
+        names = [str(x).strip() for x in (entry.get("nodes") or []) if str(x).strip()]
+        if not gname or len(names) < 2:
+            continue
+        if size is not None and len(names) != size:
+            continue
+        if all(nm in by_name for nm in names):
+            out.append((gname, [by_name[nm] for nm in names]))
+    return out
+
+
+def node_blockers(session: Session, node: Node) -> list[str]:
+    """Why this node could not join a multi-node gang starting right now."""
+    blockers: list[str] = []
+    if node.needs_attention:
+        blockers.append(
+            f"{node.name} is quarantined"
+            + (f": {node.attention_reason}" if node.attention_reason else "")
+        )
+    if node.state == NodeState.AWAY.value:
+        blockers.append(f"{node.name} is not leased")
+    elif not accepts_new_work(node):
+        blockers.append(f"{node.name} is being handed back")
+    if lease_expired(node):
+        blockers.append(f"{node.name}'s lease is past due")
+    if node_has_live_session(session, node):
+        blockers.append(f"{node.name} is hosting a policy session")
+    if node_hosts_live_gang(session, node.id):
+        blockers.append(f"{node.name} is already part of a live multi-node run")
+    if alloc_book.held_on(session, node):
+        blockers.append(f"{node.name} is held by an allocation")
+    live = session.scalars(
+        select(Run)
+        .where(
+            Run.id.in_(select(RunNode.run_id).where(RunNode.node_id == node.id)),
+            Run.status.not_in([state.value for state in TERMINAL_RUN_STATES]),
+        )
+        .limit(1)
+    ).first()
+    if live is not None:
+        blockers.append(f"{node.name} is running work")
+    return blockers
+
+
+def gang_blockers(session: Session, nodes: list[Node]) -> list[str]:
+    out: list[str] = []
+    for n in nodes:
+        out.extend(node_blockers(session, n))
+    return out
+
+
+def gang_lease_warnings(nodes: list[Node]) -> list[str]:
+    warnings: list[str] = []
+    horizon = datetime.now(UTC) + LEASE_WARNING_HORIZON
+    for node in nodes:
+        due = node.lease_due_at
+        if due is None:
+            continue
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=UTC)
+        if due <= horizon:
+            warnings.append(
+                f"{node.name}'s lease is due {due:%Y-%m-%d %H:%M} UTC — a run that "
+                "spans the gang is cut short when any member goes back"
+            )
+    return warnings
+
+
+def resolve_gang_candidates(
+    session: Session,
+    pool: Pool,
+    *,
+    nodes_count: int,
+    pinned_node_ids: list[int] | None = None,
+    gang_name: str = "",
+) -> list[tuple[str, list[Node]]]:
+    """Return candidate ordered `(gang_name, [Node, ...])` tuples of length `nodes_count`.
+
+    Resolution order:
+    1. Explicit `pinned_node_ids`: exact ordered nodes (must have `len >= nodes_count`).
+    2. Explicit `gang_name`: the named topology in `pool.gang_groups`.
+    3. `pool.gang_mode == "explicit"`: declared `gang_groups` of length `nodes_count`.
+    4. `pool.gang_mode == "dynamic"`: declared `gang_groups` of length `nodes_count`
+       first (preferred topologies), followed by a dynamic tuple of `nodes_count`
+       currently-idle nodes in the pool.
+    """
+    if nodes_count < 2:
+        return []
+
+    if pinned_node_ids:
+        pinned = resolve_placement_nodes(
+            session, pool_id=pool.id, node_ids=pinned_node_ids, include_away=True
+        )
+        if len(pinned) == nodes_count:
+            return [(gang_name, pinned)]
+        if len(pinned) > nodes_count:
+            idle_pinned = [n for n in pinned if not node_blockers(session, n)]
+            if len(idle_pinned) >= nodes_count:
+                return [(gang_name, idle_pinned[:nodes_count])]
+            return [(gang_name, pinned[:nodes_count])]
+        return []
+
+    declared = pool_gangs(session, pool, size=nodes_count)
+    if gang_name:
+        return [(g, ns) for g, ns in declared if g == gang_name]
+
+    if (pool.gang_mode or GangMode.DYNAMIC.value) == GangMode.EXPLICIT.value:
+        return declared
+
+    # Dynamic mode: try preferred declared gangs first, then any N idle nodes in the pool
+    candidates = list(declared)
+    all_nodes = pool_nodes(session, pool.id, include_away=False)
+    idle = [n for n in all_nodes if not node_blockers(session, n)]
+    if len(idle) >= nodes_count:
+        picked = idle[:nodes_count]
+        picked_ids = [n.id for n in picked]
+        if not any([n.id for n in ns] == picked_ids for _, ns in candidates):
+            candidates.append(("", picked))
+    elif not candidates and len(all_nodes) >= nodes_count:
+        candidates.append(("", all_nodes[:nodes_count]))
+    return candidates
+
+
+# -- Pool & Node CRUD helpers ------------------------------------------------
+
+
+def create_pool(
+    session: Session,
+    *,
+    cluster_ref: int | str,
+    name: str,
+    gpu_type: str = "",
+    node_selector: str = "",
+    gang_mode: str = GangMode.DYNAMIC.value,
+    gang_groups: list[dict[str, Any]] | None = None,
+    nccl_env: dict[str, Any] | None = None,
+    dist_port: int = 0,
+    extra_env: dict[str, Any] | None = None,
+    extra_volumes: dict[str, Any] | None = None,
+    description: str = "",
+    actor: str = "",
+) -> Pool:
+    clean_name = name.strip()
+    if not clean_name:
+        raise PlacementRefused("a pool needs a name", [{"path": "/name", "message": "required"}])
+    cluster = resolve_cluster(session, cluster_ref)
+    if cluster is None:
+        raise PlacementRefused(
+            f"no cluster {cluster_ref!r}",
+            [{"path": "/cluster_id", "message": "unknown cluster"}],
+            code="not_found",
+            status=404,
+        )
+    if session.scalars(select(Pool).where(Pool.name == clean_name)).first():
+        raise PlacementRefused(
+            f"pool {clean_name!r} already exists",
+            [{"path": "/name", "message": "already exists"}],
+            code="conflict",
+            status=409,
+        )
+    mode = (gang_mode or GangMode.DYNAMIC.value).strip()
+    if mode not in {m.value for m in GangMode}:
+        raise PlacementRefused(
+            f"gang_mode must be 'dynamic' or 'explicit', got {mode!r}",
+            [{"path": "/gang_mode", "message": "invalid"}],
+        )
+    validated_gangs = validate_gang_groups(
+        session, None, list(gang_groups or []), allowed_node_names=set()
+    )
+    pool = Pool(
+        cluster_id=cluster.id,
+        name=clean_name,
+        gpu_type=gpu_type.strip(),
+        node_selector=node_selector.strip(),
+        gang_mode=mode,
+        gang_groups=validated_gangs,
+        nccl_env=dict(nccl_env or {}),
+        dist_port=int(dist_port or 0),
+        extra_env=dict(extra_env or {}),
+        extra_volumes=dict(extra_volumes or {}),
+        description=description.strip(),
+        created_by=actor[:128],
+    )
+    session.add(pool)
+    session.flush()
+    session.add(
+        Event(
+            actor=actor or "system",
+            kind="pool_created",
+            payload={"pool": pool.name, "cluster": cluster.name, "gpu_type": pool.gpu_type},
+        )
+    )
+    session.flush()
+    return pool
+
+
+def move_node_to_pool(
+    session: Session, node: Node, target_pool: Pool, *, actor: str = ""
+) -> Node:
+    """Move a node to another Pool within the same Cluster (live-safe)."""
+    current_pool = session.get(Pool, node.pool_id)
+    if current_pool is not None and current_pool.cluster_id != target_pool.cluster_id:
+        raise PlacementRefused(
+            f"cannot move node {node.name!r} across clusters "
+            f"({current_pool.cluster_id} -> {target_pool.cluster_id})",
+            [{"path": "/pool_id", "message": "different cluster"}],
+        )
+    old_pool_name = current_pool.name if current_pool is not None else ""
+    if current_pool is not None and current_pool.id != target_pool.id:
+        # Prune the moved node from any gang_groups on its old pool
+        updated_gangs = []
+        for g in current_pool.gang_groups or []:
+            remaining = [nm for nm in (g.get("nodes") or []) if nm != node.name]
+            if len(remaining) >= 2:
+                updated_gangs.append({"name": g["name"], "nodes": remaining})
+        current_pool.gang_groups = updated_gangs
+    node.pool_id = target_pool.id
+    node.pool = target_pool
+    node.updated_at = now()
+    session.add(
+        Event(
+            actor=actor or "system",
+            kind="node_moved_pool",
+            payload={"node": node.name, "from_pool": old_pool_name, "to_pool": target_pool.name},
+        )
+    )
+    session.flush()
+    return node
+
+
+# -- Serialization & Preflight -----------------------------------------------
+
+
+def _busy_by_node(session: Session, node_ids: list[int]) -> dict[int, int]:
+    if not node_ids:
+        return {}
+    busy: dict[int, int] = {}
+    for rn in session.scalars(
+        select(RunNode)
+        .join(Run, Run.id == RunNode.run_id)
+        .where(
+            RunNode.node_id.in_(node_ids),
+            Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
+        )
+    ).all():
+        if rn.node_id is not None:
+            busy[rn.node_id] = busy.get(rn.node_id, 0) + len(rn.gpu_indices or [])
+    return busy
+
+
+def node_summary(
+    session: Session, node: Node, *, busy_map: dict[int, int] | None = None
+) -> dict[str, Any]:
+    busy = busy_map if busy_map is not None else _busy_by_node(session, [node.id])
+    held = len(alloc_book.taken_on(session, node))
+    in_use = max(busy.get(node.id, 0), held)
+    ready = (
+        node.state != NodeState.AWAY.value
+        and not node.needs_attention
+        and accepts_new_work(node)
+        and not lease_expired(node)
+    )
+    return {
+        "id": node.id,
+        "pool_id": node.pool_id,
+        "pool_name": node.pool.name if node.pool is not None else "",
+        "cluster_id": node.cluster_id,
+        "cluster_name": (
+            node.pool.cluster.name
+            if node.pool is not None and node.pool.cluster is not None
+            else ""
+        ),
+        "name": node.name,
+        "host": node.host,
+        "data_host": node.data_host or "",
+        "nccl_ifname": node.nccl_ifname or "",
+        "gpu_type": node.gpu_type,
+        "gpu_count": int(node.gpu_count or 0),
+        "capacity_issue": node.capacity_issue,
+        "node_gpu_total": node.node_gpu_total,
+        "gpus_free": max(0, int(node.gpu_count or 0) - in_use),
+        "gpus_busy": in_use,
+        "gpu_free": node.gpu_free,
+        "node_count": node.node_count,
+        "node_gpu_max": node.node_gpu_max,
+        "capacity_checked_at": node.capacity_checked_at,
+        "launch_kind": (
+            node.pool.cluster.workload_kind if node.driver == "k8s" else node.driver
+        ),
+        "driver": node.driver,
+        "node_selector": node.node_selector or "",
+        "state": node.state,
+        "ready": ready,
+        "needs_attention": bool(node.needs_attention),
+        "attention_reason": node.attention_reason or "",
+        "lease_state": node.lease_state,
+        "lease_holder": node.lease_holder or "",
+        "lease_due_at": node.lease_due_at.isoformat() if node.lease_due_at else None,
+        "notes": node.notes or "",
+    }
+
+
+def pool_out(session: Session, pool: Pool) -> dict[str, Any]:
+    nodes = pool_nodes(session, pool.id, include_away=True)
+    busy = _busy_by_node(session, [n.id for n in nodes])
+    out_nodes = [node_summary(session, n, busy_map=busy) for n in nodes]
+    gangs_out = []
+    for gname, gnodes in pool_gangs(session, pool):
+        blockers = gang_blockers(session, gnodes)
+        gangs_out.append({
+            "name": gname,
+            "nodes": [n.name for n in gnodes],
+            "node_ids": [n.id for n in gnodes],
+            "size": len(gnodes),
+            "deployable": not blockers,
+            "blockers": blockers,
+            "lease_warnings": gang_lease_warnings(gnodes),
+        })
+    cluster = pool.cluster or session.get(Cluster, pool.cluster_id)
+    return {
+        "id": str(pool.id),
+        "pool_id": pool.id,
+        "cluster_id": pool.cluster_id,
+        "cluster_name": cluster.name if cluster is not None else "",
+        "name": pool.name,
+        "gpu_type": pool.gpu_type or "",
+        "driver": (cluster.driver if cluster is not None else "") or _DEFAULT_DRIVER,
+        "node_selector": pool.node_selector or "",
+        "gang_mode": pool.gang_mode or GangMode.DYNAMIC.value,
+        "gang_groups": list(pool.gang_groups or []),
+        "gangs": gangs_out,
+        "nccl_env": dict(pool.nccl_env or {}),
+        "dist_port": int(pool.dist_port or 0),
+        "extra_env": dict(pool.extra_env or {}),
+        "extra_volumes": dict(pool.extra_volumes or {}),
+        "description": pool.description or "",
+        "node_count": len(out_nodes),
+        "ready_count": sum(1 for n in out_nodes if n["ready"]),
+        "nodes": out_nodes,
+        "created_by": pool.created_by or "",
+        "created_at": pool.created_at.isoformat() if pool.created_at else None,
+        "updated_at": pool.updated_at.isoformat() if pool.updated_at else None,
+    }
+
+
+def preflight_pool(
+    nodes: list[Node],
+    *,
+    model_path: str = "",
+    images: list[str] | tuple[str, ...] = (),
+    min_cards: int = 0,
+) -> dict[str, Any]:
+    """Run preconditions across every candidate node in a pool (or node pin):
+    strict homogeneity check, availability/lease health, card capacity, model
+    weights presence, and configured images."""
+    pool_ids = {n.pool_id for n in nodes}
+    homogeneous = len(pool_ids) <= 1
+    homogeneity_error = "" if homogeneous else "candidate nodes span multiple pools"
+
+    image_probe = next((img.strip() for img in images if str(img).strip()), "")
+    rows: list[dict[str, Any]] = []
+    for n in nodes:
+        checks: list[dict[str, Any]] = []
+        if n.state == NodeState.AWAY.value:
+            checks.append({"key": "availability", "status": "fail", "detail": "node is away"})
+        elif n.needs_attention:
+            checks.append({
+                "key": "availability",
+                "status": "fail",
+                "detail": f"quarantined: {n.attention_reason or 'needs attention'}",
+            })
+        elif not accepts_new_work(n):
+            checks.append({
+                "key": "availability",
+                "status": "fail",
+                "detail": "draining for hand-back",
+            })
+        elif lease_expired(n):
+            checks.append({
+                "key": "availability",
+                "status": "fail",
+                "detail": "lease hand-over is past due",
+            })
+        else:
+            checks.append({"key": "availability", "status": "pass", "detail": "ready for work"})
+
+        if min_cards > 0:
+            if n.gpu_count >= min_cards:
+                checks.append({
+                    "key": "capacity",
+                    "status": "pass",
+                    "detail": f"holds {n.gpu_count}x {n.gpu_type or 'card'} (needs {min_cards})",
+                })
+            else:
+                checks.append({
+                    "key": "capacity",
+                    "status": "fail",
+                    "detail": f"holds {n.gpu_count} card(s), needs {min_cards}",
+                })
+
+        if model_path:
+            try:
+                driver = get_driver(effective_driver(n), cluster_id=n.cluster_id)
+                probe_nodes = driver.model_presence(
+                    MachineInfo.of(n), image=image_probe, model_path=model_path
+                )
+                answers = [p.get("present") for p in probe_nodes]
+                if any(a is True for a in answers):
+                    checks.append({
+                        "key": "weights",
+                        "status": "pass",
+                        "detail": f"{model_path} present",
+                    })
+                elif answers and all(a is False for a in answers):
+                    checks.append({
+                        "key": "weights",
+                        "status": "fail",
+                        "detail": f"{model_path} not found on node",
+                    })
+                else:
+                    checks.append({
+                        "key": "weights",
+                        "status": "warn",
+                        "detail": f"could not confirm {model_path} presence",
+                    })
+            except Exception as exc:  # noqa: BLE001
+                checks.append({
+                    "key": "weights",
+                    "status": "warn",
+                    "detail": f"weights check error: {str(exc)[:200]}",
+                })
+
+        if images:
+            drv = effective_driver(n)
+            if drv == "k8s":
+                checks.append({
+                    "key": "images",
+                    "status": "pass",
+                    "detail": f"{len(images)} image(s) pulled cluster-side by k8s",
+                })
+            else:
+                checks.append({
+                    "key": "images",
+                    "status": "pass",
+                    "detail": f"{len(images)} image(s) configured for {drv}",
+                })
+
+        node_ok = all(c["status"] != "fail" for c in checks)
+        rows.append({
+            "node": n.name,
+            "node_id": n.id,
+            "pool_id": n.pool_id,
+            "gpu_type": n.gpu_type,
+            "gpu_count": int(n.gpu_count or 0),
+            "driver": effective_driver(n),
+            "ok": node_ok,
+            "checks": checks,
+        })
+
+    any_ready = any(r["ok"] for r in rows)
+    return {
+        "ok": homogeneous and bool(rows) and any_ready,
+        "all_ok": homogeneous and bool(rows) and all(r["ok"] for r in rows),
+        "homogeneous": homogeneous,
+        "homogeneity_error": homogeneity_error,
+        "nodes": rows,
+    }

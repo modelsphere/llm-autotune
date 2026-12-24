@@ -10,12 +10,11 @@ import pytest_asyncio
 from alembic import command
 from alembic.config import Config
 from app import plugins
-from app.control.machine_pools import create_pool
 from app.control.orchestrator.supervisor import Supervisor
 from app.control.recipe.legacy import from_fields
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Allocation, Machine, MachineState, User, UserRole
+from app.db.models import Cluster, Node, NodeState, Pool, User, UserRole, Workspace
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from autotune_hub.public import (
@@ -35,6 +34,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from autotune_arena.models import (
+    ArenaAgentCheck,
     ArenaBase,
     ArenaRun,
     ArenaRunStatus,
@@ -70,29 +70,39 @@ class _ScoringEvaluator(StubEvaluator):
 
 
 def _build_app():
+    from app.api import auth as auth_api
+    from app.api import clusters as clusters_api
     from app.api import settings as settings_api
     from app.api import v1
     from app.api.v1 import configs as v1_configs
     from app.api.v1 import jobs as v1_jobs
     from app.api.v1 import llm_proxy as v1_llm_proxy
-    from app.api.v1 import machine_pools as v1_machine_pools
+    from app.api.v1 import nodes as v1_nodes
+    from app.api.v1 import pools as v1_pools
     from app.api.v1 import workspaces as v1_workspaces
     from autotune_hub import plugin as hub_plugin
 
     test_app = FastAPI()
     v1.install(test_app)
+    test_app.include_router(auth_api.router, prefix="/api")
     test_app.include_router(settings_api.router, prefix="/api")
+    test_app.include_router(clusters_api.router, prefix="/api/v1")
     test_app.include_router(v1_configs.router, prefix="/api/v1")
     test_app.include_router(v1_jobs.router, prefix="/api/v1")
     test_app.include_router(v1_workspaces.router, prefix="/api/v1")
     test_app.include_router(v1_llm_proxy.router, prefix="/api/v1")
-    test_app.include_router(v1_machine_pools.router, prefix="/api/v1")
+    test_app.include_router(v1_pools.router, prefix="/api/v1")
+    test_app.include_router(v1_nodes.router, prefix="/api/v1")
     plugins.mount(test_app, [hub_plugin, arena_plugin], "/api")
     return test_app, [hub_plugin, arena_plugin]
 
 
 @pytest_asyncio.fixture
 async def stack(monkeypatch, tmp_path):
+    from app.workspaces import hosting
+
+    host = FakeHost()
+    monkeypatch.setattr(hosting, "kube_for", lambda *args: host)
     from app.evaluation.llmbench import LLMBenchClient
 
     def _offline(self):
@@ -122,26 +132,65 @@ async def stack(monkeypatch, tmp_path):
         admin = User(id=1, username="admin", password_hash="x", role=UserRole.ADMIN.value)
         alice = User(id=2, username="alice", password_hash="x", role=UserRole.USER.value)
         s.add_all([admin, alice])
-        # CPU mock-engine machine for Option B smoke checks + H100 pool for Tournament runs
-        s.add(Machine(id=1, name="mock-cpu", host="127.0.0.1", gpu_count=0, gpu_type="CPU",
-                      state=MachineState.AVAILABLE.value))
-        s.add(Machine(id=2, name="h100-1", host="10.0.0.1", gpu_count=8, gpu_type="H100",
-                      state=MachineState.AVAILABLE.value))
-        s.add(Machine(id=3, name="h100-2", host="10.0.0.2", gpu_count=8, gpu_type="H100",
-                      state=MachineState.AVAILABLE.value))
+        # Strict Cluster -> Pool -> Node hierarchy
+        cl = Cluster(id=1, name="ssh-lab", driver="ssh_docker")
+        s.add(cl)
+        s.add(Cluster(id=2, name="arena-host", driver="k8s", namespace="ordinary"))
         s.flush()
-        pool = create_pool(s, name="arena-h100", machine_names=["h100-1", "h100-2"])
+        cpu_pool = Pool(id=1, name="mock-cpu-pool", cluster_id=cl.id, gpu_type="CPU")
+        pool = Pool(id=2, name="arena-h100", cluster_id=cl.id, gpu_type="H100")
+        s.add_all([cpu_pool, pool])
+        s.flush()
+        s.add(
+            Node(
+                id=1,
+                name="mock-cpu",
+                pool_id=cpu_pool.id,
+                host="127.0.0.1",
+                gpu_count=0,
+                state=NodeState.AVAILABLE.value,
+            )
+        )
+        s.add(
+            Node(
+                id=2,
+                name="h100-1",
+                pool_id=pool.id,
+                host="10.0.0.1",
+                gpu_count=8,
+                state=NodeState.AVAILABLE.value,
+            )
+        )
+        s.add(
+            Node(
+                id=3,
+                name="h100-2",
+                pool_id=pool.id,
+                host="10.0.0.2",
+                gpu_count=8,
+                state=NodeState.AVAILABLE.value,
+            )
+        )
+        s.flush()
 
         cfg_base = ledger_configs.record(
             s,
-            from_fields(engine="sglang", image="sglang:v1", served_model_name="qwen",
-                        engine_args={"tp": 2, "mem-fraction-static": 0.85}),
+            from_fields(
+                engine="sglang",
+                image="sglang:v1",
+                served_model_name="qwen",
+                engine_args={"tp": 2, "mem-fraction-static": 0.85},
+            ),
             model="Qwen/Qwen2.5-7B",
         )
         cfg_tuned = ledger_configs.record(
             s,
-            from_fields(engine="sglang", image="sglang:v1", served_model_name="qwen",
-                        engine_args={"tp": 2, "mem-fraction-static": 0.92}),
+            from_fields(
+                engine="sglang",
+                image="sglang:v1",
+                served_model_name="qwen",
+                engine_args={"tp": 2, "mem-fraction-static": 0.92},
+            ),
             model="Qwen/Qwen2.5-7B",
         )
 
@@ -155,7 +204,7 @@ async def stack(monkeypatch, tmp_path):
             model_path="/models/qwen",
             precision="fp8",
             gpu_type="H100",
-            machine_pool_id=pool.id,
+            pool_id=pool.id,
             images=[{"engine": "sglang", "image": "sglang:v1"}],
             slo={"ttft_ms": 500, "ttft_percentile": "p50", "min_request_output_tps": 20},
             benchmark_slug="bh-qwen-h100",
@@ -196,7 +245,7 @@ async def stack(monkeypatch, tmp_path):
             benchmark_slug="bh-qwen-h100",
             benchmark_config_hash="hash_v1",
             target_metric=METRIC,
-            metrics={METRIC: 100.0, "gpqa.accuracy": 0.62},
+            metrics={METRIC: 100.0, "gpqa.accuracy": 0.96},
             objective_value=100.0,
             feasible=True,
             passed=True,
@@ -216,7 +265,7 @@ async def stack(monkeypatch, tmp_path):
             model_path="/models/qwen",
             precision="fp8",
             gpu_type="H100",
-            machine_pool_id=pool.id,
+            pool_id=pool.id,
             images=[{"engine": "sglang", "image": "sglang:v1"}],
             slo={"ttft_ms": 500, "ttft_percentile": "p50", "min_request_output_tps": 20},
             benchmark_slug="bh-qwen-fresh",
@@ -253,27 +302,139 @@ async def stack(monkeypatch, tmp_path):
     sync_eng.dispose()
 
 
+def hosted(kind, version):
+    return {
+        "kind": kind,
+        "version": version,
+        "hosting": "hosted",
+        "contract": "1",
+        "image": "registry.test/agent@sha256:" + "a" * 64,
+    }
+
+
+ARENA_HOST = {
+    "namespace": "arena-agents",
+    "api_url": "https://agents.example.test/api/v1",
+    "gateway_ip": "192.0.2.10",
+    "cni_verified": True,
+}
+
+
+class FakeHost:
+    def __init__(self):
+        from pathlib import Path
+
+        import yaml
+
+        fixture = Path(__file__).resolve().parents[4] / "deploy/arena/network-policy.yaml"
+        self.policies = list(yaml.safe_load_all(fixture.read_text()))
+        self.objects = {}
+
+    def list(self, resource):
+        assert resource == "networkpolicies"
+        return self.policies
+
+    def apply(self, items):
+        for i in items:
+            self.objects[i["kind"].lower(), i["metadata"]["name"]] = i
+
+    def delete(self, resource, name):
+        self.objects.pop((resource, name), None)
+
+    def get(self, resource, name):
+        return self.objects.get((resource, name))
+
+
 @pytest.mark.asyncio
-async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
+@pytest.mark.parametrize("dual", [False, True], ids=["single", "dual"])
+async def test_smoke_check_enrollment_hosted_scoring_and_handoff(stack, monkeypatch, dual):
+    from app.workspaces import hosting
+
+    kube = FakeHost()
+
+    def isolated_kube(session, conf):
+        assert conf["namespace"] == ARENA_HOST["namespace"]
+        return kube
+
+    monkeypatch.setattr(hosting, "kube_for", isolated_kube)
+
+    def pod_token(wid, depth):
+        secret = kube.objects["secret", f"agent-ws{wid}"]["stringData"]
+        assert secret["token"] == secret["llm_api_key"]
+        pod = kube.objects["statefulset", f"agent-ws{wid}"]["spec"]["template"]["spec"]
+        env = {v["name"]: v.get("value") for v in pod["containers"][0]["env"]}
+        assert env["DEPTH"] == str(depth)
+        assert len(pod["containers"]) == (2 if dual else 1)
+        if dual:
+            sidecar = pod["containers"][1]
+            assert sidecar["image"].endswith("b" * 64)
+            assert sidecar["volumeMounts"][0]["subPath"] == "shared"
+            assert not sidecar["env"]
+        assert env["AUTOTUNE_API"] == ARENA_HOST["api_url"]
+        assert env["LLM_BASE_URL"] == ARENA_HOST["api_url"] + "/llm-proxy"
+        assert pod["hostAliases"][0]["ip"] == ARENA_HOST["gateway_ip"]
+        assert pod["dnsPolicy"] == "None"
+        assert not pod["automountServiceAccountToken"]
+        return {"Authorization": "Bearer " + secret["token"]}
+
     c, admin, alice, sup = stack["client"], stack["admin"], stack["alice"], stack["sup"]
 
-    # Configure Option B smoke-check machine in Arena settings
-    r = await c.put(
-        "/api/settings/categories/arena",
-        headers=admin,
-        json={
-            "smoke_check_machine": "mock-cpu",
-            "smoke_check_benchmark_slug": "autotune-quickstart-v1",
-        },
-    )
-    assert r.status_code == 200
+    from app.evaluation.llmbench import LLMBenchClient
+    from app.workspaces.core import target_document
 
-    # Alice registers an external TuningAgent
-    r = await c.post(
-        "/api/v1/agents",
-        headers=alice,
-        json={"kind": "alice-opt", "version": "1.0", "contract": "1", "hosting": "external"},
+    def check_template(client, slug):
+        assert slug == "autotune-quickstart-v1"
+        return {
+            "id": 11, "created_by_user_id": 7, "is_locked": True,
+            "config_hash": "checked_hash", "group_tags": ["llm-autotune"],
+        }
+
+    monkeypatch.setattr(LLMBenchClient, "get_benchmark", check_template)
+    monkeypatch.setattr(LLMBenchClient, "whoami", lambda self: {"id": 7})
+    launched = []
+    launch = sup.driver.launch
+
+    def capture(spec):
+        launched.append(spec)
+        return launch(spec)
+
+    monkeypatch.setattr(sup.driver, "launch", capture)
+    r = await c.put(
+        "/api/settings/categories/arena", headers=admin, json={"default_max_concurrent_runs": 7}
     )
+    assert r.is_success
+
+    setup = await c.put(
+        "/api/v1/agents/hosting",
+        json={"cluster": 2, "namespace": "test",
+              "api_url": "http://test/api/v1", "arena": ARENA_HOST},
+        headers=admin,
+    )
+    assert setup.is_success, setup.text
+    for spec in (
+        {"kind": "ext", "version": "1", "contract": "1", "hosting": "external"},
+        {**hosted("tag", "1"), "image": "reg.test/agent:latest"},
+    ):
+        registered = await c.post("/api/v1/agents", headers=alice, json=spec)
+        assert registered.status_code == 201, registered.text
+        refused = await c.post(f"/api/v1/arena/agents/{spec['kind']}/1/check", headers=alice)
+        assert refused.status_code == 422
+    spec = {**hosted("alice-opt", "1.0"), "params": {"depth": {"default": 2, "max": 4}}}
+    if dual:
+        spec["schema_version"] = "2"
+        spec["pod"] = {"containers": [
+            {"name": "runtime", "image": spec.pop("image"),
+             "env": {"AUTOTUNE_API": "{api}", "AUTOTUNE_WORKSPACE": "{workspace}",
+                     "AUTOTUNE_TOKEN": "{token}", "LLM_BASE_URL": "{llm.base_url}",
+                     "DEPTH": "{params.depth}"},
+             "mounts": {"/work": "shared"}},
+            {"name": "helper", "image": "registry.test/helper@sha256:" + "b" * 64,
+             "mounts": {"/work": "shared"}},
+        ]}
+        r = await c.post("/api/v1/agents/import", headers=alice, json=spec)
+    else:
+        spec["env"] = {"DEPTH": "{params.depth}"}
+        r = await c.post("/api/v1/agents", headers=alice, json=spec)
     assert r.status_code == 201, r.text
 
     # Admin creates and opens a Tournament, adopting qwen-h100
@@ -285,10 +446,11 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
             "name": "Spring 2026 Arena",
             "budget": {"max_gpus": 2, "wall_clock_hours": 1.0, "llm_tokens": 100000},
             "rules": {"hands_off": True, "hub_handoff": "approve"},
-            "machine_pool": "arena-h100",
+            **({"pool": "arena-h100", "nodes": ["h100-2"]} if dual else {}),
         },
     )
     assert r.status_code == 201, r.text
+    assert r.json()["schedule"]["max_concurrent_runs"] == 7
     open_r = await c.post("/api/v1/arena/tournaments/spring-2026/open", headers=admin)
     assert open_r.status_code == 200
     r = await c.post(
@@ -307,16 +469,45 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
     )
     assert r.status_code == 409
 
-    # Trigger Option B 0-GPU smoke check & claim it as external runner
-    r = await c.post("/api/v1/arena/agents/alice-opt/1.0/check", headers=alice)
-    assert r.status_code == 202
-    claim = (await c.post("/api/v1/arena/agents/alice-opt/claim", headers=alice, json={})).json()
-    assert claim["claimed"] is True
-    assert claim["work"]["kind"] == "smoke_check"
-    sm_ws = claim["work"]["workspace_id"]
-    sm_hdr = {"Authorization": f"Bearer {claim['work']['workspace_token']}"}
-
-    sup.tick()  # allocation held on mock-cpu -> running
+    denied = await c.post(
+        "/api/v1/arena/tournaments/spring-2026/enrollments",
+        headers=admin,
+        json={"agent_kind": "alice-opt", "agent_version": "1.0", "skip_smoke_check": True},
+    )
+    assert denied.status_code == 409
+    check_path = "/api/v1/arena/agents/alice-opt/1.0/check"
+    assert (await c.post(check_path, headers=alice)).status_code == 422
+    check_path += "?tournament=spring-2026"
+    r = await c.post(check_path, headers=alice)
+    assert r.status_code == 202, r.text
+    assert r.json()["tournament_slug"] == "spring-2026"
+    assert (await c.post(check_path, headers=alice)).status_code == 429
+    good = kube.policies
+    for bad in ([], good[:1], [*good, {"spec": {}}]):
+        kube.policies = bad
+        sup.tick()
+        with stack["factory"]() as s:
+            chk = s.scalar(select(ArenaAgentCheck))
+            assert chk.status == "queued" and not chk.workspace_id
+        assert not kube.objects
+    kube.policies = good
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        chk = s.scalar(select(ArenaAgentCheck))
+        assert chk.workspace_id, chk.error
+        sm_ws = chk.workspace_id
+        workspace = s.get(Workspace, sm_ws)
+        assert target_document(s, workspace)["benchmark"] == {
+            "id": "autotune-quickstart-v1", "benchmark_hash": "checked_hash",
+        }
+        assert workspace.grant["cards_per_node"] == 0
+        assert workspace.grant["pool_id"] == 2
+        if dual:
+            assert workspace.grant["node_ids"] == [3]
+        sm_config = workspace.search["start"]
+        assert str(sm_config) != stack["cfg_base"]
+    sm_hdr = pod_token(sm_ws, 2)
     hb_r = await c.post(
         f"/api/v1/workspaces/{sm_ws}/agent/heartbeat",
         headers=sm_hdr,
@@ -326,14 +517,12 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
     job_r = await c.post(
         f"/api/v1/workspaces/{sm_ws}/jobs",
         headers=sm_hdr,
-        json={"config": stack["cfg_base"]},
+        json={"config": sm_config},
     )
     assert job_r.status_code == 202
     for _ in range(5):
         sup.tick()
-    res_items = (
-        await c.get(f"/api/v1/workspaces/{sm_ws}/results", headers=sm_hdr)
-    ).json()["items"]
+    res_items = (await c.get(f"/api/v1/workspaces/{sm_ws}/results", headers=sm_hdr)).json()["items"]
     assert res_items
     decl_r = await c.post(
         f"/api/v1/workspaces/{sm_ws}/results/{res_items[0]['id']}/declare",
@@ -345,54 +534,109 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
         sup.tick()
     stop_r = await c.post(f"/api/v1/workspaces/{sm_ws}/stop", headers=sm_hdr)
     assert stop_r.status_code == 202
+    assert (await c.get(f"/api/v1/workspaces/{sm_ws}", headers=sm_hdr)).status_code == 401
     for _ in range(3):
         sup.tick()
 
     checks = (await c.get("/api/v1/arena/agents/alice-opt/1.0/checks", headers=alice)).json()
     assert checks["verified"] is True
     assert checks["items"][0]["status"] == "passed"
+    assert checks["items"][0]["tournament_slug"] == "spring-2026"
+    assert launched
+    for spec in launched:
+        assert spec.machine.name == ("h100-2" if dual else "h100-1")
+        assert spec.machine.cpu_only and spec.machine.gpu_count == 0
+        assert not spec.gpu_indices and not spec.volumes
+    from app.control.launch.clusters import K8sClusterSettings
+    from app.control.launch.k8s import render_workload
+    from app.control.launch.ssh_docker import render_docker_command
 
-    # Now Alice enrolls! Scheduled run does NOT hold GPUs before claim.
+    docker = render_docker_command(launched[0])
+    assert "--gpus" not in docker and "-v" not in docker
+    deployment, service = render_workload(
+        launched[0], K8sClusterSettings(k8s_workload_kind="deployment")
+    )
+    pod = deployment["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert service["spec"]["type"] == "ClusterIP"
+    assert not pod["automountServiceAccountToken"]
+    assert not container["volumeMounts"] and not pod["volumes"]
+    assert "nvidia.com/gpu" not in container.get("resources", {}).get("limits", {})
+    assert "FATAL: no model weights" not in str(container["args"])
+
+    # Scheduling and pod credentials are controlled by the platform.
+    enroll_url = "/api/v1/arena/tournaments/spring-2026/enrollments"
+    ident = {"agent_kind": "alice-opt", "agent_version": "1.0"}
+    for bad in ({"depth": 5}, {"depth": False}, {"undeclared": "x"}):
+        invalid = await c.post(enroll_url, headers=alice, json={**ident, "params": bad})
+        assert invalid.status_code == 422
     enr_r = await c.post(
-        "/api/v1/arena/tournaments/spring-2026/enrollments",
+        enroll_url,
         headers=alice,
-        json={"agent_kind": "alice-opt", "agent_version": "1.0"},
+        json={**ident, "params": {"depth": 3}},
     )
     assert enr_r.status_code == 201, enr_r.text
     assert enr_r.json()["scheduled_runs"] == 1
+    export_url = f"{enroll_url}/{enr_r.json()['id']}/export"
+    manifest = (await c.get(export_url, headers=alice)).json()
+    assert manifest["values"] == {"depth": 3}
+    assert manifest["params"]["depth"]["default"] == 2
+    replay = await c.post("/api/v1/agents/import", headers=alice, json=manifest)
+    assert replay.json()["agent"]["params"] == {"depth": 3}, replay.text
+    kube.policies = []
     sup.tick()
     with stack["factory"]() as s:
-        held_allocs = s.scalars(select(Allocation).where(Allocation.status == "held")).all()
-        assert len(held_allocs) == 0  # Zero idle GPUs held while external runner is offline!
+        assert not s.scalar(select(ArenaRun)).workspace_id
+    kube.policies = good
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.workspace_id, run.error
+        run_id, ws_id = run.id, run.workspace_id
+    ws_hdr = pod_token(ws_id, 3)
+    w = f"/api/v1/workspaces/{ws_id}"
+    for url in [w + "/agent/token", w + "/deployments/1/exec", w + "/pause",
+                w + "/messages", "/api/v1/configs/import", "/api/v1/workspaces"]:
+        assert (await c.post(url, headers=ws_hdr, json={})).status_code == 403
+    assert (await c.get(f"/api/v1/workspaces/{sm_ws}", headers=ws_hdr)).status_code == 403
+    assert (await c.get(f"/api/v1/jobs/{job_r.json()['id']}", headers=ws_hdr)).status_code == 404
+    assert (await c.get(f"/api/v1/configs/{sm_config}", headers=ws_hdr)).status_code == 404
+    for suffix in ("/configs/check", "/jobs", "/deployments"):
+        for patch in ({"files": {"/tmp/extra": "x"}}, {"changes": {"mem-fraction-static": 2}},
+                      {"changes": {"env.EXTRA": "x"}}, {"image": "other:1"}):
+            denied = await c.post(w + suffix, headers=ws_hdr,
+                                  json={"config": {"from": stack["cfg_base"], **patch}})
+            if suffix == "/configs/check" and denied.status_code == 200:
+                assert denied.json()["ok"] is False
+            else:
+                assert denied.status_code in (403, 422), (suffix, denied.text)
+    assert not (await c.get(w + "/jobs", headers=ws_hdr)).json()["items"]
 
-    # External runner claims the Arena run -> isolated hands-off Workspace created & confirmed
-    claim2 = (await c.post("/api/v1/arena/agents/alice-opt/claim", headers=alice, json={})).json()
-    assert claim2["claimed"] is True
-    assert claim2["work"]["kind"] == "arena_run"
-    run_id = claim2["work"]["run_id"]
-    ws_id = claim2["work"]["workspace_id"]
-    ws_hdr = {"Authorization": f"Bearer {claim2['work']['workspace_token']}"}
-    sup.tick()  # WAITING -> RUNNING on arena-h100 pool
-
+    for hdr in [alice, admin]:
+        other_form = await c.post(f"/api/v1/workspaces/+{ws_id}/pause", headers=hdr, json={})
+        assert other_form.status_code == 403
+        for action in ["agent/token", "agent/restart", "jobs", "messages", "pause"]:
+            denied = await c.post(f"/api/v1/workspaces/{ws_id}/{action}", headers=hdr, json={})
+            assert denied.status_code == 403, (action, denied.text)
     # Verify workspace is isolated and hands-off
     ws_info = (await c.get(f"/api/v1/workspaces/{ws_id}", headers=admin)).json()
     assert ws_info["isolated"] is True
     assert ws_info["hands_off"] is True
 
-    # Agent measures tuned config (150.0 vs 100.0 ref -> 1.5x), declares final, stops
+    # Search finds 150. The independent final check measures 120 against a reference of 100.
     stack["eval"].next_val = 150.0
     job2 = await c.post(
         f"/api/v1/workspaces/{ws_id}/jobs",
         headers=ws_hdr,
-        json={"config": stack["cfg_tuned"]},
+        json={"config": {"from": stack["cfg_base"], "changes": {"mem-fraction-static": 0.92}}},
     )
-    assert job2.status_code == 202
+    assert job2.status_code == 202, job2.text
     for _ in range(6):
         sup.tick()
-    res_list = (
-        await c.get(f"/api/v1/workspaces/{ws_id}/results", headers=ws_hdr)
-    ).json()["items"]
+    res_list = (await c.get(f"/api/v1/workspaces/{ws_id}/results", headers=ws_hdr)).json()["items"]
     tuned_res = next(x for x in res_list if x["config"]["id"] == stack["cfg_tuned"])
+    stack["eval"].next_val = 120.0
     decl2 = await c.post(
         f"/api/v1/workspaces/{ws_id}/results/{tuned_res['id']}/declare",
         headers=ws_hdr,
@@ -412,9 +656,28 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
     ).json()
     assert run_data["status"] == "completed"
     assert run_data["feasible"] is True
-    assert run_data["raw_objective"] == 150.0
-    assert pytest.approx(run_data["normalized_score"], abs=1e-4) == 1.5
+    assert run_data["raw_objective"] == 120.0
+    assert pytest.approx(run_data["normalized_score"], abs=1e-4) == 1.2
     assert run_data["hub_handoff_status"] == "pending_approval"
+    assert run_data["final_job_id"] and run_data["final_result_id"]
+    assert run_data["metrics"]["opencompass.gpqa"] == 0.65
+    assert run_data["metrics"][METRIC] == 120.0
+    attempts = f"/api/v1/arena/tournaments/spring-2026/runs/{run_id}"
+    assert (await c.post(attempts + "/cancel", headers=alice)).status_code == 409
+    # At .99 the reference (.96) itself misses. Keep the previous valid scoring pin.
+    for floor, expected in ((0.99, True), (0.9, False), (0.6, True)):
+        with stack["factory"]() as s:
+            tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+            tr.quality_floors = {"gpqa": floor}
+            s.commit()
+        sup.tick()
+        with stack["factory"]() as s:
+            record = s.get(ArenaRun, run_id)
+            assert record.feasible is expected
+            assert record.pinned_revision_id == run_data["pinned_revision_id"]
+            assert record.metrics == run_data["metrics"]
+            assert (record.scoring_revision_id != record.pinned_revision_id) == (floor == 0.9)
+            assert record.final_result_id == run_data["final_result_id"]
 
     handoff_r = await c.post(
         f"/api/v1/arena/tournaments/spring-2026/runs/{run_id}/approve-handoff",
@@ -424,20 +687,16 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
     assert handoff_r.json()["hub_handoff_status"] == "submitted"
     assert handoff_r.json()["outcome"]["entry"] is not None
 
-    board = (
-        await c.get("/api/v1/arena/tournaments/spring-2026/leaderboard", headers=alice)
-    ).json()
+    board = (await c.get("/api/v1/arena/tournaments/spring-2026/leaderboard", headers=alice)).json()
     assert board["rows"][0]["agent"] == "alice-opt@1.0"
     assert board["rows"][0]["rank"] == 1
-    assert pytest.approx(board["rows"][0]["score"], abs=1e-4) == 1.5
+    assert pytest.approx(board["rows"][0]["score"], abs=1e-4) == 1.2
 
     matrix = (await c.get("/api/v1/arena/tournaments/spring-2026/matrix", headers=alice)).json()
     cell = matrix["rows"][0]["cells"]["qwen-h100"]
-    assert cell["normalized_score"] == pytest.approx(1.5, abs=1e-4)
+    assert cell["normalized_score"] == pytest.approx(1.2, abs=1e-4)
 
-    conv = (
-        await c.get("/api/v1/arena/tournaments/spring-2026/convergence", headers=alice)
-    ).json()
+    conv = (await c.get("/api/v1/arena/tournaments/spring-2026/convergence", headers=alice)).json()
     assert len(conv["series"]["alice-opt@1.0"]) == 1
 
 
@@ -445,17 +704,20 @@ async def test_smoke_check_enrollment_external_claim_scoring_and_handoff(stack):
 async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
     c, admin, alice, sup = stack["client"], stack["admin"], stack["alice"], stack["sup"]
 
-    # Register two agents (one active, one later archived) and bypass smoke check as admin
+    # Seed verified versions to focus this test on evolution.
     for ver in ("1.0", "2.0"):
         await c.post(
             "/api/v1/agents",
             headers=alice,
-            json={"kind": "evo-agent", "version": ver, "contract": "1", "hosting": "external"},
+            json=hosted("evo-agent", ver),
         )
+        with stack["factory"]() as s:
+            s.add(ArenaAgentCheck(agent_kind="evo-agent", agent_version=ver, status="passed"))
+            s.commit()
     await c.post(
         "/api/v1/arena/tournaments",
         headers=admin,
-        json={"slug": "evo-open", "name": "Evo Open", "machine_pool": "arena-h100"},
+        json={"slug": "evo-open", "name": "Evo Open", "pool": "arena-h100"},
     )
     await c.post("/api/v1/arena/tournaments/evo-open/open", headers=admin)
     await c.post(
@@ -468,7 +730,7 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
     r1 = await c.post(
         "/api/v1/arena/tournaments/evo-open/enrollments",
         headers=admin,
-        json={"agent_kind": "evo-agent", "agent_version": "1.0", "skip_smoke_check": True},
+        json={"agent_kind": "evo-agent", "agent_version": "1.0"},
     )
     assert r1.status_code == 201
     r2 = await c.post(
@@ -477,7 +739,6 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
         json={
             "agent_kind": "evo-agent",
             "agent_version": "2.0",
-            "skip_smoke_check": True,
             "supersede_previous": True,
         },
     )
@@ -539,9 +800,8 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
         run_row = s.scalars(
             select(ArenaRun).where(
                 ArenaRun.enrollment_id == enr2_id,
-                ArenaRun.track_slot_id == next(
-                    x["id"] for x in t_detail["tracks"] if x["track_slug"] == "qwen-h100"
-                ),
+                ArenaRun.track_slot_id
+                == next(x["id"] for x in t_detail["tracks"] if x["track_slug"] == "qwen-h100"),
             )
         ).first()
         run_row.status = ArenaRunStatus.COMPLETED.value
@@ -580,6 +840,7 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
         )
     ).json()
     assert edit_dry["impact"] == "breaking"
+    assert edit_dry["affected_runs"] >= 1
 
     # Breaking sync invalidates old runs & schedules rerun for active v2.0 only
     with stack["factory"]() as s:
@@ -597,7 +858,249 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
         await c.post("/api/v1/arena/tournaments/evo-open/tracks/qwen-h100/preflight", headers=admin)
     ).json()
     assert pf["homogeneous"] is True
-    assert len(pf["machines"]) == 2
+    assert len(pf["nodes"]) == 2
+
+    # Child narrowing on TrackSlot: pinning to a node inside the parent pool succeeds,
+    # while pinning a node from a different pool is rejected (422).
+    narrow_bad = await c.patch(
+        "/api/v1/arena/tournaments/evo-open/tracks/qwen-h100",
+        headers=admin,
+        json={"nodes": ["mock-cpu"]},
+    )
+    assert narrow_bad.status_code == 422
+
+    narrow_ok = await c.patch(
+        "/api/v1/arena/tournaments/evo-open/tracks/qwen-h100",
+        headers=admin,
+        json={"nodes": ["h100-1"]},
+    )
+    assert narrow_ok.status_code == 200, narrow_ok.text
+    assert narrow_ok.json()["pinned_node_names"] == ["h100-1"]
+
+    # Withdraw and reinstate enrollment (reversible)
+    wd = await c.post(
+        f"/api/v1/arena/tournaments/evo-open/enrollments/{enr2_id}/withdraw",
+        headers=admin,
+    )
+    assert wd.status_code == 200, wd.text
+    assert wd.json()["status"] == "withdrawn"
+
+    board_wd = (await c.get("/api/v1/arena/tournaments/evo-open/leaderboard", headers=admin)).json()
+    row_wd = next(r for r in board_wd["rows"] if r["enrollment_id"] == enr2_id)
+    assert row_wd["status"] == "withdrawn"
+    assert row_wd["rank"] is None
+
+    ri = await c.post(
+        f"/api/v1/arena/tournaments/evo-open/enrollments/{enr2_id}/reinstate",
+        headers=admin,
+    )
+    assert ri.status_code == 200, ri.text
+    assert ri.json()["status"] == "active"
+    assert ri.json()["scheduled_runs"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_tournament_llm_labels_follow_hosting_and_fixed_overrides(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    url = "/api/v1/arena/tournaments"
+    hosting = "/api/settings/categories/agent_hosting"
+    created = await c.post(url, headers=admin, json={"slug": "labels", "name": "LLM"})
+    assert created.json()["hosting_endpoint"] is None
+    names = []
+    for name in ("shared", "selected"):
+        row = await c.post(
+            "/api/llm-endpoints", headers=admin,
+            json={"name": name, "model": name + "-model", "base_url": "https://example.invalid"},
+        )
+        assert row.is_success, row.text
+        names.append({k: row.json()[k] for k in ("id", "name", "model")})
+    shared, selected = names
+    assert (await c.put(hosting, headers=admin, json={"llm_endpoint": shared["id"]})).is_success
+    inventory = (await c.get("/api/llm-endpoints", headers=admin)).json()
+    assert [ep["id"] for ep in inventory if "agent_hosting" in ep["used_by"]] == [shared["id"]]
+    url += "/labels"
+    data = (await c.get(url, headers=alice)).json()
+    assert data["hosting_endpoint"] == shared
+    assert data["fixed_endpoint"] is None and data["budget"]["llm_endpoint_id"] is None
+    for ep_id, status in ((9999, 422), (selected["id"], 200)):
+        result = await c.patch(
+            url, headers=admin, json={"budget": {"llm_endpoint_id": ep_id}}
+        )
+        assert result.status_code == status
+    assert (await c.put(hosting, headers=admin, json={"clear_llm_endpoint": True})).is_success
+    data = (await c.get(url, headers=alice)).json()
+    assert data["hosting_endpoint"] is None and data["fixed_endpoint"] == selected
+
+
+@pytest.mark.asyncio
+async def test_registry_quota_for_product_users(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    url = "/api/v1/agents"
+    limits = "/api/settings/categories/agent_hosting"
+    settings = {"max_agent_kinds_per_user": 1, "max_versions_per_kind": 2}
+    assert (await c.put(limits, headers=admin, json=settings)).is_success
+    for name in ("admin-one", "admin-two"):
+        assert (await c.post(url, headers=admin, json=hosted(name, "1"))).is_success
+    assert (await c.post(url, headers=alice, json=hosted("opt", "1"))).is_success
+    mine = (await c.get(url, headers=alice, params={"mine": True})).json()
+    assert [item["kind"] for item in mine["items"]] == ["opt"]
+    assert mine["registration"] == {**settings, "enabled": True, "versions_by_kind": {"opt": 1}}
+    assert (await c.post(url, headers=alice, json=hosted("extra", "1"))).status_code == 429
+    assert (await c.post(url, headers=alice, json=hosted("opt", "2"))).is_success
+    assert (await c.post(url, headers=alice, json=hosted("opt", "3"))).status_code == 429
+    exported = (await c.get(url + "/opt/2/export", headers=alice)).json()
+    assert (await c.post(url + "/import", headers=alice, json=exported)).is_success
+    exported["version"] = "3"
+    assert (await c.post(url + "/import", headers=alice, json=exported)).status_code == 429
+    visible = await c.get(url + "?mine=true&status=archived", headers=alice)
+    assert visible.json()["items"] == []
+    assert visible.json()["registration"]["versions_by_kind"] == {"opt": 2}
+    disabled = await c.put(limits, headers=admin, json={"allow_self_service_registration": False})
+    assert disabled.is_success
+    assert not (await c.get(url + "?mine=true", headers=alice)).json()["registration"]["enabled"]
+    assert (await c.post(url + "/import", headers=alice, json=exported)).status_code == 403
+    assert (await c.post(url, headers=admin, json=hosted("opt", "3"))).is_success
+
+
+@pytest.mark.asyncio
+async def test_limited_signup_and_ownership(stack, monkeypatch):
+    from app.core import apikeys
+    from app.core.config import get_settings
+    from app.db.models import ApiKey
+
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    monkeypatch.setattr(get_settings(), "contestant_signup", True)
+    monkeypatch.setattr(get_settings(), "allow_signup", True)
+    signup = await c.post(
+        "/api/auth/register", json={"username": "limited", "password": "test-pass"}
+    )
+    assert signup.status_code == 200, signup.text
+    jwt = {"Authorization": "Bearer " + signup.json()["access_token"]}
+    user = (await c.get("/api/auth/me", headers=jwt)).json()
+    assert user["role"] == "contestant"
+    key, prefix, digest = apikeys.mint()
+    with stack["factory"]() as s:
+        s.add(ApiKey(name="legacy", prefix=prefix, key_hash=digest, owner_id=user["id"]))
+        s.commit()
+    for hdr in (jwt, {"X-API-Key": key}):
+        for url in ("workspaces", "jobs", "arena/tournaments"):
+            assert (await c.post("/api/v1/" + url, headers=hdr, json={})).status_code == 403
+        assert (await c.get("/api/v1/pools", headers=hdr)).status_code == 403
+        assert (await c.get("/api/v1/arena/tournaments", headers=hdr)).status_code == 200
+    limits = await c.put(
+        "/api/settings/categories/agent_hosting",
+        headers=admin,
+        json={"max_agent_kinds_per_user": 1, "max_versions_per_kind": 1},
+    )
+    assert limits.status_code == 200, limits.text
+    spec = hosted("limited-agent", "1")
+    url = "/api/v1/agents"
+    for change in ({"image": "image:latest"}, {"hosting": "external"}):
+        assert (await c.post(url, headers=jwt, json={**spec, **change})).status_code == 422
+    for _ in range(2):
+        created = await c.post(url, headers=jwt, json=spec)
+        assert created.status_code == 201, created.text
+    for change in ({"version": "2"}, {"kind": "other"}):
+        assert (await c.post(url, headers=jwt, json={**spec, **change})).status_code == 429
+    assert (await c.post(url, headers=alice, json=hosted("alice-opt", "1"))).status_code == 201
+    assert len((await c.get(url, headers=jwt)).json()["items"]) == 1
+    mine = (await c.get(url + "?mine=true", headers=jwt)).json()
+    assert mine["registration"]["versions_by_kind"] == {"limited-agent": 1}
+    check_path = "/api/v1/arena/agents/limited-agent/1/check"
+    assert (await c.post(check_path, headers=alice)).status_code == 403
+    assert (await c.get(check_path + "s", headers=alice)).status_code == 403
+    tournaments = "/api/v1/arena/tournaments"
+    created = await c.post(tournaments, headers=admin, json={"slug": "cpu-test", "name": "Check"})
+    assert created.is_success
+    check_path += "?tournament=cpu-test"
+    assert (await c.post(check_path, headers=jwt)).status_code == 409
+    assert (await c.post(tournaments + "/cpu-test/open", headers=admin)).is_success
+    assert (await c.post(check_path, headers=jwt)).status_code == 422
+    assert (await c.patch(
+        tournaments + "/cpu-test", headers=admin, json={"pool": "arena-h100"}
+    )).is_success
+    assert (await c.post(check_path, headers=jwt)).status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_auto_rejudge_blocks_overwritten_benchmark_and_stops_breaking_run(stack):
+    c, admin, alice, sup = stack["client"], stack["admin"], stack["alice"], stack["sup"]
+    base = "/api/v1/arena/tournaments"
+    setup = await c.put(
+        "/api/v1/agents/hosting",
+        json={"cluster": 2, "api_url": "http://test/api/v1", "arena": ARENA_HOST},
+        headers=admin,
+    )
+    assert setup.is_success
+    tour = base + "/manual"
+    slot = tour + "/tracks/qwen-h100"
+    assert (await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "1"))).is_success
+    await c.post(
+        base,
+        headers=admin,
+        json={
+            "slug": "manual",
+            "name": "Manual",
+            "pool": "arena-h100",
+            "pin_sync_policy": "manual",
+            "budget": {"max_gpus": 2},
+        },
+    )
+    added = await c.post(tour + "/tracks", headers=admin, json={"track_slug": "qwen-h100"})
+    assert added.status_code == 201, added.text
+    assert added.json()["target_revision"] == 1
+    incompatible = await c.patch(tour, headers=admin, json={"nodes": ["h100-2"]})
+    assert incompatible.is_success
+    refused = await c.patch(slot, headers=admin, json={"nodes": ["h100-1"]})
+    assert refused.status_code == 422
+    await c.post(tour + "/open", headers=admin)
+    with stack["factory"]() as s:
+        s.add(ArenaAgentCheck(agent_kind="demo", agent_version="1", status="passed"))
+        tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+        tr.benchmark_config_hash = "hash_new"
+        s.commit()
+    enr = await c.post(
+        tour + "/enrollments", headers=alice, json={"agent_kind": "demo", "agent_version": "1"}
+    )
+    assert enr.status_code == 201, enr.text
+    sup.tick()
+    with stack["factory"]() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.status == "scheduled" and not run.workspace_id and "Sync required" in run.error
+    detail = (await c.get(tour, headers=admin)).json()
+    assert detail["tracks"][0]["sync_required"]
+    refused = await c.post(slot + "/sync?dry_run=false", headers=admin)
+    assert refused.status_code == 409, refused.text
+    with stack["factory"]() as s:
+        tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+        tr.benchmark_config_hash = "hash_v1"
+        tr.quality_floors = {"gpqa": 0.95}
+        s.commit()
+    sup.tick()
+    with stack["factory"]() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.workspace_id, run.error
+        wid = run.workspace_id
+        running_id = run.id
+        ws = s.get(Workspace, wid)
+        # A legacy "manual" request now follows compatible rules on dispatch.
+        assert ws.target_revision == added.json()["target_revision"] + 1
+        assert run.evidence["target_revision"] == ws.target_revision
+        assert ws.target_id == added.json()["target_id"]
+        tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+        tr.slo = {**tr.slo, "ttft_ms": 30}
+        s.commit()
+    retry = await c.post(tour + f"/runs/{running_id}/retry", headers=admin)
+    assert retry.status_code == 409, retry.text
+    changed = await c.post(slot + "/sync?dry_run=false", headers=admin)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["scheduled_reruns"] == 1
+    with stack["factory"]() as s:
+        assert s.get(Workspace, wid).status in ("stopping", "stopped")
+        assert [r.status for r in s.scalars(select(ArenaRun).order_by(ArenaRun.id))] == [
+            "invalid",
+            "scheduled",
+        ]
 
 
 def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
@@ -606,7 +1109,7 @@ def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
     assert names.index("hub") < names.index("arena")
     assert set(names) == {"hub", "pricing", "autoreport", "arena"}
 
-    # Alembic arena_001 upgrade -> downgrade -> upgrade
+    # Verify both the evidence and the target pins survive a fresh upgrade.
     db_file = tmp_path / "arena_mig.db"
     url = f"sqlite:///{db_file}"
     cfg = Config()
@@ -614,10 +1117,130 @@ def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
     cfg.set_main_option("sqlalchemy.url", url)
     command.upgrade(cfg, "head")
     eng = create_engine(url)
-    assert "arena_tournaments" in inspect(eng).get_table_names()
-    assert "arena_runs" in inspect(eng).get_table_names()
+    insp = inspect(eng)
+    assert "arena_tournaments" in insp.get_table_names()
+    assert "arena_runs" in insp.get_table_names()
+    assert {"final_job_id", "final_result_id"} <= {
+        c["name"] for c in insp.get_columns("arena_runs")
+    }
+    assert {"target_id", "target_revision"} <= {
+        c["name"] for c in insp.get_columns("arena_track_slots")
+    }
+    t_cols = {col["name"] for col in insp.get_columns("arena_tournaments")}
+    assert {"pool_id", "pinned_node_ids"} <= t_cols
     command.downgrade(cfg, "base")
     assert "arena_tournaments" not in inspect(eng).get_table_names()
     command.upgrade(cfg, "head")
-    assert "arena_agent_checks" in inspect(eng).get_table_names()
+    assert "tournament_slug" in {
+        column["name"] for column in inspect(eng).get_columns("arena_agent_checks")
+    }
     eng.dispose()
+
+
+async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
+    from autotune_arena import scoring, sync
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
+
+    def points(slow, fast):
+        return {
+            "bfcl_v4.c1.total_tpm": slow, "bfcl_v4.c1.valid": 1, "bfcl_v4.c1.accuracy": .95,
+            "bfcl_v4.c4.total_tpm": fast, "bfcl_v4.c4.valid": 1, "bfcl_v4.c4.accuracy": .80,
+        }
+
+    with stack["factory"]() as s:
+        track = s.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        metric = "bfcl_v4.total_tpm"
+        initial = s.get(BaselineMeasurement, track.reference["measurement_id"])
+        base = BaselineMeasurement(
+            submission_id=initial.submission_id, track_id=track.id, served_model_name="qwen",
+            metrics=points(800, 2000), target_metric=metric, objective_value=2000,
+            config_id=initial.config_id, benchmark_config_hash=track.benchmark_config_hash,
+            passed=True, feasible=True,
+        )
+        s.add(base)
+        s.flush()
+        track.reference = {"measurement_id": base.id, "submission_id": base.submission_id}
+        track.ranking_metric = metric
+        track.quality_floors = {"bfcl_v4.accuracy": .8}
+        s.flush()
+        snap, rev, ref = sync.live_track_snapshot(s, track)
+        assert ref["objective_value"] == 2000
+        t = ArenaTournament(slug="mixed", name="Mixed", status="open")
+        s.add(t)
+        s.flush()
+        slot = ArenaTrackSlot(
+            tournament_id=t.id, track_slug=track.slug, pinned_snapshot=snap,
+            pinned_revision_id=rev, pinned_start_config_id=777, pinned_reference_value=2000,
+        )
+        e = ArenaEnrollment(tournament_id=t.id, agent_kind="demo", agent_version="1")
+        s.add_all([slot, e])
+        s.flush()
+        run = sync.schedule_backfill_for_slot(s, t, slot)[0]
+        run.status = "completed"
+        run.metrics, run.raw_objective = points(1000, 4000), 4000
+        run.evidence = {"cards": 8, "start_config_id": 777}
+        run.feasible = True
+        s.flush()
+        for floor, expected, reference in ((.9, 1000, 800), (.8, 4000, 2000)):
+            track.quality_floors = {"bfcl_v4.accuracy": floor}
+            s.flush()
+            outcome = sync.apply_sync(s, t, slot, track)
+            assert outcome["rejudged_runs"] == 1 and outcome["scheduled_reruns"] == 0
+            assert run.pinned_revision_id == rev
+            assert run.scoring_revision_id == slot.pinned_revision_id
+            assert run.raw_objective == 4000 and run.metrics == points(1000, 4000)
+            assert run.judged_objective == expected and run.reference_value == reference
+            assert slot.pinned_start_config_id == run.evidence["start_config_id"] == 777
+            assert sync.schedule_backfill_for_slot(s, t, slot) == []
+            assert sync.schedule_backfill_for_enrollment(s, t, e) == []
+            board = scoring.rank_tournament(t, [slot], [e], [run])
+            assert board["rows"][0]["tracks"][track.slug]["ratio"] == expected / reference
+        track.quality_floors = {"bfcl_v4.accuracy": .99}
+        assert sync.preview_sync(s, t, slot, track)["reference_required"]
+
+
+def test_arena_003_keeps_old_scores_and_marks_incomplete_evidence(tmp_path):
+    import sqlalchemy as sa
+
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
+    from autotune_arena.scoring import rank_tournament
+
+    url = f"sqlite:///{tmp_path / 'history.db'}"
+    cfg = Config()
+    cfg.set_main_option("script_location", arena_plugin.migrations)
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "arena_003_pinned_evidence")
+    engine = create_engine(url)
+    meta = sa.MetaData()
+    meta.reflect(bind=engine)
+    with engine.begin() as conn:
+        conn.execute(meta.tables["arena_tournaments"].insert().values(
+            id=1, slug="old", name="Old", pin_sync_policy="auto_all",
+        ))
+        conn.execute(meta.tables["arena_track_slots"].insert().values(
+            id=1, tournament_id=1, track_slug="t", pinned_revision_id="old",
+            pinned_snapshot={"ranking_metric": METRIC}, pinned_start_config_id=8,
+            pinned_reference_value=100,
+        ))
+        conn.execute(meta.tables["arena_enrollments"].insert().values(
+            id=1, tournament_id=1, agent_kind="example", agent_version="1",
+        ))
+        conn.execute(meta.tables["arena_runs"].insert().values(
+            id=1, tournament_id=1, enrollment_id=1, track_slot_id=1, pinned_revision_id="old",
+            pinned_benchmark_hash="abc", status="completed", raw_objective=150,
+            metrics={METRIC: 150}, reference_value=100, normalized_score=1.5, feasible=True,
+        ))
+    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "head")
+    with sessionmaker(engine)() as s:
+        t = s.get(ArenaTournament, 1)
+        slot = s.get(ArenaTrackSlot, 1)
+        run = s.scalars(select(ArenaRun)).one()
+        assert t.pin_sync_policy == "auto_all"  # preserved for rollback only
+        assert run.pinned_revision_id == run.scoring_revision_id == "old"
+        assert run.metrics == {METRIC: 150} and run.evidence["original_execution_unknown"]
+        assert run.evidence["last_recorded_snapshot"] == slot.pinned_snapshot
+        assert run.raw_objective == run.judged_objective == 150
+        assert slot.pinned_start_config_id == 8
+        board = rank_tournament(t, [slot], [s.get(ArenaEnrollment, 1)], [run])
+        assert board["rows"][0]["tracks"]["t"]["ratio"] == run.normalized_score == 1.5

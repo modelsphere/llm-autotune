@@ -11,7 +11,7 @@ import pytest_asyncio
 from app.core import apikeys
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import ApiKey, Baseline, Machine, MachineState, User
+from app.db.models import ApiKey, Baseline, Cluster, Node, NodeState, Pool, User
 from app.main import app
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -339,14 +339,19 @@ async def test_a_queued_submission_says_why_it_is_waiting(stack):
     never handed over waits forever. The read surface carries the reason."""
     http, factory = stack
     created = (await http.post("/api/baseline-hub/submissions", json=_body())).json()
-    assert created["queued_reason"] == "no registered machine offers 2xA100"
+    assert created["queued_reason"] == "no registered node offers 2xA100"
 
     # A machine of the right type that cannot take it: the reason names the
     # machine and why, on both the list and the detail read.
     async with factory() as session:
-        session.add(Machine(id=1, name="gpu-84", host="k8s", driver="k8s",
-                            gpu_count=8, gpu_type="A100",
-                            state=MachineState.AVAILABLE.value, needs_attention=True))
+        cl = Cluster(id=1, name="k8s-main", driver="k8s")
+        session.add(cl)
+        await session.flush()
+        pool = Pool(id=1, name="a100-pool", cluster_id=cl.id, gpu_type="A100")
+        session.add(pool)
+        await session.flush()
+        session.add(Node(id=1, name="gpu-84", pool_id=pool.id, host="k8s",
+                         gpu_count=8, state=NodeState.AVAILABLE.value, needs_attention=True))
         await session.commit()
 
     detail = (await http.get(f"/api/baseline-hub/submissions/{created['id']}")).json()

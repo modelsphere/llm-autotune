@@ -130,7 +130,7 @@ def record_capacity(machine, probe: dict) -> bool:
     nodes = probe.get("nodes") if getattr(machine, "driver", "") == "k8s" else None
     machine.node_gpu_total = sum(n["gpu_count"] for n in nodes) if nodes else None
     machine.gpu_count = probe.get("gpu_count", machine.gpu_count)
-    if probe.get("gpu_type"):
+    if probe.get("gpu_type") and not hasattr(machine, "pool_id"):
         machine.gpu_type = probe["gpu_type"]
     machine.node_count = int(probe.get("node_count") or 0)
     machine.node_gpu_max = int(probe.get("node_gpu_max") or 0)

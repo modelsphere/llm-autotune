@@ -1,15 +1,14 @@
 <script setup lang="ts">
 /** Tournament Track management: adopt existing Hub tracks (with optional fresh
  *  baseline init), create Tournament-native tracks, edit Track gates/floors
- *  with dry-run preview, Pin & Sync evolution, and Machine Pool Preflight. */
-import { ElMessage } from 'element-plus'
+ *  with dry-run preview, Pin & Sync evolution, and Resource Pool Preflight. */
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { reactive, ref } from 'vue'
 import {
   apiErrorText,
   useI18n,
-  type MachinePool,
-  type MachinePoolPreflight,
 } from '@/plugins/api'
+import type { ArenaPool, ArenaPoolPreflight } from '../types'
 
 import { arenaApi } from '../api'
 import type { ArenaTournament, ArenaTrackSlot, HubTrackSummary, SyncPreview } from '../types'
@@ -17,7 +16,7 @@ import type { ArenaTournament, ArenaTrackSlot, HubTrackSummary, SyncPreview } fr
 const props = defineProps<{
   tournament: ArenaTournament
   hubTracks: HubTrackSummary[]
-  pools: MachinePool[]
+  pools: ArenaPool[]
   isAdmin: boolean
 }>()
 
@@ -34,7 +33,7 @@ const adoptForm = reactive({
   track_slug: '',
   weight: 1.0,
   baseline_config: '',
-  machine_pool: '',
+  pool: '',
 })
 
 async function adoptTrack() {
@@ -47,8 +46,8 @@ async function adoptTrack() {
     if (adoptForm.baseline_config.trim()) {
       body.baseline_config = adoptForm.baseline_config.trim()
     }
-    if (adoptForm.machine_pool) {
-      body.machine_pool = adoptForm.machine_pool
+    if (adoptForm.pool) {
+      body.pool = adoptForm.pool
     }
     await arenaApi.addTrack(props.tournament.slug, body)
     showAdopt.value = false
@@ -84,7 +83,25 @@ async function openSync(slot: ArenaTrackSlot) {
 }
 
 async function applySync() {
-  if (!syncSlot.value) return
+  if (!syncSlot.value || !syncPreview.value) return
+  try {
+    await ElMessageBox.confirm(
+      t('arena.tracks.applySyncConfirm', {
+        track: syncSlot.value.track_slug,
+        impact: syncPreview.value.impact.toUpperCase(),
+        affected: syncPreview.value.affected_runs,
+        reruns: syncPreview.value.scheduled_reruns,
+      }),
+      t('arena.tracks.applySync'),
+      {
+        type: syncPreview.value.impact === 'breaking' ? 'error' : 'warning',
+        confirmButtonText: t('arena.tracks.applySync'),
+        cancelButtonText: t('common.cancel'),
+      },
+    )
+  } catch {
+    return
+  }
   syncBusy.value = true
   try {
     await arenaApi.syncTrack(props.tournament.slug, syncSlot.value.track_slug, false)
@@ -122,21 +139,36 @@ function openEdit(slot: ArenaTrackSlot) {
 
 function buildEditBody(): Record<string, unknown> {
   const body: Record<string, unknown> = {}
-  if (editForm.name.trim()) body.name = editForm.name.trim()
+  if (editForm.name.trim()) body.update = { name: editForm.name.trim() }
   const gate: Record<string, unknown> = {}
   if (editForm.ttft_ms != null) gate.ttft_ms = editForm.ttft_ms
   if (editForm.min_request_output_tps != null) {
     gate.min_request_output_tps = editForm.min_request_output_tps
   }
-  if (Object.keys(gate).length) body.gate = gate
+  if (Object.keys(gate).length) body.gate = { gate, confirm: true }
   if (editForm.quality_floors_json.trim()) {
-    body.quality_floors = JSON.parse(editForm.quality_floors_json)
+    body.redlines = { floors: JSON.parse(editForm.quality_floors_json) }
   }
   return body
 }
 
 async function runEditPreview(dryRun: boolean) {
   if (!editSlot.value) return
+  if (!dryRun) {
+    try {
+      await ElMessageBox.confirm(
+        t('arena.tracks.applyEditConfirm', { track: editSlot.value.track_slug }),
+        t('arena.tracks.applyEdit'),
+        {
+          type: 'warning',
+          confirmButtonText: t('arena.tracks.applyEdit'),
+          cancelButtonText: t('common.cancel'),
+        },
+      )
+    } catch {
+      return
+    }
+  }
   editBusy.value = true
   try {
     const body = buildEditBody()
@@ -151,7 +183,8 @@ async function runEditPreview(dryRun: boolean) {
     } else {
       editOpen.value = false
       emit('changed')
-      ElMessage.success(t('arena.tracks.edited'))
+      if (res.reference_required) ElMessage.warning(t('arena.tracks.referenceRequired'))
+      else ElMessage.success(t('arena.tracks.edited'))
     }
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.tracks.editFailed')))
@@ -164,7 +197,7 @@ async function runEditPreview(dryRun: boolean) {
 const preflightOpen = ref(false)
 const preflightBusy = ref(false)
 const preflightSlug = ref('')
-const preflightData = ref<MachinePoolPreflight | null>(null)
+const preflightData = ref<ArenaPoolPreflight | null>(null)
 
 async function runPreflight(slot: ArenaTrackSlot) {
   preflightSlug.value = slot.track_slug
@@ -204,6 +237,19 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         <template #default="{ row }">
           <div class="mono"><b>{{ row.track_slug }}</b></div>
           <div class="muted small">{{ row.track_name }}</div>
+          <div v-if="row.ranking_metric" class="mono small">
+            {{ row.ranking_metric }}
+            <el-tag v-if="row.metric_categories?.[row.ranking_metric]" size="small">
+              {{ t(`arena.tracks.${row.metric_categories[row.ranking_metric]}`) }}
+            </el-tag>
+          </div>
+          <div v-for="(rule, key) in row.metric_rules" :key="key" class="muted small">
+            <template v-if="rule.min != null || rule.max != null">
+              {{ t(`arena.tracks.${rule.category}`) }} · {{ key }}
+              <span v-if="rule.min != null"> ≥ {{ rule.min }}</span>
+              <span v-if="rule.max != null"> ≤ {{ rule.max }}</span>
+            </template>
+          </div>
         </template>
       </el-table-column>
 
@@ -233,6 +279,10 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
 
       <el-table-column :label="t('arena.tracks.pinnedRevision')" min-width="150">
         <template #default="{ row }">
+          <el-tag v-if="row.sync_required" type="warning">{{ t('arena.tracks.syncRequired') }}</el-tag>
+          <el-tag v-else-if="row.live_revision_id !== row.pinned_revision_id" type="info">
+            {{ t('arena.tracks.updateAvailable') }}
+          </el-tag>
           <span class="mono small">{{ row.pinned_revision_id || '—' }}</span>
         </template>
       </el-table-column>
@@ -275,8 +325,8 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           <el-form-item :label="t('arena.tracks.weight')">
             <el-input-number v-model="adoptForm.weight" :min="0.1" :max="100" :step="0.5" style="width: 100%" />
           </el-form-item>
-          <el-form-item :label="t('arena.tournament.machinePool')">
-            <el-select v-model="adoptForm.machine_pool" clearable style="width: 100%">
+          <el-form-item :label="t('arena.tournament.resourcePool')">
+            <el-select v-model="adoptForm.pool" clearable style="width: 100%">
               <el-option v-for="p in pools" :key="p.id" :label="p.name" :value="p.name" />
             </el-select>
           </el-form-item>
@@ -323,6 +373,8 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           {{ t('arena.tracks.affectedRuns', { n: syncPreview.affected_runs }) }} ·
           {{ t('arena.tracks.scheduledReruns', { n: syncPreview.scheduled_reruns }) }}
         </p>
+        <el-alert v-if="syncPreview.reference_required" type="warning" :closable="false"
+          :title="t('arena.tracks.referenceRequired')" />
         <ul v-if="syncPreview.reasons.length" class="reasons">
           <li v-for="(r, idx) in syncPreview.reasons" :key="idx" class="small">{{ r }}</li>
         </ul>
@@ -332,7 +384,7 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         <el-button
           type="primary"
           :loading="syncBusy"
-          :disabled="!syncPreview || syncPreview.in_sync"
+          :disabled="!syncPreview || syncPreview.in_sync || syncPreview.reference_required"
           @click="applySync"
         >
           {{ t('arena.tracks.applySync') }}
@@ -398,8 +450,8 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           class="mb"
           :title="preflightData.ok ? t('arena.tracks.preflightOk') : preflightData.homogeneity_error || t('arena.tracks.preflightFailed')"
         />
-        <el-table :data="preflightData.machines" size="small">
-          <el-table-column prop="machine" label="Machine" width="140" />
+        <el-table :data="preflightData.nodes" size="small">
+          <el-table-column prop="node" label="Node" width="140" />
           <el-table-column label="Status" width="80">
             <template #default="{ row }">
               <el-tag size="small" :type="row.ok ? 'success' : 'danger'">

@@ -95,8 +95,8 @@ class ArenaTournament(ArenaBase):
     pin_sync_policy: Mapped[str] = mapped_column(
         String(16), default="auto_rejudge", server_default="auto_rejudge"
     )
-    machine_pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    pinned_machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
+    pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    pinned_node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
     created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
@@ -120,13 +120,15 @@ class ArenaTrackSlot(ArenaBase):
         String(16), default=TrackSlotStatus.ACTIVE.value, server_default="active", index=True
     )
     pinned_revision_id: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pinned_snapshot: Mapped[dict] = mapped_column(JsonCol, default=dict)
     pinned_reference_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     pinned_reference_measurement_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pinned_start_config_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     budget_override: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    machine_pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    pinned_machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
+    pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pinned_node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
     init_submission_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     init_margin_points: Mapped[float] = mapped_column(Float, default=2.0, server_default="2")
     init_error: Mapped[str] = mapped_column(Text, default="", server_default="")
@@ -192,7 +194,14 @@ class ArenaRun(ArenaBase):
     trigger_reason: Mapped[str] = mapped_column(
         String(32), default="enroll", server_default="enroll"
     )
+    final_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    final_result_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     final_config_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The execution pin and original observations are never changed by rejudging.
+    scoring_revision_id: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    judged_objective: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    judgement: Mapped[dict] = mapped_column(JsonCol, default=dict)
     raw_objective: Mapped[float | None] = mapped_column(Float, nullable=True)
     reference_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     normalized_score: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -211,9 +220,12 @@ class ArenaRun(ArenaBase):
 
 
 class ArenaAgentCheck(ArenaBase):
-    """Option B contract smoke-check record against CPU mock-engine."""
+    """A version check with a tournament supplying the mock engine placement."""
 
     __tablename__ = "arena_agent_checks"
+
+    # Historical checks predate tournament-based placement.
+    tournament_slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     agent_kind: Mapped[str] = mapped_column(String(64), index=True)

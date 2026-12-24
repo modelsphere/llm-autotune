@@ -185,6 +185,8 @@ def _gpu_count(spec: LaunchSpec) -> int:
     """Cards to request from the scheduler. `gpu_indices` is a count here, not a
     placement: len() when the packer assigned some, else the machine's full
     complement (empty has always meant "all")."""
+    if spec.machine.cpu_only:
+        return 0
     if spec.gpu_indices:
         return len(spec.gpu_indices)
     return spec.machine.gpu_count or 0
@@ -282,7 +284,9 @@ def _guarded_command(command: list[str]) -> list[str]:
 def _engine_container(spec: LaunchSpec, settings: Settings) -> dict:
     """The serving container, shared by the Deployment (and reusable by a CRD
     that takes a raw pod template)."""
-    command = _guarded_command(get_adapter(spec.engine).build_command(spec))
+    command = get_adapter(spec.engine).build_command(spec)
+    if not spec.machine.cpu_only:
+        command = _guarded_command(command)
     env = {
         **(DEFAULT_ENV if settings.k8s_gpu_resource.startswith("nvidia.com/") else {}),
         **spec.env,
@@ -318,6 +322,18 @@ def _engine_container(spec: LaunchSpec, settings: Settings) -> dict:
     # what lets the driver run on a GPU-less test cluster.
     gpus = _gpu_count(spec)
     pod_spec: dict[str, Any] = {"containers": [container], "volumes": pod_volumes}
+    if spec.machine.cpu_only:
+        pod_spec["automountServiceAccountToken"] = False
+        container["resources"] = {
+            "requests": {
+                "cpu": settings.k8s_engine_cpu_request or "100m",
+                "memory": settings.k8s_engine_memory_request or "128Mi",
+            },
+            "limits": {
+                "cpu": settings.k8s_engine_cpu_limit or "1",
+                "memory": settings.k8s_engine_memory_limit or "1Gi",
+            },
+        }
     pull_secrets = _image_pull_secrets(settings)
     if pull_secrets:
         pod_spec["imagePullSecrets"] = pull_secrets
@@ -356,7 +372,8 @@ def _engine_container(spec: LaunchSpec, settings: Settings) -> dict:
     affinity = _node_affinity(spec)
     if affinity:
         pod_spec["affinity"] = affinity
-    tolerations = _tolerations(gpus, settings)
+    # A CPU mock may still be pinned to a tainted GPU node.
+    tolerations = _tolerations(1 if spec.machine.cpu_only else gpus, settings)
     if tolerations:
         pod_spec["tolerations"] = tolerations
     return pod_spec
@@ -436,6 +453,8 @@ def _engine_volumes(
     paths) happens to agree for the single model mount and can mispair the
     moment a campaign declares a second volume.
     """
+    if spec.machine.cpu_only:
+        return [], []
     pvc = (settings.k8s_model_pvc or "").strip()
     volumes: list[dict[str, Any]] = []
     mounts: list[dict[str, Any]] = []
@@ -494,7 +513,8 @@ def node_port_taken(settings: K8sClusterSettings | Settings, holder: str = "") -
 
 def _render_service(spec: LaunchSpec, settings: Settings) -> dict:
     port: dict[str, Any] = {"name": "http", "port": spec.port, "targetPort": spec.port}
-    if settings.k8s_service_nodeport:
+    internal = spec.machine.cpu_only and settings.k8s_endpoint != "nodeport"
+    if not internal and settings.k8s_service_nodeport:
         port["nodePort"] = settings.k8s_service_nodeport
     return {
         "apiVersion": "v1",
@@ -505,7 +525,7 @@ def _render_service(spec: LaunchSpec, settings: Settings) -> dict:
             "labels": _labels(spec),
         },
         "spec": {
-            "type": "NodePort",
+            "type": "ClusterIP" if internal else "NodePort",
             "selector": {RUN_LABEL: str(spec.run_id)},
             "ports": [port],
         },
@@ -1787,6 +1807,8 @@ class K8sDriver(DeploymentDriver):
         """`http://<node>:<nodePort>` — the NodePort Service reached via a node
         IP. Falls back to the spec's host:port until the Service has a port
         (right after apply) or if no node IP can be read."""
+        if spec.machine.cpu_only and self.settings.k8s_endpoint != "nodeport":
+            return f"http://{spec.container_name}.{self.settings.k8s_namespace}.svc:{spec.port}"
         # An existing Service keeps its allocated port when cluster defaults
         # change. Never point a running model at a newly configured port.
         svc = self.api.get("service", spec.container_name)

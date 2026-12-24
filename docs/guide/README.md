@@ -26,7 +26,7 @@ running campaigns and reading the results. Installation is covered in
 | [Creating a campaign](campaigns.md) | each step of New campaign; drafting from a baseline; YAML | **Campaigns ▸ New campaign** |
 | [Running a campaign](running-campaigns.md) | statuses, run controls, schedules, pre-flight checks, the policy panel | a campaign's page |
 | [Reading results](results.md) | leaderboard, run details, configuration, candidates, report, deploying the winner | a campaign's tabs |
-| [Baselines](baselines.md) | recording production's config, comparing against it, Tune from this | **Library ▸ Baselines** |
+| [Baselines](baselines.md) | Historical campaign references | Retired UI |
 | [Runs and failures](runs.md) | run states and failure kinds | **Runs** |
 | [Account, users and API keys](account.md) | roles, adding users, passwords, the published name, API keys | the user menu |
 | [Troubleshooting](troubleshooting.md) | symptoms and their usual causes | |

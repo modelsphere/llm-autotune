@@ -73,6 +73,7 @@ class Binding:
     managed: bool
     adopted: bool = False
     notes: list[str] = field(default_factory=list)
+    document: dict = field(default_factory=dict)
 
 
 def marker_for(track_id: int) -> str:
@@ -134,6 +135,20 @@ class BenchmarkBinder:
             "is_locked": bool(bench.get("is_locked")),
             "status": bench.get("status") or "",
         }
+
+    def verified_export(self, slug: str, benchmark_id: int, config_hash: str) -> dict:
+        """Read the exact bound document. Never substitute a newer template."""
+        def matches():
+            live = self.live(slug) or {}
+            return (config_hash and live.get("config_hash") == config_hash
+                    and live.get("id") == benchmark_id)
+
+        if not matches():
+            return {}
+        doc = self.export(benchmark_id)
+        if not doc or doc.get("slug") != slug or not matches():
+            return {}
+        return doc
 
     def export(self, benchmark_id: int) -> dict[str, Any] | None:
         """The benchmark as its own YAML — the only view that carries module
@@ -462,6 +477,7 @@ class BenchmarkBinder:
                     f"LLMBench refused {what} ({response.status_code}): "
                     f"{response.text[:300]}"
                 )
+            self.written_document = doc
             return str(response.json().get("config_hash") or ""), notes
         finally:
             if was_locked:

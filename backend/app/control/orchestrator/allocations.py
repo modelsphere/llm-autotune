@@ -1,15 +1,11 @@
-"""Allocations: cards held on named machines until a deadline.
+"""Allocations: cards held on node(s) from a Pool until a deadline.
 
-A workspace holds its cards this way: one allocation, granted by the machine
-queue in arrival order alongside jobs and Hub entries, kept until its
-deadline or until it is released. While held, its cards count as taken
-wherever the scheduler counts cards (`held_on`, `taken_on`), so nothing else
-is placed on them; what runs inside it is its holder's business.
+A workspace holds its cards this way: one allocation, granted by the queue in
+arrival order alongside jobs and Hub entries, kept until its deadline or until
+it is released. While held, its cards count as taken wherever the scheduler
+counts cards (`held_on`, `taken_on`), so nothing else is placed on them.
 
-    waiting ─▶ held ─▶ released     (released while waiting, too)
-
-The deadline is the safety net: whatever the holder does or fails to do, the
-cards come back then (`expire`).
+    waiting -> held -> released     (released while waiting, too)
 """
 
 from __future__ import annotations
@@ -22,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.control.orchestrator.lifecycle import as_utc, now
-from app.db.models import Allocation, AllocationStatus, Event, Machine
+from app.db.models import Allocation, AllocationStatus, Event, Node
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +30,10 @@ class AllocationRefused(ValueError):
 def request_allocation(
     session: Session,
     *,
-    machine_names: list[str] | None = None,
-    machine_pool_id: int | None = None,
-    selection_mode: str = "all",
+    pool_id: int | None = None,
+    node_ids: list[int] | None = None,
+    nodes_count: int = 1,
+    gang_name: str = "",
     cards: int,
     minutes: int,
     share_machine: bool = False,
@@ -46,21 +43,20 @@ def request_allocation(
     annotations: dict[str, Any] | None = None,
 ) -> Allocation:
     """A waiting allocation, flushed, committing with the caller."""
-    names = list(machine_names or [])
-    if not names and machine_pool_id is None:
-        raise AllocationRefused(
-            "an allocation names the machines or machine pool it holds cards on"
-        )
-    if selection_mode not in ("all", "any"):
-        raise AllocationRefused("selection_mode must be 'all' or 'any'")
+    ids = [int(i) for i in (node_ids or [])]
+    if pool_id is None and not ids:
+        raise AllocationRefused("an allocation names the pool (or nodes) it holds cards on")
+    if nodes_count < 1:
+        raise AllocationRefused("nodes_count must be >= 1")
     if cards < 0:
         raise AllocationRefused("an allocation cannot hold negative cards")
     if minutes <= 0:
         raise AllocationRefused("an allocation needs a deadline")
     row = Allocation(
-        machine_names=names,
-        machine_pool_id=machine_pool_id,
-        selection_mode=selection_mode,
+        pool_id=pool_id,
+        node_ids=ids,
+        nodes_count=int(nodes_count),
+        gang_name=gang_name.strip(),
         cards=int(cards),
         minutes=int(minutes),
         share_machine=share_machine,
@@ -75,8 +71,13 @@ def request_allocation(
     session.add(row)
     session.flush()
     session.add(Event(actor=actor or "worker", kind="allocation_requested", payload={
-        "allocation": row.id, "machines": names, "machine_pool_id": machine_pool_id,
-        "selection_mode": selection_mode, "cards": cards, "minutes": minutes,
+        "allocation": row.id,
+        "pool_id": pool_id,
+        "node_ids": ids,
+        "nodes_count": int(nodes_count),
+        "gang_name": gang_name.strip(),
+        "cards": cards,
+        "minutes": minutes,
     }))
     return row
 
@@ -114,22 +115,22 @@ def waiting(session: Session) -> list[Allocation]:
     ).all())
 
 
-def held_on(session: Session, machine: Machine) -> list[Allocation]:
-    """Allocations holding cards on this machine now."""
+def held_on(session: Session, node: Node) -> list[Allocation]:
+    """Allocations holding cards on this node now."""
     return [
         row for row in session.scalars(
             select(Allocation).where(Allocation.status == AllocationStatus.HELD.value)
         ).all()
-        if machine.name in (row.held_cards or {})
+        if node.name in (row.held_cards or {})
     ]
 
 
-def taken_on(session: Session, machine: Machine) -> set[int]:
-    """The card indices allocations hold on this machine."""
+def taken_on(session: Session, node: Node) -> set[int]:
+    """The card indices allocations hold on this node."""
     return {
         index
-        for row in held_on(session, machine)
-        for index in (row.held_cards or {}).get(machine.name, [])
+        for row in held_on(session, node)
+        for index in (row.held_cards or {}).get(node.name, [])
     }
 
 

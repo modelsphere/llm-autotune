@@ -11,6 +11,8 @@ depends_on = None
 
 
 def upgrade() -> None:
+    if not sa.inspect(op.get_bind()).has_table("machines"):
+        return  # 001 materializes the current schema on an empty database
     columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("machines")}
     if "node_gpu_total" not in columns:
         op.add_column("machines", sa.Column("node_gpu_total", sa.Integer(), nullable=True))

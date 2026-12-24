@@ -16,7 +16,7 @@ plugin = Plugin(
         {
             "name": "Arena",
             "description": "TuningAgent Arena: multi-track Tournaments, agent contract "
-            "smoke checks, pull-based external claiming, Pin & Sync Track evolution, "
+            "smoke checks, pinned Track revisions, "
             "and pluggable scoring leaderboards.",
         },
     ),

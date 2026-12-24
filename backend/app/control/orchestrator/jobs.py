@@ -55,7 +55,7 @@ from app.db.models import (
     Job,
     JobMode,
     JobStatus,
-    MachineGroup,
+    Pool,
     Result,
     Run,
     RunStatus,
@@ -122,8 +122,10 @@ class JobPlan:
     recipe: dict[str, Any]
     files: dict[str, str]
     model_path: str
-    machine_names: list[str]
-    node_group: str
+    pool_id: int | None
+    node_ids: list[int]
+    nodes_count: int
+    gang_name: str
     node_names: list[str]
     share_machine: bool
     service_port: int = DEFAULT_PORT
@@ -206,8 +208,10 @@ def plan_for(job: Job) -> JobPlan:
         recipe=values,
         files=dict(record.files or {}),
         model_path=job.model_path or "",
-        machine_names=list(job.machine_names or []),
-        node_group=job.node_group or "",
+        pool_id=job.pool_id,
+        node_ids=[int(i) for i in (job.node_ids or [])],
+        nodes_count=int(job.nodes_count or 1),
+        gang_name=job.gang_name or "",
         node_names=list(job.node_names or []),
         share_machine=bool(job.share_machine),
         extra_volumes=host_volumes(recipe),
@@ -252,8 +256,10 @@ def create_job(
     *,
     config: ConfigRecord,
     benchmark_slug: str,
-    machine_names: list[str] | None = None,
-    node_group: str = "",
+    pool_id: int | None = None,
+    node_ids: list[int] | None = None,
+    nodes_count: int = 1,
+    gang_name: str = "",
     model_path: str = "",
     node_names: list[str] | None = None,
     share_machine: bool = False,
@@ -273,25 +279,35 @@ def create_job(
         raise JobRefused("a bench job, and only a bench job, names its deployment")
     if not benchmark_slug:
         raise JobRefused("a job names the benchmark it runs")
-    if not machine_names and not node_group:
-        raise JobRefused("a job names the machine, or the node group, it runs on")
-    if machine_names and node_group:
-        raise JobRefused("a job runs on machines or on one node group, not both")
+    if pool_id is None and not node_ids:
+        raise JobRefused("a job names the pool (or nodes) it runs on")
+    if nodes_count < 1:
+        raise JobRefused("nodes_count must be >= 1")
     if max_minutes <= 0:
         raise JobRefused("a job needs a time limit")
     engine = Recipe.model_validate(config.recipe or {}).engine
     if engine not in ALLOWED_ENGINES:
         raise JobRefused(f"engine must be {'|'.join(sorted(ALLOWED_ENGINES))}, not {engine!r}")
-    if node_group and session.scalars(
-        select(MachineGroup.id).where(MachineGroup.name == node_group)
-    ).first() is None:
-        raise JobRefused(f"no node group {node_group!r}")
+    if pool_id is not None and session.get(Pool, pool_id) is None:
+        raise JobRefused(f"no pool {pool_id!r}")
+    clean_node_ids = [int(i) for i in (node_ids or [])]
+    if pool_id is None and clean_node_ids:
+        from app.control import pools as pool_book
+
+        try:
+            pool, resolved = pool_book.resolve_placement(session, node_refs=clean_node_ids)
+        except pool_book.PlacementRefused as exc:
+            raise JobRefused(str(exc)) from exc
+        pool_id = pool.id if pool is not None else None
+        clean_node_ids = [n.id for n in resolved]
     job = Job(
         config_id=config.id,
         config=config,
         benchmark_slug=benchmark_slug,
-        machine_names=list(machine_names or []),
-        node_group=node_group,
+        pool_id=pool_id,
+        node_ids=clean_node_ids,
+        nodes_count=int(nodes_count),
+        gang_name=gang_name.strip(),
         model_path=model_path,
         node_names=list(node_names or []),
         share_machine=share_machine,
@@ -310,9 +326,14 @@ def create_job(
     session.add(job)
     session.flush()
     session.add(Event(actor=actor or "worker", kind="job_created", job_id=job.id, payload={
-        "config": config.id, "benchmark": benchmark_slug,
-        "machines": list(machine_names or []), "node_group": node_group,
-        "origin": f"{origin_kind} {origin_ref}".strip(), "mode": mode,
+        "config": config.id,
+        "benchmark": benchmark_slug,
+        "pool_id": pool_id,
+        "node_ids": clean_node_ids,
+        "nodes_count": int(nodes_count),
+        "gang_name": gang_name.strip(),
+        "origin": f"{origin_kind} {origin_ref}".strip(),
+        "mode": mode,
         **({"deployment": deployment.id} if deployment is not None else {}),
     }))
     return job

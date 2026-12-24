@@ -85,35 +85,65 @@ def _fixture():
     runs = [
         # alpha: 1.5x on track-a (150/100), 2.0x on track-b (200/100 min) -> geo=sqrt(3)=1.732051
         ArenaRun(
-            id=1, tournament_id=1, enrollment_id=1, track_slot_id=1,
-            status=ArenaRunStatus.COMPLETED.value, pinned_revision_id="rev-a",
-            raw_objective=150.0, reference_value=100.0, feasible=True,
+            id=1,
+            tournament_id=1,
+            enrollment_id=1,
+            track_slot_id=1,
+            status=ArenaRunStatus.COMPLETED.value,
+            pinned_revision_id="rev-a",
+            raw_objective=150.0,
+            reference_value=100.0,
+            feasible=True,
             usage={"gpu_hours": 10.0, "llm_cost_usd": 2.0},
         ),
         ArenaRun(
-            id=2, tournament_id=1, enrollment_id=1, track_slot_id=2,
-            status=ArenaRunStatus.COMPLETED.value, pinned_revision_id="rev-b",
-            raw_objective=100.0, reference_value=200.0, feasible=True,
+            id=2,
+            tournament_id=1,
+            enrollment_id=1,
+            track_slot_id=2,
+            status=ArenaRunStatus.COMPLETED.value,
+            pinned_revision_id="rev-b",
+            raw_objective=100.0,
+            reference_value=200.0,
+            feasible=True,
             usage={"gpu_hours": 10.0, "llm_cost_usd": 3.0},
         ),
         # beta: 1.5x on track-a, FAILED on track-b -> clamped to 1.0x -> geo=sqrt(1.5)=1.224745
         ArenaRun(
-            id=3, tournament_id=1, enrollment_id=2, track_slot_id=1,
-            status=ArenaRunStatus.COMPLETED.value, pinned_revision_id="rev-a",
-            raw_objective=150.0, reference_value=100.0, feasible=True,
+            id=3,
+            tournament_id=1,
+            enrollment_id=2,
+            track_slot_id=1,
+            status=ArenaRunStatus.COMPLETED.value,
+            pinned_revision_id="rev-a",
+            raw_objective=150.0,
+            reference_value=100.0,
+            feasible=True,
             usage={"gpu_hours": 4.0, "llm_cost_usd": 1.0},
         ),
         ArenaRun(
-            id=4, tournament_id=1, enrollment_id=2, track_slot_id=2,
-            status=ArenaRunStatus.FAILED.value, pinned_revision_id="rev-b",
-            raw_objective=None, reference_value=200.0, feasible=False,
+            id=4,
+            tournament_id=1,
+            enrollment_id=2,
+            track_slot_id=2,
+            status=ArenaRunStatus.FAILED.value,
+            pinned_revision_id="rev-b",
+            raw_objective=None,
+            reference_value=200.0,
+            feasible=False,
             usage={"gpu_hours": 2.0, "llm_cost_usd": 0.5},
         ),
         # gamma: only completed track-a (1.8x) -> provisional (coverage=0.5 < 1.0)
         ArenaRun(
-            id=5, tournament_id=1, enrollment_id=3, track_slot_id=1,
-            status=ArenaRunStatus.COMPLETED.value, pinned_revision_id="rev-a",
-            raw_objective=180.0, reference_value=100.0, feasible=True,
+            id=5,
+            tournament_id=1,
+            enrollment_id=3,
+            track_slot_id=1,
+            status=ArenaRunStatus.COMPLETED.value,
+            pinned_revision_id="rev-a",
+            raw_objective=180.0,
+            reference_value=100.0,
+            feasible=True,
             usage={"gpu_hours": 5.0, "llm_cost_usd": 1.0},
         ),
     ]
@@ -133,11 +163,11 @@ def test_geo_mean_failure_clamp_provisional_and_efficiency():
     assert rows[0]["efficiency"]["gain_per_usd"] > 0
 
     assert rows[1]["rank"] == 2
-    assert rows[1]["tracks"]["track-b"]["normalized_score"] == 1.0  # clamped!
+    assert rows[1]["tracks"]["track-b"]["normalized_score"] == 1.0
     assert pytest.approx(rows[1]["score"], rel=1e-4) == 1.224745
-
-    assert rows[2]["provisional"] is True
     assert rows[2]["rank"] is None
+    assert rows[2]["provisional"] is True
+    assert pytest.approx(rows[2]["score"], rel=1e-4) == 1.341641
 
     # Exclude provisional
     board_strict = rank_tournament(t, slots, enrs, runs, include_provisional=False)
@@ -149,7 +179,10 @@ def test_pluggable_normalizers_and_aggregators():
 
     # pct_gain + weighted_mean
     b1 = rank_tournament(
-        t, slots, enrs, runs,
+        t,
+        slots,
+        enrs,
+        runs,
         scoring_override={"normalizer": "pct_gain", "aggregator": "weighted_mean"},
     )
     assert b1["rows"][0]["agent"] == "alpha@1.0"
@@ -160,16 +193,21 @@ def test_pluggable_normalizers_and_aggregators():
     assert b2["rows"][0]["agent"] == "alpha@1.0"
     assert b2["rows"][0]["score"] > b2["rows"][1]["score"]
 
-    # pairwise_win_rate aggregator
-    b3 = rank_tournament(
-        t, slots, enrs, runs, scoring_override={"aggregator": "pairwise_win_rate"}
-    )
-    assert b3["rows"][0]["agent"] == "alpha@1.0"
-    assert b3["rows"][0]["score"] > b3["rows"][1]["score"]
+    for agg in ("pairwise_win_rate", "points"):
+        full = rank_tournament(t, slots, enrs, runs, scoring_override={"aggregator": agg})
+        strict = rank_tournament(
+            t, slots, enrs, runs, scoring_override={"aggregator": agg}, include_provisional=False
+        )
+        assert full["rows"][:2] == strict["rows"]
+        if agg == "pairwise_win_rate":
+            assert [row["score"] for row in full["rows"]] == [0.75, 0.25, None]
 
     # sota_gap_closed normalizer
     b4 = rank_tournament(
-        t, slots, enrs, runs,
+        t,
+        slots,
+        enrs,
+        runs,
         scoring_override={"normalizer": "sota_gap_closed", "aggregator": "weighted_mean"},
     )
     assert b4["rows"][0]["agent"] == "alpha@1.0"
@@ -185,3 +223,15 @@ def test_tie_breaker_prefers_lower_gpu_hours():
     board = rank_tournament(t, slots, enrs, runs, include_provisional=False)
     assert board["rows"][0]["agent"] == "beta@1.0"  # 6 GPU-h beats 20 GPU-h on exact score tie
     assert board["rows"][1]["agent"] == "alpha@1.0"
+
+
+def test_withdrawn_agent_remains_ranked_with_status():
+    t, slots, enrs, runs = _fixture()
+    enrs[1].status = EnrollmentStatus.WITHDRAWN.value
+    board = rank_tournament(t, slots, enrs, runs)
+    by_agent = {r["agent"]: r for r in board["rows"]}
+    assert "beta@1.0" in by_agent
+    assert by_agent["beta@1.0"]["status"] == "withdrawn"
+    assert by_agent["beta@1.0"]["rank"] == 2
+    assert by_agent["beta@1.0"]["tracks"]["track-a"]["raw_objective"] == 150.0
+    assert by_agent["alpha@1.0"]["rank"] == 1

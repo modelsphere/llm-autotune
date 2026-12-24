@@ -1,5 +1,5 @@
-"""Arena tick controller, Option B smoke-check runner, fresh-track auto-init,
-and pull-based external agent claim."""
+"""Arena tick controller, tournament-scoped smoke checks, fresh-track auto-init,
+and hosted tournament runs."""
 
 from __future__ import annotations
 
@@ -8,23 +8,28 @@ from typing import Any
 
 from app.plugin_api import (
     AgentKindRow,
-    ConfigRecord,
     Job,
     JobStatus,
-    Machine,
+    LLMBenchClient,
+    Pool,
     User,
     Workspace,
     WorkspaceStatus,
-    agent_hosting_settings,
+    arena_hosting_ready,
     arena_settings,
     confirm_workspace,
     create_target,
     create_workspace,
-    issue_workspace_token,
+    ensure_benchmark,
+    get_settings,
+    normalize_gpu_type,
     now,
+    recipe_from_fields,
     record_config,
     record_event,
+    registered_params,
     target_document_from_input,
+    workspace_final_measurement,
     workspace_results,
     workspace_summary,
 )
@@ -34,11 +39,12 @@ from autotune_hub.public import (
     BaselineTrack,
     confirm_track_reference_sync,
     latest_measurement_for_submission,
-    track_machines,
+    track_nodes,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from autotune_arena import api_helpers as h
 from autotune_arena import scoring, sync
 from autotune_arena.models import (
     AgentCheckStatus,
@@ -70,7 +76,7 @@ def _owner_user(session: Session, owner_id: int | None) -> User | None:
         u = session.get(User, owner_id)
         if u is not None:
             return u
-    return session.scalars(select(User).order_by(User.id).limit(1)).first()
+    return None
 
 
 def _resolve_run_grant(
@@ -93,25 +99,39 @@ def _resolve_run_grant(
     grant: dict[str, Any] = {
         "hours": max(0.05, hours),
         "llm": llm,
-        "cards_per_run": cards,
+        "cards_per_node": cards,
     }
     if budget.get("max_deployments") is not None:
         grant["max_deployments"] = int(budget["max_deployments"])
 
-    # Precedence: slot pool -> slot machines -> tournament pool -> tournament machines -> track
-    if slot.machine_pool_id:
-        grant["pool"] = slot.machine_pool_id
-    elif slot.pinned_machine_names:
-        grant["machines"] = list(slot.pinned_machine_names)
-    elif tournament.machine_pool_id:
-        grant["pool"] = tournament.machine_pool_id
-    elif tournament.pinned_machine_names:
-        grant["machines"] = list(tournament.pinned_machine_names)
-    elif track.machine_pool_id:
-        grant["pool"] = track.machine_pool_id
+    # Precedence: slot pin -> tournament pin -> track pin
+    if slot.pool_id or slot.pinned_node_ids:
+        if slot.pool_id:
+            grant["pool"] = slot.pool_id
+        if slot.pinned_node_ids:
+            grant["nodes"] = list(slot.pinned_node_ids)
+    elif tournament.pool_id or tournament.pinned_node_ids:
+        if tournament.pool_id:
+            grant["pool"] = tournament.pool_id
+        if tournament.pinned_node_ids:
+            grant["nodes"] = list(tournament.pinned_node_ids)
+    elif track.pool_id or track.pinned_node_ids:
+        if track.pool_id:
+            grant["pool"] = track.pool_id
+        if track.pinned_node_ids:
+            grant["nodes"] = list(track.pinned_node_ids)
     else:
-        cands = track_machines(session, track, include_away=True)
-        grant["machines"] = [m.name for m in cands]
+        cands = track_nodes(session, track, include_away=True)
+        if cands:
+            grant["pool"] = cands[0].pool_id
+    pool = session.get(Pool, grant["pool"]) if grant.get("pool") else None
+    expected = (slot.pinned_snapshot or {}).get("gpu_type")
+    if pool is None or (
+        expected and normalize_gpu_type(pool.gpu_type) != normalize_gpu_type(expected)
+    ):
+        raise ValueError("no compatible pool for the pinned card type")
+    if tournament.pinned_node_ids and not grant.get("nodes"):
+        grant["nodes"] = list(tournament.pinned_node_ids)
     return grant
 
 
@@ -130,16 +150,15 @@ def _agent_spec_for_run(
     spec: dict[str, Any] = {
         "kind": kind_row.kind,
         "version": kind_row.version,
-        "params": dict(enrollment.params or {}),
+        "params": registered_params(kind_row, enrollment.params or {}),
         "contract": kind_row.contract,
         "hosting": kind_row.hosting,
         "capabilities": list(kind_row.capabilities or []),
         "image": {"tag": kind_row.image, "digest": ""} if kind_row.image else None,
     }
+    spec["llm"] = {"metered": True}
     if endpoint_id is not None:
         spec["llm"] = {"endpoint": int(endpoint_id), "metered": True}
-    elif llm_mode == "fixed":
-        spec["llm"] = {"metered": True}
     return spec
 
 
@@ -159,21 +178,23 @@ def launch_arena_workspace(
     kind_row = _agent_kind_row(session, enrollment.agent_kind, enrollment.agent_version)
     if kind_row is None:
         raise ValueError(f"agent kind {enrollment.agent_kind}@{enrollment.agent_version} not found")
+    h.require_candidate(kind_row)
+    if not h.has_passed_smoke_check(session, kind_row.kind, kind_row.version):
+        raise ValueError("agent verification required")
     owner = _owner_user(session, enrollment.owner_id)
     if owner is None:
         raise ValueError("no owner user available to own arena workspace")
 
     start_config_id = slot.pinned_start_config_id
-    if not start_config_id:
-        ref = sync.live_track_snapshot(session, track)[2]
-        start_config_id = ref.get("config_id") if ref else None
-    if not start_config_id:
-        # Fallback to any config recorded for this track's model
-        cfg = session.scalars(select(ConfigRecord).order_by(ConfigRecord.id).limit(1)).first()
-        if cfg is None:
-            raise ValueError(f"no start config available for track {slot.track_slug!r}")
-        start_config_id = cfg.id
+    if not start_config_id or not slot.target_id or not slot.target_revision:
+        raise ValueError("track needs a pinned reference and target before dispatch")
+    if run.pinned_revision_id != slot.pinned_revision_id:
+        raise ValueError("scheduled track revision is no longer current")
 
+    run.evidence = {
+        "target_id": slot.target_id, "target_revision": slot.target_revision,
+        "start_config_id": start_config_id, "reference_value": slot.pinned_reference_value,
+    }
     rules = dict(tournament.rules or {})
     grant = _resolve_run_grant(session, tournament, slot, track)
     ws_name = (
@@ -183,7 +204,7 @@ def launch_arena_workspace(
     ws_body: dict[str, Any] = {
         "name": ws_name,
         "labels": ["arena", f"tournament:{tournament.slug}", f"track:{slot.track_slug}"],
-        "target": {"track": slot.track_slug},
+        "target": {"id": slot.target_id, "revision": slot.target_revision},
         "search": {
             "start": {"config": str(start_config_id)},
             "levers": dict(rules.get("allowed_levers") or {}),
@@ -191,7 +212,7 @@ def launch_arena_workspace(
         },
         "grant": grant,
         "isolated": True,
-        "hands_off": bool(rules.get("hands_off", True)),
+        "hands_off": True,
         "annotations": {
             "arena_tournament": tournament.slug,
             "arena_run_id": run.id,
@@ -211,19 +232,64 @@ def launch_arena_workspace(
     return ws
 
 
+def smoke_placement(session: Session, tournament: ArenaTournament) -> dict[str, Any]:
+    """Use only the selected tournament's placement, including any node restrictions."""
+    if tournament.pool_id or tournament.pinned_node_ids:
+        pool_id, nodes = h.resolve_arena_placement(
+            session, pool_ref=tournament.pool_id, node_refs=tournament.pinned_node_ids
+        )
+        if pool_id:
+            return {"pool": pool_id, "nodes": nodes}
+        raise ValueError("the tournament resource pool is unavailable")
+    # A tournament may delegate placement to each track. Use the first active
+    # slot with an eligible pool, never an arbitrary machine on the platform.
+    slots = session.scalars(
+        select(ArenaTrackSlot)
+        .where(
+            ArenaTrackSlot.tournament_id == tournament.id,
+            ArenaTrackSlot.status == TrackSlotStatus.ACTIVE.value,
+        )
+        .order_by(ArenaTrackSlot.id)
+    )
+    for slot in slots:
+        track = session.scalar(select(BaselineTrack).where(BaselineTrack.slug == slot.track_slug))
+        if not track:
+            continue
+        try:
+            grant = _resolve_run_grant(session, tournament, slot, track)
+        except ValueError:
+            continue
+        return {"pool": grant["pool"], "nodes": grant.get("nodes", [])}
+    raise ValueError("bind a tournament pool or add an active track with a resource pool")
+
+
+_CHECK_BENCHMARK = "autotune-quickstart-v1"
+
+
+def _smoke_benchmark_hash() -> str:
+    client = LLMBenchClient(max_attempts=1)
+    try:
+        if get_settings().llmbench_ensure_benchmarks:
+            ensure_benchmark(client, _CHECK_BENCHMARK)
+        benchmark = client.get_benchmark(_CHECK_BENCHMARK)
+    except Exception as exc:
+        raise ValueError("could not load the built-in check benchmark from LLMBench") from exc
+    if not benchmark or not benchmark.get("is_locked") or not benchmark.get("config_hash"):
+        raise ValueError(f"LLMBench needs a locked {_CHECK_BENCHMARK} benchmark")
+    return str(benchmark["config_hash"])
+
+
 def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> Workspace:
-    """Option B smoke check: 0-GPU isolated Workspace on the mock-engine CPU machine."""
+    """Exercise the full agent contract without loading weights or allocating GPUs."""
+    tournament = session.scalar(
+        select(ArenaTournament).where(ArenaTournament.slug == check.tournament_slug)
+    )
+    if tournament is None or tournament.status not in (
+        TournamentStatus.OPEN.value, TournamentStatus.DRAFT.value
+    ):
+        raise ValueError("select an open tournament and run the check again")
+    placement = smoke_placement(session, tournament)
     cfg = arena_settings(session)
-    machine_name = str(cfg.get("smoke_check_machine") or "").strip()
-    if not machine_name:
-        m = session.scalars(select(Machine).where(Machine.gpu_count == 0).limit(1)).first()
-        if m is None:
-            raise ValueError(
-                "no smoke_check_machine configured in Settings -> Arena "
-                "(and no 0-GPU mock machine registered)"
-            )
-        machine_name = m.name
-    bench_slug = str(cfg.get("smoke_check_benchmark_slug") or "autotune-quickstart-v1")
     timeout_min = int(cfg.get("smoke_check_timeout_minutes") or 10)
     kind_row = _agent_kind_row(session, check.agent_kind, check.agent_version)
     if kind_row is None:
@@ -232,35 +298,41 @@ def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> W
     if owner is None:
         raise ValueError("no user to own smoke-check workspace")
 
-    # Ensure a minimal mock start config exists
-    start_cfg = session.scalars(select(ConfigRecord).order_by(ConfigRecord.id).limit(1)).first()
-    if start_cfg is None:
-        from app.plugin_api import parse_recipe
-
-        parsed = parse_recipe("sglang serve --model mock-model --tp 1")
-        start_cfg = record_config(
-            session, parsed.recipe, model="mock/quickstart", origin_kind="arena_smoke_check"
-        )
+    h.require_candidate(kind_row)
+    # The smoke workspace must not inherit a real model, files or engine image.
+    recipe = recipe_from_fields(
+        engine="sglang",
+        image=cfg["smoke_check_image"],
+        served_model_name="mock-model",
+        engine_args={"tp": 1},
+    )
+    start_cfg = record_config(
+        session, recipe, model="mock/quickstart", origin_kind="arena_smoke_check"
+    )
 
     doc = target_document_from_input(
         {
             "model": {"hf_id": "mock/quickstart", "served_name": "mock-model"},
             "card_type": "CPU",
-            "benchmark": bench_slug,
-            "objective": "throughput",
+            "benchmark": _CHECK_BENCHMARK,
+            "objective": "perf_guidellm_sweep.output_tps",
         },
-        benchmark_hash="mock-smoke",
+        benchmark_hash=_smoke_benchmark_hash(),
     )
     target = create_target(session, doc, actor="plugin:arena")
     agent_spec = {
         "kind": kind_row.kind,
         "version": kind_row.version,
-        "params": {},
+        "params": registered_params(kind_row, {}),
+        "llm": {"metered": True},
         "contract": kind_row.contract,
         "hosting": kind_row.hosting,
         "capabilities": list(kind_row.capabilities or []),
         "image": {"tag": kind_row.image, "digest": ""} if kind_row.image else None,
     }
+    budget = tournament.budget or {}
+    if budget.get("llm_mode", "fixed") == "fixed" and budget.get("llm_endpoint_id"):
+        agent_spec["llm"]["endpoint"] = budget["llm_endpoint_id"]
     ws = create_workspace(
         session,
         {
@@ -269,18 +341,22 @@ def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> W
             "target": {"id": str(target.id)},
             "search": {"start": {"config": str(start_cfg.id)}},
             "grant": {
-                "cards": [{"machine": machine_name, "count": 0}],
+                **placement,
+                "llm": {"tokens": 50000},
+                "cards_per_node": 0,
                 "hours": max(0.05, timeout_min / 60.0),
             },
             "isolated": True,
             "hands_off": True,
-            "annotations": {"arena_agent_check_id": check.id},
+            "annotations": {
+                "arena_agent_check_id": check.id, "arena_tournament": tournament.slug,
+            },
         },
         owner=owner,
         actor="plugin:arena",
         agent=agent_spec,
     )
-    confirm_workspace(session, ws, actor="plugin:arena")
+    confirm_workspace(session, ws, actor="plugin:arena", cpu_only=True)
     check.workspace_id = ws.id
     check.status = AgentCheckStatus.RUNNING.value
     session.flush()
@@ -369,16 +445,19 @@ def _reconcile_checks(session: Session) -> None:
     ).all():
         if active_count >= max_conc:
             break
+        if not arena_hosting_ready(session):
+            chk.error = "waiting for isolated Arena hosting"
+            break
+        chk.error = ""
         kind_row = _agent_kind_row(session, chk.agent_kind, chk.agent_version)
         if kind_row is None:
             chk.status = AgentCheckStatus.FAILED.value
             chk.error = "agent kind not registered"
             chk.finished_at = now()
             continue
-        if kind_row.hosting != "hosted":
-            continue  # external agents pull via /agents/{kind}/claim
         try:
-            _launch_smoke_check_workspace(session, chk)
+            with session.begin_nested():
+                _launch_smoke_check_workspace(session, chk)
             active_count += 1
         except Exception as exc:  # noqa: BLE001
             chk.status = AgentCheckStatus.FAILED.value
@@ -422,7 +501,10 @@ def _reconcile_initializing_slots(session: Session) -> None:
                     margin_points=float(slot.init_margin_points or 2.0),
                 )
                 snap, rev, ref = sync.live_track_snapshot(session, track)
-                _activate_slot(session, slot, snap, rev, ref)
+                if ref is not None:
+                    _activate_slot(session, slot, snap, rev, ref)
+                else:
+                    slot.init_error = "confirm a reference matching the current benchmark"
         elif sub.status in (
             BaselineSubmissionStatus.FAILED.value,
             BaselineSubmissionStatus.ABORTED.value,
@@ -437,6 +519,7 @@ def _activate_slot(
     rev: str,
     ref: dict[str, Any] | None,
 ) -> None:
+    sync.pin_target(session, slot)
     slot.pinned_snapshot = snap
     slot.pinned_revision_id = rev
     if ref is not None:
@@ -457,6 +540,48 @@ def _activate_slot(
             plugin="arena",
             payload={"tournament": tournament.slug, "track": slot.track_slug, "revision": rev},
         )
+
+
+def _reconcile_pins(session: Session) -> set[int]:
+    """Only compatible changes may advance an active slot automatically."""
+    blocked = set()
+    rows = session.execute(
+        select(ArenaTrackSlot, ArenaTournament, BaselineTrack)
+        .join(ArenaTournament, ArenaTournament.id == ArenaTrackSlot.tournament_id)
+        .outerjoin(BaselineTrack, BaselineTrack.slug == ArenaTrackSlot.track_slug)
+        .where(
+            ArenaTrackSlot.status == TrackSlotStatus.ACTIVE.value,
+            ArenaTournament.status == TournamentStatus.OPEN.value,
+        )
+    ).all()
+    for slot, tournament, track in rows:
+        if not track:
+            blocked.add(slot.id)
+            continue
+        try:
+            with session.begin_nested():
+                _, revision, ref = sync.live_track_snapshot(session, track)
+                if revision == slot.pinned_revision_id:
+                    if not slot.target_id and ref:
+                        sync.pin_target(session, slot)  # upgrade a matching legacy slot
+                elif ref:
+                    impact = sync.preview_sync(session, tournament, slot, track)["impact"]
+                    if impact != "breaking":
+                        sync.apply_sync(session, tournament, slot, track)
+        except Exception:
+            logger.exception("failed to synchronize track slot %s", slot.id)
+            blocked.add(slot.id)
+            continue
+        snap = slot.pinned_snapshot or {}
+        if (
+            not slot.target_id
+            or not slot.target_revision
+            or not track.benchmark_config_hash
+            or snap.get("benchmark_config_hash") != track.benchmark_config_hash
+            or snap.get("benchmark_slug") != track.benchmark_slug
+        ):
+            blocked.add(slot.id)
+    return blocked
 
 
 def _schedule_allows_launch(tournament: ArenaTournament) -> bool:
@@ -497,7 +622,17 @@ def _concurrency_ok(
     if len(running_in_t) >= max_total:
         return False
     running_for_enr = sum(1 for r in running_in_t if r.enrollment_id == enrollment.id)
-    return running_for_enr < max_per
+    if running_for_enr >= max_per:
+        return False
+    running_for_user = session.scalar(
+        select(func.count(ArenaRun.id))
+        .join(ArenaEnrollment, ArenaEnrollment.id == ArenaRun.enrollment_id)
+        .where(
+            ArenaRun.status == ArenaRunStatus.RUNNING.value,
+            ArenaEnrollment.owner_id == enrollment.owner_id,
+        )
+    )
+    return running_for_user < defaults["max_concurrent_per_user"]
 
 
 def _harvest_finished_run(
@@ -521,42 +656,49 @@ def _harvest_finished_run(
         "measured_configs": int(summ.get("measured_configs") or 0),
     }
 
-    final = summ.get("final")
-    all_res = workspace_results(session, ws)
-    final_row = next((r for r in all_res if r.get("declared") == "final"), None)
-
-    if final and final_row and (final.get("final_check") or {}).get("status") == "passed":
-        raw_val = final.get("mean")
-        if raw_val is None:
-            raw_val = (final_row.get("objective") or {}).get("mean")
-        run.final_config_id = (
-            int(final["config"]) if str(final.get("config") or "").isdigit() else None
-        )
-        run.raw_objective = float(raw_val) if raw_val is not None else None
-        run.feasible = True
-        run.metrics = {
-            k: v.get("mean")
-            for k, v in (final_row.get("metrics") or {}).items()
-            if isinstance(v, dict) and v.get("mean") is not None
+    evidence = workspace_final_measurement(session, ws)
+    if (
+        evidence
+        and run.pinned_benchmark_hash
+        and (evidence["benchmark_hash"] != run.pinned_benchmark_hash)
+    ):
+        run.status = ArenaRunStatus.INVALID.value
+        run.invalidated_reason = "final benchmark does not match the scheduled revision"
+        run.error = run.invalidated_reason
+        run.finished_at = now()
+        record_event(session, "arena_run_invalid", plugin="arena", payload={"run_id": run.id})
+        return
+    if evidence:
+        run.final_config_id = evidence["config_id"]
+        run.raw_objective = evidence["value"]
+        run.metrics = evidence["metrics"]
+        run.final_job_id = evidence["job_id"]
+        run.final_result_id = evidence["result_id"]
+        run.evidence = {
+            **(run.evidence or {}), "reports": evidence.get("reports", []),
+            "cards": evidence.get("cards"),
         }
+        run.feasible = sync.judge(run, slot)
         run.reference_value = (
             run.reference_value if run.reference_value is not None else slot.pinned_reference_value
         )
         sc = scoring.default_scoring(tournament.scoring)
         run.normalized_score = scoring.normalize_single(
-            run.raw_objective,
+            run.judged_objective,
             run.reference_value,
             direction=scoring.slot_direction(slot),
-            feasible=True,
+            feasible=run.feasible,
             normalizer=sc["normalizer"],
             failure_policy=sc["failure_policy"],
         )
         run.status = ArenaRunStatus.COMPLETED.value
         handoff_mode = str((tournament.rules or {}).get("hub_handoff") or "off")
-        if handoff_mode == "approve":
+        if not run.feasible:
+            run.hub_handoff_status = "skipped"
+        elif handoff_mode == "approve":
             run.hub_handoff_status = "pending_approval"
         elif handoff_mode == "auto":
-            run.hub_handoff_status = "pending_approval"  # auto-submitted via API/helper
+            run.hub_handoff_status = "pending_approval"
         else:
             run.hub_handoff_status = "skipped"
     else:
@@ -592,6 +734,7 @@ def _harvest_finished_run(
 
 
 def _reconcile_runs(session: Session) -> None:
+    blocked = _reconcile_pins(session)
     # 1. Harvest finished running workspaces
     for run in session.scalars(
         select(ArenaRun)
@@ -610,6 +753,9 @@ def _reconcile_runs(session: Session) -> None:
             if tournament and slot:
                 _harvest_finished_run(session, tournament, slot, run, ws)
 
+    # An unconfigured host must not reserve accelerators for an absent agent.
+    if not arena_hosting_ready(session):
+        return
     # 2. Launch scheduled HOSTED runs respecting schedule & concurrency caps
     for run in session.scalars(
         select(ArenaRun)
@@ -625,116 +771,27 @@ def _reconcile_runs(session: Session) -> None:
             enrollment.status != EnrollmentStatus.ACTIVE.value
         ):
             continue
+        if slot.id in blocked:
+            run.error = "Track benchmark unavailable at the pinned revision. Sync required."
+            continue
+        run.error = ""
         if not _schedule_allows_launch(tournament):
             continue
         kind_row = _agent_kind_row(session, enrollment.agent_kind, enrollment.agent_version)
-        if kind_row is None or kind_row.hosting != "hosted":
-            continue  # external runners claim via POST /agents/{kind}/claim
+        if kind_row is None or not h.pinned_hosted(kind_row):
+            run.status = ArenaRunStatus.INVALID.value
+            run.invalidated_reason = "requires a digest-pinned hosted agent"
+            run.finished_at = now()
+            continue
         if not _concurrency_ok(session, tournament, enrollment):
             continue
         try:
-            launch_arena_workspace(session, tournament, slot, enrollment, run)
+            with session.begin_nested():
+                launch_arena_workspace(session, tournament, slot, enrollment, run)
         except Exception as exc:  # noqa: BLE001
             run.status = ArenaRunStatus.FAILED.value
             run.error = f"failed to launch workspace: {exc}"[:500]
             run.finished_at = now()
-
-
-def claim_next_work(
-    session: Session,
-    *,
-    agent_kind: str,
-    agent_version: str | None,
-    caller_user_id: int,
-    is_admin: bool = False,
-) -> dict[str, Any] | None:
-    """Pull-based claim for external agent runners: claims either a queued smoke check
-    or the oldest eligible scheduled ArenaRun, creating & confirming the Workspace ONLY
-    when the runner is actively claiming (so zero GPUs are held while offline)."""
-    ah = agent_hosting_settings(session)
-    api_url = str(ah.get("api_url") or "/api/v1").rstrip("/")
-
-    # 1. Check queued smoke checks first
-    chk_q = (
-        select(ArenaAgentCheck)
-        .where(
-            ArenaAgentCheck.agent_kind == agent_kind,
-            ArenaAgentCheck.status == AgentCheckStatus.QUEUED.value,
-        )
-        .order_by(ArenaAgentCheck.id)
-    )
-    if agent_version:
-        chk_q = chk_q.where(ArenaAgentCheck.agent_version == agent_version)
-    for chk in session.scalars(chk_q).all():
-        kind_row = _agent_kind_row(session, chk.agent_kind, chk.agent_version)
-        if kind_row is None or kind_row.hosting != "external":
-            continue
-        if not is_admin and kind_row.owner_id is not None and kind_row.owner_id != caller_user_id:
-            continue
-        ws = _launch_smoke_check_workspace(session, chk)
-        token = issue_workspace_token(session, ws)
-        return {
-            "kind": "smoke_check",
-            "check_id": chk.id,
-            "agent_kind": chk.agent_kind,
-            "agent_version": chk.agent_version,
-            "workspace_id": str(ws.id),
-            "workspace_token": token,
-            "api_url": api_url,
-            "llm_proxy_url": f"{api_url}/llm-proxy",
-        }
-
-    # 2. Claim oldest eligible scheduled ArenaRun
-    enr_q = select(ArenaEnrollment).where(
-        ArenaEnrollment.agent_kind == agent_kind,
-        ArenaEnrollment.status == EnrollmentStatus.ACTIVE.value,
-    )
-    if agent_version:
-        enr_q = enr_q.where(ArenaEnrollment.agent_version == agent_version)
-    enrollments = list(session.scalars(enr_q.order_by(ArenaEnrollment.id)).all())
-    enr_ids = []
-    for enr in enrollments:
-        kind_row = _agent_kind_row(session, enr.agent_kind, enr.agent_version)
-        if kind_row is None or kind_row.hosting != "external":
-            continue
-        if not is_admin and enr.owner_id is not None and enr.owner_id != caller_user_id:
-            continue
-        enr_ids.append(enr.id)
-    if not enr_ids:
-        return None
-
-    for run in session.scalars(
-        select(ArenaRun)
-        .where(
-            ArenaRun.enrollment_id.in_(enr_ids),
-            ArenaRun.status == ArenaRunStatus.SCHEDULED.value,
-        )
-        .order_by(ArenaRun.id)
-    ).all():
-        tournament = session.get(ArenaTournament, run.tournament_id)
-        slot = session.get(ArenaTrackSlot, run.track_slot_id)
-        enrollment = session.get(ArenaEnrollment, run.enrollment_id)
-        if not tournament or not slot or not enrollment:
-            continue
-        if slot.status != TrackSlotStatus.ACTIVE.value or not _schedule_allows_launch(tournament):
-            continue
-        if not _concurrency_ok(session, tournament, enrollment):
-            continue
-        ws = launch_arena_workspace(session, tournament, slot, enrollment, run)
-        token = issue_workspace_token(session, ws)
-        return {
-            "kind": "arena_run",
-            "run_id": run.id,
-            "tournament": tournament.slug,
-            "track_slug": slot.track_slug,
-            "agent_kind": enrollment.agent_kind,
-            "agent_version": enrollment.agent_version,
-            "workspace_id": str(ws.id),
-            "workspace_token": token,
-            "api_url": api_url,
-            "llm_proxy_url": f"{api_url}/llm-proxy",
-        }
-    return None
 
 
 def advance_arena(supervisor, session: Session) -> None:

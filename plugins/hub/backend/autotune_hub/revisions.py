@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.plugin_api import (
-    Machine,
+    Node,
     direction,
-    resolve_pool_candidates,
+    evaluate_track,
+    resolve_placement_nodes,
 )
 from sqlalchemy.orm import Session
 
@@ -45,23 +46,15 @@ def _image_tags(images: list[Any] | None) -> list[str]:
     return sorted(dict.fromkeys(out))
 
 
-def track_machines(
+def track_nodes(
     session: Session, track: BaselineTrack, *, include_away: bool = False
-) -> list[Machine]:
-    """Candidate machines for a Track: `machine_pool_id` -> `pinned_machine_ids`
-    -> `[pinned_machine_id]` -> all matching `gpu_type` machines."""
-    pool_id = track.machine_pool_id
-    machine_ids: list[int] | None = None
-    if pool_id is None:
-        raw_ids = [int(i) for i in (track.pinned_machine_ids or []) if str(i).isdigit()]
-        if raw_ids:
-            machine_ids = raw_ids
-        elif track.pinned_machine_id:
-            machine_ids = [int(track.pinned_machine_id)]
-    return resolve_pool_candidates(
+) -> list[Node]:
+    """Candidate nodes for a Track: `{pool_id, pinned_node_ids}` -> matching `gpu_type` nodes."""
+    node_ids = [int(i) for i in (track.pinned_node_ids or []) if str(i).isdigit()]
+    return resolve_placement_nodes(
         session,
-        pool_id=pool_id,
-        machine_ids=machine_ids,
+        pool_id=track.pool_id,
+        node_ids=node_ids or None,
         gpu_type=track.gpu_type or "",
         include_away=include_away,
     )
@@ -86,13 +79,27 @@ def track_reference_summary(session: Session, track: BaselineTrack) -> dict[str,
                 obj_val = float(raw_v)
         config_id = m.config_id
         bench_hash = m.benchmark_config_hash or ""
+        result = evaluate_track(
+            m.metrics or {}, m.module_reports or [], (m.gpu_count or 0) * (m.machine_count or 1),
+            metric, track.quality_floors or {}, track.metric_rules,
+        )
+        if result["failures"]:
+            return None
+        if result["value"] is not None and (
+            metric != m.target_metric or obj_val is None
+            or metric.split(".")[0].split("#")[0] == "bfcl_v4"
+        ):
+            obj_val = result["value"]
+        elif result["value"] is None and metric and metric != m.target_metric:
+            return None
     return {
         "measurement_id": int(mid),
         "submission_id": int(ref["submission_id"]) if ref.get("submission_id") else None,
         "config_id": config_id,
         "objective_value": obj_val,
         "metric": metric,
-        "direction": direction({"target_metric": metric}) if metric else "maximize",
+        "direction": track.metric_rules.get(metric, {}).get("direction")
+                     or (direction({"target_metric": metric}) if metric else "maximize"),
         "benchmark_config_hash": bench_hash,
         "quality_floors": dict(track.quality_floors or {}),
         "confirmed_at": ref.get("confirmed_at"),
@@ -100,7 +107,8 @@ def track_reference_summary(session: Session, track: BaselineTrack) -> dict[str,
 
 
 def track_snapshot(
-    track: BaselineTrack, *, reference_objective_value: float | None = None
+    track: BaselineTrack, *, reference_objective_value: float | None = None,
+    reference_config_id: int | None = None,
 ) -> dict[str, Any]:
     """Canonical evaluation contract snapshot of a Hub Track."""
     hashes = [
@@ -111,6 +119,14 @@ def track_snapshot(
     ref = dict(track.reference or {})
     return {
         "slug": track.slug,
+        "evaluation": track.evaluation_spec,
+        "metric_categories": track.metric_categories,
+        "model_path": track.model_path or "",
+        "engine_images": list(track.images or []),
+        "benchmark_id": track.benchmark_id,
+        "direction": track.metric_rules.get(track.ranking_metric, {}).get("direction")
+                     or direction({"target_metric": track.ranking_metric}),
+
         "model_name": track.model_name or "",
         "served_model_name": track.served_model_name or "",
         "precision": track.precision or "",
@@ -125,6 +141,7 @@ def track_snapshot(
         },
         "images": _image_tags(track.images),
         "allow_custom_image": bool(track.allow_custom_image),
+        "reference_config_id": reference_config_id,
         "reference_measurement_id": ref.get("measurement_id"),
         "reference_objective_value": reference_objective_value,
     }
@@ -139,6 +156,24 @@ def track_revision_id(snapshot_or_track: dict[str, Any] | BaselineTrack) -> str:
     )
     canonical = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(canonical).hexdigest()[:16]
+
+
+def _workload_changed(old: dict, new: dict) -> bool:
+    from autotune_hub.templates import classify_param, modules_by_key
+
+    previous, current = modules_by_key(old), modules_by_key(new)
+    if list(previous) != list(current):
+        return True
+    for key, module in previous.items():
+        a, b = module.get("params") or {}, current[key].get("params") or {}
+        for name in a.keys() | b.keys():
+            if a.get(name) == b.get(name):
+                continue
+            if name == "dataset_path" and a.get("dataset_source") == "fixed":
+                return True
+            if classify_param(old, f"{key}.{name}")["kind"] == "measures":
+                return True
+    return False
 
 
 def classify_track_diff(
@@ -175,9 +210,20 @@ def classify_track_diff(
                 f"{label} changed ({old_snapshot.get(key)!r} -> {new_snapshot.get(key)!r})",
             )
 
+    if "model_path" in old_snapshot and old_snapshot["model_path"] != new_snapshot.get(
+        "model_path"
+    ):
+        _note("model_path", "breaking", "model path changed")
+
     # 2. SLO gate
     if (old_snapshot.get("slo") or {}) != (new_snapshot.get("slo") or {}):
         _note("slo", "breaking", "SLO gate thresholds changed")
+
+    # A lineage claim alone cannot make different workloads comparable.
+    old_doc = (old_snapshot.get("evaluation") or {}).get("benchmark")
+    new_doc = (new_snapshot.get("evaluation") or {}).get("benchmark")
+    if old_doc and new_doc and _workload_changed(old_doc, new_doc):
+        _note("benchmark", "breaking", "benchmark modules or workload parameters changed")
 
     # 3. Benchmark config hash vs accepted lineage
     old_hash = str(old_snapshot.get("benchmark_config_hash") or "")
@@ -185,8 +231,8 @@ def classify_track_diff(
     new_accepted = set(new_snapshot.get("accepted_benchmark_hashes") or [])
     if new_hash:
         new_accepted.add(new_hash)
-    if old_hash and new_hash and old_hash != new_hash:
-        if old_hash in new_accepted:
+    if old_hash != new_hash:
+        if old_hash and new_hash and old_hash in new_accepted:
             _note(
                 "benchmark_config_hash",
                 "rejudge",
@@ -212,6 +258,19 @@ def classify_track_diff(
             "rejudge",
             "confirmed reference baseline changed; scores can be re-normalized",
         )
+
+    previous = (old_snapshot.get("evaluation") or {}).get("metrics") or {}
+    current = (new_snapshot.get("evaluation") or {}).get("metrics") or {}
+    if previous != current:
+        def bounds(rules):
+            return {key: (rule.get("min"), rule.get("max")) for key, rule in rules.items()
+                    if rule.get("min") is not None or rule.get("max") is not None}
+        if bounds(previous) != bounds(current) or (
+            old_snapshot.get("direction") != new_snapshot.get("direction")
+        ):
+            _note("metrics", "rejudge", "metric limits or ranking direction changed")
+        else:
+            changed.append("metrics")
 
     # 5. Images & custom image policy
     old_imgs = set(old_snapshot.get("images") or [])
@@ -253,3 +312,40 @@ def classify_track_diff(
             ["metadata or additive image update only"] if changed else ["no evaluation changes"]
         ),
     )
+
+
+def metric_keys(document: dict) -> list[str]:
+    from autotune_hub.templates import modules_by_key
+
+    keys = []
+    for module, definition in modules_by_key(document).items():
+        names = [c["key"] for c in definition.get("metric_configs") or [] if c.get("key")]
+        if "total_tpm" in names and "total_tpm_card_norm" not in names:
+            names.append("total_tpm_card_norm")
+        keys.extend(f"{module}.{name}" for name in names)
+    return keys
+
+
+def categories(spec: dict) -> dict[str, str]:
+    """Keep category independent of the benchmark role and ranking choice."""
+    keys = set(spec.get("quality_floors", {})) | set(spec.get("metrics", {}))
+    keys.add(spec.get("ranking_metric", ""))
+    keys.update(metric_keys(spec.get("benchmark", {})))
+    keys.update(c["key"] for c in spec.get("columns", []) if c.get("key"))
+    result = {}
+    for key in sorted(keys):
+        if not key:
+            continue
+        kind = spec.get("metrics", {}).get(key, {}).get("category")
+        module, _, name = key.replace("/", ".", 1).partition(".")
+        family = module.split("#")[0]
+        if kind:
+            result[key] = kind
+        elif name.startswith("accuracy"):
+            result[key] = "quality"
+        elif any(word in name for word in ("tpm", "tps", "ttft", "uptime", "_ms", "rate",
+                                           "concurrency", "cases_per_hour", "latency")):
+            result[key] = "performance"
+        elif family == "opencompass" or key in spec.get("quality_floors", {}):
+            result[key] = "quality"
+    return result

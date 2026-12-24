@@ -32,7 +32,7 @@ from autotune_hub.models import (
 from autotune_hub.revisions import (
     TrackDiff,
     classify_track_diff,
-    track_machines,
+    track_nodes,
     track_reference_summary,
     track_revision_id,
     track_snapshot,
@@ -237,7 +237,7 @@ __all__ = [
     "set_track_gate_for_arena",
     "set_track_redlines_for_arena",
     "submit_baseline_init_entry",
-    "track_machines",
+    "track_nodes",
     "track_reference_summary",
     "track_revision_id",
     "track_snapshot",

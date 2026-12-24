@@ -1,8 +1,8 @@
 <script setup lang="ts">
-/** Tournament detail console: lifecycle actions, regulation & budget summary,
- *  and tabs for Leaderboard, Matrix & Convergence, Tracks & Pin/Sync, and
- *  Enrollments & Runs. */
-import { ElMessage } from 'element-plus'
+/** Tournament detail page with 4 single-source-of-truth tabs:
+ *  Leaderboard (unified with matrix), Tracks (Pin & Sync), Enrolled Agents,
+ *  and Settings (scoring, budget, pool, schedule, rules). */
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -11,13 +11,13 @@ import {
   useAuthStore,
   useI18n,
   type LlmEndpoint,
-  type MachinePool,
 } from '@/plugins/api'
+import type { ArenaPool } from '../types'
 
 import { arenaApi } from '../api'
-import EnrollmentsRunsTab from '../components/EnrollmentsRunsTab.vue'
+import EnrollmentsTab from '../components/EnrollmentsTab.vue'
 import LeaderboardTab from '../components/LeaderboardTab.vue'
-import MatrixConvergenceTab from '../components/MatrixConvergenceTab.vue'
+import TournamentSettingsTab from '../components/TournamentSettingsTab.vue'
 import TracksSyncTab from '../components/TracksSyncTab.vue'
 import type { ArenaTournament, HubTrackSummary, RegisteredAgent } from '../types'
 
@@ -29,37 +29,40 @@ const isAdmin = computed(() => auth.user?.role === 'admin')
 
 const slug = computed(() => String(route.params.slug ?? ''))
 
-type TabName = 'leaderboard' | 'matrix' | 'tracks' | 'runs' | 'rules'
-const VALID_TABS: TabName[] = ['leaderboard', 'matrix', 'tracks', 'runs', 'rules']
-const activeTab = ref<TabName>(
-  VALID_TABS.includes(route.query.tab as TabName)
-    ? (route.query.tab as TabName)
-    : 'leaderboard',
-)
-watch(activeTab, (value) => {
-  router.replace({ query: { ...route.query, tab: value === 'leaderboard' ? undefined : value } })
+type TabName = 'leaderboard' | 'tracks' | 'agents' | 'settings'
+const VALID_TABS: TabName[] = ['leaderboard', 'tracks', 'agents', 'settings']
+const activeTab = computed<TabName>({
+  get() {
+    const tab = route.query.tab as TabName
+    return VALID_TABS.includes(tab) ? tab : 'leaderboard'
+  },
+  set(tab) {
+    if (tab !== route.query.tab) {
+      router.push({ query: { ...route.query, tab: tab === 'leaderboard' ? undefined : tab } })
+    }
+  },
 })
 
 const loading = ref(false)
 const acting = ref(false)
 const tournament = ref<ArenaTournament | null>(null)
 const hubTracks = ref<HubTrackSummary[]>([])
-const pools = ref<MachinePool[]>([])
+const pools = ref<ArenaPool[]>([])
 const agents = ref<RegisteredAgent[]>([])
 const endpoints = ref<LlmEndpoint[]>([])
 
 const boardRef = ref<{ reload: () => void } | null>(null)
-const matrixRef = ref<{ reload: () => void } | null>(null)
-const runsRef = ref<{ reload: () => void } | null>(null)
+const enrollRef = ref<{ reload: () => void } | null>(null)
 
 async function load() {
   if (!slug.value) return
   loading.value = true
   try {
+    if (!auth.user) await auth.fetchMe()
     const [tRow, hTracks, pList, aList, epList] = await Promise.all([
       arenaApi.getTournament(slug.value),
-      arenaApi.listHubTracks().catch(() => [] as HubTrackSummary[]),
-      arenaApi.listPools().catch(() => [] as MachinePool[]),
+      isAdmin.value ? arenaApi.listHubTracks().catch(() => [] as HubTrackSummary[]) : Promise.resolve([]),
+      isAdmin.value ? arenaApi.listPools().catch(() => [] as ArenaPool[]) : Promise.resolve([]),
       arenaApi.listAgents().catch(() => [] as RegisteredAgent[]),
       isAdmin.value ? arenaApi.listLlmEndpoints().catch(() => [] as LlmEndpoint[]) : Promise.resolve([]),
     ])
@@ -81,12 +84,29 @@ watch(slug, load)
 async function refreshAll() {
   await load()
   boardRef.value?.reload()
-  matrixRef.value?.reload()
-  runsRef.value?.reload()
+  enrollRef.value?.reload()
+}
+
+function onSettingsSaved(updated: ArenaTournament) {
+  tournament.value = updated
+  boardRef.value?.reload()
 }
 
 async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
   if (!tournament.value) return
+  if (action !== 'open') {
+    const title = t(`arena.tournament.${action}`)
+    const msg = t(`arena.tournament.${action}Confirm`, { name: tournament.value.name })
+    try {
+      await ElMessageBox.confirm(msg, title, {
+        type: action === 'archive' ? 'error' : 'warning',
+        confirmButtonText: title,
+        cancelButtonText: t('common.cancel'),
+      })
+    } catch {
+      return
+    }
+  }
   acting.value = true
   try {
     tournament.value = await arenaApi.transitionTournament(tournament.value.slug, action)
@@ -97,12 +117,6 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
     acting.value = false
   }
 }
-
-const poolName = computed(() => {
-  if (!tournament.value?.machine_pool_id) return '—'
-  const found = pools.value.find((p) => Number(p.id) === tournament.value?.machine_pool_id)
-  return found ? found.name : `#${tournament.value.machine_pool_id}`
-})
 </script>
 
 <template>
@@ -118,12 +132,12 @@ const poolName = computed(() => {
             <h1 class="page-title">{{ tournament.name }}</h1>
             <el-tag
               :type="tournament.status === 'open' ? 'success' : tournament.status === 'paused' ? 'warning' : 'info'"
+              size="small"
             >
-              {{ tournament.status }}
+              {{ t(`arena.status.${tournament.status}`) }}
             </el-tag>
           </div>
-          <div class="mono muted small">{{ tournament.slug }}</div>
-          <p v-if="tournament.description" class="muted small desc">{{ tournament.description }}</p>
+          <p v-if="tournament.description" class="desc">{{ tournament.description }}</p>
         </div>
 
         <div v-if="isAdmin" class="actions">
@@ -166,39 +180,15 @@ const poolName = computed(() => {
         </div>
       </div>
 
-      <div class="kpi-strip">
-        <div class="kpi">
-          <span class="kpi-label">{{ t('arena.home.tracks') }}</span>
-          <span class="kpi-val">{{ tournament.track_count }}</span>
-        </div>
-        <div class="kpi">
-          <span class="kpi-label">{{ t('arena.home.agents') }}</span>
-          <span class="kpi-val">{{ tournament.enrollment_count }}</span>
-        </div>
-        <div class="kpi">
-          <span class="kpi-label">{{ t('arena.tournament.budgetSection') }}</span>
-          <span class="kpi-val mono">
-            {{ tournament.budget.max_gpus }} GPU · {{ tournament.budget.wall_clock_hours }}h
-            <template v-if="tournament.budget.gpu_hours"> · {{ tournament.budget.gpu_hours }} GPU-h</template>
-          </span>
-        </div>
-        <div class="kpi">
-          <span class="kpi-label">{{ t('arena.tournament.machinePool') }}</span>
-          <span class="kpi-val mono">{{ poolName }}</span>
-        </div>
-        <div class="kpi">
-          <span class="kpi-label">{{ t('arena.tournament.llmMode') }}</span>
-          <span class="kpi-val">{{ tournament.budget.llm_mode.toUpperCase() }}</span>
-        </div>
-      </div>
-
-      <el-tabs v-model="activeTab">
+      <el-tabs v-model="activeTab" class="main-tabs">
         <el-tab-pane :label="t('arena.tabs.leaderboard')" name="leaderboard">
-          <LeaderboardTab ref="boardRef" :tournament="tournament" />
-        </el-tab-pane>
-
-        <el-tab-pane :label="t('arena.tabs.matrix')" name="matrix">
-          <MatrixConvergenceTab ref="matrixRef" :tournament="tournament" />
+          <LeaderboardTab
+            ref="boardRef"
+            :tournament="tournament"
+            :agents="agents"
+            :is-admin="isAdmin"
+            @changed="refreshAll"
+          />
         </el-tab-pane>
 
         <el-tab-pane :label="`${t('arena.tabs.tracks')} (${tournament.track_count})`" name="tracks">
@@ -211,9 +201,9 @@ const poolName = computed(() => {
           />
         </el-tab-pane>
 
-        <el-tab-pane :label="t('arena.tabs.runs')" name="runs">
-          <EnrollmentsRunsTab
-            ref="runsRef"
+        <el-tab-pane :label="`${t('arena.tabs.agents')} (${tournament.enrollment_count})`" name="agents">
+          <EnrollmentsTab
+            ref="enrollRef"
             :tournament="tournament"
             :agents="agents"
             :endpoints="endpoints"
@@ -222,21 +212,14 @@ const poolName = computed(() => {
           />
         </el-tab-pane>
 
-        <el-tab-pane :label="t('arena.tabs.rules')" name="rules">
-          <div class="rules-grid">
-            <el-card shadow="never">
-              <h4>{{ t('arena.tournament.budgetSection') }}</h4>
-              <pre class="json-box">{{ JSON.stringify(tournament.budget, null, 2) }}</pre>
-            </el-card>
-            <el-card shadow="never">
-              <h4>{{ t('arena.tournament.scoringSection') }}</h4>
-              <pre class="json-box">{{ JSON.stringify(tournament.scoring, null, 2) }}</pre>
-            </el-card>
-            <el-card shadow="never">
-              <h4>{{ t('arena.tournament.rulesScheduleSection') }}</h4>
-              <pre class="json-box">{{ JSON.stringify({ rules: tournament.rules, schedule: tournament.schedule }, null, 2) }}</pre>
-            </el-card>
-          </div>
+        <el-tab-pane :label="t('arena.tabs.settings')" name="settings">
+          <TournamentSettingsTab
+            :tournament="tournament"
+            :pools="pools"
+            :endpoints="endpoints"
+            :is-admin="isAdmin"
+            @saved="onSettingsSaved"
+          />
         </el-tab-pane>
       </el-tabs>
     </template>
@@ -246,14 +229,14 @@ const poolName = computed(() => {
 <style scoped>
 .page {
   padding: 20px 28px;
-  max-width: 1320px;
+  max-width: 1400px;
 }
 .header {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
-  margin: 10px 0 14px;
+  margin: 10px 0 12px;
   flex-wrap: wrap;
 }
 .title-row {
@@ -263,52 +246,22 @@ const poolName = computed(() => {
 }
 .page-title {
   margin: 0;
+  font-size: 24px;
 }
 .desc {
   margin: 6px 0 0;
+  font-size: 13px;
+  color: #64748b;
+  max-width: 820px;
 }
 .actions {
   display: flex;
   gap: 8px;
 }
-.kpi-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.kpi {
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
-  padding: 8px 14px;
-  background: var(--el-fill-color-blank);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.kpi-label {
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-}
-.kpi-val {
-  font-size: 14px;
-  font-weight: 600;
-}
-.rules-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 14px;
-}
-.json-box {
-  font-size: 12px;
-  margin: 0;
-  white-space: pre-wrap;
+.main-tabs {
+  margin-top: 4px;
 }
 .mt {
   margin-top: 16px;
-}
-.small {
-  font-size: 12px;
-  line-height: 1.5;
 }
 </style>

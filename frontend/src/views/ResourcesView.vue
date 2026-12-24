@@ -3,7 +3,7 @@ import { apiErrorText } from '../utils/apiError'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, type Cluster, type Machine, type MachineGroup, type MachineGroupPreflight, type MachineLifecycle } from '../api/client'
+import { api, type Cluster, type Machine, type ResourcePool, type MachineLifecycle } from '../api/client'
 import InfoHint from '../components/InfoHint.vue'
 import CordonCheckbox from '../components/CordonCheckbox.vue'
 import { setCordon, toleratesCordon } from '../utils/cordon'
@@ -11,7 +11,7 @@ import ClusterEndpointFields from '../components/ClusterEndpointFields.vue'
 import ClusterHealth from '../components/ClusterHealth.vue'
 import ClusterLocation from '../components/ClusterLocation.vue'
 import LiveWorkDialog, { type LiveRun } from '../components/LiveWorkDialog.vue'
-import MachinePoolsTab from '../components/MachinePoolsTab.vue'
+import ResourcePoolsTab from '../components/ResourcePoolsTab.vue'
 import SmokeTestDialog from '../components/SmokeTestDialog.vue'
 import { Lock, Warning } from '@element-plus/icons-vue'
 import { readKubeconfig } from '../utils/kubeconfig'
@@ -32,15 +32,15 @@ const isAdmin = computed(() => auth.user?.role === 'admin')
  *  URL so a link or a reload keeps it. */
 const route = useRoute()
 const router = useRouter()
-const tab = ref<'machines' | 'pools' | 'clusters'>(
+const tab = ref<'nodes' | 'pools' | 'clusters'>(
   route.query.tab === 'clusters'
     ? 'clusters'
     : route.query.tab === 'pools'
       ? 'pools'
-      : 'machines',
+      : 'nodes',
 )
 watch(tab, (value) => {
-  router.replace({ query: { ...route.query, tab: value === 'machines' ? undefined : value } })
+  router.replace({ query: { ...route.query, tab: value === 'nodes' ? undefined : value } })
 })
 
 /** Reaching `window` from a template needs it bound explicitly under
@@ -50,9 +50,7 @@ const openDocs = () => window.open('/api/docs', '_blank')
 const setupDocs = 'https://github.com/modelsphere/llm-autotune/blob/main/docs/after-installing.md#gpus'
 
 const machines = ref<Machine[]>([])
-const groups = ref<MachineGroup[]>([])
-/** The Kubernetes clusters a k8s machine may land in. `cluster_id === null` on
- *  a machine means the platform-default cluster, which has no row here. */
+const pools = ref<ResourcePool[]>([])
 const clusters = ref<Cluster[]>([])
 const steps = ref<string[]>([])
 const lifecycle = ref<Record<number, MachineLifecycle>>({})
@@ -66,8 +64,8 @@ const emptyForm = () => ({
   host: '',
   ssh_user: 'root',
   ssh_port: 22,
-  /** null: read from the machine on save. */
-  gpu_count: null as number | null,
+  gpu_count: 8,
+  pool_id: null as number | null,
   gpu_type: '',
   driver: '',
   cluster_id: null as number | null,
@@ -104,33 +102,6 @@ const formLaunchKind = computed<string | null>(() => {
   return editing && editing.driver === 'k8s' && editing.cluster_id === null ? editing.launch_kind : null
 })
 
-/** -- node groups ----------------------------------------------------------
- *
- * A group is a named topology over leased machines, not a reservation: forming
- * one leaves every member an ordinary machine the single-node scheduler may
- * still use. The page says so where an operator would otherwise assume
- * otherwise — grouped machines keep their own Lease / End lease buttons.
- */
-const showGroup = ref(false)
-const editingGroupId = ref<number | null>(null)
-const emptyGroupForm = () => ({
-  name: '',
-  members: [] as string[],
-  driver: '',
-  dist_port: 0,
-  ncclEnvText: '',
-  notes: '',
-})
-const groupForm = ref(emptyGroupForm())
-
-/** -- clusters --------------------------------------------------------------
- *
- * The apiservers a k8s machine may land in. A worker serves several at once,
- * which is why a machine carries a cluster and the old process-wide
- * AUTOTUNE_K8S_* settings are now only the DEFAULT cluster (a machine with no
- * cluster). The kubeconfig is write-only: paste it, it is stored encrypted,
- * and Edit shows "credential stored" with an empty box meaning "keep it".
- */
 const showClusters = ref(false)
 /** An edit refused because of live work: what is still running, to tell busy
  *  from stuck. */
@@ -139,6 +110,7 @@ const liveWork = ref<{ open: boolean; message: string; runs: LiveRun[]; sessions
 const editingClusterId = ref<number | null>(null)
 const emptyClusterForm = () => ({
   name: '',
+  driver: 'k8s',
   api_mode: 'client',
   kubeconfig: '',
   namespace: '',
@@ -190,9 +162,8 @@ interface GpuNode {
   schedulable: boolean
   /** Ready and either not cordoned or cordoned with the cordon tolerated. */
   takes_pods: boolean
-  machine: { id: number; name: string } | null
-  /** The registered pool it is already part of. */
-  pool: { id: number; name: string } | null
+  registered_node: { id: number; name: string } | null
+  shared_node: { id: number; name: string } | null
 }
 interface GpuPool {
   product: string
@@ -203,9 +174,8 @@ interface GpuPool {
   gpu_total: number
   nodes_usable: number
   node_gpu_max: number
-  machine: { id: number; name: string } | null
-  /** Its nodes already registered on their own. */
-  single_nodes: string[]
+  pool: { id: number; name: string } | null
+  unregistered: number
 }
 interface NodesView {
   cluster: string
@@ -216,7 +186,7 @@ interface NodesView {
   gone: { id: number; name: string; hostname: string }[]
   /** No node access: the namespace's GPU quota, if readable. */
   quota: { gpus: number; used: number } | null
-  namespace_machine: { id: number; name: string } | null
+  namespace_pool: { id: number; name: string } | null
 }
 const showAddCluster = ref(false)
 const managing = ref(false)
@@ -234,14 +204,14 @@ const scopePool = computed(() => nodesView.value?.pools.find(
   (p) => p.product === scopeProduct.value))
 
 function membership(id: number) {
-  return nodesView.value?.nodes.find((n) => n.machine?.id === id || n.pool?.id === id)
+  return nodesView.value?.nodes.find((n) => n.registered_node?.id === id || n.shared_node?.id === id)
 }
 
 function beginScope(m: Machine) {
   const node = membership(m.id)
   if (!node?.gpu_product) return
   scopeBefore.value = m.node_selector
-  scopeChoice.value = node.pool ? '' : node.hostname
+  scopeChoice.value = node.shared_node ? '' : node.hostname
   scopeProduct.value = node.gpu_product
   scopeError.value = ''
   scopeId.value = m.id
@@ -254,14 +224,14 @@ function scopeNodeLabel(n: GpuNode) {
 }
 
 function taken(n: GpuNode) {
-  return !!(n.machine && n.machine.id !== scopeId.value) || !!(n.pool && n.pool.id !== scopeId.value)
+  return !!(n.registered_node && n.registered_node.id !== scopeId.value) || !!(n.shared_node && n.shared_node.id !== scopeId.value)
 }
 
 const scopeChanged = computed(() => {
   const m = scopeMachine.value
   if (!m) return false
   const node = membership(m.id)
-  return node && (node.pool ? '' : node.hostname) !== scopeChoice.value
+  return node && (node.shared_node ? '' : node.hostname) !== scopeChoice.value
 })
 
 async function applyScope() {
@@ -270,7 +240,7 @@ async function applyScope() {
   scopeError.value = ''
   busy.value = true
   try {
-    await api.put(`/clusters/${m.cluster_id}/machines/${m.id}/scope`, {
+    await api.put(`/v1/clusters/${m.cluster_id}/nodes/${m.id}/scope`, {
       current_selector: scopeBefore.value, product: scopeProduct.value,
       hostname: scopeChoice.value || null,
     })
@@ -348,7 +318,7 @@ function useLocality(
     timer = setTimeout(async () => {
       let value: boolean | null = null
       try {
-        value = (await api.post('/clusters/locality', { kubeconfig: text })).data.same_cluster
+        value = (await api.post('/v1/clusters/locality', { kubeconfig: text })).data.same_cluster
       } catch { /* unknown */ }
       if (mine === asked) settle(value)
     }, 400)
@@ -388,7 +358,7 @@ async function loadNodes(cluster: { id: number; name: string }) {
   pickedNodes.value = []
   pickedPools.value = []
   try {
-    const { data } = await api.get<NodesView>(`/clusters/${cluster.id}/nodes`)
+    const { data } = await api.get<NodesView>(`/v1/clusters/${cluster.id}/nodes`)
     if (request !== nodesRequest) return
     nodesView.value = data
   } catch (error: any) {
@@ -401,7 +371,7 @@ async function connectCluster() {
   connectFailure.value = null
   try {
     // check: probed before it is kept, so an unreachable one is never saved.
-    const { data } = await api.post('/clusters?check=true', newCluster.value)
+    const { data } = await api.post('/v1/clusters?check=true', newCluster.value)
     await load()
     addStep.value = 'nodes'
     await loadNodes(data)
@@ -441,11 +411,11 @@ async function registerNodes() {
   busy.value = true
   try {
     const { data } = registerAs.value === 'pools'
-      ? await api.post(`/clusters/${nodesCluster.value.id}/pools`,
+      ? await api.post(`/v1/clusters/${nodesCluster.value.id}/pools`,
         { products: pickedPools.value })
-      : await api.post(`/clusters/${nodesCluster.value.id}/nodes`,
+      : await api.post(`/v1/clusters/${nodesCluster.value.id}/nodes`,
         { nodes: pickedNodes.value })
-    await afterRegister(data.registered)
+    await afterRegister(data.registered_nodes ?? data.registered)
   } catch (error: any) {
     ElMessage.error(apiErrorText(error, t('resources.err.register')))
   } finally {
@@ -462,7 +432,7 @@ async function afterRegister(names: string[]) {
   if (leaseOnRegister.value) {
     for (const name of names) {
       try {
-        await api.post('/machines/lease', { name, lease_note: 'leased when registered' })
+        await api.post(`/v1/nodes/${encodeURIComponent(name)}/lease`, { lease_note: 'leased when registered' })
       } catch (error: any) {
         failed.push(name)
         reason = apiErrorText(error, t('resources.err.register'))
@@ -485,8 +455,8 @@ async function registerNamespacePool() {
   if (!nodesCluster.value) return
   busy.value = true
   try {
-    const { data } = await api.post(`/clusters/${nodesCluster.value.id}/pools`, { namespace: true })
-    await afterRegister(data.registered)
+    const { data } = await api.post(`/v1/clusters/${nodesCluster.value.id}/pools`, { namespace: true })
+    await afterRegister(data.registered_nodes ?? data.registered)
   } catch (error: any) {
     ElMessage.error(apiErrorText(error, t('resources.err.register')))
   } finally {
@@ -509,7 +479,7 @@ async function useCordoned() {
   try {
     const form = clusterFormOf(row)
     form.tolerations = setCordon(form.tolerations, true)
-    await api.put(`/clusters/${row.id}`, form)
+    await api.put(`/v1/clusters/${row.id}`, form)
     await refreshClusterCapacity(row.id)
     await load()
     await loadNodes(row)
@@ -520,64 +490,28 @@ async function useCordoned() {
   }
 }
 
-/** Group preflight: the per-machine probes plus the interconnect a gang adds —
- *  boxes can each be perfect and still be unable to reach each other, which no
- *  per-machine view shows. */
-const showGroupPreflight = ref(false)
-const groupPreflight = ref<MachineGroupPreflight | null>(null)
-const preflightGroup = ref('')
-const checkTag: Record<string, string> = {
-  pass: 'success',
-  warn: 'warning',
-  fail: 'danger',
-  skip: 'info',
-}
-
-async function runGroupPreflight(group: MachineGroup) {
-  busy.value = true
-  preflightGroup.value = group.name
-  groupPreflight.value = null
-  showGroupPreflight.value = true
-  try {
-    // No image or weights: this is the fabric check. Engine-specific checks
-    // (image, model path) come from the campaign preflight, which has them.
-    const { data } = await api.post(`/machine-groups/${group.id}/preflight`, {})
-    groupPreflight.value = data
-  } catch (error: any) {
-    ElMessage.error(apiErrorText(error, t('resources.err.preflight')))
-    showGroupPreflight.value = false
-  } finally {
-    busy.value = false
-  }
-}
-
-/** Group membership is already on the machine rows, so the picker can show
- *  which boxes are free to join and which are spoken for. */
-const memberChoices = computed(() =>
-  machines.value.map((m) => ({
-    name: m.name,
-    label: `${m.name} · ${m.gpu_count}×${m.gpu_type || 'GPU'} · ${
-      m.lease_state === 'active' ? t('resources.look.leased') : m.state
-    }${m.group ? ` · ${t('resources.inGroup', { group: m.group })}` : ''}`,
-    disabled: Boolean(m.group) && m.group !== groupForm.value.name,
-  })),
-)
-
 async function load() {
-  const [ms, gs, cs, { data }] = await all(
-    api.get('/machines'),
-    // The fleet list is the page's job; groups and clusters are extras on it.
-    api.get('/machine-groups').catch(() => null),
-    api.get('/clusters').catch(() => null),
-    api.get('/machines/lifecycle'),
+  const [ns, ps, cs, { data }] = await all(
+    api.get<{ items: Machine[] }>('/v1/nodes'),
+    api.get<{ items: ResourcePool[] }>('/v1/pools'),
+    api.get<Cluster[]>('/v1/clusters'),
+    api.get('/v1/nodes/lifecycle'),
   )
-  machines.value = ms.data
-  groups.value = gs?.data ?? []
-  clusters.value = cs?.data ?? []
+  machines.value = ns.data.items
+  pools.value = ps.data.items
+  clusters.value = cs.data
   steps.value = data.steps
   lifecycle.value = Object.fromEntries(
-    (data.machines as MachineLifecycle[]).map((m) => [m.machine_id, m]),
+    (data.nodes as MachineLifecycle[]).map((m) => [m.node_id, m]),
   )
+}
+
+function choosePool(id: number) {
+  const pool = pools.value.find((item) => item.pool_id === id)
+  if (!pool) return
+  Object.assign(form.value, {
+    pool_id: id, driver: pool.driver, cluster_id: pool.cluster_id, gpu_type: pool.gpu_type,
+  })
 }
 
 function stageOf(machine: Machine): MachineLifecycle | undefined {
@@ -587,22 +521,30 @@ function stageOf(machine: Machine): MachineLifecycle | undefined {
 function openAdd() {
   editingId.value = null
   form.value = emptyForm()
-  // A cluster when there is one: SSH + Docker is the deprecated way.
-  const cluster = clusters.value.find((c) => c.workload_kind === 'llmservice') ?? clusters.value[0]
-  if (cluster) {
-    form.value.driver = 'k8s'
-    form.value.cluster_id = cluster.id
+  if (!pools.value.length) {
+    if (!clusters.value.length) openAddCluster()
+    else tab.value = 'pools'
+    return
   }
+  choosePool(pools.value[0].pool_id)
   leaseOnAdd.value = true
   showAdd.value = true
 }
 /** Lease the machine as it is added, as registering from a cluster does. */
 const leaseOnAdd = ref(true)
 
-function openEdit(machine: Machine) {
+async function openEdit(machine: Machine) {
+  try {
+    const { data } = await api.get<Machine>(`/v1/nodes/${machine.id}`)
+    machine = data
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, t('resources.err.save')))
+    return
+  }
   editingId.value = machine.id
   form.value = {
     name: machine.name,
+    pool_id: machine.pool_id,
     host: machine.host,
     ssh_user: machine.ssh_user,
     ssh_port: machine.ssh_port,
@@ -617,84 +559,6 @@ function openEdit(machine: Machine) {
   }
   showAdd.value = true
 }
-
-function openAddGroup() {
-  editingGroupId.value = null
-  groupForm.value = emptyGroupForm()
-  showGroup.value = true
-}
-
-function openEditGroup(group: MachineGroup) {
-  editingGroupId.value = group.id
-  groupForm.value = {
-    name: group.name,
-    members: group.members.map((m) => m.name),
-    driver: group.driver,
-    dist_port: group.dist_port,
-    ncclEnvText: Object.entries(group.nccl_env)
-      .map(([key, value]) => `${key}=${value}`)
-      .join('\n'),
-    notes: group.notes,
-  }
-  showGroup.value = true
-}
-
-/** "KEY=VALUE" lines, the shape an operator copies out of a shell. */
-function parseEnv(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const at = trimmed.indexOf('=')
-    if (at <= 0) continue
-    out[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1).trim()
-  }
-  return out
-}
-
-async function saveGroup() {
-  busy.value = true
-  try {
-    const payload = {
-      members: groupForm.value.members,
-      driver: groupForm.value.driver,
-      dist_port: groupForm.value.dist_port,
-      nccl_env: parseEnv(groupForm.value.ncclEnvText),
-      notes: groupForm.value.notes,
-    }
-    if (editingGroupId.value === null) {
-      await api.post('/machine-groups', { name: groupForm.value.name, ...payload })
-    } else {
-      await api.put(`/machine-groups/${editingGroupId.value}`, payload)
-    }
-    showGroup.value = false
-    await load()
-  } catch (error: any) {
-    ElMessage.error(apiErrorText(error, t('resources.err.save')))
-  } finally {
-    busy.value = false
-  }
-}
-
-async function removeGroup(group: MachineGroup) {
-  try {
-    await ElMessageBox.confirm(
-      t('resources.dissolveConfirm', { name: group.name }),
-      t('resources.dissolveTitle'),
-      { confirmButtonText: t('resources.dissolve'), cancelButtonText: t('common.cancel'), type: 'warning' },
-    )
-  } catch {
-    return
-  }
-  try {
-    await api.delete(`/machine-groups/${group.id}`)
-    ElMessage.success(t('resources.msg.dissolved', { name: group.name }))
-    await load()
-  } catch (error: any) {
-    ElMessage.error(apiErrorText(error, t('resources.err.dissolve')))
-  }
-}
-
 
 const editAdvanced = ref<string[]>([])
 const editLocality = useLocality(
@@ -715,6 +579,7 @@ function openEditCluster(c: Cluster) {
 function clusterFormOf(c: Cluster) {
   return {
     name: c.name,
+    driver: c.driver,
     api_mode: c.api_mode,
     kubeconfig: '',
     namespace: c.namespace,
@@ -753,7 +618,7 @@ async function refreshClusterCapacity(id: number) {
   const failed: string[] = []
   for (const m of machines.value.filter((m) => m.driver === 'k8s' && m.cluster_id === id)) {
     try {
-      await api.post(`/machines/${m.id}/probe-capacity`)
+      await api.post(`/v1/nodes/${m.id}/probe-capacity`)
     } catch {
       failed.push(m.name)
     }
@@ -765,11 +630,11 @@ async function saveCluster() {
   busy.value = true
   try {
     const payload = { ...clusterForm.value }
-    if (editingClusterId.value === null) await api.post('/clusters', payload)
+    if (editingClusterId.value === null) await api.post('/v1/clusters', payload)
     else {
       const id = editingClusterId.value
       const before = clusters.value.find((c) => c.id === id)?.tolerations ?? ''
-      await api.put(`/clusters/${id}`, payload)
+      await api.put(`/v1/clusters/${id}`, payload)
       if (toleratesCordon(before) !== toleratesCordon(payload.tolerations)) {
         await refreshClusterCapacity(id)
       }
@@ -803,7 +668,7 @@ async function removeCluster(c: Cluster) {
     return
   }
   try {
-    await api.delete(`/clusters/${c.id}`)
+    await api.delete(`/v1/clusters/${c.id}`)
     ElMessage.success(t('resources.msg.removed', { name: c.name }))
     await load()
   } catch (error: any) {
@@ -816,7 +681,7 @@ async function removeCluster(c: Cluster) {
 async function probeCluster(c: Cluster) {
   probingCluster.value = c.id
   try {
-    const { data } = await api.post(`/clusters/${c.id}/probe`)
+    const { data } = await api.post(`/v1/clusters/${c.id}/probe`)
     const probe = data.probe ?? {}
     const warnings: string[] = probe.warnings ?? []
     const summary = probe.reachable
@@ -835,16 +700,9 @@ async function probeCluster(c: Cluster) {
 async function save() {
   busy.value = true
   try {
-    const payload = { ...form.value }
-    // On k8s the scheduler places pods, so host/ssh are unused — keep host
-    // non-empty only so the machine list stays readable.
-    if (payload.driver === 'k8s' && !payload.host.trim()) payload.host = 'k8s'
-    if (editingId.value === null) {
-      await api.post('/machines', payload)
-      if (leaseOnAdd.value) {
-        await api.post('/machines/lease', { name: payload.name, lease_note: 'leased when added' })
-      }
-    } else await api.put(`/machines/${editingId.value}`, payload)
+    const payload = { ...form.value, lease: leaseOnAdd.value }
+    if (editingId.value === null) await api.post('/v1/nodes', payload)
+    else await api.patch(`/v1/nodes/${editingId.value}`, payload)
     showAdd.value = false
     await load()
   } catch (error: any) {
@@ -868,7 +726,7 @@ async function removeMachine(machine: Machine) {
     return
   }
   try {
-    await api.delete(`/machines/${machine.id}`)
+    await api.delete(`/v1/nodes/${machine.id}`)
     ElMessage.success(t('resources.msg.removed', { name: machine.name }))
     await load()
   } catch (error: any) {
@@ -882,13 +740,7 @@ async function removeMachine(machine: Machine) {
  *  handed over by a service are in identical states afterwards. */
 async function lease(machine: Machine) {
   try {
-    await api.post('/machines/lease', {
-      name: machine.name,
-      host: machine.host,
-      ssh_user: machine.ssh_user,
-      ssh_port: machine.ssh_port,
-      gpu_count: machine.gpu_count,
-      gpu_type: machine.gpu_type,
+    await api.post(`/v1/nodes/${machine.id}/lease`, {
       lease_note: 'leased from the Resources page',
     })
     await load()
@@ -924,7 +776,7 @@ async function endLease(machine: Machine, mode: 'polite' | 'eager') {
     return
   }
   try {
-    await api.post(`/machines/${machine.name}/lease/end`, { mode, reason: 'ended from the UI' })
+    await api.post(`/v1/nodes/${machine.id}/lease/end`, { mode, reason: 'ended from the UI' })
     ElMessage.success(mode === 'eager' ? t('resources.msg.stopping') : t('resources.msg.noNew'))
     await load()
   } catch (error: any) {
@@ -938,10 +790,6 @@ function exactClock(iso: string | null): string {
 }
 
 const busyMachine = ref<number | null>(null)
-/** The controlled GPU-type vocabulary, from the backend so a card added there
- *  (B300, …) shows up in the dropdowns without a frontend change. */
-const gpuTypes = ref<string[]>([])
-
 /** One handler for the overflow menu. */
 function menu(machine: Machine, command: string) {
   if (command === 'end-eager') return endLease(machine, 'eager')
@@ -972,11 +820,11 @@ function capacityWarning(m: Machine): string {
 async function probeCapacity(machine: Machine) {
   busyMachine.value = machine.id
   try {
-    const { data } = await api.post(`/machines/${machine.id}/probe-capacity`)
+    const { data } = await api.post(`/v1/nodes/${machine.id}/probe-capacity`)
     const p = data.probe ?? {}
     const warnings: string[] = p.warnings ?? []
     const summary = t('resources.probed', { n: p.gpu_count, type: p.gpu_type ? ` · ${p.gpu_type}` : '', nodes: p.node_count })
-    const issue = capacityWarning(data.machine)
+    const issue = capacityWarning(data.node)
     if (issue) ElMessage.warning(issue)
     else if (warnings.length) ElMessage.warning(`${summary} — ${warnings.join('; ')}`)
     else ElMessage.success(t('resources.msg.probed', { summary }))
@@ -1036,9 +884,6 @@ function stepClass(machine: Machine, index: number): string {
 const first = useFirstLoad(load)
 onMounted(() => {
   void first.run()
-  api.get('/machines/gpu-types')
-    .then(({ data }) => (gpuTypes.value = data.gpu_types))
-    .catch(() => (gpuTypes.value = []))
   poll.start()
 })
 </script>
@@ -1052,15 +897,14 @@ onMounted(() => {
           </InfoHint>
         </h1>
       </div>
-      <div v-if="tab === 'machines'">
+      <div v-if="tab === 'nodes'">
         <el-button text @click="openDocs">API</el-button>
         <template v-if="isAdmin">
-          <el-button @click="openAddGroup">{{ t('resources.groupMachines') }}</el-button>
           <el-dropdown v-if="clusters.length" trigger="click" @command="addToCluster">
             <el-button type="primary">{{ t('resources.addMachine') }} ▾</el-button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item v-for="c in clusters" :key="c.id" :command="c.id">
+                <el-dropdown-item v-for="c in clusters.filter((c) => c.driver === 'k8s')" :key="c.id" :command="c.id">
                   {{ c.name }} · {{ c.namespace }}
                 </el-dropdown-item>
                 <el-dropdown-item divided command="manual">{{ t('resources.manualAdd') }}</el-dropdown-item>
@@ -1080,62 +924,12 @@ onMounted(() => {
     </div>
 
     <el-tabs v-model="tab" class="resource-tabs">
-      <el-tab-pane name="machines" :label="`${t('resources.machinesTab')} (${machines.length})`" />
+      <el-tab-pane name="nodes" :label="`${t('resources.machinesTab')} (${machines.length})`" />
       <el-tab-pane name="pools" :label="t('resources.poolsTab')" />
       <el-tab-pane name="clusters" :label="`${t('resources.clusters')} (${clusters.length})`" />
     </el-tabs>
 
-    <template v-if="tab === 'machines'">
-
-    <div v-if="groups.length" class="groups">
-      <h2 class="section-title">
-        {{ t('resources.nodeGroups') }}
-        <InfoHint :width="420"><span v-html="t('resources.nodeGroupsHint')" />
-        </InfoHint>
-      </h2>
-      <div v-for="g in groups" :key="g.id" class="card group-card">
-        <div class="top">
-          <div class="who">
-            <span class="name">{{ g.name }}</span>
-            <el-tag size="small" effect="plain">{{ t('resources.nNodes', { n: g.node_count }) }}</el-tag>
-            <el-tag :type="g.deployable ? 'success' : 'warning'" size="small"
-              :title="g.deployable
-                ? t('resources.group.readyTip')
-                : t('resources.group.blockedTip')">
-              {{ g.deployable ? t('resources.group.ready') : t('resources.group.blocked') }}
-            </el-tag>
-            <span v-if="g.driver" class="muted tiny mono">{{ g.driver }}</span>
-            <span v-if="g.notes" class="muted tiny">· {{ g.notes }}</span>
-          </div>
-          <div class="acts">
-            <el-button size="small" :loading="busy && preflightGroup === g.name"
-              @click="runGroupPreflight(g)">{{ t('resources.preflight') }}</el-button>
-            <el-button v-if="isAdmin" size="small" @click="openEditGroup(g)">{{ t('resources.edit') }}</el-button>
-            <el-button v-if="isAdmin" size="small" text class="risky" @click="removeGroup(g)">
-              {{ t('resources.dissolve') }}
-            </el-button>
-          </div>
-        </div>
-        <div class="members">
-          <div v-for="m in g.members" :key="m.name" class="member">
-            <el-tag :type="m.is_master ? 'primary' : 'info'" size="small" effect="plain">
-              {{ m.is_master ? 'master' : `rank ${m.rank}` }}
-            </el-tag>
-            <span class="mono">{{ m.name }}</span>
-            <span class="muted tiny">
-              {{ m.host }}<template v-if="m.data_host !== m.host"> → {{ m.data_host }}</template>
-              · {{ t('resources.cardsBusy', { busy: m.gpus_busy, n: m.gpu_count }) }}
-            </span>
-          </div>
-        </div>
-        <div v-if="g.blockers.length" class="blockers">
-          <span v-for="b in g.blockers" :key="b" class="muted tiny">· {{ b }}</span>
-        </div>
-        <div v-if="g.warnings.length" class="warnings">
-          <span v-for="w in g.warnings" :key="w" class="muted tiny">· {{ w }}</span>
-        </div>
-      </div>
-    </div>
+    <template v-if="tab === 'nodes'">
 
     <PageLoading v-if="!machines.length && (first.loading || first.error)" :error="first.error"
       @retry="first.run" />
@@ -1163,7 +957,7 @@ onMounted(() => {
             {{ readinessLook[stageOf(m)!.readiness]?.text ?? stageOf(m)!.readiness }}
           </el-tag>
         </div>
-        <div class="acts">
+        <div v-if="isAdmin" class="acts">
           <el-button v-if="m.lease_state !== 'active' && m.lease_state !== 'draining'"
             size="small" type="primary" @click="lease(m)">
             {{ t('resources.leaseToPlatform') }}
@@ -1211,17 +1005,11 @@ onMounted(() => {
         <span v-if="m.driver === 'k8s' && m.node_selector.startsWith('kubernetes.io/hostname=')">
           {{ t('resources.node') }} · {{ m.node_selector.slice('kubernetes.io/hostname='.length) }}
         </span>
-        <span v-if="m.pool"
-          :title="t('resources.poolTip', { n: m.node_count, selector: m.node_selector || t('resources.anyNode'), max: m.node_gpu_max })">
-          {{ t('resources.pool', { n: m.node_count }) }}</span>
         <span v-if="m.driver === 'k8s'" :title="m.cluster_name
           ? t('resources.podsLand', { name: m.cluster_name }) : t('resources.defaultClusterTip')">
           {{ m.cluster_name || t('resources.defaultCluster') }}</span>
         <span v-if="m.host && m.host !== m.name" class="mono">{{ m.host }}</span>
-        <span v-if="m.group" :title="m.group_rank === 0
-          ? t('resources.masterOf', { group: m.group })
-          : t('resources.rankOf', { group: m.group, rank: m.group_rank })">
-          {{ m.group }} · {{ m.group_rank === 0 ? 'master' : `rank ${m.group_rank}` }}</span>
+        <span>{{ m.pool_name }}</span>
       </div>
       <div v-if="capacityWarning(m)" class="tiny capacity-warning">{{ capacityWarning(m) }}</div>
       <div v-if="m.notes" class="notes muted tiny">{{ m.notes }}</div>
@@ -1260,7 +1048,7 @@ onMounted(() => {
     </template>
 
     <template v-else-if="tab === 'pools'">
-      <MachinePoolsTab :machines="machines" :is-admin="isAdmin" />
+      <ResourcePoolsTab :pools="pools" :clusters="clusters" :is-admin="isAdmin" @changed="load" />
     </template>
 
     <template v-else>
@@ -1268,18 +1056,18 @@ onMounted(() => {
       <div class="top">
         <div class="who">
           <span class="name">{{ c.name }}</span>
-          <el-tag size="small" effect="plain" :type="launchLook(c.workload_kind).type"
+          <el-tag size="small" effect="plain" :type="launchLook(c.driver === 'k8s' ? c.workload_kind : c.driver).type"
             :title="t('resources.workloadKind')">
-            {{ launchLook(c.workload_kind).text }}
+            {{ launchLook(c.driver === 'k8s' ? c.workload_kind : c.driver).text }}
           </el-tag>
           <ClusterLocation :same="c.same_cluster" />
-          <el-tag v-if="!c.has_kubeconfig" size="small" type="danger">
+          <el-tag v-if="c.driver === 'k8s' && !c.has_kubeconfig" size="small" type="danger">
             {{ t('resources.noCredential') }}
           </el-tag>
         </div>
         <div v-if="isAdmin" class="acts">
-          <el-button size="small" type="primary" @click="openNodes(c)">{{ t('resources.manageMachines') }}</el-button>
-          <el-button size="small" text :loading="probingCluster === c.id"
+          <el-button v-if="c.driver === 'k8s'" size="small" type="primary" @click="openNodes(c)">{{ t('resources.manageMachines') }}</el-button>
+          <el-button v-if="c.driver === 'k8s'" size="small" text :loading="probingCluster === c.id"
             @click="probeCluster(c)">{{ t('resources.probe') }}</el-button>
           <el-dropdown trigger="click" @command="(a: any) => a === 'edit' ? openEditCluster(c) : removeCluster(c)">
             <el-button size="small" text>{{ t('resources.more') }} ▾</el-button>
@@ -1296,7 +1084,7 @@ onMounted(() => {
       <div class="meta muted tiny">
         <ClusterHealth :probe="c.last_probe" :workload-kind="c.workload_kind"
           :title="c.last_probe_at ? t('resources.probedAgo', { ago: relativeTime(c.last_probe_at) }) : ''" />
-        <span>{{ t('resources.nMachines', { n: c.machine_count ?? 0 }) }}</span>
+        <span>{{ t('resources.nMachines', { n: c.node_count ?? 0 }) }}</span>
         <span class="mono">{{ c.namespace }}</span>
         <span class="mono">{{ c.gpu_resource }}</span>
         <span>{{ c.api_mode }}</span>
@@ -1316,32 +1104,14 @@ onMounted(() => {
     <el-dialog v-model="showAdd" :title="editingId === null ? t('resources.addMachine') : t('resources.editMachine')"
       width="480px">
       <el-form label-position="top">
-        <el-form-item :label="t('common.name')"><el-input v-model="form.name" /></el-form-item>
-        <el-form-item>
-          <template #label>
-            {{ t('resources.driver') }}
-            <!-- What has to be true before this machine can be reached at all,
-                 set up outside this page. -->
-            <InfoHint :width="380">
-              <template v-if="form.driver === 'k8s'">
-                <span v-html="t('resources.driverK8sHint')" />
-              </template>
-              <template v-else>
-                <span v-html="t('resources.driverSshHint')" />
-              </template>
-              <a :href="setupDocs" target="_blank" rel="noopener">{{ t('resources.setupGuide') }}</a>
-            </InfoHint>
-          </template>
-          <el-select v-model="form.driver" style="width: 100%" :empty-values="[null, undefined]">
-            <el-option label="SSH + Docker" value="" />
-            <el-option label="Kubernetes" value="k8s" />
-          </el-select>
+        <el-form-item :label="t('common.name')">
+          <el-input v-model="form.name" :disabled="editingId !== null" />
         </el-form-item>
-        <el-form-item v-if="form.driver === 'k8s'" :label="t('resources.cluster')">
-          <el-select v-model="form.cluster_id" clearable :placeholder="t('resources.platformDefault')"
-            style="width: 100%">
-            <el-option v-for="c in clusters" :key="c.id"
-              :label="`${c.name} · ${c.namespace} · ${c.workload_kind}`" :value="c.id" />
+        <el-form-item :label="t('resources.poolsTab')" required>
+          <el-select v-model="form.pool_id" @change="choosePool">
+            <el-option v-for="p in pools" :key="p.id" :value="p.pool_id"
+              :disabled="editingId !== null && (p.cluster_id !== form.cluster_id || p.gpu_type !== form.gpu_type)"
+              :label="[p.cluster_name, p.name, p.gpu_type].filter(Boolean).join(' · ')" />
           </el-select>
         </el-form-item>
         <el-form-item>
@@ -1375,22 +1145,9 @@ onMounted(() => {
             <el-input-number v-model="form.ssh_port" :min="1" :max="65535" />
           </el-form-item>
         </div>
-        <div class="grid-2">
-          <el-form-item>
-            <template #label>
-              {{ t('resources.gpuCount') }}
-              <InfoHint>{{ t('resources.gpuCountHint') }}</InfoHint>
-            </template>
-            <el-input-number v-model="form.gpu_count" :min="1" :max="64"
-              :value-on-clear="null" :placeholder="t('resources.readOnSave')" controls-position="right" />
-          </el-form-item>
-          <el-form-item :label="t('resources.gpuType')">
-            <el-select v-model="form.gpu_type" clearable :placeholder="t('resources.anyCard')"
-              style="width: 100%">
-              <el-option v-for="g in gpuTypes" :key="g" :label="g" :value="g" />
-            </el-select>
-          </el-form-item>
-        </div>
+        <el-form-item :label="t('resources.gpuCount')">
+          <el-input-number v-model="form.gpu_count" :min="0" :max="1024" :value-on-clear="8" />
+        </el-form-item>
         <template v-if="form.driver !== 'k8s'">
           <el-form-item>
             <template #label>
@@ -1413,92 +1170,9 @@ onMounted(() => {
       </el-form>
       <template #footer>
         <el-button @click="showAdd = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="busy" @click="save">
+        <el-button type="primary" :disabled="!form.name.trim() || !form.pool_id" :loading="busy" @click="save">
           {{ editingId === null ? t('resources.add') : t('common.save') }}
         </el-button>
-      </template>
-    </el-dialog>
-
-    <el-dialog v-model="showGroup" width="560px"
-      :title="editingGroupId === null ? t('resources.groupTitle') : t('resources.editGroup')">
-      <el-form label-position="top">
-        <el-form-item :label="t('common.name')">
-          <el-input v-model="groupForm.name" :disabled="editingGroupId !== null"
-            :placeholder="t('resources.egGroup')" />
-        </el-form-item>
-        <el-form-item>
-          <template #label>
-            {{ t('resources.members') }}
-            <InfoHint :width="340">{{ t('resources.membersHint') }}</InfoHint>
-          </template>
-          <el-select v-model="groupForm.members" multiple style="width: 100%">
-            <el-option v-for="c in memberChoices" :key="c.name" :label="c.label"
-              :value="c.name" :disabled="c.disabled" />
-          </el-select>
-        </el-form-item>
-        <div class="grid-2">
-          <el-form-item :label="t('resources.substrate')">
-            <el-select v-model="groupForm.driver" style="width: 100%" :empty-values="[null, undefined]">
-              <el-option :label="t('resources.eachOwn')" value="" />
-              <el-option label="SSH + Docker" value="ssh_docker" />
-              <el-option label="Kubernetes" value="k8s" />
-            </el-select>
-          </el-form-item>
-          <el-form-item>
-            <template #label>
-              {{ t('resources.rendezvous') }}
-              <InfoHint>{{ t('resources.rendezvousHint') }}</InfoHint>
-            </template>
-            <el-input-number v-model="groupForm.dist_port" :min="0" :max="65535" />
-          </el-form-item>
-        </div>
-        <el-form-item>
-          <template #label>
-            {{ t('resources.ncclEnv') }}
-            <InfoHint><span v-html="t('resources.ncclEnvHint')" /></InfoHint>
-          </template>
-          <el-input v-model="groupForm.ncclEnvText" type="textarea" :rows="3" class="mono"
-            placeholder="NCCL_SOCKET_IFNAME=ib0" />
-        </el-form-item>
-        <el-form-item :label="t('resources.notes')"><el-input v-model="groupForm.notes" /></el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showGroup = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="busy"
-          :disabled="!groupForm.name.trim() || !groupForm.members.length" @click="saveGroup">
-          {{ editingGroupId === null ? t('resources.createGroup') : t('common.save') }}
-        </el-button>
-      </template>
-    </el-dialog>
-
-    <el-dialog v-model="showGroupPreflight" :title="`${t('resources.preflight')} · ${preflightGroup}`" width="640px">
-      <div v-if="!groupPreflight" class="muted">{{ t('resources.probing') }}</div>
-      <template v-else>
-        <el-alert v-if="groupPreflight.note" type="info" :closable="false"
-          :title="groupPreflight.note" style="margin-bottom: 12px" />
-        <el-alert v-if="groupPreflight.ok" type="success" :closable="false" show-icon
-          :title="t('resources.pfOk')"
-          style="margin-bottom: 12px" />
-        <el-alert v-else-if="!groupPreflight.note" type="error" :closable="false" show-icon
-          :title="t('resources.pfBad')" style="margin-bottom: 12px" />
-        <div v-for="row in groupPreflight.machines" :key="row.machine" class="pf-row">
-          <div class="pf-head">
-            <span class="mono">{{ row.machine }}</span>
-            <el-tag size="small" :type="row.ok ? 'success' : 'danger'" effect="plain">
-              {{ row.ok ? 'ok' : t('resources.nFailed', { n: row.failed }) }}
-            </el-tag>
-          </div>
-          <div v-for="c in row.checks" :key="row.machine + c.key" class="pf-check">
-            <el-tag size="small" :type="(checkTag[c.status] as any)" effect="plain">
-              {{ c.status }}
-            </el-tag>
-            <span class="pf-label">{{ c.label }}</span>
-            <span class="muted tiny">{{ c.detail }}</span>
-          </div>
-        </div>
-      </template>
-      <template #footer>
-        <el-button @click="showGroupPreflight = false">{{ t('common.close') }}</el-button>
       </template>
     </el-dialog>
 
@@ -1667,8 +1341,8 @@ onMounted(() => {
             <el-icon :size="28" class="quota-icon"><Lock /></el-icon>
             <div class="quota-body">
               <b>{{ t('resources.wizard.noNodeAccess') }}</b>
-              <div v-if="nodesView.namespace_machine" class="muted tiny">
-                {{ t('resources.registeredAs', { name: nodesView.namespace_machine.name }) }}
+              <div v-if="nodesView.namespace_pool" class="muted tiny">
+                {{ t('resources.registeredAs', { name: nodesView.namespace_pool.name }) }}
               </div>
               <div v-else-if="nodesView.quota" class="quota-line">
                 <span class="quota-n">{{ nodesView.quota.gpus }}</span>
@@ -1684,7 +1358,7 @@ onMounted(() => {
             <div v-for="m in registered" :key="m.id" class="scope-line">
               <span class="mono">{{ m.name }}</span>
               <span class="muted tiny">{{ m.gpu_type }} · {{ t('resources.nCards', { n: m.gpu_count }) }}</span>
-              <span class="tiny">{{ membership(m.id)?.pool ? t('resources.wholePool')
+              <span class="tiny">{{ membership(m.id)?.shared_node ? t('resources.wholePool')
                 : membership(m.id)?.node ?? m.node_selector }}</span>
               <el-button v-if="membership(m.id)?.gpu_product" link type="primary"
                 :disabled="busy || scopeId === m.id" @click="beginScope(m)">
@@ -1732,7 +1406,7 @@ onMounted(() => {
             row-key="product" :empty-text="t('resources.noGpuNodes')">
             <el-table-column width="48">
               <template #default="{ row }">
-                <el-checkbox v-if="!row.machine" :disabled="row.single_nodes.length > 0"
+                <el-checkbox v-if="row.unregistered > 0"
                   :model-value="pickedPools.includes(row.product)"
                   @update:model-value="(on: any) => pickedPools = on
                     ? [...pickedPools, row.product]
@@ -1758,12 +1432,8 @@ onMounted(() => {
             </el-table-column>
             <el-table-column :label="t('common.status')" min-width="150">
               <template #default="{ row }">
-                <el-tag v-if="row.machine" size="small" type="success" effect="plain">
-                  {{ t('resources.registeredAs', { name: row.machine.name }) }}
-                </el-tag>
-                <el-tag v-else-if="row.single_nodes.length" size="small" type="warning" effect="plain"
-                  :title="row.single_nodes.join(', ')">
-                  {{ t('resources.wizard.alone', { n: row.single_nodes.length }) }}
+                <el-tag v-if="row.pool" size="small" type="success" effect="plain">
+                  {{ t('resources.registeredAs', { name: row.pool.name }) }}
                 </el-tag>
                 <span v-else class="muted tiny">{{ t('resources.new') }}</span>
               </template>
@@ -1773,7 +1443,7 @@ onMounted(() => {
             :empty-text="t('resources.noGpuNodes')">
             <el-table-column width="48">
               <template #default="{ row }">
-                <el-checkbox v-if="!row.machine" :disabled="!!row.pool"
+                <el-checkbox v-if="!row.registered_node" :disabled="!!row.shared_node"
                   :model-value="pickedNodes.includes(row.hostname)"
                   @update:model-value="(on: any) => pickedNodes = on
                     ? [...pickedNodes, row.hostname]
@@ -1794,11 +1464,11 @@ onMounted(() => {
             </el-table-column>
             <el-table-column :label="t('common.status')" min-width="170">
               <template #default="{ row }">
-                <el-tag v-if="row.machine" size="small" type="success" effect="plain">
-                  {{ t('resources.registeredAs', { name: row.machine.name }) }}
+                <el-tag v-if="row.registered_node" size="small" type="success" effect="plain">
+                  {{ t('resources.registeredAs', { name: row.registered_node.name }) }}
                 </el-tag>
-                <el-tag v-else-if="row.pool" size="small" effect="plain">
-                  {{ t('resources.wizard.inPool', { name: row.pool.name }) }}
+                <el-tag v-else-if="row.shared_node" size="small" effect="plain">
+                  {{ t('resources.wizard.inPool', { name: row.shared_node.name }) }}
                 </el-tag>
                 <el-tag v-else-if="!row.ready" size="small" type="danger" effect="plain">
                   {{ t('resources.notReady') }}
@@ -1812,8 +1482,8 @@ onMounted(() => {
           </el-table>
           </template>
           <el-checkbox v-if="!scopeMachine && (nodesView.nodes_readable
-              ? (registerAs === 'pools' ? nodesView.pools.some((p) => !p.machine) : nodesView.nodes.some((n) => !n.machine))
-              : !!nodesView.quota && !nodesView.namespace_machine)"
+              ? (registerAs === 'pools' ? nodesView.pools.some((p) => p.unregistered > 0) : nodesView.nodes.some((n) => !n.registered_node && !n.shared_node))
+              : !!nodesView.quota && !nodesView.namespace_pool)"
             v-model="leaseOnRegister"
             class="lease-now">
             {{ t('resources.leaseNow') }}
@@ -1834,7 +1504,7 @@ onMounted(() => {
             || (namespaceMissing && !newCluster.namespace.trim())"
           @click="connectCluster">{{ t('resources.connect') }}</el-button>
         <el-button v-else-if="nodesView && !nodesView.nodes_readable" type="primary" :loading="busy"
-          :disabled="!nodesView.quota || !!nodesView.namespace_machine"
+          :disabled="!nodesView.quota || !!nodesView.namespace_pool"
           @click="registerNamespacePool">{{ t('resources.wizard.asOnePool') }}</el-button>
         <el-button v-else-if="!scopeMachine && nodesView" type="primary" :loading="busy" :disabled="!picked"
           @click="registerNodes">
@@ -2154,61 +1824,11 @@ onMounted(() => {
   padding: 14px 16px;
   margin-bottom: 12px;
 }
-/* Node groups sit above the machine list because they are a coarser view of
-   the same fleet — and the page must keep showing the members underneath. */
-.section-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 14px;
-  font-weight: 600;
-  margin: 18px 0 10px;
-}
-.members {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-}
-.member {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.blockers {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 8px;
-  color: var(--el-color-warning);
-}
-.warnings {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 6px;
-  color: var(--el-color-info);
-}
-.pf-row {
-  padding: 8px 0;
-  border-top: 1px solid var(--autotune-border);
-}
-.pf-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
 .pf-check {
   display: flex;
   align-items: baseline;
   gap: 8px;
   padding: 2px 0;
-}
-.pf-label {
-  font-size: 12.5px;
-  min-width: 130px;
 }
 .top {
   display: flex;

@@ -127,7 +127,9 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
             # Results and board cells must use the stale scan's frozen bounds.
             floors = {k: v for k, v in floors.items() if k.partition(".")[0] not in bfcl_keys}
         elif bfcl_keys:
-            measurement = board.rejudge_bfcl(measurement, floors)
+            measurement = board.rejudge_bfcl(
+                measurement, floors, track.metric_rules if track else {},
+            )
         if track and bfcl_keys:
             metric = track.ranking_metric or ""
             _, value, failure = board.ranking_for(
@@ -136,14 +138,17 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
                 benchmark_slug=track.benchmark_slug,
                 benchmark_config_hash=track.benchmark_config_hash,
                 accepted_hashes=track.benchmark_config_hashes,
-                quality_floors=floors,
+                quality_floors=floors, metric_rules=None if stale else track.metric_rules,
             )
             reason = failure.message if failure else ""
             if metric:
                 overlay.ranking_value = value
             overlay.origin["bfcl_report_ranking"] = {
                 "metric": metric, "value": value, "eligible": failure is None,
-                "order": board.sort_key(value, {"target_metric": metric})[1],
+                "order": board.sort_key(value, {
+                    "target_metric": metric,
+                    "direction": track.metric_rules.get(metric, {}).get("direction"),
+                })[1],
                 "reason": "Benchmark version differs" if stale else reason,
                 "reason_details": failure.details if failure else None,
                 "stale_benchmark": stale,

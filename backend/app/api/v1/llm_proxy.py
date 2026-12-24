@@ -2,7 +2,9 @@
 
 Mounted at `/api/v1/llm-proxy/{path:path}`.
 
-Design goals:
+Ordinary workspaces retain the following behavior. Managed tasks additionally restrict
+model, fields, tool types, size, request rate and concurrency.
+
 - Zero behavior change to the agent harness: HTTP method, path, query string,
   non-hop-by-hop headers, request body, response status, and streaming SSE
   chunks pass through byte-for-byte.
@@ -22,17 +24,19 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.core import apikeys
 from app.core import platform_settings as ps
-from app.core.auth import _principal_from_key
+from app.core.auth import _principal_from_key, managed_evaluation
 from app.db.base import get_async_session
 from app.db.models import LlmEndpoint, Workspace, WorkspaceStatus
 from app.workspaces import core as ws_core
@@ -242,12 +246,17 @@ def _budget_error(ws: Workspace) -> str | None:
 def _record_usage_sync(
     session: Session, workspace_id: int, target: ps.LlmTarget, usage: TokenUsage
 ) -> None:
+    ws = session.get(Workspace, workspace_id, populate_existing=True)
     if usage.total <= 0:
+        if ws and managed_evaluation(ws) and ws.status == WorkspaceStatus.RUNNING.value:
+            ws_core.request_stop(session, ws, by="platform", reason="missing_llm_usage")
         return
-    ws = session.get(Workspace, workspace_id)
     if ws is None:
         return
     cost = target.compute_cost(usage.uncached_input, usage.cached_input, usage.output)
+    if managed_evaluation(ws):
+        logger.info("workspace=%d endpoint=%d tokens=%d cost=%f",
+                    workspace_id, target.endpoint_id, usage.total, cost)
     ws_core.report_usage(
         session,
         ws,
@@ -258,11 +267,95 @@ def _record_usage_sync(
     )
 
 
+async def _inference_slot(db: AsyncSession = Depends(get_async_session)):
+    """One managed request per workspace across workers, including streaming."""
+    held = None
+
+    async def acquire(wid):
+        nonlocal held
+        now = datetime.now(UTC)
+        until = now + timedelta(minutes=6)
+        result = await db.execute(update(Workspace).where(
+            Workspace.id == wid, Workspace.status == WorkspaceStatus.RUNNING.value,
+            Workspace.deadline > now,
+            or_(Workspace.llm_proxy_until.is_(None), Workspace.llm_proxy_until <= now),
+        ).values(llm_proxy_until=until).execution_options(synchronize_session=False))
+        if not result.rowcount:
+            raise HTTPException(429, "workspace inference busy")
+        await db.commit()
+        held = (wid, until, now + timedelta(seconds=1))
+
+    try:
+        yield acquire
+    finally:
+        if held:
+            wid, until, retry = held
+            await db.rollback()
+            await db.execute(update(Workspace).where(
+                Workspace.id == wid, Workspace.llm_proxy_until == until,
+            ).values(llm_proxy_until=retry).execution_options(synchronize_session=False))
+            await db.commit()
+
+
+def _safe_content(value: Any) -> bool:
+    if isinstance(value, list):
+        return all(_safe_content(v) for v in value)
+    if not isinstance(value, dict):
+        return True
+    # Tool inputs and function descriptions are inert. Reject provider-side tools,
+    # references to stored conversations/files, and remote content sources.
+    if value.keys() & {"url", "image_url", "file_id", "file_url", "source", "audio",
+                       "server_url", "container_id", "item_id", "image", "file_data"}:
+        return False
+    if value.get("type") in ("item_reference", "computer_call", "input_image", "input_file",
+                              "web_search_call", "mcp_call", "file_search_call"):
+        return False
+    return all(_safe_content(v) for v in value.values())
+
+
+async def _managed_body(request: Request, model: str, path: str) -> bytes:
+    if request.url.query or request.headers.get("content-encoding"):
+        raise HTTPException(403, "inference options unavailable")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 1024 * 1024:
+            raise HTTPException(413, "inference request exceeds 1 MiB")
+        body.extend(chunk)
+    fields = {
+        "model", "messages", "input", "system", "instructions", "stream", "temperature",
+        "max_tokens", "max_output_tokens", "max_completion_tokens", "top_p", "top_k", "stop",
+        "stop_sequences", "reasoning_effort", "reasoning", "thinking", "tools", "tool_choice",
+        "parallel_tool_calls", "response_format", "stream_options", "store", "text",
+    }
+    try:
+        doc = json.loads(body)
+        if not isinstance(doc, dict) or not doc.keys() <= fields or not model or (
+            doc.get("model", model) != model or doc.get("store") or not _safe_content(doc)
+        ):
+            raise HTTPException(403, "inference request outside workspace policy")
+        tools = doc.get("tools", [])
+        if not isinstance(tools, list) or any(
+            not isinstance(t, dict) or t.get("type", "function") != "function"
+            or (not t.get("type") and not (path.endswith("messages") and "input_schema" in t))
+            for t in tools
+        ):
+            raise HTTPException(403, "only local function tools are allowed")
+        doc["model"] = model
+        if path.endswith("responses"):
+            doc["store"] = False
+        if path.endswith("chat/completions") and doc.get("stream"):
+            doc["stream_options"] = {"include_usage": True}
+        return json.dumps(doc, allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HTTPException(422, "invalid inference body") from exc
+
+
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 async def proxy_llm(
     path: str,
     request: Request,
     db: AsyncSession = Depends(get_async_session),
+    acquire=Depends(_inference_slot),
 ):
     token, anthropic_auth = _extract_token(request)
     if not token:
@@ -284,6 +377,11 @@ async def proxy_llm(
         ws = session.get(Workspace, workspace_id)
         if ws is None:
             return None, "workspace not found", 404
+        if ws.isolated and (request.method != "POST" or path not in {
+            "chat/completions", "responses", "messages", "v1/chat/completions",
+            "v1/responses", "v1/messages",
+        }):
+            return None, "only inference requests are available", 403
         err = _budget_error(ws)
         if err is not None:
             if ws.status == WorkspaceStatus.RUNNING.value:
@@ -314,13 +412,23 @@ async def proxy_llm(
         for k, v in request.headers.items()
         if k.lower() not in _HOP_BY_HOP_REQ
     }
+    if principal.managed:
+        body_bytes = await _managed_body(request, target.model, path)
+        await acquire(workspace_id)
+        ws = await db.get(Workspace, workspace_id, populate_existing=True)
+        if _budget_error(ws):
+            raise HTTPException(429, "workspace inference budget exhausted")
+        await db.commit()
+        fwd_headers = {"content-type": "application/json"}
+        if anthropic_auth:
+            fwd_headers["anthropic-version"] = "2023-06-01"
+    else:
+        body_bytes = await request.body()
     if target.api_key:
         if anthropic_auth:
             fwd_headers["x-api-key"] = target.api_key
         else:
             fwd_headers["authorization"] = f"Bearer {target.api_key}"
-
-    body_bytes = await request.body()
 
     client = httpx.AsyncClient(timeout=PROXY_TIMEOUT, transport=_transport())
     try:
@@ -331,7 +439,8 @@ async def proxy_llm(
     except httpx.HTTPError as exc:
         await client.aclose()
         return JSONResponse(
-            {"error": {"message": f"upstream LLM unreachable: {exc}",
+            {"error": {"message": ("upstream unavailable" if principal.managed
+                                   else f"upstream LLM unreachable: {exc}"),
                        "type": "upstream_error", "code": "upstream_error"}},
             status_code=502,
         )
@@ -342,6 +451,12 @@ async def proxy_llm(
         if k.lower() not in _HOP_BY_HOP_RESP
     }
     content_type = (upstream_resp.headers.get("content-type") or "").lower()
+    if principal.managed:
+        if upstream_resp.status_code != 200:
+            await upstream_resp.aclose()
+            await client.aclose()
+            raise HTTPException(502, "inference rejected by upstream")
+        resp_headers = {}
     is_sse = "text/event-stream" in content_type
 
     if not is_sse:
@@ -357,8 +472,13 @@ async def proxy_llm(
                 if usage is not None and usage.total > 0:
                     await db.run_sync(lambda s: _record_usage_sync(s, workspace_id, target, usage))
                     await db.commit()
-            except ValueError:
-                pass
+                elif principal.managed:
+                    raise ValueError("missing usage")
+            except (ValueError, TypeError):
+                if principal.managed:
+                    await db.run_sync(_record_usage_sync, workspace_id, target, TokenUsage())
+                    await db.commit()
+                    raise HTTPException(502, "missing inference usage") from None
         return Response(
             content=raw,
             status_code=upstream_resp.status_code,
@@ -379,7 +499,7 @@ async def proxy_llm(
             await client.aclose()
             if upstream_resp.status_code == 200:
                 usage = tracker.finish()
-                if usage.total > 0:
+                if principal.managed or usage.total > 0:
                     try:
                         await db.run_sync(
                             lambda s: _record_usage_sync(s, workspace_id, target, usage)

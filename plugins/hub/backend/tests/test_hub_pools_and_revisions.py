@@ -3,15 +3,15 @@ deterministic Track revision snapshots + diff classification."""
 
 from __future__ import annotations
 
-from app.control.machine_pools import create_pool, remove_pool_member
-from app.db.models import Machine, MachineState
+from app.control.pools import move_node_to_pool
+from app.db.models import Cluster, Node, NodeState, Pool
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from autotune_hub.models import BaselineTrack, BaselineTrackStatus
 from autotune_hub.public import (
     classify_track_diff,
-    track_machines,
+    track_nodes,
     track_revision_id,
     track_snapshot,
 )
@@ -28,18 +28,24 @@ def _make_session():
     return sessionmaker(eng, expire_on_commit=False)()
 
 
-def test_track_unified_machine_pool_resolution_and_live_edit():
+def test_track_unified_pool_and_node_pin_resolution_and_live_move():
     s = _make_session()
-    m1 = Machine(name="h100-1", host="10.0.0.1", gpu_count=8, gpu_type="H100",
-                 state=MachineState.AVAILABLE.value)
-    m2 = Machine(name="h100-2", host="10.0.0.2", gpu_count=8, gpu_type="H100",
-                 state=MachineState.AVAILABLE.value)
-    m3 = Machine(name="h100-3", host="10.0.0.3", gpu_count=8, gpu_type="H100",
-                 state=MachineState.AVAILABLE.value)
-    s.add_all([m1, m2, m3])
+    cl = Cluster(name="ssh-lab", driver="ssh_docker")
+    s.add(cl)
+    s.flush()
+    pool_a = Pool(name="hub-h100", cluster_id=cl.id, gpu_type="H100")
+    pool_b = Pool(name="spare-h100", cluster_id=cl.id, gpu_type="H100")
+    s.add_all([pool_a, pool_b])
+    s.flush()
+    n1 = Node(name="h100-1", pool_id=pool_a.id, host="10.0.0.1", gpu_count=8,
+              state=NodeState.AVAILABLE.value)
+    n2 = Node(name="h100-2", pool_id=pool_a.id, host="10.0.0.2", gpu_count=8,
+              state=NodeState.AVAILABLE.value)
+    n3 = Node(name="h100-3", pool_id=pool_b.id, host="10.0.0.3", gpu_count=8,
+              state=NodeState.AVAILABLE.value)
+    s.add_all([n1, n2, n3])
     s.flush()
 
-    pool = create_pool(s, name="hub-h100", machine_names=["h100-1", "h100-2"])
     track = BaselineTrack(
         slug="qwen-h100",
         name="Qwen on H100",
@@ -48,25 +54,27 @@ def test_track_unified_machine_pool_resolution_and_live_edit():
         served_model_name="qwen",
         model_path="/models/qwen",
         gpu_type="H100",
-        machine_pool_id=pool.id,
+        pool_id=pool_a.id,
         images=[{"engine": "sglang", "image": "sglang:v1"}],
     )
     s.add(track)
     s.flush()
 
-    assert [m.name for m in track_machines(s, track)] == ["h100-1", "h100-2"]
+    assert [n.name for n in track_nodes(s, track)] == ["h100-1", "h100-2"]
 
-    # Live remove h100-1 from the pool -> track immediately sees only h100-2
-    remove_pool_member(s, pool, "h100-1")
-    assert [m.name for m in track_machines(s, track)] == ["h100-2"]
+    # Live move h100-1 out of pool_a -> track immediately sees only h100-2
+    move_node_to_pool(s, n1, pool_b)
+    assert [n.name for n in track_nodes(s, track)] == ["h100-2"]
 
-    # Unpinned fallback (clear pool) -> sees all 3 H100s
-    track.machine_pool_id = None
-    assert [m.name for m in track_machines(s, track)] == ["h100-1", "h100-2", "h100-3"]
+    # Move h100-1 back and pin strictly to h100-1 inside pool_a
+    move_node_to_pool(s, n1, pool_a)
+    track.pinned_node_ids = [n1.id]
+    assert [n.name for n in track_nodes(s, track)] == ["h100-1"]
 
-    # Inline pinned_machine_ids list
-    track.pinned_machine_ids = [m1.id, m3.id]
-    assert [m.name for m in track_machines(s, track)] == ["h100-1", "h100-3"]
+    # Unpinned fallback (clear pool + pinned_node_ids) -> sees all 3 H100s
+    track.pool_id = None
+    track.pinned_node_ids = []
+    assert [n.name for n in track_nodes(s, track)] == ["h100-1", "h100-2", "h100-3"]
 
 
 def test_track_revision_diff_classifier_all_three_classes():
@@ -122,3 +130,22 @@ def test_track_revision_diff_classifier_all_three_classes():
     assert diff_img.impact == "breaking"
     diff_img_unused = classify_track_diff(snap1, snap_drop_img, used_images=["sglang:v2"])
     assert diff_img_unused.impact == "metadata"
+
+
+def test_frozen_workload_wins_over_comparable_flag():
+    import copy
+
+    old = {"benchmark_config_hash": "a", "evaluation": {"benchmark": {"modules": [
+        {"module_name": "bfcl_v4", "params": {"task_set": "tools"}},
+        {"module_name": "bfcl_v4", "params": {"task_set": "multi", "concurrency": 4}},
+    ]}}}
+    new = copy.deepcopy(old)
+    new.update(benchmark_config_hash="b", accepted_benchmark_hashes=["a"])
+    assert classify_track_diff(old, new).impact == "rejudge"
+    new["evaluation"]["benchmark"]["modules"][1]["params"]["concurrency"] = 8
+    assert classify_track_diff(old, new).impact == "breaking"
+    view = copy.deepcopy(old)
+    view["evaluation"]["metrics"] = {"bfcl_v4#2.accuracy": {"category": "quality"}}
+    assert classify_track_diff(old, view).impact == "metadata"
+    view["evaluation"]["metrics"]["bfcl_v4#2.accuracy"]["min"] = .8
+    assert classify_track_diff(old, view).impact == "rejudge"

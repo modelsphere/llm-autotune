@@ -34,7 +34,14 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Any
 
-from app.plugin_api import MeasureReader, bfcl_levels, scenarios, select_bfcl_level, sort_key
+from app.plugin_api import (
+    MeasureReader,
+    bfcl_levels,
+    evaluate_track,
+    scenarios,
+    select_bfcl_level,
+    sort_key,
+)
 
 from autotune_hub.provenance import warnings_for
 
@@ -212,6 +219,8 @@ def quality_of(
     module_reports: list,
     columns: list[dict] | None = None,
     quality_floors: dict[str, float] | None = None,
+    metric_rules: dict | None = None,
+    checked: dict | None = None,
 ) -> list[dict]:
     """The board's non-throughput cells.
 
@@ -270,6 +279,7 @@ def quality_of(
     if not columns:
         return verdicts
 
+    checked = checked or {}
     out = []
     for column in columns:
         key = str(column.get("key") or "")
@@ -279,6 +289,12 @@ def quality_of(
         value = as_number(metrics.get(key))
         if value is None:
             value = as_number(bound.get("actual"))
+        rule = (metric_rules or {}).get(key, {})
+        if rule.get("min") is not None or rule.get("max") is not None:
+            low, high = rule.get("min"), rule.get("max")
+            value = checked.get(key, value)
+            bound = {"min": low, "max": high, "ok": value is not None
+                     and (low is None or value >= low) and (high is None or value <= high)}
         out.append({
             "kind": "metric",
             "key": key,
@@ -428,50 +444,25 @@ def _ranking_failure(
     return None
 
 
-def rejudge_bfcl(m: Any, floors: dict | None = None) -> Any:
-    from copy import deepcopy
+def rejudge_bfcl(
+    m: Any, floors: dict | None = None, rules: dict | None = None, *, verdict: dict | None = None,
+) -> Any:
     from types import SimpleNamespace
 
-    reports = deepcopy(m.module_reports or [])
-    metrics = dict(m.metrics or {})
-    changed = False
-    for report in reports:
-        if not is_bfcl(report):
-            continue
-        key = str(report.get("module") or report.get("module_name"))
-        if not bfcl_levels(metrics, key):
-            continue
-        changed = True
-        # A valid point cannot repair a module-level execution failure.
-        if report.get("error") or str(report.get("status") or "").lower() == "failed":
-            report["passed"] = False
-            continue
-        best = select_bfcl_level(metrics, report, floors)
-        if best is None:
-            report["passed"] = False
-            report["error"] = report.get("error") or "No BFCL point meets the quality requirements"
-            continue
-        for level in bfcl_levels(metrics, key):
-            for name in level["metrics"]:
-                metrics.pop(f"{key}.{name}", None)
-        # Older scans can have a normalized scalar for the previous point only.
-        metrics.pop(f"{key}.total_tpm_card_norm", None)
-        metrics.update({f"{key}.{name}": value for name, value in best["metrics"].items()})
-        metrics[f"{key}.reported_concurrency"] = best["concurrency"]
-        report["passed"] = True
-        report["error"] = ""
-        for bound in report.get("bounds") or []:
-            name = str(bound.get("metric"))
-            value = metrics.get(f"{key}.{name}")
-            low = (floors or {}).get(f"{key}.{name}", bound.get("min"))
-            bound.update(actual=value, min=low,
-                         ok=value is not None and (low is None or value >= low)
-                         and (bound.get("max") is None or value <= bound["max"]))
-    if not changed:
+    if not any(is_bfcl(r) and bfcl_levels(m.metrics or {}, r.get("module") or r.get("module_name"))
+               for r in m.module_reports or []):
         return m
+    if any(is_bfcl(r) and (r.get("error") or r.get("status") == "failed")
+           for r in m.module_reports or []):
+        return m
+    cards = (getattr(m, "gpu_count", 0) or 0) * (getattr(m, "machine_count", 1) or 1)
+    verdict = verdict or evaluate_track(
+        m.metrics or {}, m.module_reports or [], cards, "", floors or {}, rules,
+        selector=select_bfcl_level,
+    )
     clone = SimpleNamespace(**{k: v for k, v in vars(m).items() if not k.startswith("_")})
-    clone.metrics, clone.module_reports = metrics, reports
-    clone.passed = all(r.get("passed") is True and not r.get("error") for r in reports)
+    clone.metrics, clone.module_reports = verdict["metrics"], verdict["reports"]
+    clone.passed = all(r.get("passed") is True and not r.get("error") for r in clone.module_reports)
     clone.feasible = clone.passed
     return clone
 
@@ -480,6 +471,7 @@ def ranking_for(
     measurement: Any, *, ranking_metric: str, ttft_percentile: str,
     benchmark_slug: str = "", benchmark_config_hash: str = "",
     accepted_hashes: list[str] | None = None, quality_floors: dict[str, float] | None = None,
+    metric_rules: dict | None = None, verdict: dict | None = None,
 ) -> tuple[list[dict], float | None, RankingFailure | None]:
     scenarios = scenarios_of(
         measurement.metrics or {}, measurement.module_reports or [], ttft_percentile,
@@ -490,6 +482,22 @@ def ranking_for(
         measurement, scenarios, value, ranking_metric, benchmark_slug, benchmark_config_hash,
         accepted_hashes, quality_floors,
     )
+    if metric_rules and any(r.get("min") is not None or r.get("max") is not None
+                            for r in metric_rules.values()):
+        cards = (measurement.gpu_count or 0) * (getattr(measurement, "machine_count", 1) or 1)
+        verdict = verdict or evaluate_track(
+            measurement.metrics or {}, measurement.module_reports or [], cards,
+            ranking_metric, quality_floors or {}, metric_rules,
+        )
+        if not failure and verdict["failures"]:
+            key, message = next(iter(verdict["failures"].items()))
+            failure = RankingFailure(message, {"code": "metric_limit", "metric": key})
+        if ranking_metric:
+            value = verdict["value"]
+            if value is None and not failure:
+                failure = RankingFailure(f"no value for {ranking_metric}", {
+                    "code": "missing_metric", "metric": ranking_metric,
+                })
     return scenarios, value, failure
 
 
@@ -505,21 +513,42 @@ def rank(
     reference_measurement_id: int | None = None,
     columns: list[dict] | None = None,
     submitted_by: dict[int, str] | None = None,
+    metric_rules: dict | None = None,
+    direction: str | None = None,
+    include_metrics: bool = False,
 ) -> list[dict[str, Any]]:
     """Every measurement as a board row; rankable ones first in rank order,
     the rest newest-first with rank None and the reason."""
     objective = {"target_metric": ranking_metric} if ranking_metric else {}
+    if direction:
+        objective["direction"] = direction
+    columns = list(columns or [])
+    for key, rule in (metric_rules or {}).items():
+        if rule.get("display") and not any(c["key"] == key for c in columns):
+            columns.append({"key": key})
     reference = next((m for m in measurements if m.id == reference_measurement_id), None)
     rows = []
     for original in measurements:
-        m = rejudge_bfcl(original, quality_floors)
+        verdict = None
+        if metric_rules:
+            cards = (original.gpu_count or 0) * (getattr(original, "machine_count", 1) or 1)
+            verdict = evaluate_track(
+                original.metrics or {}, original.module_reports or [], cards, ranking_metric,
+                quality_floors or {}, metric_rules,
+            )
+        m = rejudge_bfcl(original, quality_floors, metric_rules, verdict=verdict)
         scenarios, value, failure = ranking_for(
             m, ranking_metric=ranking_metric, ttft_percentile=ttft_percentile,
             benchmark_slug=benchmark_slug, benchmark_config_hash=benchmark_config_hash,
             accepted_hashes=accepted_hashes, quality_floors=quality_floors,
+            metric_rules=metric_rules, verdict=verdict,
         )
         reason = failure.message if failure else ""
         rows.append({
+            # Preserve the original projection for legacy tracks. Explicit rules
+            # can select another sweep point, whose metrics must match the score.
+            **({"metrics": dict((m if metric_rules else original).metrics or {})}
+               if include_metrics else {}),
             "measurement_id": m.id,
             "submission_id": m.submission_id,
             # The platform's run behind the measurement: what the model
@@ -561,11 +590,15 @@ def rank(
             "value": value,
             "score": m.score,
             "passed": bool(m.passed),
-            "feasible": m.feasible,
+            "feasible": False if failure and failure.details.get("code") == "metric_limit"
+                        else m.feasible,
             "rank": None,
             "unranked_reason": reason,
             "scenarios": scenarios,
-            "quality": quality_of(m.metrics or {}, m.module_reports or [], columns, quality_floors),
+            "quality": quality_of(
+                m.metrics or {}, m.module_reports or [], columns, quality_floors, metric_rules,
+                (verdict or {}).get("checked"),
+            ),
             "measured_at": m.measured_at,
         })
     rankable = [r for r in rows if not r["unranked_reason"]]

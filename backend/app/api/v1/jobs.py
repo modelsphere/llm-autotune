@@ -27,8 +27,8 @@ from app.db.models import (
     Job,
     JobMode,
     JobStatus,
-    Machine,
-    MachineGroup,
+    Node,
+    Pool,
     Result,
     Run,
     RunStatus,
@@ -93,7 +93,8 @@ def measurements(
     return out
 
 
-def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]:
+def out(session: Session, job: Job, known: list | None = None, *,
+        managed: bool = False) -> dict[str, Any]:
     """A job as the product API returns it. A workspace's finished
     measurement carries the figures to weigh its score with
     (`for_reference`); a listing passes the workspace's measurements in
@@ -116,7 +117,12 @@ def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]
             "message": job.error,
         }
     steps = job.steps or {}
-    return {
+    pool = session.get(Pool, job.pool_id) if job.pool_id else None
+    pinned_ids = list(job.node_ids or []) or [-1]
+    pinned_names = [
+        n.name for n in session.scalars(select(Node).where(Node.id.in_(pinned_ids))).all()
+    ]
+    item = {
         "id": str(job.id),
         "workspace": str(job.workspace_id) if job.workspace_id else None,
         "mode": job.mode,
@@ -125,7 +131,11 @@ def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]
         "benchmark_hash": job.benchmark_hash,
         "target_revision": None,
         "dataset": job.dataset or ("validation" if job.workspace_id else ""),
-        "machine": job.node_group or ",".join(job.machine_names or []),
+        "pool": pool.name if pool is not None else None,
+        "pool_id": job.pool_id,
+        "nodes": pinned_names,
+        "nodes_count": int(job.nodes_count or 1),
+        "gang_name": job.gang_name or "",
         "deployment": str(job.deployment_id) if job.deployment_id else None,
         "method": job.method,
         "final": bool(job.final),
@@ -149,6 +159,14 @@ def out(session: Session, job: Job, known: list | None = None) -> dict[str, Any]
         "for_reference": _reference(session, job, known),
         "objective": _objective(session, job, known),
     }
+    if managed:
+        for key in ("nodes", "pool", "pool_id", "gang_name", "origin", "actor", "runs"):
+            item.pop(key)
+        if failure:
+            failure.pop("message", None)
+        for measurement in item["measurements"]:
+            measurement.pop("raw", None)
+    return item
 
 
 def _objective(session: Session, job: Job, known: list | None) -> dict[str, Any] | None:
@@ -199,16 +217,23 @@ def config_ref(session: Session, ref: Any, *, actor: str = "", origin_kind: str 
 _config_ref = config_ref
 
 
-def _where(session: Session, name: str) -> tuple[list[str], str]:
-    """(machine names, node group) for a machine or a node group's name."""
-    if session.scalars(select(Machine.id).where(Machine.name == name)).first() is not None:
-        return [name], ""
-    if session.scalars(
-        select(MachineGroup.id).where(MachineGroup.name == name)
-    ).first() is not None:
-        return [], name
-    raise ApiError(404, "not_found", f"no machine or node group {name!r}",
-                   [{"path": "/machine", "message": "unknown"}])
+def _resolve_job_placement(
+    session: Session, body: dict[str, Any]
+) -> tuple[int, list[int], int, str]:
+    from app.control import pools as pool_book
+
+    pool_ref = body.get("pool") if body.get("pool") is not None else body.get("pool_id")
+    node_refs = list(body.get("nodes") or body.get("node_ids") or [])
+    nodes_count = int(body.get("nodes_count") or 1)
+    gang_name = str(body.get("gang_name") or "").strip()
+    try:
+        pool, nodes = pool_book.resolve_placement(
+            session, pool_ref=pool_ref, node_refs=node_refs
+        )
+    except pool_book.PlacementRefused as exc:
+        raise ApiError(exc.status, exc.code, str(exc), exc.problems) from exc
+    assert pool is not None
+    return pool.id, [n.id for n in nodes], nodes_count, gang_name
 
 
 def _locked(slug: str) -> None:
@@ -232,7 +257,9 @@ async def create_job(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
-    missing = [k for k in ("config", "benchmark", "machine") if not body.get(k)]
+    missing = [k for k in ("config", "benchmark") if not body.get(k)]
+    if not any(body.get(k) for k in ("pool", "pool_id", "nodes", "node_ids")):
+        missing.append("pool")
     if missing:
         raise ApiError(422, "invalid", f"a job needs {', '.join(missing)}",
                        [{"path": f"/{k}", "message": "required"} for k in missing])
@@ -260,11 +287,12 @@ async def create_job(
 
     def _create(session: Session) -> int:
         config = _config_ref(session, body["config"])
-        machines, group = _where(session, str(body["machine"]))
+        pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(session, body)
         try:
             job = job_book.create_job(
-                session, config=config, benchmark_slug=slug, machine_names=machines,
-                node_group=group, model_path=str(body.get("model_path") or ""),
+                session, config=config, benchmark_slug=slug, pool_id=pool_id,
+                node_ids=node_ids, nodes_count=nodes_count, gang_name=gang_name,
+                model_path=str(body.get("model_path") or ""),
                 share_machine=bool(body.get("share_machine", False)), max_minutes=minutes,
                 origin_kind="api", actor=principal.actor, annotations=annotations,
                 idempotency_key=idempotency_key,
@@ -330,7 +358,7 @@ async def get_job(
     principal: Principal = Depends(get_principal),
 ):
     await _job(db, job_id, principal)
-    return await db.run_sync(lambda s: out(s, s.get(Job, job_id)))
+    return await db.run_sync(lambda s: out(s, s.get(Job, job_id), managed=principal.managed))
 
 
 @router.get("/{job_id}/vitals", summary="A finished measurement's vitals and flags")
@@ -370,11 +398,18 @@ async def cancel_job(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
+    from app.core.auth import managed_evaluation
+
     # An agent cancels only its own workspace's jobs, as it reads only those.
     await _job(db, job_id, principal)
 
     def _cancel(session: Session) -> None:
-        job_book.cancel_job(session, session.get(Job, job_id), actor=principal.actor)
+        job = session.get(Job, job_id)
+        if job.workspace_id and not principal.is_agent:
+            ws = session.get(Workspace, job.workspace_id)
+            if ws and managed_evaluation(ws):
+                raise ApiError(403, "forbidden", "managed evaluation is hands-off")
+        job_book.cancel_job(session, job, actor=principal.actor)
 
     await db.run_sync(_cancel)
     await db.commit()

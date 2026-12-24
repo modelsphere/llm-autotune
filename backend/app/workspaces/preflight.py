@@ -18,6 +18,7 @@ from app.control.recipe.convert import diff
 from app.control.recipe.legacy import split_image
 from app.control.recipe.render import chart_commands
 from app.control.recipe.shape import shape
+from app.core.auth import managed_evaluation
 from app.db.models import ConfigRecord, Workspace
 from app.hardware import normalize_gpu_type
 from app.workspaces import core, engines, insights
@@ -80,8 +81,64 @@ def _site(recipe: Recipe) -> dict:
     return {"values": values, "inputs": recipe.inputs, "chart": recipe.chart}
 
 
+# Only bounded, single-token numeric options. All other launch inputs are inherited
+# as a unit from one approved base (including file contents and image digest).
+_TUNABLE = {
+    "sglang": {
+        "mem-fraction-static": (0.05, 0.99),
+        "chunked-prefill-size": (1, 1048576),
+        "max-running-requests": (1, 65536),
+        "max-prefill-tokens": (1, 1048576),
+        "schedule-conservativeness": (0.01, 10.0),
+        "cuda-graph-max-bs": (1, 65536),
+    },
+    "vllm": {
+        "gpu-memory-utilization": (0.05, 0.99),
+        "max-num-seqs": (1, 65536),
+        "max-num-batched-tokens": (1, 1048576),
+    },
+}
+
+
+def _locked_inputs(config: ConfigRecord) -> str:
+    recipe = dict(config.recipe)
+    values = dict(recipe["values"])
+    args = values.pop("extraArgs", [])
+    if not isinstance(args, list) or not all(isinstance(v, str) for v in args):
+        raise core.WorkspaceRefused("invalid engine arguments")
+    fixed = []
+    seen = set()
+    tunable = _TUNABLE.get(recipe["engine"], {})
+    for arg in args:
+        key, _, raw = arg.partition("=")
+        name = key.removeprefix("--")
+        if not key.startswith("--") or name not in tunable:
+            fixed.append(arg)
+            continue
+        lo, hi = tunable[name]
+        pattern = r"[0-9]{1,8}" if isinstance(lo, int) else r"[0-9]{1,2}(?:\.[0-9]{1,10})?"
+        if name in seen or not re.fullmatch(pattern, raw) or not lo <= float(raw) <= hi:
+            raise core.WorkspaceRefused(f"invalid or duplicate tuning option {name}")
+        seen.add(name)
+    recipe["values"] = {**values, "extraArgs": fixed}
+    return json.dumps([recipe, config.files or {}], sort_keys=True, allow_nan=False)
+
+
+def _managed_config(session: Session, ws: Workspace, config: ConfigRecord) -> None:
+    for key in [ws.search["start"], *(ws.search.get("bases") or [])]:
+        base = session.get(ConfigRecord, int(key))
+        if base and base.id == config.id:
+            return
+        if base and _locked_inputs(config) == _locked_inputs(base):
+            return
+    raise core.WorkspaceRefused("managed evaluation only accepts approved numeric tuning options",
+                                code="lever_not_allowed")
+
+
 def validate(session: Session, ws: Workspace, config: ConfigRecord) -> dict:
     try:
+        if managed_evaluation(ws):
+            _managed_config(session, ws, config)
         core.one_pod(config)
         core.check_levers(session, ws, config)
     except (TypeError, AttributeError, KeyError) as exc:
@@ -107,7 +164,7 @@ def validate(session: Session, ws: Workspace, config: ConfigRecord) -> dict:
     for problem in recipe_problems(recipe):
         reject(problem["param"] or "values", problem["message"])
     world = shape(recipe).total_gpus
-    if not 0 < world <= max((c["count"] for c in ws.grant["cards"]), default=0):
+    if not 0 < world <= int(ws.grant.get("cards_per_node") or 0):
         reject("cards", "the pod does not fit on a granted machine")
 
     bases = [

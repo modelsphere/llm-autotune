@@ -25,8 +25,9 @@ from app.core.auth import create_token
 from app.db.base import Base, get_async_session
 from app.db.models import (
     Cluster,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Result,
     Run,
     RunStatus,
@@ -70,13 +71,22 @@ async def env(monkeypatch, tmp_path):
         alice = User(id=2, username="alice", password_hash="x", role=UserRole.USER.value)
         bob = User(id=3, username="bob", password_hash="x", role=UserRole.USER.value)
         s.add_all([admin, alice, bob])
-        s.add(Machine(id=1, name="h100-a", host="10.0.0.1", gpu_count=8, gpu_type="H100",
-                      state=MachineState.AVAILABLE.value))
-        s.add(Machine(id=2, name="h100-b", host="10.0.0.2", gpu_count=8, gpu_type="H100",
-                      state=MachineState.AVAILABLE.value))
-        s.add(Machine(id=3, name="b200-a", host="10.0.0.3", gpu_count=8, gpu_type="B200",
-                      state=MachineState.AVAILABLE.value))
-        s.add(Cluster(id=1, name="agent-cluster", namespace="autotune", in_cluster=True))
+        s.add(
+            Cluster(id=1, name="agent-cluster", driver="k8s", namespace="autotune", in_cluster=True)
+        )
+        s.add(Cluster(id=2, name="ssh-lab", driver="ssh_docker", namespace=""))
+        s.flush()
+        p_h100 = Pool(id=1, cluster_id=2, name="h100-pool", gpu_type="H100")
+        p_spare = Pool(id=2, cluster_id=2, name="h100-spare", gpu_type="H100")
+        p_b200 = Pool(id=3, cluster_id=2, name="b200-pool", gpu_type="B200")
+        s.add_all([p_h100, p_spare, p_b200])
+        s.flush()
+        s.add(Node(id=1, pool_id=p_h100.id, name="h100-a", host="10.0.0.1", gpu_count=8,
+                   state=NodeState.AVAILABLE.value))
+        s.add(Node(id=2, pool_id=p_spare.id, name="h100-b", host="10.0.0.2", gpu_count=8,
+                   state=NodeState.AVAILABLE.value))
+        s.add(Node(id=3, pool_id=p_b200.id, name="b200-a", host="10.0.0.3", gpu_count=8,
+                   state=NodeState.AVAILABLE.value))
         c1 = ledger_configs.record(
             s,
             from_fields(engine="sglang", image="img:1", served_model_name="qwen",
@@ -90,7 +100,9 @@ async def env(monkeypatch, tmp_path):
             model="qwen",
         )
         # External measurement on c2 that an isolated workspace must never see.
-        ext_run = Run(machine_id=1, benchmark_slug="bench", status=RunStatus.SUCCEEDED.value)
+        ext_run = Run(
+            node_id=1, pool_id=p_h100.id, benchmark_slug="bench", status=RunStatus.SUCCEEDED.value
+        )
         s.add(ext_run)
         s.flush()
         s.add(
@@ -189,7 +201,9 @@ async def test_categorized_settings_and_llm_3part_pricing(env):
         },
     )
     assert r.status_code == 200, r.text
-    assert r.json()["smoke_check_machine"] == "mock-cpu"
+    assert r.json()["smoke_check_timeout_minutes"] == 8
+    assert "smoke_check_machine" not in r.json()
+    assert "smoke_check_benchmark_slug" not in r.json()
 
     # 3. GET /api/settings stays backward-compatible AND includes categories
     r = await c.get("/api/settings", headers=admin)
@@ -197,7 +211,13 @@ async def test_categorized_settings_and_llm_3part_pricing(env):
     data = r.json()
     assert "victorialogs_url" in data
     assert data["categories"]["agent_hosting"]["max_containers_per_agent"] == 3
-    assert data["categories"]["arena"]["smoke_check_machine"] == "mock-cpu"
+    assert data["categories"]["arena"]["smoke_check_timeout_minutes"] == 8
+    assert data["categories"]["agent_hosting"]["llm_endpoint"] == ep["id"]
+    assert (await c.delete(f"/api/llm-endpoints/{ep['id']}", headers=admin)).status_code == 409
+    cleared = await c.put(
+        "/api/settings/categories/agent_hosting", headers=admin, json={"clear_llm_endpoint": True}
+    )
+    assert cleared.json()["llm_endpoint"] is None
 
 
 @pytest.mark.asyncio
@@ -355,7 +375,9 @@ async def test_llm_proxy_openai_anthropic_streaming_and_budget_cutoff(env, monke
             "target": {"id": target_id},
             "search": {"start": {"config": env["c1"]}},
             "grant": {
-                "cards": [{"machine": "h100-a", "count": 2}],
+                "pool": "h100-pool",
+                "nodes": ["h100-a"],
+                "cards_per_node": 2,
                 "hours": 1,
                 "llm": {"tokens": 50000, "cost_usd": 0.02},
             },
@@ -486,14 +508,16 @@ async def test_llm_proxy_openai_anthropic_streaming_and_budget_cutoff(env, monke
             },
         )
         secret, sts = hosting.manifests(
-            s, ws_row, kind, {"api_url": "http://api:8000/api/v1"}, "atk_wstok"
+            s, ws_row, kind,
+            {"api_url": "https://agent.example/api/v1", "gateway_ip": "192.0.2.10"},
+            "atk_wstok"
         )
         assert secret["stringData"]["llm_api_key"] == "atk_wstok"
         env_map = {
             e["name"]: e.get("value")
             for e in sts["spec"]["template"]["spec"]["containers"][0]["env"]
         }
-        assert env_map["OPENAI_BASE_URL"] == "http://api:8000/api/v1/llm-proxy"
+        assert env_map["OPENAI_BASE_URL"] == "https://agent.example/api/v1/llm-proxy"
 
 
 @pytest.mark.asyncio
@@ -528,7 +552,7 @@ async def test_workspace_isolation_and_hands_off(env):
             "name": "isolated-ws",
             "target": {"id": t.json()["id"]},
             "search": {"start": {"config": env["c1"]}},
-            "grant": {"cards": [{"machine": "h100-a", "count": 2}], "hours": 1},
+            "grant": {"pool": "h100-pool", "nodes": ["h100-a"], "cards_per_node": 2, "hours": 1},
             "agent": {"kind": "iso-agent", "version": "1.0"},
             "isolated": True,
             "hands_off": True,
@@ -541,11 +565,25 @@ async def test_workspace_isolation_and_hands_off(env):
     ws_tok = tok_r.json()["token"]
     agent_hdr = {"Authorization": f"Bearer {ws_tok}"}
 
+    target_path = f"/api/v1/targets/{t.json()['id']}"
+    assert (await c.get(target_path, headers=agent_hdr)).status_code == 200
+    denied_paths = (target_path + "?revision=2", "/api/v1/benchmarks/other",
+                    "/api/v1/datasets/other")
+    for path in denied_paths:
+        result = await c.get(path, headers=agent_hdr)
+        assert result.status_code == 404 and "workspace" in result.text
+
     # Isolated agent sees ONLY start config (c1), NOT c2
     cfgs = (await c.get("/api/v1/configs", headers=agent_hdr)).json()["items"]
     assert [row["id"] for row in cfgs] == [env["c1"]]
     assert (await c.get(f"/api/v1/configs/{env['c2']}", headers=agent_hdr)).status_code == 404
     assert (await c.get(f"/api/v1/configs/{env['c1']}", headers=agent_hdr)).status_code == 200
+
+    for path in ("configs/check", f"workspaces/{ws_id}/configs/check",
+                 f"workspaces/{ws_id}/jobs", f"workspaces/{ws_id}/deployments"):
+        for ref in (env["c2"], {"id": env["c2"]}, {"from": env["c2"]}):
+            denied = await c.post("/api/v1/" + path, headers=agent_hdr, json={"config": ref})
+            assert denied.status_code == 404, (path, denied.text)
 
     # Isolated agent cannot import from catalog/hub_entry/live
     r = await c.post(
@@ -571,32 +609,31 @@ async def test_workspace_isolation_and_hands_off(env):
 
 
 @pytest.mark.asyncio
-async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
+async def test_cluster_pool_node_containment_live_move_and_pp_gangs(env):
     c, admin, sup = env["client"], env["admin"], env["sup"]
 
-    # Reject heterogeneous pool (H100 + B200)
-    r = await c.post(
-        "/api/v1/machine-pools",
-        headers=admin,
-        json={"name": "bad-pool", "machines": ["h100-a", "b200-a"]},
-    )
+    # 1. Strict containment: pool requires cluster_id, node requires pool_id,
+    #    cannot delete non-empty pool, cannot move node across clusters.
+    r = await c.post("/api/v1/pools", headers=admin, json={"name": "orphan-pool"})
     assert r.status_code == 422
 
-    # Create homogeneous H100 pool with 1 machine initially
-    r = await c.post(
-        "/api/v1/machine-pools",
+    r = await c.delete("/api/v1/pools/h100-pool", headers=admin)
+    assert r.status_code == 409
+
+    k8s_pool = await c.post(
+        "/api/v1/pools",
         headers=admin,
-        json={"name": "h100-pool", "machines": ["h100-a"], "description": "Arena H100s"},
+        json={"cluster_id": 1, "name": "k8s-h100", "gpu_type": "H100"},
     )
-    assert r.status_code == 201, r.text
-    pool = r.json()
-    assert pool["gpu_type"] == "H100"
-    assert pool["machine_count"] == 1
+    assert k8s_pool.status_code == 201, k8s_pool.text
+    # Moving ssh-lab's h100-a into agent-cluster's k8s-h100 must be refused!
+    r = await c.patch("/api/v1/nodes/h100-a", headers=admin, json={"pool": "k8s-h100"})
+    assert r.status_code == 422
 
     # Preflight pool
     pf = (
         await c.post(
-            "/api/v1/machine-pools/h100-pool/preflight",
+            "/api/v1/pools/h100-pool/preflight",
             headers=admin,
             json={"min_cards": 4},
         )
@@ -604,7 +641,7 @@ async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
     assert pf["ok"] is True
     assert pf["homogeneous"] is True
 
-    # Start Workspace #1 on the pool (takes 8 cards on h100-a)
+    # 2. Start Workspace #1 on h100-pool (takes 8 cards on h100-a)
     await c.post(
         "/api/v1/agents",
         headers=admin,
@@ -621,6 +658,21 @@ async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
         },
     )
     tid = t.json()["id"]
+
+    # Reject cross-pool node pin (h100-a is in h100-pool, b200-a is in b200-pool)
+    bad_ws = await c.post(
+        "/api/v1/workspaces",
+        headers=admin,
+        json={
+            "name": "bad-ws",
+            "target": {"id": tid},
+            "search": {"start": {"config": env["c1"]}},
+            "grant": {"pool": "h100-pool", "nodes": ["b200-a"], "cards_per_node": 2, "hours": 1},
+            "agent": {"kind": "pool-agent", "version": "1.0"},
+        },
+    )
+    assert bad_ws.status_code == 422
+
     ws1 = (
         await c.post(
             "/api/v1/workspaces",
@@ -629,7 +681,7 @@ async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
                 "name": "ws1",
                 "target": {"id": tid},
                 "search": {"start": {"config": env["c1"]}},
-                "grant": {"pool": "h100-pool", "cards_per_run": 8, "hours": 1},
+                "grant": {"pool": "h100-pool", "cards_per_node": 8, "hours": 1},
                 "agent": {"kind": "pool-agent", "version": "1.0"},
             },
         )
@@ -649,7 +701,7 @@ async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
                 "name": "ws2",
                 "target": {"id": tid},
                 "search": {"start": {"config": env["c1"]}},
-                "grant": {"pool": "h100-pool", "cards_per_run": 8, "hours": 1},
+                "grant": {"pool": "h100-pool", "cards_per_node": 8, "hours": 1},
                 "agent": {"kind": "pool-agent", "version": "1.0"},
             },
         )
@@ -658,17 +710,13 @@ async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
     sup.tick()
     assert (await c.get(f"/api/v1/workspaces/{ws2}", headers=admin)).json()["status"] == "waiting"
 
-    # Live add h100-b AND live remove h100-a while ws1 is still running!
-    r = await c.post(
-        "/api/v1/machine-pools/h100-pool/members",
-        headers=admin,
-        json={"machines": ["h100-b"]},
-    )
+    # 3. Live move h100-b INTO h100-pool and move h100-a OUT to h100-spare while ws1 runs!
+    r = await c.patch("/api/v1/nodes/h100-b", headers=admin, json={"pool": "h100-pool"})
     assert r.status_code == 200
-    r = await c.delete("/api/v1/machine-pools/h100-pool/members/h100-a", headers=admin)
-    assert r.status_code == 200  # Pain-free live removal!
+    r = await c.patch("/api/v1/nodes/h100-a", headers=admin, json={"pool": "h100-spare"})
+    assert r.status_code == 200
 
-    # Next tick: ws1 is STILL running undisturbed on h100-a, AND ws2 immediately launches on h100-b!
+    # Next tick: ws1 stays running undisturbed on h100-a, AND ws2 launches on h100-b!
     sup.tick()
     ws1_after = (await c.get(f"/api/v1/workspaces/{ws1}", headers=admin)).json()
     ws2_after = (await c.get(f"/api/v1/workspaces/{ws2}", headers=admin)).json()
@@ -676,3 +724,228 @@ async def test_unified_machine_pool_live_edit_and_any_of_allocation(env):
     assert list(ws1_after["allocation"]["cards"].keys()) == ["h100-a"]
     assert ws2_after["status"] == "running"
     assert list(ws2_after["allocation"]["cards"].keys()) == ["h100-b"]
+
+    # 4. Explicit PP gang topology inside a Pool
+    pp_pool = await c.post(
+        "/api/v1/pools",
+        headers=admin,
+        json={
+            "cluster_id": 2,
+            "name": "pp-h200",
+            "gpu_type": "H200",
+            "gang_mode": "explicit",
+            "nccl_env": {"NCCL_IB_DISABLE": "0"},
+        },
+    )
+    assert pp_pool.status_code == 201, pp_pool.text
+    for nm, ip in (("pp-n1", "10.0.1.1"), ("pp-n2", "10.0.1.2")):
+        nr = await c.post(
+            "/api/v1/nodes",
+            headers=admin,
+            json={"pool": "pp-h200", "name": nm, "host": ip, "gpu_count": 8},
+        )
+        assert nr.status_code == 201, nr.text
+    upd = await c.patch(
+        "/api/v1/pools/pp-h200",
+        headers=admin,
+        json={"gang_groups": [{"name": "rail-0", "nodes": ["pp-n1", "pp-n2"]}]},
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["gangs"][0]["name"] == "rail-0"
+    assert upd.json()["gangs"][0]["deployable"] is True
+
+    # Multi-node (PP=2) workspace allocation acquires both gang nodes in order!
+    ws_pp = (
+        await c.post(
+            "/api/v1/workspaces",
+            headers=admin,
+            json={
+                "name": "ws-pp",
+                "target": {"id": tid},
+                "search": {"start": {"config": env["c1"]}},
+                "grant": {
+                    "pool": "pp-h200",
+                    "nodes_count": 2,
+                    "cards_per_node": 8,
+                    "hours": 1,
+                },
+                "agent": {"kind": "pool-agent", "version": "1.0"},
+            },
+        )
+    ).json()["id"]
+    await c.post(f"/api/v1/workspaces/{ws_pp}/confirm", headers=admin)
+    sup.tick()
+    ws_pp_state = (await c.get(f"/api/v1/workspaces/{ws_pp}", headers=admin)).json()
+    assert ws_pp_state["status"] == "running"
+    assert list(ws_pp_state["allocation"]["cards"].keys()) == ["pp-n1", "pp-n2"]
+
+
+@pytest.mark.asyncio
+async def test_managed_gateway_and_metering(env, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app.api.arena_gateway import app as gateway
+    from app.workspaces import core
+
+    endpoint = await env["client"].post("/api/llm-endpoints", headers=env["admin"], json={
+        "name": "arena", "base_url": "https://example.test/v1", "model": "approved",
+        "api_key": "private-upstream",
+    })
+    assert endpoint.is_success, endpoint.text
+    with env["factory"]() as s:
+        ws = Workspace(
+            status="running", owner_id=2, owner="alice", isolated=True, hands_off=True,
+            deadline=datetime.now(UTC) + timedelta(minutes=10),
+            agent={"hosting": "hosted", "llm": {"endpoint": endpoint.json()["id"]}},
+            grant={"llm": {"tokens": 40}},
+        )
+        s.add(ws)
+        s.flush()
+        wid = ws.id
+        old = core.issue_token(s, ws)
+        s.flush()
+        token = core.issue_token(s, ws)
+        ordinary = Workspace(status="running", owner_id=2)
+        s.add(ordinary)
+        s.flush()
+        other = core.issue_token(s, ordinary)
+        sibling = Workspace(
+            status="running", owner_id=2, owner="alice", isolated=True, hands_off=True,
+            deadline=ws.deadline, agent={"hosting": "hosted"},
+        )
+        s.add(sibling)
+        s.flush()
+        sibling_token = core.issue_token(s, sibling)
+        sibling_url = f"/api/v1/workspaces/{sibling.id}"
+        s.commit()
+
+    seen = []
+    def handler(request):
+        import json
+        seen.append(request)
+        assert request.headers["authorization"] == "Bearer private-upstream"
+        assert "cookie" not in request.headers
+        assert json.loads(request.content)["model"] == "approved"
+        assert json.loads(request.content)["stream_options"]["include_usage"]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+            b'data: {"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n'
+        ))
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: httpx.MockTransport(handler))
+    monkeypatch.setitem(gateway.dependency_overrides, get_async_session,
+                        app.dependency_overrides[get_async_session])
+    auth = {"Authorization": f"Bearer {token}"}
+    w = f"/api/v1/workspaces/{wid}"
+    llm = "/api/v1/llm-proxy/chat/completions"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gateway), base_url="https://gateway.test"
+    ) as client:
+        for headers in ({}, env["admin"], env["alice"], {"X-API-Key": old},
+                        {"X-API-Key": other}, {**auth, "X-API-Key": token}):
+            assert (await client.get(w, headers=headers)).status_code in (401, 403)
+        assert (await client.get(w, headers=auth)).status_code == 200
+        sibling_auth = {"X-API-Key": sibling_token}
+        assert (await client.get(sibling_url, headers=sibling_auth)).status_code == 200
+        assert (await client.get(sibling_url, headers=auth)).status_code == 403
+        assert (await client.get(w, headers=sibling_auth)).status_code == 403
+        assert (await client.post(w + "/stop", headers=sibling_auth)).status_code == 403
+        event = {"kind": "agent.round_digest", "text": "complete"}
+        url = w + "/agent/events"
+        assert (await client.post(url, headers=auth, json=event)).status_code == 201
+        assert (await client.post(url, headers=auth, json={
+            **event, "data": {"workspace": 999},
+        })).status_code == 422
+        with env["factory"]() as s:
+            from app.db.models import Event
+
+            s.add_all(Event(workspace_id=wid, actor="agent", kind="agent_round_digest")
+                      for _ in range(59))
+            s.commit()
+        assert (await client.post(url, headers=auth, json=event)).status_code == 429
+        assert (await client.get("/api/v1/agents", headers=auth)).status_code == 403
+        assert (await client.get("/api/v1/workspaces/9999", headers=auth)).status_code == 403
+        bad = ({"model": "another"}, {"tools": [{"type": "web_search"}]},
+               {"messages": [{"content": [{"image_url": "https://example.test"}]}]})
+        for body in bad:
+            assert (await client.post(llm, headers=auth, json=body)).status_code == 403
+        assert (await client.post(llm + "?a=1", headers=auth, json={})).status_code == 403
+        large = await client.post(llm, headers=auth, content=b"x" * (1024 * 1024 + 1))
+        assert large.status_code == 413
+        r = await client.post(llm, headers={**auth, "cookie": "example"},
+                              json={"messages": [], "stream": True})
+        assert r.status_code == 200, r.text
+        assert len(seen) == 1
+        used = await client.post(w + "/agent/usage", headers=auth,
+                                 json={"input_tokens": 700, "output_tokens": 500})
+        assert used.is_success
+        with env["factory"]() as s:
+            ws = s.get(Workspace, wid)
+            assert core.total_llm_tokens(ws) == 15
+            ws.llm_proxy_until = datetime.now(UTC) + timedelta(minutes=1)
+            s.commit()
+        assert (await client.post(llm, headers=auth, json={})).status_code == 429
+        with env["factory"]() as s:
+            ws = s.get(Workspace, wid)
+            ws.deadline = datetime.now(UTC) - timedelta(seconds=1)
+            s.commit()
+        assert (await client.get(w, headers=auth)).status_code == 401
+        assert (await client.post(llm, headers=auth, json={})).status_code == 401
+        assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("example", ["minimal/agent-v2.yaml", "multi-container-v2.yaml",
+                                     "multi-container.yaml"])
+async def test_agent_transfer_roundtrip(env, example):
+    from pathlib import Path
+
+    import yaml
+
+    client = env["client"]
+    doc = yaml.safe_load((Path(__file__).resolve().parents[2] / "agents" / example).read_bytes())
+    doc["kind"] = "roundtrip"
+    url = "/api/v1/agents/import"
+    export = f"/api/v1/agents/roundtrip/{doc['version']}/export"
+    uploaded = await client.post(url, headers=env["alice"], content=yaml.safe_dump(doc))
+    assert uploaded.status_code == 201, uploaded.text
+    pinned = uploaded.json()["agent"]
+    assert (await client.get(export, headers=env["bob"])).status_code == 404
+    exported = await client.get(export, headers=env["admin"])
+    assert exported.status_code == 200, exported.text
+    template = exported.json()
+    assert template["schema_version"] == "2"
+    assert not (template.keys() & {"params_schema", "values", "owner", "status", "workspace"})
+    assert template.get("extensions") == doc.get("extensions")
+    assert len(template["pod"]["containers"]) == len(doc["pod"]["containers"])
+    if "params" in pinned:
+        assert pinned["params"]["llm_thinking"] in {"medium", "high"}
+        if doc["schema_version"] == "2":
+            assert pinned["params"]["llm_context"] == 32768
+            assert template["params"]["llm_thinking"]["default"] == "medium"
+        template["values"] = pinned["params"]
+    again = await client.post(url, headers=env["alice"], json=template)
+    assert again.status_code == 201, again.text
+    assert again.json()["agent"] == pinned
+    template["pod"]["containers"][0]["command"] = ["different"]
+    assert (await client.post(url, headers=env["alice"], json=template)).status_code == 409
+    assert (await client.post(url, headers=env["alice"], content="x" * 65537)).status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_arena_network_settings_fail_closed(env, monkeypatch):
+    from app.workspaces import hosting
+
+    c, admin = env["client"], env["admin"]
+    url = "/api/v1/agents/hosting"
+    host = {"cluster": 1, "api_url": "https://product.test/api/v1", "namespace": "product"}
+    isolated = {"namespace": "arena", "api_url": "https://arena.test/api/v1",
+                "gateway_ip": "192.0.2.10"}
+    for bad in [{"api_url": "http://arena.test/api/v1"}, {"api_url": host["api_url"]},
+                {"namespace": "product"}, {"namespace": "autotune"},
+                {"gateway_ip": "169.254.169.254"}, {"gateway_ip": "192.0.2.0/24"}]:
+        r = await c.put(url, headers=admin, json={**host, "arena": {**isolated, **bad}})
+        assert r.status_code == 422, r.text
+    assert (await c.put(url, headers=admin, json={**host, "arena": isolated})).is_success
+    monkeypatch.setattr(hosting, "kube_for", lambda *args: pytest.fail("unverified CNI"))
+    with env["factory"]() as s:
+        assert not hosting.arena_hosting_ready(s)

@@ -11,17 +11,27 @@
 
 from __future__ import annotations
 
+import math
+from copy import deepcopy
 from typing import Any
 
-from app.plugin_api import ConfigRecord, now, record_event
+from app.plugin_api import (
+    ApiError,
+    ConfigRecord,
+    Workspace,
+    evaluate_track,
+    now,
+    record_event,
+    stop_workspace,
+    target_of_track,
+)
 from autotune_hub.public import (
     BaselineTrack,
     classify_track_diff,
     track_reference_summary,
     track_revision_id,
-    track_snapshot,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from autotune_arena import scoring
@@ -39,10 +49,30 @@ from autotune_arena.models import (
 def live_track_snapshot(
     session: Session, track: BaselineTrack
 ) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
+    session.flush()
+    snap = deepcopy(track.current_revision.document)
     ref = track_reference_summary(session, track)
-    ref_val = ref.get("objective_value") if ref else None
-    snap = track_snapshot(track, reference_objective_value=ref_val)
-    return snap, track_revision_id(snap), ref
+    ref_val = snap.get("reference_objective_value")
+    accepted = {track.benchmark_config_hash, *(track.benchmark_config_hashes or [])}
+    if ref and (
+        not ref.get("config_id")
+        or ref["config_id"] != snap.get("reference_config_id")
+        or ref["objective_value"] != ref_val
+        or not track.benchmark_config_hash
+        or not ref.get("benchmark_config_hash")
+        or ref["benchmark_config_hash"] not in accepted
+        or ref_val is None
+        or not math.isfinite(ref_val)
+        or ref_val <= 0
+    ):
+        ref = None
+    return snap, track.current_revision_id, ref
+
+
+def pin_target(session: Session, slot: ArenaTrackSlot) -> None:
+    target = target_of_track(session, slot.track_slug, actor="plugin:arena")
+    slot.target_id = target.id
+    slot.target_revision = target.latest_revision
 
 
 def _used_images_on_slot(session: Session, slot: ArenaTrackSlot) -> set[str]:
@@ -63,23 +93,30 @@ def _used_images_on_slot(session: Session, slot: ArenaTrackSlot) -> set[str]:
     }
 
 
-def _passes_quality_floors(metrics: dict[str, Any], floors: dict[str, float]) -> bool:
-    for key, minimum in (floors or {}).items():
-        val = None
-        for candidate in (
-            key,
-            f"opencompass.{key}",
-            f"opencompass/accuracy[{key}]",
-            f"accuracy[{key}]",
-        ):
-            if candidate in metrics:
-                val = metrics[candidate]
-                break
-        if not isinstance(val, (int, float)) or isinstance(val, bool):
-            continue
-        if float(val) < float(minimum):
-            return False
-    return True
+def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
+    """Re-select from original measurements, never from the previous judgement."""
+    snap = slot.pinned_snapshot or {}
+    ev = run.evidence or {}
+    key = snap.get("ranking_metric") or ""
+    result = evaluate_track(
+        run.metrics or {}, ev.get("reports") or [], ev.get("cards"), key,
+        snap.get("quality_floors") or {}, (snap.get("evaluation") or {}).get("metrics"),
+    )
+    value = result["value"]
+    if value is None and (not key or key.split(".")[0].split("#")[0] != "bfcl_v4"):
+        # The old ledger sometimes stored the primary measurement separately.
+        # A change of primary metric is breaking, so this is the same unit.
+        value = run.raw_objective
+    if value is None:
+        result["failures"][key] = "ranking metric missing"
+        result["missing"].append(key)
+    run.scoring_revision_id = slot.pinned_revision_id
+    run.judged_objective = value
+    run.judgement = {k: result[k] for k in ("failures", "missing")}
+    run.judgement["selected"] = {
+        k: v for k, v in result["metrics"].items() if k.endswith(".reported_concurrency")
+    }
+    return not result["failures"]
 
 
 def schedule_backfill_for_slot(
@@ -110,7 +147,9 @@ def schedule_backfill_for_slot(
                 ArenaRun.tournament_id == tournament.id,
                 ArenaRun.enrollment_id == enr.id,
                 ArenaRun.track_slot_id == slot.id,
-                ArenaRun.pinned_revision_id == slot.pinned_revision_id,
+                func.coalesce(
+                    func.nullif(ArenaRun.scoring_revision_id, ""), ArenaRun.pinned_revision_id
+                ) == slot.pinned_revision_id,
                 ArenaRun.status.not_in(
                     [
                         ArenaRunStatus.INVALID.value,
@@ -127,6 +166,7 @@ def schedule_backfill_for_slot(
             track_slot_id=slot.id,
             status=ArenaRunStatus.SCHEDULED.value,
             pinned_revision_id=slot.pinned_revision_id,
+            scoring_revision_id=slot.pinned_revision_id,
             pinned_benchmark_hash=bench_hash,
             reference_value=slot.pinned_reference_value,
             trigger_reason=trigger_reason,
@@ -165,7 +205,9 @@ def schedule_backfill_for_enrollment(
                 ArenaRun.tournament_id == tournament.id,
                 ArenaRun.enrollment_id == enrollment.id,
                 ArenaRun.track_slot_id == slot.id,
-                ArenaRun.pinned_revision_id == slot.pinned_revision_id,
+                func.coalesce(
+                    func.nullif(ArenaRun.scoring_revision_id, ""), ArenaRun.pinned_revision_id
+                ) == slot.pinned_revision_id,
                 ArenaRun.status.not_in(
                     [
                         ArenaRunStatus.INVALID.value,
@@ -183,6 +225,7 @@ def schedule_backfill_for_enrollment(
             track_slot_id=slot.id,
             status=ArenaRunStatus.SCHEDULED.value,
             pinned_revision_id=slot.pinned_revision_id,
+            scoring_revision_id=slot.pinned_revision_id,
             pinned_benchmark_hash=bench_hash,
             reference_value=slot.pinned_reference_value,
             trigger_reason=trigger_reason,
@@ -199,9 +242,12 @@ def preview_sync(
     tournament: ArenaTournament,
     slot: ArenaTrackSlot,
     track: BaselineTrack,
+    proposed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Mandatory dry-run impact preview comparing pinned slot vs live Hub Track."""
+    """Compare the pinned contract to the live Hub Track or a proposed change."""
     new_snap, new_rev, ref = live_track_snapshot(session, track)
+    if proposed is not None:
+        new_snap, new_rev = proposed, track_revision_id(proposed)
     old_snap = dict(slot.pinned_snapshot or {})
     used_imgs = _used_images_on_slot(session, slot)
     diff = classify_track_diff(old_snap, new_snap, used_images=used_imgs)
@@ -241,6 +287,7 @@ def preview_sync(
         "affected_runs": affected,
         "scheduled_reruns": reruns,
         "reference": ref,
+        "reference_required": ref is None,
     }
 
 
@@ -256,14 +303,19 @@ def apply_sync(
     preview = preview_sync(session, tournament, slot, track)
     new_snap, new_rev, ref = live_track_snapshot(session, track)
     impact = preview["impact"]
+    if ref is None:
+        raise ApiError(409, "reference_required", "confirm a compatible Hub reference before sync")
 
+    if preview["in_sync"]:
+        return {**preview, "applied": False, "rejudged_runs": 0, "invalidated_runs": 0}
+    pin_target(session, slot)
     slot.pinned_snapshot = new_snap
     slot.pinned_revision_id = new_rev
     if ref is not None:
         slot.pinned_reference_measurement_id = ref.get("measurement_id")
         if ref.get("objective_value") is not None:
             slot.pinned_reference_value = float(ref["objective_value"])
-        if ref.get("config_id") is not None:
+        if impact == "breaking" and ref.get("config_id") is not None:
             slot.pinned_start_config_id = int(ref["config_id"])
     slot.synced_at = now()
 
@@ -285,22 +337,32 @@ def apply_sync(
     invalidated = 0
     reruns_created = 0
 
-    if impact == "metadata":
+    if impact != "breaking":
         for r in slot_runs:
-            r.pinned_revision_id = new_rev
-    elif impact == "rejudge":
-        floors = dict(new_snap.get("quality_floors") or {})
+            if r.status == ArenaRunStatus.SCHEDULED.value:
+                r.pinned_revision_id = new_rev
+                r.pinned_benchmark_hash = str(new_snap.get("benchmark_config_hash") or "")
+            r.scoring_revision_id = new_rev
+            r.reference_value = slot.pinned_reference_value
+    if impact == "rejudge":
         d = scoring.slot_direction(slot)
         fail_pol = scoring.default_scoring(tournament.scoring)["failure_policy"]
         norm_kind = scoring.default_scoring(tournament.scoring)["normalizer"]
         for r in slot_runs:
-            r.pinned_revision_id = new_rev
-            r.reference_value = slot.pinned_reference_value
             if r.status == ArenaRunStatus.COMPLETED.value:
-                still_ok = bool(r.feasible) and _passes_quality_floors(r.metrics or {}, floors)
+                still_ok = judge(r, slot)
+                if not still_ok and r.hub_handoff_status == "pending_approval":
+                    r.hub_handoff_status = "skipped"
+                elif (
+                    still_ok
+                    and not r.feasible
+                    and (tournament.rules or {}).get("hub_handoff") in ("auto", "approve")
+                    and not r.hub_entry_id
+                ):
+                    r.hub_handoff_status = "pending_approval"
                 r.feasible = still_ok
                 r.normalized_score = scoring.normalize_single(
-                    r.raw_objective,
+                    r.judged_objective,
                     r.reference_value,
                     direction=d,
                     feasible=still_ok,
@@ -311,7 +373,12 @@ def apply_sync(
     elif impact == "breaking":
         reason = "; ".join(preview["reasons"]) or "breaking track change"
         for r in slot_runs:
+            if r.status == ArenaRunStatus.RUNNING.value and r.workspace_id:
+                ws = session.get(Workspace, r.workspace_id)
+                if ws is not None and ws.status not in ("stopped", "stopping"):
+                    stop_workspace(session, ws, by=actor, reason="user")
             r.status = ArenaRunStatus.INVALID.value
+            r.finished_at = r.finished_at or now()
             r.invalidated_reason = reason[:500]
             invalidated += 1
         created = schedule_backfill_for_slot(session, tournament, slot, trigger_reason="track_sync")

@@ -178,13 +178,21 @@ async function loadEvents() {
 }
 
 async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
-  if (action === 'confirm' || action === 'stop') {
+  if (action === 'confirm' || action === 'pause' || action === 'stop') {
+    const promptKey =
+      action === 'confirm'
+        ? t('workspaces.confirmPrompt')
+        : action === 'stop'
+          ? t('workspaces.stopPrompt')
+          : `${t('workspaces.pause')}?`
+    const titleKey =
+      action === 'confirm'
+        ? t('workspaces.confirm')
+        : action === 'stop'
+          ? t('workspaces.stop')
+          : t('workspaces.pause')
     try {
-      await ElMessageBox.confirm(
-        action === 'confirm' ? t('workspaces.confirmPrompt') : t('workspaces.stopPrompt'),
-        action === 'confirm' ? t('workspaces.confirm') : t('workspaces.stop'),
-        { type: 'warning' },
-      )
+      await ElMessageBox.confirm(promptKey, titleKey, { type: 'warning' })
     } catch {
       return
     }

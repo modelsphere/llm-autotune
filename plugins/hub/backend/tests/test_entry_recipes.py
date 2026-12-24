@@ -261,7 +261,7 @@ def test_a_leader_worker_recipe_runs_on_one_pool_that_holds_every_pod():
         sub = s.get(BaselineSubmission, 1)
         assert sub.status == BaselineSubmissionStatus.RUNNING.value, sub.error
         job = s.get(Job, sub.job_id)
-        assert job.machine_names == ["gpu-1"] and job.node_group == ""
+        assert job.node_ids == [1] and job.gang_name == ""
 
     small = _recipe_submission()
     small.machine_count, small.gpu_count = 2, 8
@@ -298,8 +298,14 @@ async def test_an_ascend_script_recipe_enters_as_written(stack):  # noqa: F811
     http, _, _ = stack
     await _open_track(http, images=[{"engine": "vllm", "image": ASCEND_IMAGE}])
     async with stack[1]() as s:
-        from app.db.models import Machine
-        s.add(Machine(name="ascend-pool", host="-", gpu_type="A100", gpu_count=16))
+        from app.db.models import Cluster, Node, Pool
+        cl = Cluster(name="ssh-ascend", driver="ssh_docker")
+        s.add(cl)
+        await s.flush()
+        p = Pool(name="ascend-pool", cluster_id=cl.id, gpu_type="A100")
+        s.add(p)
+        await s.flush()
+        s.add(Node(name="ascend-pool", pool_id=p.id, host="-", gpu_count=16))
         await s.commit()
     r = await http.post(BASE, json={"name": "as published", "image": ASCEND_IMAGE,
                                     "recipe_text": yaml.safe_dump(ASCEND)})

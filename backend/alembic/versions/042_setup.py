@@ -57,7 +57,12 @@ def upgrade() -> None:
         op.create_index("ix_workload_datasets_model", "workload_datasets", ["model"])
         op.create_index("ix_workload_datasets_idempotency_key", "workload_datasets",
                         ["idempotency_key"])
-    op.alter_column("workspaces", "target_id", existing_type=sa.Integer(), nullable=True)
+    if not next(
+        c["nullable"] for c in sa.inspect(op.get_bind()).get_columns("workspaces")
+        if c["name"] == "target_id"
+    ):
+        with op.batch_alter_table("workspaces") as batch:
+            batch.alter_column("target_id", existing_type=sa.Integer(), nullable=True)
     workspaces = _columns("workspaces")
     for name in ("setup", "brief"):
         if name not in workspaces:

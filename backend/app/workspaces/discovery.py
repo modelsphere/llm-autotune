@@ -23,14 +23,14 @@ from app.core import platform_settings
 from app.db.models import (
     TERMINAL_RUN_STATES,
     ConfigRecord,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Run,
     RunNode,
     Target,
     TargetRevision,
 )
-from app.hardware import is_node_pool
 
 SOURCE = "victorialogs"
 
@@ -164,47 +164,58 @@ def _busy(session: Session) -> dict[int, int]:
     for node in session.scalars(select(RunNode).join(Run, Run.id == RunNode.run_id).where(
         Run.status.not_in([s.value for s in TERMINAL_RUN_STATES])
     )):
-        if node.machine_id is not None:
-            busy[node.machine_id] = busy.get(node.machine_id, 0) + len(node.gpu_indices or [])
+        if node.node_id is not None:
+            busy[node.node_id] = busy.get(node.node_id, 0) + len(node.gpu_indices or [])
     return busy
 
 
-def _status(machine: Machine) -> str:
-    if machine.needs_attention:
+def _status(node: Node) -> str:
+    if node.needs_attention:
         return "unreachable"
-    if machine.state == MachineState.AWAY.value:
+    if node.state == NodeState.AWAY.value:
         return "cordoned"
     return "ready"
 
 
-def machine_out(machine: Machine, busy: int, held: int) -> dict[str, Any]:
-    total = int(machine.gpu_count or 0)
+def node_out(node: Node, busy: int, held: int) -> dict[str, Any]:
+    total = int(node.gpu_count or 0)
     return {
-        "id": machine.name,
-        "card_type": machine.gpu_type or "",
+        "id": node.name,
+        "node_id": node.id,
+        "pool_id": node.pool_id,
+        "pool": node.pool.name if node.pool is not None else "",
+        "cluster_id": node.cluster_id,
+        "card_type": node.gpu_type or "",
         "cards_total": total,
         "cards_free": max(0, total - max(busy, held)),
-        "status": _status(machine),
-        "pool": machine.name if is_node_pool(machine) else None,
+        "status": _status(node),
         "images": [],
     }
 
 
-def machines(session: Session, card_type: str = "") -> list[dict[str, Any]]:
+machine_out = node_out
+
+
+def nodes(session: Session, card_type: str = "") -> list[dict[str, Any]]:
     busy = _busy(session)
     out = []
-    for m in session.scalars(select(Machine).order_by(Machine.name)):
-        if card_type and (m.gpu_type or "").lower() != card_type.lower():
+    for n in session.scalars(select(Node).order_by(Node.name)):
+        if card_type and (n.gpu_type or "").lower() != card_type.lower():
             continue
-        out.append(machine_out(m, busy.get(m.id, 0), len(alloc_book.taken_on(session, m))))
+        out.append(node_out(n, busy.get(n.id, 0), len(alloc_book.taken_on(session, n))))
     return out
 
 
-def pools(session: Session) -> list[dict[str, Any]]:
-    """A pool is a machine that stands for many nodes of one card type (the
-    cluster places each run on one of them)."""
-    return [
-        {"id": m.name, "card_type": m.gpu_type or "", "machines": [m.name],
-         "nodes": int(m.node_count or 0)}
-        for m in session.scalars(select(Machine).order_by(Machine.name)) if is_node_pool(m)
-    ]
+machines = nodes
+
+
+def pools(session: Session, card_type: str = "") -> list[dict[str, Any]]:
+    """Every Pool in the strict Cluster -> Pool -> Node hierarchy."""
+    from app.control import pools as pool_book
+
+    out = []
+    for p in session.scalars(select(Pool).order_by(Pool.name)):
+        if card_type and (p.gpu_type or "").lower() != card_type.lower():
+            continue
+        out.append(pool_book.pool_out(session, p))
+    return out

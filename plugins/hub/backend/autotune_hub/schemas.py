@@ -325,6 +325,23 @@ def _distinct_images(images: list[TrackImage] | None):
     return images
 
 
+class TrackMetricRule(BaseModel):
+    """A pure post-measurement rule. Search SLOs stay on the benchmark."""
+
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    category: Literal["performance", "quality"]
+    direction: Literal["maximize", "minimize"] | None = None
+    min: float | None = Field(None, strict=True)
+    max: float | None = Field(None, strict=True)
+    display: bool = False
+
+    @model_validator(mode="after")
+    def valid_range(self):
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError("min must not exceed max")
+        return self
+
+
 class BaselineTrackCreate(BaseModel):
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
     name: str = Field(min_length=1, max_length=128)
@@ -351,6 +368,7 @@ class BaselineTrackCreate(BaseModel):
     template: str = Field(default="", max_length=63)
     bind_benchmark_slug: str = Field(default="", max_length=100)
     ranking_metric: str = Field(default=DEFAULT_RANKING_METRIC, max_length=128)
+    metric_rules: dict[str, TrackMetricRule] = Field(default_factory=dict)
     # The external contest platform's leaderboard id. Set it and every entry
     # that PASSES the gate is forwarded there; leave it unset and the track
     # forwards nothing. Pushed onto the track's LLMBench benchmark, which is
@@ -369,9 +387,8 @@ class BaselineTrackCreate(BaseModel):
     # The one machine entries may run on (its id), or None for any machine of
     # the track's card type that holds the weights (weights.py checks). A pin
     # is for keeping a track off boxes for another reason.
-    pinned_machine_id: int | None = Field(default=None, ge=1)
-    machine_pool_id: int | None = Field(default=None, ge=1)
-    pinned_machine_ids: list[int] = Field(default_factory=list)
+    pool_id: int | None = Field(default=None, ge=1)
+    pinned_node_ids: list[int] = Field(default_factory=list)
 
     @field_validator("gpu_type")
     @classmethod
@@ -407,18 +424,17 @@ class BaselineTrackUpdate(BaseModel):
     _unique_images = field_validator("images")(_distinct_images)
     allow_custom_image: bool | None = Field(default=None, strict=True)
     ranking_metric: str | None = Field(default=None, max_length=128)
+    metric_rules: dict[str, TrackMetricRule] | None = None
     # 0 unbinds the track from its contest board (LLMBench's own sentinel);
     # None leaves the binding alone.
     contest_benchmark_id: int | None = Field(default=None, ge=0)
     max_run_minutes: int | None = Field(default=None, ge=5, le=1440)
     cookbook_url: str | None = Field(default=None, max_length=512)
     notes: str | None = None
-    # 0 clears the pin (any machine of the card type again); None leaves it.
-    pinned_machine_id: int | None = Field(default=None, ge=0)
-    # 0 clears machine_pool_id; None leaves it.
-    machine_pool_id: int | None = Field(default=None, ge=0)
-    # [] clears inline machine pins; None leaves them.
-    pinned_machine_ids: list[int] | None = None
+    # 0 clears pool_id; None leaves it.
+    pool_id: int | None = Field(default=None, ge=0)
+    # [] clears node pin; None leaves it.
+    pinned_node_ids: list[int] | None = None
     # [] is a real value here: it means "go back to the automatic columns".
     board_columns: list[TrackBoardColumn] | None = None
 
@@ -479,11 +495,10 @@ class BaselineTrackOut(BaseModel):
     model_path: str
     precision: str
     gpu_type: str
-    pinned_machine_id: int | None = None
-    pinned_machine_name: str = ""
-    machine_pool_id: int | None = None
-    machine_pool_name: str = ""
-    pinned_machine_ids: list[int] = Field(default_factory=list)
+    pool_id: int | None = None
+    pool_name: str = ""
+    pinned_node_ids: list[int] = Field(default_factory=list)
+    pinned_node_names: list[str] = Field(default_factory=list)
     images: list[dict[str, Any]]
     allow_custom_image: bool = False
     slo: dict[str, Any]
@@ -501,6 +516,11 @@ class BaselineTrackOut(BaseModel):
     # {"<module>.<metric>": min} confirmed from the reference baseline, and
     # the confirmation itself (empty until an admin confirms one).
     quality_floors: dict[str, float] = Field(default_factory=dict)
+    current_revision_id: str | None = None
+    benchmark_captured: bool = False
+    metric_keys: list[str] = Field(default_factory=list)
+    metric_categories: dict[str, str] = Field(default_factory=dict)
+    metric_rules: dict[str, TrackMetricRule] = Field(default_factory=dict)
     reference: dict[str, Any] = Field(default_factory=dict)
     ranking_metric: str
     board_columns: list[TrackBoardColumn] = Field(default_factory=list)

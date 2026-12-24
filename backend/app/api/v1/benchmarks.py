@@ -11,13 +11,17 @@ from typing import Any
 import anyio
 import yaml
 from fastapi import APIRouter, Body, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import ApiError
 from app.core.auth import Principal, get_principal
+from app.db.base import get_async_session
+from app.db.models import Workspace
 from app.evaluation.benchmark_spec import QUALITY_MODULE, SWEEP_MODULE, replay_module
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_document
 from app.evaluation.llmbench import LLMBenchClient
 from app.ledger import benchmarks as forms
+from app.workspaces import core
 
 router = APIRouter(prefix="/benchmarks", tags=["Setup"])
 
@@ -95,12 +99,28 @@ async def create_benchmark(
 
 
 @router.get("/{slug}", summary="A benchmark, in every form")
-async def get_benchmark(slug: str, _: Principal = Depends(get_principal)):
+async def get_benchmark(slug: str, principal: Principal = Depends(get_principal),
+                        db: AsyncSession = Depends(get_async_session)):
+    if principal.is_agent:
+        ws = await db.get(Workspace, principal.workspace_id)
+        if not ws:
+            raise ApiError(404, "not_found", "unknown workspace")
+        if ws.isolated:
+            doc = await db.run_sync(core.target_document, ws)
+            allowed = [doc.get("benchmark"), doc.get("final_benchmark"),
+                       *(ws.search.get("benchmarks") or {}).values()]
+            if slug not in {b.get("id") for b in allowed if isinstance(b, dict)}:
+                raise ApiError(404, "not_found", "unknown workspace benchmark")
+
+
     def _read() -> dict[str, Any]:
         client = LLMBenchClient()
         held = client.get_benchmark(slug)
         if held is None:
             raise ApiError(404, "not_found", f"LLMBench has no benchmark {slug}")
-        return _out(held, client)
+        result = _out(held, client)
+        if principal.managed:
+            return {k: result[k] for k in ("id", "status", "benchmark_hash", "modules")}
+        return result
 
     return await anyio.to_thread.run_sync(_read)

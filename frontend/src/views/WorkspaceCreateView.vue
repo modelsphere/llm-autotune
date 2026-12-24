@@ -78,9 +78,10 @@ function buildPayload(): Record<string, any> {
   }
 
   const count = Math.max(1, Number(cardsPerMachine.value) || 1)
-  const cards = selectedMachines.value.map((m) => ({ machine: m, count }))
   const grant: Record<string, any> = {
-    cards,
+    nodes: selectedMachines.value,
+    nodes_count: selectedMachines.value.length || 1,
+    cards_per_node: count,
     hours: Number(hours.value) || 1,
     max_deployments: Math.max(1, Number(maxDeployments.value) || 1),
   }
@@ -193,7 +194,7 @@ onMounted(async () => {
         }
       })
       .catch(() => { agents.value = [] }),
-    api.get('/machines')
+    api.get('/v1/nodes')
       .then(({ data }) => {
         const list = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : []
         machines.value = list.map((m: any) => ({

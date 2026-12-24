@@ -24,7 +24,7 @@ from app.control.recipe.importer import NotARecipe, parse
 from app.core import platform_settings
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
-from app.db.models import ConfigRecord, Job, Result, Run, Workspace
+from app.db.models import ConfigRecord, Event, Job, Result, Run, Workspace
 from app.ledger import configs as ledger
 
 router = APIRouter(prefix="/configs", tags=["Ledger"])
@@ -70,25 +70,39 @@ async def _isolated_workspace_id(db: AsyncSession, principal: Principal) -> int 
     return None
 
 
-async def _isolated_config_ids(db: AsyncSession, workspace_id: int) -> set[int]:
-    ws = await db.get(Workspace, workspace_id)
-    allowed: set[int] = set()
-    if ws is not None:
-        search = ws.search or {}
-        for ref in [search.get("start"), *(search.get("bases") or [])]:
-            if str(ref or "").isdigit():
-                allowed.add(int(str(ref)))
-    job_cids = (
-        await db.execute(select(Job.config_id).where(Job.workspace_id == workspace_id))
-    ).scalars().all()
-    allowed.update(job_cids)
-    own_cids = (
-        await db.execute(
-            select(ConfigRecord.id).where(ConfigRecord.origin_ref == f"workspace {workspace_id}")
-        )
-    ).scalars().all()
-    allowed.update(own_cids)
+def _isolated_config_ids(session: Session, workspace_id: int) -> set[int]:
+    ws = session.get(Workspace, workspace_id)
+    search = ws.search or {}
+    bases = [search.get("start"), *(search.get("bases") or [])]
+    allowed = {int(ref) for ref in bases if str(ref or "").isdigit()}
+    allowed.update(session.scalars(select(Job.config_id).where(Job.workspace_id == workspace_id)))
+    allowed.update(session.scalars(select(ConfigRecord.id).where(
+        ConfigRecord.origin_ref == f"workspace {workspace_id}")))
+    # A content-deduplicated import may have a different first owner.
+    allowed.update(event["config_id"] for event in session.scalars(select(Event.payload).where(
+        Event.workspace_id == workspace_id, Event.kind == "isolated_config_imported")))
     return allowed
+
+
+def check_workspace_ref(session: Session, ws: Workspace, ref: Any) -> None:
+    """Resolve ledger references only inside the workspace's visible set."""
+    if not ws.isolated:
+        return
+    allowed = _isolated_config_ids(session, ws.id)
+    if isinstance(ref, dict):
+        if len({"id", "config_hash", "from", "document"} & ref.keys()) != 1:
+            raise ApiError(422, "invalid", "expected exactly one config reference")
+        if "id" in ref:
+            ref = ref["id"]
+        elif "config_hash" in ref:
+            ref = session.scalar(select(ConfigRecord.id).where(
+                ConfigRecord.id.in_(allowed), ConfigRecord.config_hash == str(ref["config_hash"])))
+        elif "from" in ref:
+            ref = ref["from"]
+        else:
+            return  # A complete document is validated normally.
+    if not str(ref or "").isdigit() or int(str(ref)) not in allowed:
+        raise ApiError(404, "not_found", "unknown workspace config")
 
 
 async def _workspace_run_ids(db: AsyncSession, workspace_id: int) -> set[int]:
@@ -113,7 +127,7 @@ async def list_configs(
     isolated_ws = await _isolated_workspace_id(db, principal)
     query = select(ConfigRecord).order_by(ConfigRecord.id.desc())
     if isolated_ws is not None:
-        allowed_ids = await _isolated_config_ids(db, isolated_ws)
+        allowed_ids = await db.run_sync(_isolated_config_ids, isolated_ws)
         if not allowed_ids:
             return {"items": [], "next_cursor": None}
         query = query.where(ConfigRecord.id.in_(allowed_ids))
@@ -168,7 +182,7 @@ async def get_config(
 ):
     isolated_ws = await _isolated_workspace_id(db, principal)
     if isolated_ws is not None:
-        allowed_ids = await _isolated_config_ids(db, isolated_ws)
+        allowed_ids = await db.run_sync(_isolated_config_ids, isolated_ws)
         if config_id not in allowed_ids:
             raise ApiError(404, "not_found", f"no config {config_id}")
     row = await db.get(ConfigRecord, config_id)
@@ -179,7 +193,17 @@ async def get_config(
         ws_runs = await _workspace_run_ids(db, isolated_ws)
         res_query = res_query.where(Result.run_id.in_(ws_runs or {-1}))
     results = (await db.execute(res_query)).scalars().all()
-    return ledger.out(row, _summaries(list(results)))
+    item = ledger.out(row, _summaries(list(results)))
+    if principal.managed:
+        item.pop("origin", None)
+        item.pop("actor", None)
+        values = item["document"]["values"]
+        item["document"]["values"] = {
+            k: values[k] for k in ("model", "extraArgs", "image") if k in values
+        }
+        item["document"].pop("inputs", None)
+        item["document"].pop("files", None)
+    return item
 
 
 def _one_key(body: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -288,6 +312,9 @@ async def import_config(
             session, found.recipe, found.files, model=found.model, gpu_type=found.gpu_type,
             origin_kind=kind, origin_ref=origin_ref, actor=principal.actor,
         )
+        if isolated_ws is not None and row.id not in _isolated_config_ids(session, isolated_ws):
+            session.add(Event(actor=principal.actor, workspace_id=isolated_ws,
+                              kind="isolated_config_imported", payload={"config_id": row.id}))
         return row, existing is not None
 
     row, existed = await db.run_sync(_record)
@@ -378,7 +405,15 @@ def check(session: Session, ref: Any, cards: int | None = None) -> dict[str, Any
 @router.post("/check", summary="Whether a config would launch, without launching it")
 async def check_config(body: dict[str, Any] = Body(...),
                        db: AsyncSession = Depends(get_async_session),
-                       _: Principal = Depends(get_principal)):
+                       principal: Principal = Depends(get_principal)):
+    if principal.managed:
+        from app.api.v1.workspaces import workspace_check
+
+        return await workspace_check(principal.workspace_id, body, db, principal)
+    isolated = await _isolated_workspace_id(db, principal)
+    if isolated is not None:
+        ws = await db.get(Workspace, isolated)
+        await db.run_sync(check_workspace_ref, ws, body.get("config"))
     cards = body.get("cards")
     if cards is not None and (not isinstance(cards, int) or isinstance(cards, bool)):
         raise ApiError(422, "invalid", "cards is a whole number",
@@ -395,13 +430,19 @@ async def engine_vocabulary(image: str = Query(..., max_length=512),
                             query: str = Query("", max_length=200),
                             direction: str | None = None,
                             db: AsyncSession = Depends(get_async_session),
-                            _: Principal = Depends(get_principal)):
+                            principal: Principal = Depends(get_principal)):
     """Flags and env vars, read once per image digest, each with its
     direction (the rules, else what an agent classified)."""
     from app.control.engines import vocabulary as vocab_mod
     from app.workspaces import insights
 
     def _read(session: Session) -> dict[str, Any]:
+        if principal.managed:
+            from app.workspaces import core
+
+            ws = session.get(Workspace, principal.workspace_id)
+            if image not in {i for _, i in core.engine_images(session, ws)}:
+                raise ApiError(404, "not_found", "unknown workspace image")
         row = _vocabulary_row(session, image)
         if row is None or row.status == "failed":
             raise ApiError(404, "not_found", f"no vocabulary for {image}: the image has not "

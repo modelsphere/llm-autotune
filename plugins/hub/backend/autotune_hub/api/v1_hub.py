@@ -22,7 +22,7 @@ from app.plugin_api import (
     ApiError,
     ConfigRecord,
     Job,
-    Machine,
+    Node,
     Principal,
     direction,
     get_async_session,
@@ -109,6 +109,8 @@ def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
     return {
         "slug": track.slug,
         "title": track.name,
+        "current_revision_id": track.current_revision_id,
+        "metric_categories": track.metric_categories,
         "status": track.status,
         "allow_custom_image": track.allow_custom_image,
         "target": {
@@ -127,8 +129,10 @@ def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
                           track.benchmark_config_hash or ""},
             "validation_dataset": None,
             "objective": {"metric": metric,
-                          "direction": direction({"target_metric": metric}) if metric else None},
+                          "direction": (track.metric_rules.get(metric, {}).get("direction")
+                                      or direction({"target_metric": metric})) if metric else None},
             "redlines": _redlines(track),
+            "metric_rules": track.metric_rules,
             "quality": [{"task": task, "floor": floor}
                         for task, floor in sorted((track.quality_floors or {}).items())],
             "accepted_benchmark_hashes": list(dict.fromkeys(hashes)),
@@ -546,7 +550,7 @@ async def get_board(
         .order_by(BaselineMeasurement.id)
     )).scalars())
     by_id = {m.id: m for m in measurements}
-    rows = board.rank(measurements, **_rank_rules(track))
+    rows = board.rank(measurements, include_metrics=True, **_rank_rules(track))
     out = []
     for row in rows:
         m = by_id[row["measurement_id"]]
@@ -556,7 +560,7 @@ async def get_board(
             "entry": str(row["submission_id"]),
             "config": str(row["config_id"]) if row.get("config_id") else None,
             "objective": row["value"],
-            "metrics": dict(m.metrics or {}),
+            "metrics": row["metrics"],
             "verdict": "pass" if row["passed"] and row["feasible"] is not False else "fail",
             "benchmark_hash": row["benchmark_config_hash"],
             "stale_benchmark": row["stale_benchmark"],
@@ -690,15 +694,20 @@ async def delete_recipe_rule(
     await recipe_rules_api.delete_recipe_rule(name, principal, session)
 
 
-@router.get("/machines", summary="Minimal machine selector list for track pinning (admins only)")
+@router.get("/machines", summary="Minimal node selector list for track pinning (admins only)")
 async def list_machines(
     _: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
     rows = (
-        await session.execute(select(Machine).order_by(Machine.name, Machine.id))
+        await session.execute(select(Node).order_by(Node.name, Node.id))
     ).scalars().all()
-    return {"items": [{"id": m.id, "name": m.name, "gpu_type": m.gpu_type or ""} for m in rows]}
+    return {
+        "items": [
+            {"id": n.id, "name": n.name, "pool_id": n.pool_id, "gpu_type": n.gpu_type or ""}
+            for n in rows
+        ]
+    }
 
 
 @router.get("/card-types", summary="Canonical accelerator card types offered by Hub forms")

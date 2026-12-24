@@ -73,10 +73,10 @@ const whoAmI = (secret: string) =>
   `curl ${window.location.origin}/api/auth/me \\
   -H 'X-API-Key: ${secret}'`
 const leaseExample = (secret: string) =>
-  `curl -X POST ${window.location.origin}/api/machines/lease \\
+  `curl -X POST ${window.location.origin}/api/v1/nodes/node-24/lease \\
   -H 'X-API-Key: ${secret}' \\
   -H 'Content-Type: application/json' \\
-  -d '{"name": "node-24", "host": "198.51.100.24", "gpu_count": 8}'`
+  -d '{"lease_note": "GPU team"}'`
 
 // Try a key from this page: the same call, sent without the browser's own
 // sign-in, so the answer is the key's and nobody else's.

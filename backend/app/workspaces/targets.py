@@ -42,6 +42,7 @@ TARGET_DOCUMENT_KEYS: frozenset[str] = frozenset({
     "objective",
     "redlines",
     "quality",
+    "metric_rules",
     "accepted_benchmark_hashes",
     "model_path",
 })
@@ -96,6 +97,7 @@ def document_from_input(body: dict[str, Any], benchmark_hash: str) -> dict[str, 
         "validation_dataset": None,
         "objective": _objective(body["objective"]),
         "redlines": _redlines(body.get("redlines")),
+        "metric_rules": {},
         "quality": [{"task": str(q.get("task")), "floor": q.get("floor")}
                     for q in body.get("quality") or [] if isinstance(q, dict)],
         "accepted_benchmark_hashes": [benchmark_hash] if benchmark_hash else [],
@@ -140,7 +142,8 @@ def of_track(session: Session, slug: str, *, actor: str) -> Target:
                 break
     if found is None:
         raise TargetRefused(f"no track {slug}", [{"path": "/target/track", "message": "unknown"}])
-    document = {"validation_dataset": None, "checkpoints": [], "quality": [], "model_path": "",
+    document = {"validation_dataset": None, "checkpoints": [], "quality": [],
+                "metric_rules": {}, "model_path": "",
                 **found}
     target = session.scalars(select(Target).where(Target.track == slug)).first()
     if target is None:

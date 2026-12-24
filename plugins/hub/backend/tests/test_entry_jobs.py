@@ -5,7 +5,7 @@ under its contributor from its job's run."""
 
 from __future__ import annotations
 
-from app.db.models import Job, JobStatus, MachineState, Run
+from app.db.models import Job, JobStatus, Node, NodeState, Run
 from app.evaluation.base import EvalOutcome, EvalStatus
 from autotune_plugin_testing.fakes import CompletingDriver, StubEvaluator
 from sqlalchemy import select
@@ -93,7 +93,7 @@ def test_an_entry_whose_machine_went_away_goes_back_to_the_hub_queue():
         from app.control.orchestrator import jobs as job_book
         job_book.sync(s)
         # ...but the machine left the platform meanwhile.
-        s.get(type(run.machine), 1).state = MachineState.AWAY.value
+        s.get(Node, 1).state = NodeState.AWAY.value
         s.commit()
     with factory() as s:
         ctrl.advance_all(s)

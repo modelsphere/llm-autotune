@@ -22,6 +22,8 @@ JsonType = sa.JSON().with_variant(JSONB(), "postgresql")
 
 
 def upgrade() -> None:
+    if not sa.inspect(op.get_bind()).has_table("machines"):
+        return  # 001 materializes the current schema on an empty database
     columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("machines")}
     with op.batch_alter_table("machines") as batch:
         if "baseline" in columns:

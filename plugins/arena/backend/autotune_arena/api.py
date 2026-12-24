@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from app.plugin_api import (
@@ -11,12 +10,17 @@ from app.plugin_api import (
     ConfigRecord,
     LlmEndpoint,
     Principal,
+    User,
     UserRole,
     Workspace,
+    arena_settings,
+    contestant_access,
+    export_agent,
     get_async_session,
     get_principal,
     now,
     record_event,
+    registered_params,
     require_admin_principal,
     stop_workspace,
     workspace_results,
@@ -28,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from autotune_arena import api_helpers as h
-from autotune_arena import api_tracks, controller, scoring, sync
+from autotune_arena import api_tracks, scoring, sync
 from autotune_arena.models import (
     AgentCheckStatus,
     ArenaAgentCheck,
@@ -39,6 +43,7 @@ from autotune_arena.models import (
     ArenaTrackSlot,
     EnrollmentStatus,
     TournamentStatus,
+    TrackSlotStatus,
 )
 
 router = APIRouter(prefix="/v1/arena", tags=["Arena"])
@@ -52,17 +57,34 @@ def _tournament_or_404(session: Session, slug: str) -> ArenaTournament:
     return t
 
 
-# -- Agent verification (Option B mock-engine smoke check) & External pull claim -------
+def _cancel_pending(session: Session, enrollment_id: int, actor: str) -> None:
+    for run in session.scalars(
+        select(ArenaRun).where(
+            ArenaRun.enrollment_id == enrollment_id,
+            ArenaRun.status.in_([ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value]),
+        )
+    ):
+        if run.workspace_id:
+            ws = session.get(Workspace, run.workspace_id)
+            if ws is not None:
+                stop_workspace(session, ws, by=actor, reason="user")
+        run.status = ArenaRunStatus.CANCELLED.value
+        run.finished_at = now()
+
+
+# -- Hosted agent verification ----------------------------------------------------
 
 
 @router.post(
     "/agents/{kind}/{version}/check",
     status_code=202,
-    summary="Trigger an Option B 0-GPU contract smoke check against mock-engine",
+    summary="Run a CPU-only agent check on a tournament’s resources",
 )
+@contestant_access
 async def trigger_agent_check(
     kind: str,
     version: str,
+    tournament: str | None = Query(default=None, max_length=63),
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
@@ -76,7 +98,43 @@ async def trigger_agent_check(
         if row is None:
             raise ApiError(404, "not_found", f"no agent kind {kind}@{version}")
         h.require_owner_or_admin(principal, row.owner_id, f"agent {kind}@{version}")
+        h.require_candidate(row)
+        try:
+            registered_params(row, {})
+        except ValueError as exc:
+            raise ApiError(422, "invalid", "smoke checks require valid parameter defaults") from exc
+        owner_id = row.owner_id or principal.user.id
+        session.scalar(select(User.id).where(User.id == owner_id).with_for_update())
+        pending = session.scalar(
+            select(ArenaAgentCheck.id)
+            .join(
+                AgentKindRow,
+                (AgentKindRow.kind == ArenaAgentCheck.agent_kind)
+                & (AgentKindRow.version == ArenaAgentCheck.agent_version),
+            )
+            .where(
+                AgentKindRow.owner_id == owner_id,
+                ArenaAgentCheck.status.in_(["queued", "running"]),
+            )
+        )
+        if pending is not None:
+            raise ApiError(429, "quota_exceeded", "another check is queued or running")
+        if not tournament:
+            raise ApiError(422, "invalid", "select a tournament for this check")
+        target = _tournament_or_404(session, tournament)
+        if target.status != TournamentStatus.OPEN.value and not (
+            principal.user.role == UserRole.ADMIN.value
+            and target.status == TournamentStatus.DRAFT.value
+        ):
+            raise ApiError(409, "state_conflict", "the tournament is not accepting checks")
+        try:
+            from autotune_arena.controller import smoke_placement
+
+            smoke_placement(session, target)
+        except ValueError as exc:
+            raise ApiError(422, "invalid", str(exc)) from exc
         chk = ArenaAgentCheck(
+            tournament_slug=target.slug,
             agent_kind=kind,
             agent_version=version,
             status=AgentCheckStatus.QUEUED.value,
@@ -90,7 +148,7 @@ async def trigger_agent_check(
             "arena_agent_check_queued",
             plugin="arena",
             actor=principal.actor,
-            payload={"check_id": chk.id, "agent": f"{kind}@{version}"},
+            payload={"check_id": chk.id, "agent": f"{kind}@{version}", "tournament": target.slug},
         )
         return chk.id
 
@@ -100,13 +158,20 @@ async def trigger_agent_check(
 
 
 @router.get("/agents/{kind}/{version}/checks", summary="List contract smoke-check history")
+@contestant_access
 async def list_agent_checks(
     kind: str,
     version: str,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
     def _list(session: Session) -> dict[str, Any]:
+        agent = session.scalar(
+            select(AgentKindRow).where(AgentKindRow.kind == kind, AgentKindRow.version == version)
+        )
+        if not agent:
+            raise ApiError(404, "not_found", "unknown agent")
+        h.require_owner_or_admin(principal, agent.owner_id, f"agent {kind}@{version}")
         rows = list(
             session.scalars(
                 select(ArenaAgentCheck)
@@ -126,48 +191,11 @@ async def list_agent_checks(
     return await db.run_sync(_list)
 
 
-@router.post(
-    "/agents/{kind}/claim",
-    summary="External runner pull-claim: claims a scheduled Arena run or smoke check",
-)
-async def claim_external_work(
-    kind: str,
-    body: dict[str, Any] = Body(default={}),
-    db: AsyncSession = Depends(get_async_session),
-    principal: Principal = Depends(get_principal),
-):
-    if principal.is_agent:
-        raise ApiError(403, "forbidden", "claim requires a user API key, not a workspace token")
-    version = str(body.get("version") or "").strip() or None
-    wait_seconds = max(0, min(30, int(body.get("wait_seconds") or 0)))
-    is_admin = principal.user.role == UserRole.ADMIN.value
-
-    def _try(session: Session) -> dict[str, Any] | None:
-        return controller.claim_next_work(
-            session,
-            agent_kind=kind,
-            agent_version=version,
-            caller_user_id=principal.user.id,
-            is_admin=is_admin,
-        )
-
-    claimed = await db.run_sync(_try)
-    waited = 0
-    while claimed is None and waited < wait_seconds:
-        await asyncio.sleep(1)
-        waited += 1
-        db.expire_all()
-        claimed = await db.run_sync(_try)
-    if claimed is None:
-        return {"claimed": False, "work": None}
-    await db.commit()
-    return {"claimed": True, "work": claimed}
-
-
 # -- Tournaments CRUD & Lifecycle ------------------------------------------------------
 
 
 @router.get("/tournaments", summary="List Arena Tournaments")
+@contestant_access
 async def list_tournaments(
     status: str | None = None,
     db: AsyncSession = Depends(get_async_session),
@@ -210,7 +238,6 @@ async def create_tournament(
     sc_cfg = h.validate_scoring(body.get("scoring"))
     budget = h.default_budget(body.get("budget"))
     rules = h.default_rules(body.get("rules"))
-    schedule = h.default_schedule(body.get("schedule"))
 
     def _create(session: Session) -> int:
         if session.scalars(select(ArenaTournament).where(ArenaTournament.slug == slug)).first():
@@ -220,9 +247,17 @@ async def create_tournament(
             and session.get(LlmEndpoint, budget["llm_endpoint_id"]) is None
         ):
             raise ApiError(422, "invalid", f"no LLM endpoint {budget['llm_endpoint_id']}")
-        pool_id = h.resolve_pool_ref(
-            session, body.get("machine_pool_id") or body.get("machine_pool")
+        pool_id, pinned_node_ids = h.resolve_arena_placement(
+            session,
+            pool_ref=body.get("pool_id") if body.get("pool_id") is not None else body.get("pool"),
+            node_refs=body.get("pinned_node_ids") or body.get("nodes"),
         )
+        defaults = arena_settings(session)
+        schedule = h.default_schedule({
+            "max_concurrent_runs": defaults["default_max_concurrent_runs"],
+            "max_concurrent_per_agent": defaults["default_max_concurrent_per_agent"],
+            **(body.get("schedule") or {}),
+        })
         t = ArenaTournament(
             slug=slug,
             name=name[:128],
@@ -232,9 +267,9 @@ async def create_tournament(
             rules=rules,
             schedule=schedule,
             scoring=sc_cfg,
-            pin_sync_policy=pin_policy,
-            machine_pool_id=pool_id,
-            pinned_machine_names=[str(m) for m in (body.get("pinned_machine_names") or [])],
+            pin_sync_policy="auto_rejudge",
+            pool_id=pool_id,
+            pinned_node_ids=pinned_node_ids,
             created_by=principal.actor,
             created_at=now(),
         )
@@ -257,6 +292,7 @@ async def create_tournament(
 
 
 @router.get("/tournaments/{slug}", summary="Get Tournament details and pinned Track slots")
+@contestant_access
 async def get_tournament(
     slug: str,
     db: AsyncSession = Depends(get_async_session),
@@ -281,7 +317,11 @@ async def update_tournament(
         if "description" in body and body["description"] is not None:
             t.description = str(body["description"])
         if isinstance(body.get("budget"), dict):
-            t.budget = h.default_budget({**(t.budget or {}), **body["budget"]})
+            budget = h.default_budget({**(t.budget or {}), **body["budget"]})
+            endpoint = budget["llm_endpoint_id"]
+            if endpoint and not session.get(LlmEndpoint, endpoint):
+                raise ApiError(422, "invalid", f"no LLM endpoint {endpoint}")
+            t.budget = budget
         if isinstance(body.get("rules"), dict):
             t.rules = h.default_rules({**(t.rules or {}), **body["rules"]})
         if isinstance(body.get("schedule"), dict):
@@ -292,16 +332,36 @@ async def update_tournament(
             pol = str(body["pin_sync_policy"])
             if pol not in h.PIN_SYNC_POLICIES:
                 raise ApiError(422, "invalid", "unknown pin_sync_policy")
-            t.pin_sync_policy = pol
-        if "machine_pool_id" in body or "machine_pool" in body:
-            raw = (
-                body.get("machine_pool_id")
-                if "machine_pool_id" in body
-                else body.get("machine_pool")
+            t.pin_sync_policy = "auto_rejudge"
+        if any(k in body for k in ("pool_id", "pool", "pinned_node_ids", "nodes")):
+            pool_ref = (
+                body.get("pool_id")
+                if "pool_id" in body
+                else body.get("pool")
+                if "pool" in body
+                else t.pool_id
             )
-            t.machine_pool_id = h.resolve_pool_ref(session, raw)
-        if "pinned_machine_names" in body and body["pinned_machine_names"] is not None:
-            t.pinned_machine_names = [str(m) for m in body["pinned_machine_names"]]
+            node_refs = (
+                body.get("pinned_node_ids")
+                if "pinned_node_ids" in body
+                else body.get("nodes")
+                if "nodes" in body
+                else t.pinned_node_ids
+            )
+            t.pool_id, t.pinned_node_ids = h.resolve_arena_placement(
+                session, pool_ref=pool_ref, node_refs=node_refs
+            )
+            # A new parent restriction must also contain every existing explicit slot pin.
+            for slot in session.scalars(
+                select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id)
+            ):
+                h.resolve_arena_placement(
+                    session,
+                    pool_ref=slot.pool_id,
+                    node_refs=slot.pinned_node_ids,
+                    parent_pool_id=t.pool_id,
+                    parent_node_ids=t.pinned_node_ids,
+                )
         h.touch(t)
         return t.id
 
@@ -375,11 +435,12 @@ async def archive_tournament(
 
 
 @router.get("/tournaments/{slug}/enrollments", summary="List enrolled agents in a Tournament")
+@contestant_access
 async def list_enrollments(
     slug: str,
     status: str | None = None,
     db: AsyncSession = Depends(get_async_session),
-    _: Principal = Depends(get_principal),
+    principal: Principal = Depends(get_principal),
 ):
     def _list(session: Session) -> dict[str, Any]:
         t = _tournament_or_404(session, slug)
@@ -390,14 +451,44 @@ async def list_enrollments(
         )
         if status:
             q = q.where(ArenaEnrollment.status == status)
-        return {"items": [h.enrollment_out(e) for e in session.scalars(q).all()]}
+        items = []
+        for e in session.scalars(q):
+            item = h.enrollment_out(e)
+            if e.owner_id != principal.user.id and principal.user.role != UserRole.ADMIN.value:
+                item.update(params={}, byo_llm_endpoint_id=None)
+            items.append(item)
+        return {"items": items}
 
     return await db.run_sync(_list)
+
+
+@router.get("/tournaments/{slug}/enrollments/{enrollment_id}/export")
+@contestant_access
+async def export_enrollment(slug: str, enrollment_id: int,
+                            db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    def _export(session: Session):
+        t = _tournament_or_404(session, slug)
+        e = session.get(ArenaEnrollment, enrollment_id)
+        if e is None or e.tournament_id != t.id:
+            raise ApiError(404, "not_found", "no such enrollment")
+        h.require_owner_or_admin(principal, e.owner_id, "enrollment")
+        agent = session.scalar(select(AgentKindRow).filter_by(
+            kind=e.agent_kind, version=e.agent_version))
+        if agent is None:
+            raise ApiError(404, "not_found", "agent version missing")
+        try:
+            return export_agent(agent, e.params or {})
+        except ValueError as exc:
+            raise ApiError(422, "invalid_agent", str(exc)) from exc
+
+    return await db.run_sync(_export)
 
 
 @router.post(
     "/tournaments/{slug}/enrollments", status_code=201, summary="Enroll an AgentKind@version"
 )
+@contestant_access
 async def enroll_agent(
     slug: str,
     body: dict[str, Any] = Body(...),
@@ -424,15 +515,20 @@ async def enroll_agent(
             raise ApiError(409, "state_conflict", f"agent {kind}@{version} is {ag.status}")
         h.require_owner_or_admin(principal, ag.owner_id, f"agent {kind}@{version}")
 
-        skip_check = bool(body.get("skip_smoke_check")) and (
-            principal.user.role == UserRole.ADMIN.value
+        h.require_candidate(ag)
+        try:
+            params = registered_params(ag, body.get("params", {}))
+        except ValueError as exc:
+            raise ApiError(422, "invalid", str(exc)) from exc
+        session.scalar(
+            select(User.id).where(User.id == (ag.owner_id or principal.user.id)).with_for_update()
         )
-        if not skip_check and not h.has_passed_smoke_check(session, kind, version):
+        if not h.has_passed_smoke_check(session, kind, version):
             raise ApiError(
                 409,
                 "verification_required",
                 f"agent {kind}@{version} has not passed its contract smoke check yet "
-                f"(POST /api/v1/arena/agents/{kind}/{version}/check)",
+                f"(POST /api/v1/arena/agents/{kind}/{version}/check?tournament={slug})",
             )
 
         dup = session.scalars(
@@ -458,11 +554,15 @@ async def enroll_agent(
                 .limit(1)
             ).first()
             if prev is not None:
+                _cancel_pending(session, prev.id, principal.actor)
                 prev.status = EnrollmentStatus.SUPERSEDED.value
                 h.touch(prev)
                 supersedes_id = prev.id
 
+        h.check_enrollment_quota(session, t.id, ag.owner_id or principal.user.id)
         byo_ep = body.get("byo_llm_endpoint_id")
+        if byo_ep is not None and principal.user.role != UserRole.ADMIN.value:
+            raise ApiError(403, "forbidden", "only administrators can bind a platform endpoint")
         if byo_ep is not None and session.get(LlmEndpoint, int(byo_ep)) is None:
             raise ApiError(422, "invalid", f"no LLM endpoint {byo_ep}")
 
@@ -472,7 +572,7 @@ async def enroll_agent(
             agent_version=version,
             owner_id=ag.owner_id or principal.user.id,
             owner=ag.owner or principal.user.username,
-            params=dict(body.get("params") or {}),
+            params=params,
             byo_llm_endpoint_id=int(byo_ep) if byo_ep is not None else None,
             status=EnrollmentStatus.ACTIVE.value,
             supersedes_id=supersedes_id,
@@ -499,6 +599,7 @@ async def enroll_agent(
 
 
 @router.post("/tournaments/{slug}/enrollments/{enrollment_id}/{action}")
+@contestant_access
 async def act_enrollment(
     slug: str,
     enrollment_id: int,
@@ -506,7 +607,7 @@ async def act_enrollment(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
-    if action not in ("withdraw", "archive", "backfill"):
+    if action not in ("withdraw", "reinstate", "archive", "backfill"):
         raise ApiError(404, "not_found", f"unknown enrollment action {action!r}")
 
     def _do(session: Session) -> dict[str, Any]:
@@ -516,24 +617,46 @@ async def act_enrollment(
             raise ApiError(404, "not_found", f"no enrollment {enrollment_id} in {slug}")
         h.require_owner_or_admin(principal, enr.owner_id, f"enrollment {enrollment_id}")
         if action == "withdraw":
+            if enr.status != EnrollmentStatus.ACTIVE.value:
+                raise ApiError(409, "state_conflict", "only active enrollments can withdraw")
             enr.status = EnrollmentStatus.WITHDRAWN.value
             h.touch(enr)
-            for run in session.scalars(
-                select(ArenaRun).where(
-                    ArenaRun.enrollment_id == enr.id,
-                    ArenaRun.status.in_(
-                        [ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value]
-                    ),
-                )
-            ).all():
-                if run.workspace_id:
-                    ws = session.get(Workspace, run.workspace_id)
-                    if ws is not None:
-                        stop_workspace(session, ws, by=principal.actor, reason="user")
-                run.status = ArenaRunStatus.CANCELLED.value
-                run.finished_at = now()
+            _cancel_pending(session, enr.id, principal.actor)
             return h.enrollment_out(enr)
+        if action == "reinstate":
+            if t.status == TournamentStatus.ARCHIVED.value:
+                raise ApiError(
+                    409, "state_conflict", "cannot reinstate enrollment in an archived tournament"
+                )
+            if enr.status != EnrollmentStatus.WITHDRAWN.value:
+                raise ApiError(
+                    409, "state_conflict", "only withdrawn enrollments can be reinstated"
+                )
+            candidate = session.scalar(
+                select(AgentKindRow).where(
+                    AgentKindRow.kind == enr.agent_kind, AgentKindRow.version == enr.agent_version
+                )
+            )
+            if not candidate or not h.has_passed_smoke_check(
+                session, enr.agent_kind, enr.agent_version
+            ):
+                raise ApiError(409, "verification_required", "a verified agent is required")
+            h.require_candidate(candidate)
+            h.check_enrollment_quota(session, t.id, enr.owner_id or principal.user.id)
+            enr.status = EnrollmentStatus.ACTIVE.value
+            h.touch(enr)
+            created = sync.schedule_backfill_for_enrollment(
+                session, t, enr, trigger_reason="reinstated"
+            )
+            record_event(
+                session,
+                "arena_enrollment_reinstated",
+                plugin="arena",
+                payload={"tournament": t.slug, "enrollment_id": enr.id},
+            )
+            return {**h.enrollment_out(enr), "scheduled_runs": len(created)}
         if action == "archive":
+            _cancel_pending(session, enr.id, principal.actor)
             enr.status = EnrollmentStatus.ARCHIVED.value
             h.touch(enr)
             return h.enrollment_out(enr)
@@ -551,6 +674,7 @@ async def act_enrollment(
 
 
 @router.get("/tournaments/{slug}/runs", summary="List Arena runs in a Tournament")
+@contestant_access
 async def list_runs(
     slug: str,
     track: str | None = None,
@@ -598,6 +722,7 @@ async def list_runs(
 
 
 @router.get("/tournaments/{slug}/runs/{run_id}", summary="Inspect one Arena run")
+@contestant_access
 async def get_run(
     slug: str,
     run_id: int,
@@ -636,6 +761,8 @@ async def cancel_run(
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
         e = session.get(ArenaEnrollment, r.enrollment_id)
         h.require_owner_or_admin(principal, e.owner_id if e else None, f"run {run_id}")
+        if r.status not in (ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value):
+            raise ApiError(409, "state_conflict", "a finished attempt cannot be cancelled")
         if r.workspace_id:
             ws = session.get(Workspace, r.workspace_id)
             if ws is not None:
@@ -663,8 +790,27 @@ async def retry_run(
         old = session.get(ArenaRun, run_id)
         if old is None or old.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
-        slot = session.get(ArenaTrackSlot, old.track_slot_id)
-        assert slot is not None
+        slot = session.scalar(
+            select(ArenaTrackSlot).where(ArenaTrackSlot.id == old.track_slot_id).with_for_update()
+        )
+        enrollment = session.get(ArenaEnrollment, old.enrollment_id)
+        if (
+            not slot
+            or not enrollment
+            or slot.status != TrackSlotStatus.ACTIVE.value
+            or enrollment.status != EnrollmentStatus.ACTIVE.value
+            or t.status in (TournamentStatus.CLOSED.value, TournamentStatus.ARCHIVED.value)
+        ):
+            raise ApiError(409, "state_conflict", "retry requires an active entry and track")
+        pending = session.scalar(
+            select(ArenaRun.id).where(
+                ArenaRun.track_slot_id == slot.id,
+                ArenaRun.enrollment_id == old.enrollment_id,
+                ArenaRun.status.in_([ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value]),
+            )
+        )
+        if pending:
+            raise ApiError(409, "state_conflict", "an attempt is already pending")
         new_run = ArenaRun(
             tournament_id=t.id,
             enrollment_id=old.enrollment_id,
@@ -702,7 +848,14 @@ async def approve_hub_handoff(
         r = session.get(ArenaRun, run_id)
         if r is None or r.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
-        if r.status != ArenaRunStatus.COMPLETED.value or not r.feasible or not r.final_config_id:
+        if (
+            r.status != ArenaRunStatus.COMPLETED.value
+            or not r.feasible
+            or not r.final_config_id
+            or not r.final_result_id
+            or not r.final_job_id
+            or r.hub_handoff_status != "pending_approval"
+        ):
             raise ApiError(409, "state_conflict", "only feasible completed runs can be handed off")
         slot = session.get(ArenaTrackSlot, r.track_slot_id)
         enr = session.get(ArenaEnrollment, r.enrollment_id)
@@ -754,6 +907,7 @@ async def approve_hub_handoff(
 
 
 @router.get("/tournaments/{slug}/leaderboard", summary="Ranked Tournament leaderboard")
+@contestant_access
 async def get_leaderboard(
     slug: str,
     include_provisional: bool = Query(True),
@@ -781,12 +935,32 @@ async def get_leaderboard(
                 select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id)
             ).all()
         )
-        enrs = list(
-            session.scalars(
-                select(ArenaEnrollment).where(ArenaEnrollment.tournament_id == t.id)
-            ).all()
+        # Legacy external/unverified entries stay inspectable in run history only.
+        verified = (
+            select(ArenaAgentCheck.id)
+            .where(
+                ArenaAgentCheck.agent_kind == ArenaEnrollment.agent_kind,
+                ArenaAgentCheck.agent_version == ArenaEnrollment.agent_version,
+                ArenaAgentCheck.status == AgentCheckStatus.PASSED.value,
+            )
+            .exists()
         )
+        entrants = session.execute(
+            select(ArenaEnrollment, AgentKindRow)
+            .join(
+                AgentKindRow,
+                (AgentKindRow.kind == ArenaEnrollment.agent_kind)
+                & (AgentKindRow.version == ArenaEnrollment.agent_version),
+            )
+            .where(ArenaEnrollment.tournament_id == t.id, verified)
+        )
+        enrs = [e for e, ag in entrants if h.pinned_hosted(ag)]
         runs = list(session.scalars(select(ArenaRun).where(ArenaRun.tournament_id == t.id)).all())
+        runs = [
+            r
+            for r in runs
+            if r.status != ArenaRunStatus.COMPLETED.value or (r.final_result_id and r.final_job_id)
+        ]
         return scoring.rank_tournament(
             t,
             slots,
@@ -801,6 +975,7 @@ async def get_leaderboard(
 
 
 @router.get("/tournaments/{slug}/matrix", summary="Agents x Tracks performance matrix")
+@contestant_access
 async def get_matrix(
     slug: str,
     include_archived: bool = Query(False),
@@ -835,6 +1010,7 @@ async def get_matrix(
 
 
 @router.get("/tournaments/{slug}/convergence", summary="Best-so-far progression across runs")
+@contestant_access
 async def get_convergence(
     slug: str,
     track: str | None = None,

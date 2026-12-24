@@ -36,8 +36,8 @@ from datetime import timedelta
 from typing import Any
 
 from app.plugin_api import (
-    Machine,
     MachineInfo,
+    Node,
     as_utc,
     get_driver,
     now,
@@ -98,12 +98,10 @@ def image_of(track: BaselineTrack) -> str:
     return ""
 
 
-def machines_for(db: Session, track: BaselineTrack, *, away: bool = False) -> list[Machine]:
-    """The candidate machines for this track (unified pool -> pinned list -> pinned machine
-    -> all machines of its card type)."""
-    from autotune_hub.revisions import track_machines
+def machines_for(db: Session, track: BaselineTrack, *, away: bool = False) -> list[Node]:
+    from autotune_hub.revisions import track_nodes
 
-    return track_machines(db, track, include_away=away)
+    return track_nodes(db, track, include_away=away)
 
 
 # -- what placement reads --------------------------------------------------------------
@@ -119,29 +117,26 @@ class Verdict:
     detail: str = ""
 
 
-def row_of(db: Session, track: BaselineTrack, machine: Machine) -> TrackWeights | None:
-    """The stored answer for the track's current path on this machine."""
+def row_of(db: Session, track: BaselineTrack, node: Node) -> TrackWeights | None:
     row = db.scalars(
         select(TrackWeights).where(
-            TrackWeights.track_id == track.id, TrackWeights.machine_id == machine.id
+            TrackWeights.track_id == track.id, TrackWeights.node_id == node.id
         )
     ).first()
-    return row if _current(row, track, machine) else None
+    return row if _current(row, track, node) else None
 
 
-def _current(row: TrackWeights | None, track: BaselineTrack, machine: Machine) -> bool:
+def _current(row: TrackWeights | None, track: BaselineTrack, node: Node) -> bool:
     return (row is not None and row.model_path == track.model_path
-            and row.node_selector == (machine.node_selector or ""))
+            and row.node_selector == (node.effective_node_selector or ""))
 
 
 def _no_cards(node: dict[str, Any]) -> bool:
-    """The node said it offers none of the cards a run asks for. Not said
-    (an older answer, a machine that is one box) is not none."""
     return node.get("cards") == 0
 
 
-def verdict(db: Session, track: BaselineTrack, machine: Machine) -> Verdict:
-    row = row_of(db, track, machine)
+def verdict(db: Session, track: BaselineTrack, node: Node) -> Verdict:
+    row = row_of(db, track, node)
     if row is None:
         return Verdict("checking")
     nodes = list(row.nodes or [])
@@ -164,11 +159,10 @@ def verdict(db: Session, track: BaselineTrack, machine: Machine) -> Verdict:
     return Verdict("unknown")
 
 
-def blocker(db: Session, track: BaselineTrack | None, machine: Machine) -> str | None:
-    """Why this machine cannot take the track's entries, as far as weights go."""
+def blocker(db: Session, track: BaselineTrack | None, node: Node) -> str | None:
     if track is None or not track.model_path:
         return None
-    found = verdict(db, track, machine)
+    found = verdict(db, track, node)
     if found.state == "checking":
         return CHECKING
     if found.state == "absent":
@@ -178,18 +172,11 @@ def blocker(db: Session, track: BaselineTrack | None, machine: Machine) -> str |
     return None
 
 
-# -- asking again ------------------------------------------------------------------------
-
-
-def forget(db: Session, track: BaselineTrack, machine: Machine | None = None,
+def forget(db: Session, track: BaselineTrack, node: Node | None = None,
            *, older_than: timedelta | None = None) -> int:
-    """Drop what is known about where the track's weights are — on one machine
-    or on all — so the worker asks again within a tick or two and entries wait
-    for the answer. With `older_than`, only answers that old. Returns how many
-    were dropped."""
     query = select(TrackWeights).where(TrackWeights.track_id == track.id)
-    if machine is not None:
-        query = query.where(TrackWeights.machine_id == machine.id)
+    if node is not None:
+        query = query.where(TrackWeights.node_id == node.id)
     dropped = 0
     for row in db.scalars(query).all():
         if older_than is not None and now() - as_utc(row.checked_at) <= older_than:
@@ -201,36 +188,31 @@ def forget(db: Session, track: BaselineTrack, machine: Machine | None = None,
     return dropped
 
 
-def refresh_if_stale(db: Session, track: BaselineTrack | None, machine: Machine) -> bool:
-    """Before an entry starts here: an answer older than FRESH_FOR is dropped
-    and asked again. True when it was, and the entry waits for the new one."""
+def refresh_if_stale(db: Session, track: BaselineTrack | None, node: Node) -> bool:
     if track is None or not track.model_path:
         return False
-    return forget(db, track, machine, older_than=FRESH_FOR) > 0
+    return forget(db, track, node, older_than=FRESH_FOR) > 0
 
 
-def node_names(db: Session, track: BaselineTrack | None, machine: Machine) -> list[str]:
-    """The nodes a run of the track may use on this machine: those holding the
-    weights (and offering cards) when only some do, else all of them (an
-    empty list)."""
-    if track is None or (machine.driver or "") != "k8s":
+def node_names(db: Session, track: BaselineTrack | None, node: Node) -> list[str]:
+    if track is None or (node.driver or "") != "k8s":
         return []
-    found = verdict(db, track, machine)
+    found = verdict(db, track, node)
     return found.nodes if found.state == "present" and found.narrow else []
 
 
 # -- the checks, in the worker -----------------------------------------------------------
 
 
-def record(db: Session, track_id: int, machine_id: int, model_path: str,
+def record(db: Session, track_id: int, node_id: int, model_path: str,
            nodes: list[dict[str, Any]], *, node_selector: str) -> TrackWeights:
     row = db.scalars(
         select(TrackWeights).where(
-            TrackWeights.track_id == track_id, TrackWeights.machine_id == machine_id
+            TrackWeights.track_id == track_id, TrackWeights.node_id == node_id
         )
     ).first()
     if row is None:
-        row = TrackWeights(track_id=track_id, machine_id=machine_id)
+        row = TrackWeights(track_id=track_id, node_id=node_id)
         db.add(row)
     row.node_selector = node_selector
     row.model_path = model_path
@@ -241,7 +223,7 @@ def record(db: Session, track_id: int, machine_id: int, model_path: str,
 
 
 class WeightsChecker:
-    """The worker's checks in flight, keyed by (track, machine, path)."""
+    """The worker's checks in flight, keyed by (track, node, path)."""
 
     def __init__(self) -> None:
         self.pool = ThreadPoolExecutor(max_workers=_PARALLEL, thread_name_prefix="hub-weights")
@@ -252,19 +234,19 @@ class WeightsChecker:
             if not future.done():
                 continue
             del self.inflight[key]
-            track_id, machine_id, path, selector = key
+            track_id, node_id, path, selector = key
             track = db.get(BaselineTrack, track_id)
-            machine = db.get(Machine, machine_id)
-            if track is None or machine is None or (machine.node_selector or "") != selector:
+            node = db.get(Node, node_id)
+            if track is None or node is None or (node.effective_node_selector or "") != selector:
                 continue
             if track.model_path != path:
-                continue  # moved while it was being checked; a new check follows
+                continue
             nodes = future.result()
-            record(db, track_id, machine_id, path, nodes, node_selector=selector)
-            logger.info("weights of track %s on machine %d: %s", track.slug, machine_id,
+            record(db, track_id, node_id, path, nodes, node_selector=selector)
+            logger.info("weights of track %s on node %d: %s", track.slug, node_id,
                         summarize(nodes))
 
-    def wanted(self, db: Session) -> list[tuple[BaselineTrack, Machine]]:
+    def wanted(self, db: Session) -> list[tuple[BaselineTrack, Node]]:
         tracks = db.scalars(
             select(BaselineTrack).where(BaselineTrack.status == BaselineTrackStatus.OPEN.value)
         ).all()
@@ -274,29 +256,29 @@ class WeightsChecker:
             )
         ).all())
         rows = {
-            (r.track_id, r.machine_id): r for r in db.scalars(select(TrackWeights)).all()
+            (r.track_id, r.node_id): r for r in db.scalars(select(TrackWeights)).all()
         }
         out = []
         for track in tracks:
             if not track.model_path:
                 continue
-            for machine in machines_for(db, track):
-                row = rows.get((track.id, machine.id))
-                fresh = _current(row, track, machine)
+            for node in machines_for(db, track):
+                row = rows.get((track.id, node.id))
+                fresh = _current(row, track, node)
                 stale = fresh and track.id in waiting and (
                     now() - as_utc(row.checked_at) > RECHECK_AFTER
                 )
                 if not fresh or stale:
-                    out.append((track, machine))
+                    out.append((track, node))
         return out
 
     def start(self, db: Session) -> None:
-        for track, machine in self.wanted(db):
-            key = (track.id, machine.id, track.model_path, machine.node_selector or "")
+        for track, node in self.wanted(db):
+            key = (track.id, node.id, track.model_path, node.effective_node_selector or "")
             if key in self.inflight:
                 continue
             self.inflight[key] = self.pool.submit(
-                probe, MachineInfo.of(machine), machine.driver or "", machine.cluster_id,
+                probe, MachineInfo.of(node), node.driver or "", node.cluster_id,
                 image_of(track), track.model_path,
             )
 

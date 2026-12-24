@@ -62,7 +62,7 @@ async def test_an_entry_is_submitted_by_config_and_followed_through_its_job(stac
         def admit(s):
             sub = s.get(BaselineSubmission, int(entry["id"]))
             job = create_job(s, config=s.get(ConfigRecord, int(config_id)),
-                             benchmark_slug="bh-qwen-a100", machine_names=["gpu-5"],
+                             benchmark_slug="bh-qwen-a100", pool_id=1, node_ids=[1],
                              origin_kind="hub_entry", origin_ref=f"entry {sub.id}")
             sub.job_id, sub.status = job.id, "running"
         await session.run_sync(admit)
@@ -298,7 +298,7 @@ async def test_narrow_hub_metadata_and_v1_admin_routes(stack):  # noqa: F811
     v1_machines = (await http.get("/api/v1/hub/machines")).json()["items"]
     legacy_machines = (await http.get("/api/baseline-hub/pinnable-machines")).json()
     assert v1_machines == legacy_machines and v1_machines
-    assert set(v1_machines[0]) == {"id", "name", "gpu_type"}
+    assert set(v1_machines[0]) == {"id", "name", "gpu_type", "pool_id"}
 
     # Canonical card types via Hub plugin API.
     cards = (await http.get("/api/v1/hub/card-types", headers=as_user)).json()["card_types"]

@@ -27,7 +27,7 @@ from app.agent.overlay import RunOverlay
 from app.agent.parts import benchmark_part, launch_part, results_part
 from app.api.v1 import ApiError
 from app.api.v1.jobs import out as job_out
-from app.control import machine_pools as _machine_pools
+from app.control import pools as _pools
 from app.control.engine_command import baseline_engine_args, parse_launch_command
 from app.control.engines.base import MODEL_MOUNT
 from app.control.engines.flags import (
@@ -40,7 +40,6 @@ from app.control.engines.flags import (
 from app.control.launch import DeploymentHandle, MachineInfo, get_driver, preflight
 from app.control.launch.base import LaunchSpec
 from app.control.launch_config import LaunchConfig
-from app.control.orchestrator.groups import group_blockers, group_lease_warnings, members_by_rank
 from app.control.orchestrator.jobs import JobRefused, cancel_job, create_job
 from app.control.orchestrator.jobs import failure_kind as job_failure_kind
 from app.control.orchestrator.jobs import measurement_of as job_measurement_of
@@ -50,8 +49,8 @@ from app.control.orchestrator.lifecycle import (
     as_utc,
     lease_expired,
     leased_target_count,
-    machine_has_live_session,
     machine_warnings,
+    node_has_live_session,
     now,
 )
 from app.control.orchestrator.machine_queue import job_key
@@ -63,15 +62,17 @@ from app.control.recipe.command import command_flags as recipe_command_flags
 from app.control.recipe.command import recipe_flags
 from app.control.recipe.importer import NotARecipe
 from app.control.recipe.importer import parse as parse_recipe
+from app.control.recipe.legacy import from_fields as recipe_from_fields
 from app.control.recipe.legacy import split_image, validate_image
 from app.control.recipe.model import Recipe
 from app.control.recipe.shape import pod_gpus as recipe_pod_gpus
 from app.control.recipe.shape import shape as recipe_shape
-from app.control.run_nodes import run_ids_on_machine
+from app.control.run_nodes import node_hosts_live_gang, run_ids_on_node
 from app.control.search import CandidateConfig
 from app.control.search.validation import cards_used
 from app.core.auth import (
     Principal,
+    contestant_access,
     get_current_user,
     get_principal,
     require_admin,
@@ -104,14 +105,13 @@ from app.db.models import (
     Cluster,
     ConfigRecord,
     Event,
+    GangMode,
     Job,
     JobStatus,
     LlmEndpoint,
-    Machine,
-    MachineGroup,
-    MachinePool,
-    MachinePoolMember,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Result,
     Run,
     RunKind,
@@ -131,10 +131,11 @@ from app.evaluation.aggregate import ResultSummary, summary_of
 from app.evaluation.benchmark_spec import BenchmarkSpec, ensure_spec, metric_problem
 from app.evaluation.benchmark_spec import document as benchmark_document
 from app.evaluation.benchmarks import GROUP_TAG as BENCHMARK_GROUP_TAG
-from app.evaluation.benchmarks import BenchmarkRefused, ensure_document
+from app.evaluation.benchmarks import BenchmarkRefused, ensure_benchmark, ensure_document
 from app.evaluation.bfcl_sweep import BFCLSweepPlan, bfcl_levels, select_bfcl_level
 from app.evaluation.gate import Gate
 from app.evaluation.llmbench import LLMBenchClient, instance_keys, module_reports
+from app.evaluation.track_metrics import evaluate_track
 from app.hardware import GPU_TYPES, coerce_gpu_type, normalize_gpu_type
 from app.ledger.configs import Found as ConfigFound
 from app.ledger.configs import of_run as config_of_run
@@ -168,6 +169,8 @@ from app.schemas.launch import check_launch_files
 from app.staging import SCREEN, VERIFY
 from app.workspaces import core as _ws_core
 from app.workspaces import targets as _ws_targets
+from app.workspaces.agent_manifest import export_agent, registered_params
+from app.workspaces.hosting import arena_hosting_ready
 from app.workspaces.targets import TARGET_DOCUMENT_KEYS
 
 # Thin service wrappers for plugins (Arena, Hub) so they never touch private modules.
@@ -179,15 +182,23 @@ issue_workspace_token = _ws_core.issue_token
 workspace_out = _ws_core.out
 workspace_summary = _ws_core.summary
 workspace_results = _ws_core.results
+workspace_final_measurement = _ws_core.final_measurement
 target_of_track = _ws_targets.of_track
 create_target = _ws_targets.create
 target_document_from_input = _ws_targets.document_from_input
-PoolRefused = _machine_pools.PoolRefused
-resolve_machine_pool = _machine_pools.resolve_pool
-pool_members = _machine_pools.pool_members
-resolve_pool_candidates = _machine_pools.resolve_candidates
-preflight_machine_pool = _machine_pools.preflight_pool
-validate_homogeneous_machines = _machine_pools.validate_homogeneous
+PlacementRefused = _pools.PlacementRefused
+resolve_cluster = _pools.resolve_cluster
+resolve_pool = _pools.resolve_pool
+resolve_node = _pools.resolve_node
+resolve_placement = _pools.resolve_placement
+resolve_placement_nodes = _pools.resolve_placement_nodes
+pool_nodes = _pools.pool_nodes
+pool_gangs = _pools.pool_gangs
+resolve_gang_candidates = _pools.resolve_gang_candidates
+node_blockers = _pools.node_blockers
+gang_blockers = _pools.gang_blockers
+gang_lease_warnings = _pools.gang_lease_warnings
+preflight_pool = _pools.preflight_pool
 
 __all__ = [
     # Hooks and the plugin itself
@@ -210,6 +221,7 @@ __all__ = [
     # derives (a benchmark's modules split in two), created once and locked.
     "BENCHMARK_GROUP_TAG",
     "benchmark_document",
+    "ensure_benchmark",
     "ensure_document",
     # Why a benchmark running these modules can never report a measure ref.
     "measure_problem",
@@ -236,13 +248,12 @@ __all__ = [
     "CandidateKind",
     "CandidateStatus",
     "Event",
+    "GangMode",
     "JsonType",
     "LlmEndpoint",
-    "Machine",
-    "MachineGroup",
-    "MachinePool",
-    "MachinePoolMember",
-    "MachineState",
+    "Node",
+    "NodeState",
+    "Pool",
     "Result",
     "Run",
     "RunKind",
@@ -255,11 +266,15 @@ __all__ = [
     "Principal",
     "UserOut",
     "agent_hosting_settings",
+    "arena_hosting_ready",
+    "export_agent",
+    "registered_params",
     "arena_settings",
     "decrypt_secret",
     "encrypt_secret",
     "get_async_session",
     "get_current_user",
+    "contestant_access",
     "get_principal",
     "get_settings",
     # The LLM endpoint an admin chose for report writing (Settings), or None.
@@ -276,18 +291,19 @@ __all__ = [
     "accepts_new_work",
     "as_utc",
     "busy_reason",
+    "gang_blockers",
+    "gang_lease_warnings",
     "get_driver",
-    "group_blockers",
-    "group_lease_warnings",
     "lease_expired",
     "leased_target_count",
-    "machine_has_live_session",
     "machine_warnings",
-    "members_by_rank",
+    "node_blockers",
+    "node_has_live_session",
+    "node_hosts_live_gang",
     "now",
     "preflight",
     "reservations_on",
-    "run_ids_on_machine",
+    "run_ids_on_node",
     # A config's cards, and the identity of an old campaign's configs
     "CandidateConfig",
     "cards_used",
@@ -297,6 +313,7 @@ __all__ = [
     "parse_recipe",
     "recipe_command_flags",
     "recipe_flags",
+    "recipe_from_fields",
     "recipe_pod_gpus",
     "recipe_problems",
     "recipe_warnings",
@@ -344,14 +361,19 @@ __all__ = [
     "target_document_from_input",
     "target_of_track",
     "workspace_out",
+    "workspace_final_measurement",
     "workspace_results",
     "workspace_summary",
-    "PoolRefused",
-    "pool_members",
-    "preflight_machine_pool",
-    "resolve_machine_pool",
-    "resolve_pool_candidates",
-    "validate_homogeneous_machines",
+    "PlacementRefused",
+    "pool_gangs",
+    "pool_nodes",
+    "preflight_pool",
+    "resolve_cluster",
+    "resolve_gang_candidates",
+    "resolve_node",
+    "resolve_placement",
+    "resolve_placement_nodes",
+    "resolve_pool",
     # Engines and configs
     "MODEL_MOUNT",
     "LaunchConfig",
@@ -384,6 +406,7 @@ __all__ = [
     "scenarios",
     "BFCLSweepPlan",
     "bfcl_levels",
+    "evaluate_track",
     "select_bfcl_level",
     "sort_key",
     "summary_of",

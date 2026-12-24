@@ -72,7 +72,7 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
                                           "model_path": "/models/qwen"})
     target = r.json()["id"]
     body = {"name": "hosted", "target": {"id": target}, "search": {"start": {"config": configs[0]}},
-            "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
+            "grant": {"pool":"test","nodes":["node-1"],"cards_per_node":4, "hours": 2},
             "agent": {"kind": "ta", "params": {"style": "careful"}}}
     refused = await http.post("/workspaces", json=body)
     assert refused.status_code == 422 and refused.json()["error"]["code"] == "not_supported"
@@ -91,7 +91,7 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
     _ticks(sup, 1)
     name = f"agent-ws{wid}"
     secret = kube.objects[("secret", name)]
-    assert secret["stringData"]["llm_api_key"] == "sk-secret"
+    assert secret["stringData"]["llm_api_key"] == secret["stringData"]["token"]
     assert secret["stringData"]["token"].startswith("atk_")
     sts = kube.objects[("statefulset", name)]
     spec = sts["spec"]["template"]["spec"]
@@ -99,11 +99,12 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
     assert sts["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] == "ceph-block"
     env = {e["name"]: e for e in spec["containers"][0]["env"]}
     assert env["TA_URL"]["value"] == "http://plat/api/v1" and env["TA_WORKSPACE"]["value"] == wid
-    assert env["TA_LLM_BASE_URL"]["value"] == "http://llm/v1" and env["STYLE"]["value"] == "careful"
+    assert env["TA_LLM_BASE_URL"]["value"] == "http://plat/api/v1/llm-proxy"
+    assert env["STYLE"]["value"] == "careful"
     assert env["TA_TOKEN"]["valueFrom"]["secretKeyRef"] == {"name": name, "key": "token"}
     assert "sk-secret" not in str(sts) and "atk_" not in str(sts), "secrets stay in the Secret"
     assert spec["containers"][1]["workingDir"] == "/ws"
-    assert spec["initContainers"][0]["command"][-1] == "mkdir -p /data/runtime /data/ws"
+    assert spec["initContainers"][0]["command"] == ["mkdir", "-p", "/data/runtime", "/data/ws"]
 
     # The token works for the agent, and the workspace shows the pod.
     token = secret["stringData"]["token"]
@@ -137,3 +138,72 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
     dead = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={},
                            headers={"Authorization": f"Bearer {token}"})
     assert dead.status_code == 401
+
+
+async def test_portable_agent_for_online_model_draft(stack):  # noqa: F811
+    """Exercise the v1 mapping without contacting a replica or launching any workload."""
+    from pathlib import Path
+
+    import yaml
+
+    http, _, _, _ = stack
+    manifest = yaml.safe_load(
+        (Path(__file__).resolve().parents[2] / "agents/multi-container.yaml").read_text()
+    )
+    registration = {key: manifest[key] for key in (
+        "kind", "version", "hosting", "contract", "capabilities", "params_schema", "pod"
+    )}
+    agent = await http.post("/agents", json=registration)
+    assert agent.status_code == 201, agent.text
+    assert set(agent.json()["digest_map"]) == {"runtime", "sandbox"}
+    assert (await http.put("/agents/hosting", json={
+        "cluster": 1, "api_url": "http://test/api/v1"
+    })).is_success
+    pinned = {key: manifest[key] for key in ("kind", "version", "params")}
+    draft = await http.post("/workspaces", json={
+        "target": {"model": {"hf_id": "example/online"},
+                   "workload": {"online": {"endpoint": "demo"}}},
+        "grant": {"pool": "test", "cards_per_node": 2, "hours": 1},
+        "agent": pinned,
+    })
+    assert draft.status_code == 201, draft.text
+    assert draft.json()["status"] == "draft"
+    for key, value in pinned.items():
+        assert draft.json()["agent"][key] == value
+
+
+async def test_live_isolation_cleanup(stack, monkeypatch):  # noqa: F811
+    from datetime import UTC, datetime, timedelta
+
+    from app.db.models import User
+    from app.workspaces import core
+
+    http, _, factory, _ = stack
+    fake = FakeKube()
+    locations = []
+
+    def kube(session, conf):
+        locations.append(conf["namespace"])
+        return fake
+
+    monkeypatch.setattr(hosting, "kube_for", kube)
+    with factory() as session:
+        owner = session.query(User).first()
+        ws = Workspace(status="running", owner_id=owner.id, owner=owner.username,
+                       isolated=True, hands_off=True, pod_applied=True,
+                       agent={"hosting": "hosted"}, deadline=datetime.now(UTC)+timedelta(hours=1),
+                       hosting={"applied": True,
+                                "location": {"cluster": 1, "namespace": "arena-original"}})
+        session.add(ws)
+        session.flush()
+        wid = ws.id
+        token = core.issue_token(session, ws)
+        session.commit()
+        hosting.reconcile(session)
+        session.commit()
+        assert ws.status == "stopping"
+        assert not ws.pod_applied
+    assert locations == ["arena-original"]
+    assert fake.deleted == [("statefulset", f"agent-ws{wid}"), ("secret", f"agent-ws{wid}")]
+    old = await http.get(f"/workspaces/{wid}", headers={"Authorization": f"Bearer {token}"})
+    assert old.status_code == 401

@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from app.agent.overlay import RunOverlay
     from app.control.orchestrator.occupancy import Reservation
     from app.control.orchestrator.supervisor import Supervisor
-    from app.db.models import Campaign, Machine, Run
+    from app.db.models import Campaign, Node, Run
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +174,7 @@ class Plugin:
     migrations: str | None = None
     on_bootstrap: Callable[[Engine], None] | None = None
     queue_waiters: Callable[[Supervisor, Session], Iterable[QueueWaiter]] | None = None
-    reservations: Callable[[Session, Machine], Iterable[Reservation]] | None = None
+    reservations: Callable[[Session, Node], Iterable[Reservation]] | None = None
     submission_extras: Callable[[Session, Run, dict[str, Any]], dict[str, Any]] | None = None
     run_overlay: Callable[[Session, Run, Campaign | None], RunOverlay | None] | None = None
     run_selector: Callable[[Session, str], int | None] | None = None

@@ -15,8 +15,9 @@ from app.plugin_api import (
     Cluster,
     Job,
     JobStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     QueueWaiter,
     as_utc,
     cards_used,
@@ -56,13 +57,10 @@ def cards_on_machine(sub: BaselineSubmission) -> int:
     return _cards_per_node(sub) if is_gang(sub) else sub.gpu_count
 
 
-def runs_recipes(session: Session, machine: Machine) -> bool:
-    """Whether a machine launches a recipe as written: a k8s machine on a
-    cluster whose runs are LLMServices. The older kinds take flags, env and
-    volumes only, and would drop the rest of the recipe."""
-    if machine.driver != "k8s" or not machine.cluster_id:
+def runs_recipes(session: Session, node: Node) -> bool:
+    if node.driver != "k8s" or not node.cluster_id:
         return False
-    cluster = session.get(Cluster, machine.cluster_id)
+    cluster = session.get(Cluster, node.cluster_id)
     return cluster is not None and cluster.workload_kind == "llmservice"
 
 
@@ -86,12 +84,8 @@ def queue_waiters(supervisor, session: Session) -> list[QueueWaiter]:
     ]
 
 
-def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine]) -> list[str]:
-    """Who is ahead of this queued submission for the machines it could use,
-    oldest first — an approximation of the worker's pass, so it may count a
-    waiter the worker would skip this tick, never miss one it would serve
-    first."""
-    if not machines:
+def ahead_of(session: Session, sub: BaselineSubmission, nodes: list[Node]) -> list[str]:
+    if not nodes:
         return []
     mine = submission_key(sub)
     found: list[tuple[tuple, str]] = []
@@ -107,12 +101,16 @@ def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine])
         if submission_key(other) < mine:
             found.append((submission_key(other), f"submission #{other.id}"))
 
-    names = {m.name for m in machines}
+    node_ids = {n.id for n in nodes}
+    pool_ids = {n.pool_id for n in nodes}
     for job in session.scalars(
         select(Job).where(Job.status == JobStatus.QUEUED.value,
                           Job.cancel_requested_at.is_(None))
     ).all():
-        if not names & set(job.machine_names or []):
+        if job.node_ids:
+            if not node_ids & set(job.node_ids):
+                continue
+        elif job.pool_id not in pool_ids:
             continue
         key = job_key(session, job)
         if key < mine:
@@ -122,18 +120,20 @@ def ahead_of(session: Session, sub: BaselineSubmission, machines: list[Machine])
     return [label for _, label in found]
 
 
-def usable_for(session: Session, sub: BaselineSubmission) -> list[Machine]:
-    """The machines of the asked card type that are the platform's to use —
-    honoring the track's unified machine pool or pin(s) when set."""
+def usable_for(session: Session, sub: BaselineSubmission) -> list[Node]:
     track = session.get(BaselineTrack, sub.track_id) if sub.track_id else None
     if track is not None:
-        from autotune_hub.revisions import track_machines
+        from autotune_hub.revisions import track_nodes
 
-        machines = track_machines(session, track, include_away=False)
+        nodes = track_nodes(session, track, include_away=False)
         if sub.gpu_type:
-            machines = [m for m in machines if m.gpu_type == sub.gpu_type]
-        return [m for m in machines if m.gpu_count >= cards_on_machine(sub)]
-    query = select(Machine).where(Machine.state != MachineState.AWAY.value)
+            nodes = [n for n in nodes if n.gpu_type == sub.gpu_type]
+        return [n for n in nodes if n.gpu_count >= cards_on_machine(sub)]
+    query = (
+        select(Node)
+        .join(Pool, Pool.id == Node.pool_id)
+        .where(Node.state != NodeState.AWAY.value)
+    )
     if sub.gpu_type:
-        query = query.where(Machine.gpu_type == sub.gpu_type)
-    return [m for m in session.scalars(query).all() if m.gpu_count >= cards_on_machine(sub)]
+        query = query.where(Pool.gpu_type == sub.gpu_type)
+    return [n for n in session.scalars(query).all() if n.gpu_count >= cards_on_machine(sub)]

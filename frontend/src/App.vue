@@ -12,7 +12,11 @@ const router = useRouter()
 
 const { t, locale, setLocale } = useI18n()
 
-const activeMenu = computed(() => '/' + route.path.split('/')[1])
+const activeMenu = computed(() => {
+  const primary = '/' + route.path.split('/')[1]
+  const children = topNav.value.find((item) => item.path === primary)?.children
+  return children?.find((child) => child.path === route.path)?.path ?? primary
+})
 /** The menu, with whatever installed plugins add, each group in `order`.
  *  The top row is where people work all day: runs, the production traffic
  *  they replay, the machines they run on. The Library holds what is set up
@@ -23,7 +27,6 @@ const NAV: NavItem[] = [
   { path: '/datasets', label: 'nav.datasets', group: 'top', order: 25 },
   { path: '/resources', label: 'nav.resources', group: 'top', order: 30 },
   ...(AGENT_REPORTS ? [{ path: '/reports', label: 'nav.reports', group: 'top' as const, order: 50 }] : []),
-  { path: '/baselines', label: 'nav.baselines', hint: 'nav.hint.baselines', group: 'library', order: 50 },
 ]
 function navOf(group: NavItem['group']): NavItem[] {
   return [...NAV.filter((n) => n.group === group),
@@ -31,7 +34,8 @@ function navOf(group: NavItem['group']): NavItem[] {
     .sort((a, b) => a.order - b.order)
 }
 const libraryNav = navOf('library')
-const topNav = navOf('top')
+const contestant = computed(() => auth.user?.role === 'contestant')
+const topNav = computed(() => navOf('top').filter((item) => !contestant.value || item.path === '/arena'))
 /** A sub-menu does not light up from its child being active the way a
  *  top-level item does, so the Library is marked active by hand. */
 const inLibrary = computed(() => libraryNav.some((n) => n.path === activeMenu.value))
@@ -45,6 +49,8 @@ async function ensureUser() {
   if (!auth.isAuthenticated || auth.user) return
   try {
     await auth.fetchMe()
+    if (contestant.value && route.path !== '/account' && !route.path.startsWith('/arena') &&
+        router.resolve('/arena').matched.length) await router.replace('/arena')
   } catch {
     auth.logout()
     router.push('/login')
@@ -103,11 +109,19 @@ function logout() {
       <span class="brand">LLM AutoTune</span>
       <el-menu mode="horizontal" :default-active="activeMenu" :ellipsis="false" router
         class="nav-menu">
-        <el-menu-item v-for="item in topNav" :key="item.path" :index="item.path">
-          <a :href="href(item.path)" class="menu-link" @click="onNavLinkClick">{{
-            t(item.label) }}</a>
-        </el-menu-item>
-        <el-sub-menu index="library" popper-class="library-menu" :class="{ 'is-active-group': inLibrary }">
+        <template v-for="item in topNav" :key="item.path">
+          <el-sub-menu v-if="item.children?.length" :index="'group:' + item.path"
+            :class="{ 'is-active-group': item.children.some(child => child.path === activeMenu) }">
+            <template #title>{{ t(item.label) }}</template>
+            <el-menu-item v-for="child in item.children" :key="child.path" :index="child.path">
+              <a :href="href(child.path)" class="menu-link" @click="onNavLinkClick">{{ t(child.label) }}</a>
+            </el-menu-item>
+          </el-sub-menu>
+          <el-menu-item v-else :index="item.path">
+            <a :href="href(item.path)" class="menu-link" @click="onNavLinkClick">{{ t(item.label) }}</a>
+          </el-menu-item>
+        </template>
+        <el-sub-menu v-if="!contestant && libraryNav.length" index="library" popper-class="library-menu" :class="{ 'is-active-group': inLibrary }">
           <template #title>{{ t('nav.library') }}</template>
           <el-menu-item v-for="item in libraryNav" :key="item.path" :index="item.path">
             <a :href="href(item.path)" class="menu-link" @click="onNavLinkClick">
@@ -154,7 +168,7 @@ function logout() {
               <a :href="href('/account')" class="dropdown-link"
                 @click="onMenuLinkClick($event, '/account')">{{ t('nav.account') }}</a>
             </el-dropdown-item>
-            <el-dropdown-item command="keys">
+            <el-dropdown-item v-if="!contestant" command="keys">
               <a :href="href('/api-keys')" class="dropdown-link"
                 @click="onMenuLinkClick($event, '/api-keys')">{{ t('nav.apiKeys') }}</a>
             </el-dropdown-item>

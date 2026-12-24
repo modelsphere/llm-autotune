@@ -14,11 +14,11 @@ from app.plugin_api import (
     get_principal,
     now,
     parse_recipe,
-    preflight_machine_pool,
+    preflight_pool,
     record_config,
     record_event,
     require_admin_principal,
-    resolve_pool_candidates,
+    resolve_placement_nodes,
 )
 from autotune_hub.public import (
     BaselineTrack,
@@ -26,7 +26,7 @@ from autotune_hub.public import (
     set_track_gate_for_arena,
     set_track_redlines_for_arena,
     submit_baseline_init_entry,
-    track_machines,
+    track_nodes,
     update_track_for_arena,
 )
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -148,10 +148,13 @@ async def add_track_to_tournament(
             )
 
         snap, rev, ref = sync.live_track_snapshot(session, track)
-        pool_id = h.resolve_pool_ref(
-            session, body.get("machine_pool_id") or body.get("machine_pool")
+        pool_id, pinned_node_ids = h.resolve_arena_placement(
+            session,
+            pool_ref=body.get("pool_id") if body.get("pool_id") is not None else body.get("pool"),
+            node_refs=body.get("pinned_node_ids") or body.get("nodes"),
+            parent_pool_id=t.pool_id,
+            parent_node_ids=list(t.pinned_node_ids or []) or None,
         )
-        pinned_machines = [str(m) for m in (body.get("pinned_machine_names") or [])]
         weight = float(body.get("weight", 1.0))
         if weight <= 0:
             raise ApiError(
@@ -187,8 +190,8 @@ async def add_track_to_tournament(
                 or (baseline_cfg.id if baseline_cfg else None)
             ),
             budget_override=dict(body.get("budget_override") or {}),
-            machine_pool_id=pool_id,
-            pinned_machine_names=pinned_machines,
+            pool_id=pool_id,
+            pinned_node_ids=pinned_node_ids,
             init_margin_points=float(body.get("init_margin_points", 2.0)),
             added_at=now(),
             synced_at=None if need_init else now(),
@@ -196,6 +199,7 @@ async def add_track_to_tournament(
         session.add(slot)
         session.flush()
         if not need_init:
+            sync.pin_target(session, slot)
             sync.schedule_backfill_for_slot(session, t, slot, trigger_reason="track_added")
         record_event(
             session,
@@ -257,15 +261,32 @@ async def update_track_slot(
             slot.status = st
         if "budget_override" in body and isinstance(body["budget_override"], dict):
             slot.budget_override = dict(body["budget_override"])
-        if "machine_pool_id" in body or "machine_pool" in body:
-            raw = (
-                body.get("machine_pool_id")
-                if "machine_pool_id" in body
-                else body.get("machine_pool")
+        if any(k in body for k in ("pool_id", "pool", "pinned_node_ids", "nodes")):
+            pool_ref = (
+                body.get("pool_id")
+                if "pool_id" in body
+                else body.get("pool")
+                if "pool" in body
+                else slot.pool_id
             )
-            slot.machine_pool_id = h.resolve_pool_ref(session, raw)
-        if "pinned_machine_names" in body and body["pinned_machine_names"] is not None:
-            slot.pinned_machine_names = [str(m) for m in body["pinned_machine_names"]]
+            node_refs = (
+                body.get("pinned_node_ids")
+                if "pinned_node_ids" in body
+                else body.get("nodes")
+                if "nodes" in body
+                else slot.pinned_node_ids
+            )
+            slot.pool_id, slot.pinned_node_ids = h.resolve_arena_placement(
+                session,
+                pool_ref=pool_ref,
+                node_refs=node_refs,
+                parent_pool_id=t.pool_id,
+                parent_node_ids=list(t.pinned_node_ids or []) or None,
+            )
+        if slot.status == TrackSlotStatus.ACTIVE.value and body.get("status") == "active":
+            if not slot.pinned_reference_measurement_id:
+                raise ApiError(409, "reference_required", "a baseline must be confirmed first")
+            sync.schedule_backfill_for_slot(session, t, slot, trigger_reason="track_resumed")
         return slot.id
 
     slot_id = await db.run_sync(_update)
@@ -320,6 +341,19 @@ async def edit_hub_track_from_tournament(
     before mutating the Hub Track; `dry_run=false` applies the Hub Track edit and runs
     Pin & Sync on this Tournament slot automatically.
     """
+    if not body or any(
+        k not in {"gate", "redlines", "update"} or not isinstance(v, dict) for k, v in body.items()
+    ):
+        raise ApiError(422, "invalid", "expected update, gate or redlines")
+    if "slug" in body.get("update", {}):
+        raise ApiError(422, "invalid", "a slot cannot rename its Hub track slug")
+    if "gate" in body:
+        gate = body["gate"].get("gate") or body["gate"]
+        if not isinstance(gate, dict) or not {"ttft_ms", "min_request_output_tps"} <= gate.keys():
+            raise ApiError(422, "invalid", "gate requires both TTFT and minimum output TPS")
+        body["gate"] = {"gate": gate, "confirm": body["gate"].get("confirm") is True}
+        if not dry_run and not body["gate"]["confirm"]:
+            raise ApiError(422, "invalid", "confirm the benchmark change before applying")
     if dry_run:
 
         def _preview(session: Session) -> dict[str, Any]:
@@ -330,11 +364,15 @@ async def edit_hub_track_from_tournament(
             ).first()
             if track is None:
                 raise ApiError(404, "not_found", f"no Hub track {track_slug!r}")
-            sim_snap = dict(slot.pinned_snapshot or {})
+            sim_snap, _, _ = sync.live_track_snapshot(session, track)
             if isinstance(body.get("update"), dict):
                 u = body["update"]
                 if "ranking_metric" in u and u["ranking_metric"] is not None:
                     sim_snap["ranking_metric"] = str(u["ranking_metric"])
+                if isinstance(u.get("metric_rules"), dict):
+                    sim_snap["evaluation"]["metrics"] = u["metric_rules"]
+                    rule = u["metric_rules"].get(sim_snap["ranking_metric"]) or {}
+                    sim_snap["direction"] = rule.get("direction") or sim_snap["direction"]
                 if "images" in u and u["images"] is not None:
                     sim_snap["images"] = sorted(
                         str(i.get("image") if isinstance(i, dict) else i) for i in u["images"]
@@ -347,19 +385,12 @@ async def edit_hub_track_from_tournament(
                 floors = dict(sim_snap.get("quality_floors") or {})
                 floors.update(body["redlines"].get("floors") or {})
                 sim_snap["quality_floors"] = floors
-            from autotune_hub.public import classify_track_diff
-
-            diff = classify_track_diff(dict(slot.pinned_snapshot or {}), sim_snap)
-            return {
-                "dry_run": True,
-                "track_slug": track_slug,
-                "impact": diff.impact,
-                "changed_fields": diff.changed_fields,
-                "reasons": diff.reasons,
-            }
+            return {**sync.preview_sync(session, t, slot, track, sim_snap), "dry_run": True}
 
         return await db.run_sync(_preview)
 
+    # Validate the slot before any Hub service commits its own changes.
+    await db.run_sync(lambda s: _slot_or_404(s, _tournament_or_404(s, slug).id, track_slug))
     try:
         if isinstance(body.get("update"), dict):
             await update_track_for_arena(db, principal, track_slug, body["update"])
@@ -367,6 +398,8 @@ async def edit_hub_track_from_tournament(
             await set_track_gate_for_arena(db, principal, track_slug, body["gate"])
         if isinstance(body.get("redlines"), dict):
             await set_track_redlines_for_arena(db, principal, track_slug, body["redlines"])
+    except ValueError as exc:
+        raise ApiError(422, "invalid", str(exc)) from exc
     except HTTPException as exc:
         raise ApiError(exc.status_code, "invalid", str(exc.detail)) from exc
 
@@ -377,6 +410,9 @@ async def edit_hub_track_from_tournament(
             select(BaselineTrack).where(BaselineTrack.slug == track_slug)
         ).first()
         assert track is not None
+        preview = sync.preview_sync(session, t, slot, track)
+        if preview["reference_required"]:
+            return {**preview, "dry_run": False, "applied": False}
         return {**sync.apply_sync(session, t, slot, track, actor=principal.actor), "dry_run": False}
 
     res = await db.run_sync(_sync)
@@ -402,33 +438,29 @@ async def preflight_track_slot(
         ).first()
         if track is None:
             raise ApiError(404, "not_found", f"no Hub track {track_slug!r}")
-        if slot.machine_pool_id:
-            machines = resolve_pool_candidates(
-                session, pool_id=slot.machine_pool_id, include_away=True
+        if slot.pool_id or slot.pinned_node_ids:
+            nodes = resolve_placement_nodes(
+                session,
+                pool_id=slot.pool_id,
+                node_ids=list(slot.pinned_node_ids or []) or None,
+                include_away=True,
             )
-        elif slot.pinned_machine_names:
-            machines = resolve_pool_candidates(
-                session, machine_names=list(slot.pinned_machine_names), include_away=True
-            )
-        elif t.machine_pool_id:
-            machines = resolve_pool_candidates(
-                session, pool_id=t.machine_pool_id, include_away=True
-            )
-        elif t.pinned_machine_names:
-            machines = resolve_pool_candidates(
-                session, machine_names=list(t.pinned_machine_names), include_away=True
+        elif t.pool_id or t.pinned_node_ids:
+            nodes = resolve_placement_nodes(
+                session,
+                pool_id=t.pool_id,
+                node_ids=list(t.pinned_node_ids or []) or None,
+                include_away=True,
             )
         else:
-            machines = track_machines(session, track, include_away=True)
+            nodes = track_nodes(session, track, include_away=True)
         budget = {**(t.budget or {}), **(slot.budget_override or {})}
         min_cards = int(budget.get("max_gpus") or 1)
         imgs = [str(i.get("image") or "") for i in (track.images or []) if isinstance(i, dict)]
-        return machines, track.model_path or "", imgs, min_cards
+        return nodes, track.model_path or "", imgs, min_cards
 
-    machines, model_path, imgs, min_cards = await db.run_sync(_load)
+    nodes, model_path, imgs, min_cards = await db.run_sync(_load)
     res = await anyio.to_thread.run_sync(
-        lambda: preflight_machine_pool(
-            machines, model_path=model_path, images=imgs, min_cards=min_cards
-        )
+        lambda: preflight_pool(nodes, model_path=model_path, images=imgs, min_cards=min_cards)
     )
     return {"tournament": slug, "track_slug": track_slug, **res}

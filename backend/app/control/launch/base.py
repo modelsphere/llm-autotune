@@ -30,6 +30,8 @@ class MachineInfo(BaseModel):
     ssh_user: str = "root"
     ssh_port: int = 22
     gpu_count: int = 8
+    # A platform CPU check can run on a GPU host without exposing its devices or weights.
+    cpu_only: bool = False
     gpu_type: str = ""
     # The address the ENGINE uses to reach this machine for inter-node traffic
     # (dist-init / NCCL), when that is not the same as `host` — `host` is the
@@ -85,7 +87,9 @@ class MachineInfo(BaseModel):
             nccl_ifname=getattr(machine, "nccl_ifname", "") or "",
             driver=machine.driver,
             cluster_id=getattr(machine, "cluster_id", None),
-            node_selector=machine.node_selector,
+            node_selector=getattr(machine, "effective_node_selector", None)
+            or getattr(machine, "node_selector", "")
+            or "",
         )
 
 

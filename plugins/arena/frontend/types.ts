@@ -51,7 +51,28 @@ export interface TournamentScoring {
   tie_breakers: string[]
 }
 
+export interface ArenaPool {
+  id: string
+  name: string
+  gpu_type: string
+  ready_count: number
+  node_count: number
+}
+
+export interface ArenaPoolPreflight {
+  ok: boolean
+  homogeneity_error: string
+  nodes: { node: string; ok: boolean; checks: { key: string; detail: string }[] }[]
+}
+
 export interface ArenaTrackSlot {
+  ranking_metric: string
+  metric_categories: Record<string, 'performance' | 'quality'>
+  metric_rules: Record<string, { category: 'performance' | 'quality'; min?: number; max?: number }>
+  sync_required: boolean
+  live_revision_id: string | null
+  target_id: number | null
+  target_revision: number | null
   id: number
   tournament_id: number
   track_slug: string
@@ -63,15 +84,24 @@ export interface ArenaTrackSlot {
   pinned_reference_measurement_id: number | null
   pinned_start_config_id: number | null
   budget_override: Record<string, unknown>
-  machine_pool_id: number | null
-  pinned_machine_names: string[]
+  pool_id: number | null
+  pinned_node_names: string[]
   init_submission_id: number | null
   init_error: string
   added_at: string | null
   synced_at: string | null
 }
 
+export interface EndpointLabel {
+  id: number
+  name: string
+  model: string
+}
+
 export interface ArenaTournament {
+  pool_name: string
+  hosting_endpoint?: EndpointLabel | null
+  fixed_endpoint?: EndpointLabel | null
   id: number
   slug: string
   name: string
@@ -82,8 +112,8 @@ export interface ArenaTournament {
   schedule: TournamentSchedule
   scoring: TournamentScoring
   pin_sync_policy: string
-  machine_pool_id: number | null
-  pinned_machine_names: string[]
+  pool_id: number | null
+  pinned_node_names: string[]
   track_count: number
   enrollment_count: number
   created_by: string
@@ -131,6 +161,8 @@ export interface ArenaRun {
   pinned_benchmark_hash: string
   trigger_reason: string
   final_config_id: number | null
+  scoring_revision_id: string
+  judged_objective: number | null
   raw_objective: number | null
   reference_value: number | null
   normalized_score: number | null
@@ -152,6 +184,7 @@ export interface LeaderboardTrackCell {
   workspace_id?: string | null
   final_config_id?: number | null
   feasible?: boolean
+  judged_objective?: number | null
   raw_objective?: number | null
   reference_value?: number | null
   ratio?: number | null
@@ -159,6 +192,9 @@ export interface LeaderboardTrackCell {
   track_rank?: number | null
   gpu_hours?: number
   llm_cost_usd?: number
+  hub_handoff_status?: string
+  hub_entry_id?: number | null
+  error?: string
 }
 
 export interface LeaderboardRow {
@@ -239,9 +275,17 @@ export interface SyncPreview {
   changed_fields: string[]
   reasons: string[]
   affected_runs: number
+  reference_required?: boolean
   scheduled_reruns: number
   rejudged_runs?: number
   invalidated_runs?: number
+}
+
+export interface RegistrationQuota {
+  enabled: boolean
+  max_agent_kinds_per_user: number
+  max_versions_per_kind: number
+  versions_by_kind: Record<string, number>
 }
 
 export interface RegisteredAgent {
@@ -265,6 +309,7 @@ export interface SmokeCheckStep {
 }
 
 export interface SmokeCheckItem {
+  tournament_slug: string | null
   id: number
   agent_kind: string
   agent_version: string

@@ -26,9 +26,10 @@ from app.plugin_api import (
     Candidate,
     ConfigRecord,
     Job,
-    Machine,
     MachineInfo,
-    MachinePool,
+    Node,
+    PlacementRefused,
+    Pool,
     Principal,
     Recipe,
     Run,
@@ -45,8 +46,8 @@ from app.plugin_api import (
     recipe_warnings,
     record_event,
     require_admin_principal,
+    resolve_placement,
     run_recipe,
-    validate_homogeneous_machines,
 )
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -162,6 +163,8 @@ def _rank_rules(track: BaselineTrack) -> dict[str, Any]:
         "quality_floors": dict(track.quality_floors or {}),
         "reference_measurement_id": (track.reference or {}).get("measurement_id"),
         "columns": list(track.board_columns or []),
+        "metric_rules": track.metric_rules,
+        "direction": track.metric_rules.get(track.ranking_metric, {}).get("direction"),
     }
 
 
@@ -252,6 +255,12 @@ def _bind(snapshot: dict[str, Any]) -> dict[str, Any]:
                 slug=doc["slug"], yaml_text=to_yaml(doc), track_id=snapshot["id"]
             )
             binding.notes.extend(applied)
+        if snapshot["bind_benchmark_slug"] or binding.adopted:
+            binding.document = binder.verified_export(
+                binding.slug, binding.benchmark_id, binding.config_hash
+            )
+        else:
+            binding.document = doc
         return {"ok": True, "binding": binding}
     except (TemplateError, BindingError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -323,6 +332,7 @@ def _apply_binding(track: BaselineTrack, outcome: dict[str, Any]) -> None:
         track.benchmark_config_hashes = []
         track.quality_floors = {}
         track.reference = {}
+    track.benchmark_snapshot = binding.document
     track.benchmark_slug = binding.slug
     track.benchmark_id = binding.benchmark_id
     track.benchmark_config_hash = binding.config_hash
@@ -379,42 +389,51 @@ async def _stats(session: AsyncSession, tracks: list[BaselineTrack]) -> dict[int
     return counts
 
 
-async def _pinnable(session: AsyncSession, machine_id: int, gpu_type: str) -> Machine:
-    """The machine a track may be pinned to: registered, and of the track's
-    card type — a pin to the wrong card type would queue every entry forever."""
-    machine = await session.get(Machine, machine_id)
-    if machine is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no machine with id {machine_id}")
-    if machine.gpu_type != gpu_type:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"{machine.name} has {machine.gpu_type or 'unset'} cards, not {gpu_type}; "
-            "a track can only be pinned to a machine of its own card type",
-        )
-    return machine
+async def _validate_track_placement(
+    session: AsyncSession,
+    pool_id: int | None,
+    pinned_node_ids: list[int] | None,
+    gpu_type: str,
+) -> tuple[int | None, list[int]]:
+    """Validate unified `{pool_id, pinned_node_ids}` against strict containment and GPU type."""
+    clean_pool = pool_id if pool_id and pool_id > 0 else None
+    clean_nodes = [int(i) for i in (pinned_node_ids or []) if int(i) > 0]
+    if clean_pool is None and not clean_nodes:
+        return None, []
 
-
-async def _pinnable_pool(session: AsyncSession, pool_id: int, gpu_type: str) -> MachinePool:
-    pool = await session.get(MachinePool, pool_id)
-    if pool is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no machine pool with id {pool_id}")
-    if pool.gpu_type and pool.gpu_type != gpu_type:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"pool {pool.name!r} has {pool.gpu_type} cards, not {gpu_type}",
-        )
-    return pool
-
-
-async def _pinnable_list(session: AsyncSession, machine_ids: list[int], gpu_type: str) -> list[int]:
-    deduped = list(dict.fromkeys(int(i) for i in machine_ids if int(i) > 0))
-    machines = [await _pinnable(session, mid, gpu_type) for mid in deduped]
-    if machines:
+    def _check(sync):
         try:
-            validate_homogeneous_machines(machines, expected_gpu_type=gpu_type)
-        except ValueError as exc:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    return deduped
+            pool, nodes = resolve_placement(
+                sync, pool_ref=clean_pool, node_refs=clean_nodes, allow_empty=True
+            )
+        except PlacementRefused as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        if pool is not None and pool.gpu_type and pool.gpu_type != gpu_type:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"pool {pool.name!r} has {pool.gpu_type} cards, not {gpu_type}",
+            )
+        return (pool.id if pool is not None else None), [n.id for n in nodes]
+
+    return await session.run_sync(_check)
+
+
+def _validate_metric_rules(document: dict, floors: dict, rules: dict) -> None:
+    from autotune_hub.revisions import metric_keys
+
+    declared = set(metric_keys(document))
+    for key, rule in rules.items():
+        if len(key) > 160 or key not in declared:
+            raise HTTPException(422, f"Unknown metric in the bound benchmark: {key}")
+        floor = floors.get(key)
+        if floor is not None and ((rule.min is not None and rule.min < floor)
+                                  or (rule.max is not None and rule.max < floor)):
+            raise HTTPException(422, f"{key} conflicts with the confirmed floor {floor}")
+
+
+def _set_metric_rules(track: BaselineTrack, rules: dict) -> None:
+    _validate_metric_rules(track.benchmark_snapshot, track.quality_floors, rules)
+    track.metric_rules = {k: v.model_dump(exclude_none=True) for k, v in rules.items()}
 
 
 async def _track_out(
@@ -423,19 +442,22 @@ async def _track_out(
     stats: dict | None = None,
 ) -> BaselineTrackOut:
     stats = stats or {}
-    pinned = ""
-    if track.pinned_machine_id:
-        m = await session.get(Machine, track.pinned_machine_id)
-        pinned = m.name if m else f"#{track.pinned_machine_id} (deleted)"
     pool_name = ""
-    if track.machine_pool_id:
-        p = await session.get(MachinePool, track.machine_pool_id)
-        pool_name = p.name if p else f"#{track.machine_pool_id} (deleted)"
+    if track.pool_id:
+        p = await session.get(Pool, track.pool_id)
+        pool_name = p.name if p else f"#{track.pool_id} (deleted)"
+    node_ids = [int(i) for i in (track.pinned_node_ids or [])]
+    node_names: list[str] = []
+    if node_ids:
+        rows = (await session.execute(select(Node).where(Node.id.in_(node_ids)))).scalars().all()
+        by_id = {n.id: n.name for n in rows}
+        node_names = [by_id[i] for i in node_ids if i in by_id]
     return BaselineTrackOut.model_validate(track).model_copy(
         update={
-            "pinned_machine_name": pinned,
-            "machine_pool_name": pool_name,
-            "pinned_machine_ids": list(track.pinned_machine_ids or []),
+            "pool_name": pool_name,
+            "benchmark_captured": bool(track.benchmark_snapshot),
+            "pinned_node_ids": node_ids,
+            "pinned_node_names": node_names,
             "hf_model_id": track.model_name if is_hf_model_id(track.model_name) else "",
             "gate_text": gate_of(track).describe() or "Benchmark redlines",
             "entry_count": stats.get("entry_count", 0),
@@ -473,11 +495,13 @@ async def pinnable_machines(
     _: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
-    """Minimal machine selector list for track pinning (admins only; no hosts or credentials)."""
     rows = (
-        await session.execute(select(Machine).order_by(Machine.name, Machine.id))
+        await session.execute(select(Node).order_by(Node.name, Node.id))
     ).scalars().all()
-    return [{"id": m.id, "name": m.name, "gpu_type": m.gpu_type or ""} for m in rows]
+    return [
+        {"id": n.id, "name": n.name, "pool_id": n.pool_id, "gpu_type": n.gpu_type or ""}
+        for n in rows
+    ]
 
 
 @router.get("/card-types")
@@ -619,11 +643,9 @@ async def create_track(
             load_template(body.template, custom)
         except TemplateError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    if body.pinned_machine_id:
-        await _pinnable(session, body.pinned_machine_id, body.gpu_type)
-    if body.machine_pool_id:
-        await _pinnable_pool(session, body.machine_pool_id, body.gpu_type)
-    pinned_ids = await _pinnable_list(session, body.pinned_machine_ids, body.gpu_type)
+    pool_id, pinned_node_ids = await _validate_track_placement(
+        session, body.pool_id, body.pinned_node_ids, body.gpu_type
+    )
 
     gate = body.gate.model_dump()
     ranking_metric = body.ranking_metric.strip()
@@ -643,9 +665,8 @@ async def create_track(
         model_path=body.model_path,
         precision=body.precision,
         gpu_type=body.gpu_type,
-        pinned_machine_id=body.pinned_machine_id or None,
-        machine_pool_id=body.machine_pool_id or None,
-        pinned_machine_ids=pinned_ids,
+        pool_id=pool_id,
+        pinned_node_ids=pinned_node_ids,
         images=[i.model_dump() for i in body.images],
         allow_custom_image=body.allow_custom_image,
         slo=gate,
@@ -657,12 +678,17 @@ async def create_track(
         notes=body.notes,
         created_by=principal.user.id,
     )
+    if body.metric_rules and not body.bind_benchmark_slug:
+        # Validate before creating the remote benchmark. Never publish the seed as the binding.
+        _validate_metric_rules(load_template(body.template, custom), {}, body.metric_rules)
     session.add(track)
     await session.flush()
 
     outcome = await anyio.to_thread.run_sync(_bind, _snapshot(
         track, body.bind_benchmark_slug, custom=await saved_templates(session)))
     _apply_binding(track, outcome)
+    if body.metric_rules:
+        _set_metric_rules(track, body.metric_rules)
     await _sync_contest(session, track)
     record_event(
         session,
@@ -904,21 +930,21 @@ async def update_track(
         track.cookbook_url = body.cookbook_url.strip()
     if body.notes is not None:
         track.notes = body.notes
+    if body.metric_rules is not None:
+        _set_metric_rules(track, body.metric_rules)
     if body.board_columns is not None:
         track.board_columns = [c.model_dump() for c in body.board_columns]
-    if body.pinned_machine_id is not None:
-        # 0 clears. A pin only ever narrows placement to one machine; queued
-        # entries pick it up on their next tick, running ones are untouched.
-        if body.pinned_machine_id:
-            await _pinnable(session, body.pinned_machine_id, track.gpu_type)
-        track.pinned_machine_id = body.pinned_machine_id or None
-    if body.machine_pool_id is not None:
-        if body.machine_pool_id:
-            await _pinnable_pool(session, body.machine_pool_id, track.gpu_type)
-        track.machine_pool_id = body.machine_pool_id or None
-    if body.pinned_machine_ids is not None:
-        track.pinned_machine_ids = await _pinnable_list(
-            session, body.pinned_machine_ids, track.gpu_type
+    if "pool_id" in body.model_fields_set or "pinned_node_ids" in body.model_fields_set:
+        next_pool = (
+            (body.pool_id or None) if "pool_id" in body.model_fields_set else track.pool_id
+        )
+        next_nodes = (
+            list(body.pinned_node_ids or [])
+            if "pinned_node_ids" in body.model_fields_set
+            else ([] if next_pool != track.pool_id else list(track.pinned_node_ids or []))
+        )
+        track.pool_id, track.pinned_node_ids = await _validate_track_placement(
+            session, next_pool, next_nodes, track.gpu_type
         )
     if body.contest_benchmark_id is not None:
         # 0 means unbind. Push either way — LLMBench holds the binding, so a
@@ -940,7 +966,8 @@ def _regate(snapshot: dict[str, Any]) -> dict[str, Any]:
             gate=Gate.from_dict(snapshot["slo"]),
             track_id=snapshot["id"],
         )
-        return {"ok": True, "config_hash": config_hash, "notes": notes}
+        return {"ok": True, "config_hash": config_hash, "notes": notes,
+                "document": getattr(binder, "written_document", {})}
     except (TemplateError, BindingError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1002,6 +1029,7 @@ async def set_track_gate(
         await session.rollback()
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
 
+    track.benchmark_snapshot = outcome.get("document", {})
     if unchanged:
         # Putting a hand-edited benchmark back: what it measures did not move,
         # so the hash it had (and its rows) stay comparable.
@@ -1038,7 +1066,8 @@ def _set_floors(snapshot: dict[str, Any]) -> dict[str, Any]:
             track_id=snapshot["id"],
             expected_config_hash=snapshot.get("expected_config_hash") or "",
         )
-        return {"ok": True, "config_hash": config_hash, "notes": notes}
+        return {"ok": True, "config_hash": config_hash, "notes": notes,
+                "document": getattr(binder, "written_document", {})}
     except BfclUptimeFloorError as exc:
         return {"ok": False, "error": str(exc), "status_code": status.HTTP_422_UNPROCESSABLE_ENTITY}
     except (TemplateError, BindingError) as exc:
@@ -1250,6 +1279,7 @@ async def confirm_reference(
     if not outcome["ok"]:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
 
+    track.benchmark_snapshot = outcome.get("document", {})
     _keep_hash_in_lineage(track, outcome["config_hash"])
     track.quality_floors = {**dict(track.quality_floors or {}), **wanted}
     reference = {
@@ -1341,6 +1371,7 @@ async def set_track_redlines(
         raise HTTPException(
             outcome.get("status_code", status.HTTP_502_BAD_GATEWAY), outcome["error"],
         )
+    track.benchmark_snapshot = outcome.get("document", {})
     _keep_hash_in_lineage(track, outcome["config_hash"])
     confirmed = dict(track.quality_floors or {})
     moved = {k: float(v) for k, v in body.floors.items() if k in confirmed}
@@ -1372,7 +1403,8 @@ def _set_params(snapshot: dict[str, Any]) -> dict[str, Any]:
             params=snapshot["params"],
             track_id=snapshot["id"],
         )
-        return {"ok": True, "config_hash": config_hash, "notes": notes}
+        return {"ok": True, "config_hash": config_hash, "notes": notes,
+                "document": getattr(binder, "written_document", {})}
     except (TemplateError, BindingError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1420,6 +1452,7 @@ async def set_track_params(
     )
     if not outcome["ok"]:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
+    track.benchmark_snapshot = outcome.get("document", {})
     if body.comparable:
         _keep_hash_in_lineage(track, outcome["config_hash"])
     else:
@@ -1652,6 +1685,7 @@ async def params_rollout(
             ))
             stopped_at = track.slug
             break
+        track.benchmark_snapshot = outcome.get("document", {})
         if body.comparable:
             _keep_hash_in_lineage(track, outcome["config_hash"])
         else:
@@ -2037,9 +2071,9 @@ async def _run_config(session: AsyncSession, run_id: int) -> _RunConfig:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no run {run_id} on record")
     snap = run.env_snapshot or {}
     card = snap.get("card_type") or snap.get("machine_gpu_type") or ""
-    if not card and run.machine_id:
-        machine = await session.get(Machine, run.machine_id)
-        card = machine.gpu_type if machine is not None else ""
+    if not card and run.node_id:
+        node = await session.get(Node, run.node_id)
+        card = node.gpu_type if node is not None else ""
     if job is not None:
         record = await session.get(ConfigRecord, job.config_id)
         recipe = Recipe.model_validate(record.recipe or {})
@@ -2063,12 +2097,12 @@ def _same_weights(a: str, b: str) -> bool:
 
 
 def _launches_recipes(sync, track: BaselineTrack) -> bool:
-    """Whether a machine of the track's card type is on an LLMService cluster:
-    the only place a recipe runs as written."""
     from autotune_hub.orchestrator.queue import runs_recipes
 
-    machines = sync.scalars(select(Machine).where(Machine.gpu_type == track.gpu_type)).all()
-    return any(runs_recipes(sync, m) for m in machines)
+    nodes = sync.scalars(
+        select(Node).join(Pool, Pool.id == Node.pool_id).where(Pool.gpu_type == track.gpu_type)
+    ).all()
+    return any(runs_recipes(sync, n) for n in nodes)
 
 
 @router.get("/runs/{run_id}/tracks", response_model=list[RunTrackOption])
@@ -2206,28 +2240,31 @@ async def check_weights_now(
     path, asked of each machine now (a k8s machine probes its nodes, which can
     take a minute). Writes nothing."""
     gpu_type = coerce_gpu_type(body.gpu_type) or body.gpu_type
-    machines = (await session.execute(
-        select(Machine).where(Machine.gpu_type == gpu_type).order_by(Machine.id)
+    nodes = (await session.execute(
+        select(Node)
+        .join(Pool, Pool.id == Node.pool_id)
+        .where(Pool.gpu_type == gpu_type)
+        .order_by(Node.id)
     )).scalars().all()
 
-    async def one(machine: Machine) -> MachineWeights:
-        nodes = await anyio.to_thread.run_sync(
-            hub_weights.probe, MachineInfo.of(machine), machine.driver or "",
-            machine.cluster_id, body.image, body.model_path.strip(),
+    async def one(node: Node) -> MachineWeights:
+        probe_nodes = await anyio.to_thread.run_sync(
+            hub_weights.probe, MachineInfo.of(node), node.driver or "",
+            node.cluster_id, body.image, body.model_path.strip(),
         )
-        present = hub_weights.summarize(nodes)
+        present = hub_weights.summarize(probe_nodes)
         state = {True: "present", False: "absent"}.get(present, "unknown")
-        return MachineWeights(machine_id=machine.id, machine=machine.name, state=state,
-                              nodes=[WeightsNode(**n) for n in nodes])
+        return MachineWeights(machine_id=node.id, machine=node.name, state=state,
+                              nodes=[WeightsNode(**n) for n in probe_nodes])
 
     results: list[MachineWeights] = []
 
-    async def collect(machine: Machine) -> None:
-        results.append(await one(machine))
+    async def collect(node: Node) -> None:
+        results.append(await one(node))
 
     async with anyio.create_task_group() as group:
-        for machine in machines:
-            group.start_soon(collect, machine)
+        for node in nodes:
+            group.start_soon(collect, node)
     return sorted(results, key=lambda r: r.machine_id)
 
 
@@ -2246,13 +2283,13 @@ def _check(key: str, label: str, status: str, detail: str = "", hint: str = "",
             "group": group}
 
 
-def _weights_check(sync, track: BaselineTrack, machine: Machine, per_node: int,
+def _weights_check(sync, track: BaselineTrack, node: Node, per_node: int,
                    group: str) -> dict[str, Any]:
-    found = hub_weights.verdict(sync, track, machine)
-    row = hub_weights.row_of(sync, track, machine)
+    found = hub_weights.verdict(sync, track, node)
+    row = hub_weights.row_of(sync, track, node)
     nodes = list(row.nodes or []) if row is not None else []
     label = "Weights"
-    key = f"weights:{machine.id}"
+    key = f"weights:{node.id}"
 
     def node_line(n: dict) -> str:
         cards = n.get("cards")
@@ -2281,7 +2318,7 @@ def _weights_check(sync, track: BaselineTrack, machine: Machine, per_node: int,
     return _check(key, label, "pass", lines or "here", group=group)
 
 
-def _render_check(recipe_dict: dict, machine: Machine, model_path: str) -> dict[str, Any]:
+def _render_check(recipe_dict: dict, machine: Node, model_path: str) -> dict[str, Any]:
     """The LLMService a run would create on the machine's cluster: the
     cluster's layer composed onto the recipe, and the platform's launch checks
     on the result (cards named twice, a chart too old for the cluster's card
@@ -2322,7 +2359,7 @@ def _benchmark_check(track: BaselineTrack) -> dict[str, Any]:
     return {**found.as_dict(), "group": ""}
 
 
-def _node_checks(machine: Machine, image: str, model_path: str, cards: int,
+def _node_checks(machine: Node, image: str, model_path: str, cards: int,
                  port: int) -> list[dict[str, Any]]:
     """Run the platform preflight. An empty model_path skips a mount already
     checked by the Hub's per-node probe, without skipping the image pull."""
@@ -2420,22 +2457,19 @@ async def preflight_entry(
         await start("benchmark", "Benchmark")
         await step(await anyio.to_thread.run_sync(_benchmark_check, track))
 
-        # -- the machines it could use
-        def candidates(sync) -> list[Machine]:
-            machines = hub_weights.machines_for(sync, track, away=True)
-            if track.pinned_machine_id:
-                machines = [m for m in machines if m.id == track.pinned_machine_id]
-            return machines
+        # -- the nodes it could use
+        def candidates(sync) -> list[Node]:
+            return hub_weights.machines_for(sync, track, away=True)
 
         machines = await session.run_sync(candidates)
         if not machines:
-            await step(_check("machines", "Machines", "fail",
-                              f"no {track.gpu_type} machine is registered"
-                              + (f" (the track is pinned to #{track.pinned_machine_id})"
-                                 if track.pinned_machine_id else "")))
+            await step(_check("machines", "Nodes", "fail",
+                              f"no {track.gpu_type} node is registered"
+                              + (f" (the track is pinned to pool #{track.pool_id})"
+                                 if track.pool_id else "")))
             return done([])
 
-        def readiness(sync, machine: Machine) -> tuple[dict, dict]:
+        def readiness(sync, machine: Node) -> tuple[dict, dict]:
             from autotune_hub.orchestrator.controller import machine_unusable
 
             probe_sub = BaselineSubmission(
@@ -2453,7 +2487,7 @@ async def preflight_entry(
                           else f"{per_node} free now", group=machine.name)
             return ready, free
 
-        async def one(machine: Machine, runs_on: list[str]) -> None:
+        async def one(machine: Node, runs_on: list[str]) -> None:
             mine: list[dict] = []
             async with lock:
                 ready, free = await session.run_sync(lambda sync: readiness(sync, machine))
@@ -2478,7 +2512,7 @@ async def preflight_entry(
                     def write(sync):
                         hub_weights.record(
                             sync, track.id, machine.id, track.model_path, nodes,
-                            node_selector=machine.node_selector or "",
+                            node_selector=machine.effective_node_selector,
                         )
                         sync.flush()
                         return _weights_check(sync, track, machine, per_node, machine.name)

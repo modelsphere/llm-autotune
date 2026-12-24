@@ -377,18 +377,19 @@ def _register_local_cluster(engine) -> None:
     """
     from sqlalchemy.orm import Session
 
-    from app.db.models import Cluster, Machine, MachineState
+    from app.db.models import Cluster, Node, NodeState, Pool
 
     settings = get_settings()
     if not (settings.auto_register_cluster and settings.k8s_in_cluster):
         return
     try:
         with Session(engine) as session:
-            if (session.query(Machine.id).first() is not None
+            if (session.query(Node.id).first() is not None
                     or session.query(Cluster.id).first() is not None):
                 return
             cluster = Cluster(
                 name=settings.local_cluster_name,
+                driver="k8s",
                 notes="The cluster AutoTune runs in, registered automatically on an empty install.",
                 api_mode="client",
                 in_cluster=True,
@@ -418,18 +419,24 @@ def _register_local_cluster(engine) -> None:
             session.add(cluster)
             session.flush()
             if settings.auto_register_machine:
+                pool = Pool(
+                    cluster_id=cluster.id,
+                    name=f"{settings.local_cluster_name}-default",
+                    gpu_type="",
+                    description="Default pool registered automatically on an empty install.",
+                )
+                session.add(pool)
+                session.flush()
                 session.add(
-                    Machine(
+                    Node(
+                        pool_id=pool.id,
                         name="local-cluster",
-                        host="",  # k8s placement is by selector, never by address
-                        driver="k8s",
-                        cluster_id=cluster.id,
-                        gpu_count=0,  # filled by the capacity probe
-                        state=MachineState.AWAY.value,
+                        host="",
+                        gpu_count=0,
+                        state=NodeState.AWAY.value,
                         notes=(
                             "Every node of the cluster this release runs in, registered "
-                            "automatically on an empty install. Probe it from the Resources "
-                            "page to fill in its GPUs, then mark it available."
+                            "automatically on an empty install."
                         ),
                     )
                 )

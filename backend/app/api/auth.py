@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import (
     Principal,
+    contestant_access,
     create_token,
     get_current_user,
     get_principal,
@@ -39,6 +40,10 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(get_as
     user_count = (await session.execute(select(func.count(User.id)))).scalar_one()
     # The first account is always allowed: it is the admin of an install that
     # was given no admin password.
+    limited = get_settings().contestant_signup
+    admins = select(User.id).where(User.role == UserRole.ADMIN.value)
+    if limited and not await session.scalar(admins):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "provision an administrator before signup")
     if user_count and not get_settings().allow_signup:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "accounts on this platform are added by an admin")
@@ -50,7 +55,8 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(get_as
     user = User(
         username=body.username,
         password_hash=hash_password(body.password),
-        role=UserRole.ADMIN.value if user_count == 0 else UserRole.USER.value,
+        role=(UserRole.CONTESTANT.value if limited else
+              UserRole.ADMIN.value if user_count == 0 else UserRole.USER.value),
     )
     session.add(user)
     await session.commit()
@@ -72,6 +78,7 @@ def _me_out(user: User) -> UserOut:
 
 
 @router.get("/me", response_model=UserOut)
+@contestant_access
 async def me(principal: Principal = Depends(get_principal)):
     """Who is calling: a signed-in browser, or the owner of an API key — so
     `curl -H 'X-API-Key: …' /api/auth/me` is the way to check a key works."""
@@ -113,6 +120,7 @@ async def clear_contributor(
 
 
 @router.post("/password", response_model=TokenResponse)
+@contestant_access
 async def change_password(
     body: PasswordChange,
     user: User = Depends(get_current_user),
@@ -152,8 +160,8 @@ async def add_user(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Add an account. The way in when sign-up is off."""
-    if body.role not in (UserRole.ADMIN.value, UserRole.USER.value):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "role must be admin|user")
+    if body.role not in {r.value for r in UserRole}:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown account role")
     username = body.username.strip()
     exists = (
         await session.execute(select(User).where(User.username == username))
@@ -183,8 +191,8 @@ async def set_role(
     editing the database, and the machine-lease and API-key surfaces are
     admin-gated.
     """
-    if body.role not in (UserRole.ADMIN.value, UserRole.USER.value):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "role must be admin|user")
+    if body.role not in {r.value for r in UserRole}:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "unknown account role")
     target = await session.get(User, user_id)
     if target is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such user")
