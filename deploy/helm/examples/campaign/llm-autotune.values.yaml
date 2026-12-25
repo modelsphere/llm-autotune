@@ -1,5 +1,4 @@
-# Public Campaign deployment, release llm-autotune in namespace tuning.
-# These UI links assume the two local port-forwards in the guide.
+# Release llm-autotune, namespace tuning. See docs/helm-install.zh-CN.md.
 allowSignup: false
 publicUiUrl: http://127.0.0.1:8080
 publicApiUrl: http://llm-autotune-api.tuning:8000
@@ -14,10 +13,33 @@ llmbench:
     name: llm-bench
     key: SERVICE_API_KEY
   benchmarkSlug: autotune-screen-v1
+  # If collecting traffic, use the address reachable from the Bench pods.
+  # victoriaLogsUrl: http://victorialogs.logging:9428
 
-# Complete logs require a shared filesystem. Keep log tails in Postgres.
-runLogs:
-  enabled: false
-# Register a scoped GPU cluster separately, or enable in-cluster RBAC explicitly.
+# Set inCluster to true for Campaigns on this cluster. Create tuning-runs first.
+# On a shared cluster choose a node or pool with access to the model weights.
 gpuCluster:
   inCluster: false
+  namespace: tuning-runs
+  autoRegister: true
+  autoRegisterMachine: true
+  workloadKind: llmservice
+  endpoint: dns
+  nodeSelector: ""  # e.g. kubernetes.io/hostname=gpu-node-01
+  runtimeClass: nvidia  # set to "" if the default runtime already supports GPUs
+  engineCharts:
+    repo: https://modelsphere.github.io/helm-charts
+
+postgresql:
+  storage:
+    storageClass: ""  # default RWO class
+runLogs:
+  enabled: false
+  storageClass: ""  # RWX class for complete logs
+
+# Optional Console proxy credential. Only store a Secret reference here.
+# consoleApiKey:
+#   createUser: true
+#   username: pocproxy
+#   existingSecret: autotune-console-proxy
+#   key: AUTOTUNE_TOKEN

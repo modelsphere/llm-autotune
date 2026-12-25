@@ -1,9 +1,9 @@
 # Deploying LLM AutoTune
 
-[Campaign PoC 双平台 Helm 安装与验收（中文）](helm-install.zh-CN.md)
+[Campaign PoC 双平台 Helm 安装与配置（中文）](helm-install.zh-CN.md)
 
 For a versioned PoC or development build, use the [preview chart](../deploy/helm/PREVIEWS.md).
-See [paired installation](../deploy/helm/examples/campaign/README.md) for the LLMBench values and installation order.
+The [paired values](../deploy/helm/examples/campaign/) configure the connection to LLMBench.
 
 One Helm chart deploys the API, the orchestrator worker, the UI and
 Postgres. Most values follow from two questions: where the GPUs are, and what

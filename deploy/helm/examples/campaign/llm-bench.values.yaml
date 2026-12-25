@@ -1,10 +1,10 @@
-# Public Campaign deployment, release llm-bench in namespace tuning.
-# Keep the generated service key on upgrades. No keys belong in this file.
+# Release llm-bench, namespace tuning. See docs/helm-install.zh-CN.md.
 secrets:
   serviceAccount: true
   serviceUsername: autotune
+  # Optional external service key. Point AutoTune llmbench.apiKeySecret to the same field.
+  # serviceApiKeySecret: {name: bench-service, key: SERVICE_API_KEY}
 
-# Start small for acceptance. Increase replicas and processes for load tests.
 replicaCount:
   worker: 1
 app:
@@ -12,11 +12,28 @@ app:
     enablePtrace: false
     processes: 2
     threads: 1
-
 service:
   frontend:
     type: ClusterIP
 
-# In a dedicated namespace, drain before deleting Redis and PostgreSQL.
+postgres:
+  persistence:
+    storageClass: ""  # default RWO class
+# The built-in samples need no PVC. Enable shared storage for uploaded datasets.
+datasets:
+  enabled: false
+  accessMode: ReadWriteMany
+  storageClass: ""
+datasetBuilder:
+  enabled: false  # collecting new samples also requires datasets.enabled
+
+# Requires namespaced RBAC and network access to the Kubernetes API.
 uninstall:
   drainWorkers: true
+
+# Optional Console benchmark reader. Use a separate ordinary account.
+# consoleApiKey:
+#   createUser: true
+#   username: pocreader
+#   existingSecret: autotune-llmbench-read
+#   key: LLMBENCH_READ_API_KEY
