@@ -2448,6 +2448,14 @@ class K8sDriver(DeploymentDriver):
             # node can hold the weights and none of the cards.
             resource = self.card_request_resource()
             cards = {_node_name(n): _node_gpu_count(n, resource) for n in listed}
+        except K8sForbidden as exc:
+            # A namespace-scoped account may lack cluster-wide node visibility.
+            # The scheduler can still verify a mount on an exact hostname. Never
+            # extrapolate from a random pool member, or infer its GPU capacity.
+            pinned_host = _node_selector_pairs(selector, self.settings).get(HOSTNAME_LABEL)
+            if not pinned_host:
+                return unknown(f"could not read the machine's nodes: {str(exc)[:300]}")
+            names, cards = [pinned_host], {}
         except Exception as exc:  # noqa: BLE001 — a probe reports, never raises
             return unknown(f"could not read the machine's nodes: {str(exc)[:300]}")
         if not names:

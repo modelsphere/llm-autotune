@@ -288,7 +288,8 @@ class KubectlApi(K8sApi):
                 or "Error from server (NotFound)" in result.stderr
             ):
                 raise HamiInventoryMissing(result.stderr.strip())
-            raise K8sError(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
+            error = K8sForbidden if "Error from server (Forbidden)" in result.stderr else K8sError
+            raise error(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
         try:
             return json.loads(result.stdout).get("items", [])
         except (json.JSONDecodeError, AttributeError):
@@ -706,7 +707,8 @@ class ClientApi(K8sApi):
         except self._ApiException as exc:
             if resource == HAMI_DEVICES and exc.status == 404:
                 raise HamiInventoryMissing(exc.reason) from exc
-            raise K8sError(f"client list {resource} failed: {exc.reason}") from exc
+            error = K8sForbidden if exc.status == 403 else K8sError
+            raise error(f"client list {resource} failed: {exc.reason}") from exc
         return [self._sanitize(item) for item in resp.items]
 
     def list_cluster_pods(self) -> list[dict]:
