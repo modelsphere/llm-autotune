@@ -231,6 +231,7 @@ def test_a_retry_adopts_the_benchmark_made_earlier_for_this_track_and_finishes_l
                                   "description": f"ours [{marker_for(7)}]"}})
     binding = _create(fake)
     assert binding.adopted and binding.locked and binding.benchmark_id == 5
+    assert binding.document["description"] == fake.benchmarks["bh-t"]["description"]
     assert fake.benchmarks["bh-t"]["is_locked"] is True
 
 
@@ -366,6 +367,28 @@ def _quality_bench(locked=True):
                                  "min_val": 0.6, "max_val": None}]},
         ],
     }
+
+
+def test_replacing_the_gate_does_not_copy_an_old_slo_into_the_new_description():
+    from autotune_hub.templates import Gate
+
+    original = _quality_bench()
+    old_text = f"Gate: TTFT p50 ≤ 60000 ms, ≥ 1 tok/s per request. [{marker_for(7)}]"
+    original["description"] = old_text
+    fake = FakeLLMBench(existing={"bh-t": original})
+    binder = binder_over(fake)
+    binder.reapply_gate(
+        slug="bh-t", track_id=7,
+        gate=Gate(ttft_ms=5500, ttft_percentile="p50", min_request_output_tps=1),
+    )
+    created = fake.benchmarks[binder.written_binding.slug]
+    assert created["export_modules"][0]["params"]["slo_max_ttft_ms"] == 5500
+    assert "TTFT" not in created["description"] and "per request" not in created["description"]
+    assert f"[{marker_for(7)}]" in created["description"]
+    assert binder.written_binding.document["description"] == created["description"]
+    assert fake.benchmarks["bh-t"]["description"] == old_text
+    assert fake.benchmarks["bh-t"]["export_modules"][0]["params"]["slo_max_ttft_ms"] == 60000
+    assert fake.benchmarks["bh-t"]["is_locked"]
 
 
 def test_set_floors_publishes_a_sibling_without_unlocking_the_original():

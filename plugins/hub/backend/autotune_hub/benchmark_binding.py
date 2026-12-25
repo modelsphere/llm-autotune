@@ -96,11 +96,13 @@ def marker_for(track_id: int) -> str:
     return f"{MARKER_PREFIX}{track_id}"
 
 
-def description_for(track_id: int, track_name: str, gate_text: str) -> str:
+def description_for(track_id: int) -> str:
+    # Track titles, rule versions and the scope of a rate can all change
+    # independently of a sealed benchmark. Keep this ownership marker stable.
     return (
-        f"Created by the autotune platform for Baseline Hub track #{track_id} "
-        f"({track_name}). Gate: {gate_text}. Managed by the platform, locked on "
-        f"creation — do not edit by hand. [{marker_for(track_id)}]"
+        f"Managed by Baseline Hub for track #{track_id}. "
+        "See the module parameters for the workload and the track revision for scoring. "
+        f"[{marker_for(track_id)}]"
     )
 
 
@@ -393,6 +395,7 @@ class BenchmarkBinder:
             raise BindingRefused("LLMBench returned an unexpected benchmark owner or slug")
         if bench.get("measurement_only", False) is not only:
             raise BindingRefused("LLMBench returned a different measurement mode")
+        document = wanted
         if adopted:
             current = self.verified_export(slug, bench["id"], bench.get("config_hash") or "")
             if (not current or current.get("measurement_only", False) is not only
@@ -401,6 +404,8 @@ class BenchmarkBinder:
                     or [_module_update(m) for m in current["modules"]]
                     != [_module_update(m) for m in wanted["modules"]]):
                 raise BindingRefused("Existing benchmark has a different definition")
+            # A retry may cross a deployment. Retain the actual sealed metadata.
+            document = current
         sealed = self._seal(bench, preview_digest=preview_digest)
         locked = True
         notes = ["adopted the benchmark created earlier for this track"] if adopted else []
@@ -412,7 +417,7 @@ class BenchmarkBinder:
             status=bench.get("status") or "",
             managed=True,
             adopted=adopted,
-            document=wanted,
+            document=document,
             digest=sealed["sealed_digest"],
             metric_catalog=_catalog(sealed),
             notes=notes,
@@ -554,6 +559,7 @@ class BenchmarkBinder:
         version = str(doc.get("version") or "0").removeprefix("v")
         number = int(version) + 1 if version.isdecimal() else 1
         doc["version"] = f"v{number}"
+        doc["description"] = description_for(track_id)
         suffix = hashlib.sha256(json.dumps(
             [bench["id"], bench["config_hash"], doc["modules"]], sort_keys=True,
         ).encode()).hexdigest()[:12]

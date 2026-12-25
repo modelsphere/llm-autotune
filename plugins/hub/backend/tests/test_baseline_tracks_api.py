@@ -306,6 +306,7 @@ async def test_only_admins_open_tracks_and_the_benchmark_is_made_from_the_templa
     assert slug == "bh-qwen-a100" and track_id == track["id"]
     assert "slo_max_ttft_ms: 60000.0" in yaml_text
     assert "slo_min_request_output_tps: 15.0" in yaml_text
+    assert "Gate:" not in yaml_text and "per request" not in yaml_text
     assert f"autotune-baseline-hub track:{track['id']}" in yaml_text
     # The default template is the sweep + the quality floor, and the floor
     # rides into the created benchmark untouched by the gate.

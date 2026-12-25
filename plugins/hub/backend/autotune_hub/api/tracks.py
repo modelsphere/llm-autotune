@@ -212,7 +212,6 @@ def _snapshot(
     return {
         "id": track.id,
         "slug": track.slug,
-        "name": track.name,
         "model_name": track.model_name,
         "gpu_type": track.gpu_type,
         "slo": dict(track.slo or {}),
@@ -250,7 +249,7 @@ def _render_template(binder, snapshot):
         load_template(snapshot["template"], snapshot.get("custom")),
         slug=base,
         name=f"Baseline Hub · {snapshot['model_name']} on {snapshot['gpu_type']}",
-        description=description_for(snapshot["id"], snapshot["name"], gate.describe()),
+        description=description_for(snapshot["id"]),
         gate=gate,
     )
     if not snapshot.get("external_contest"):
