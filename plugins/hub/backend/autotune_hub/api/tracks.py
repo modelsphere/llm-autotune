@@ -12,6 +12,7 @@ worker thread; the router only records its outcome on the track row.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -220,6 +221,8 @@ def _snapshot(
         "ranking_metric": track.ranking_metric,
         "bind_benchmark_slug": bind_benchmark_slug,
         "fresh_slug": fresh_slug,
+        "previous_version": track.benchmark_snapshot.get("version"),
+        "previous_revision": track.current_revision_id,
         "custom": dict(custom or {}),
     }
 
@@ -239,6 +242,39 @@ def _free_slug(binder: BenchmarkBinder, base: str) -> str:
     raise BindingError(f"no free benchmark slug near {base!r} — twenty are taken")
 
 
+def _render_template(binder, snapshot):
+    rules = {}
+    gate = Gate.from_dict(snapshot["slo"])
+    base = benchmark_slug_for(snapshot["slug"])
+    doc, applied = fill(
+        load_template(snapshot["template"], snapshot.get("custom")),
+        slug=base,
+        name=f"Baseline Hub · {snapshot['model_name']} on {snapshot['gpu_type']}",
+        description=description_for(snapshot["id"], snapshot["name"], gate.describe()),
+        gate=gate,
+    )
+    if not snapshot.get("external_contest"):
+        try:
+            doc, rules = binder.prepare_template(doc)
+        except ValueError as exc:
+            raise TemplateError(str(exc)) from exc
+
+    if snapshot.get("fresh_slug"):
+        if doc.get("measurement_only"):
+            # Retry after a successful seal and rolled-back publication
+            # must find the same object for the same preview.
+            previous = str(snapshot.get("previous_version") or "0").removeprefix("v")
+            version = int(previous) + 1 if previous.isdecimal() else 1
+            doc["version"] = f"v{version}"
+            fingerprint = hashlib.sha256(json.dumps(
+                [snapshot["id"], snapshot["previous_revision"], doc], sort_keys=True,
+            ).encode()).hexdigest()[:12]
+            doc["slug"] = f"{base[:72]}-v{version}-{fingerprint}"
+        else:
+            doc["slug"] = _free_slug(binder, base)
+    return doc, rules, applied
+
+
 def _bind(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Create (or bind) the benchmark for a track. Never raises: the outcome
     is recorded on the track either way, and the admin reads it there."""
@@ -250,33 +286,26 @@ def _bind(snapshot: dict[str, Any]) -> dict[str, Any]:
                 snapshot["bind_benchmark_slug"], track_id=snapshot["id"]
             )
         else:
-            gate = Gate.from_dict(snapshot["slo"])
-            base = benchmark_slug_for(snapshot["slug"])
-            doc, applied = fill(
-                load_template(snapshot["template"], snapshot.get("custom")),
-                slug=_free_slug(binder, base) if snapshot.get("fresh_slug") else base,
-                name=f"Baseline Hub · {snapshot['model_name']} on {snapshot['gpu_type']}",
-                description=description_for(snapshot["id"], snapshot["name"], gate.describe()),
-                gate=gate,
-            )
-            if not snapshot.get("external_contest"):
-                try:
-                    doc, rules = binder.prepare_template(doc)
-                except ValueError as exc:
-                    raise TemplateError(str(exc)) from exc
+            if "prepared" in snapshot:
+                doc, rules, applied = snapshot["prepared"]
+            else:
+                doc, rules, applied = _render_template(binder, snapshot)
             binding = binder.create(
                 slug=doc["slug"],
                 yaml_text=to_yaml(doc),
                 track_id=snapshot["id"],
                 **(
-                    {"contract": {"objective": snapshot.get("ranking_metric"), "rules": rules}}
+                    {"contract": {
+                        "objective": snapshot.get("ranking_metric"), "rules": rules,
+                        "preview_digest": snapshot.get("preview_digest"),
+                    }}
                     if doc.get("measurement_only")
                     else {}
                 ),
             )
             binding.notes.extend(applied)
         if snapshot["bind_benchmark_slug"] or binding.adopted:
-            binding.document = binder.verified_export(
+            binding.document = binding.document or binder.verified_export(
                 binding.slug, binding.benchmark_id, binding.config_hash
             )
         else:
@@ -345,29 +374,30 @@ async def _sync_contest(
     )
 
 
+def _reset_binding(track: BaselineTrack) -> None:
+    """A different definition cannot inherit evidence or confirmed limits."""
+    track.benchmark_config_hashes = []
+    track.benchmark_origins = {}
+    track.quality_floors = {}
+    track.quality_sources = {}
+    track.reference = {}
+    track.metric_rules = {}
+
+
 def _apply_binding(track: BaselineTrack, outcome: dict[str, Any]) -> None:
     if not outcome["ok"]:
         track.benchmark_error = outcome["error"]
         track.status = BaselineTrackStatus.DRAFT.value
         return
     binding = outcome["binding"]
-    if binding.slug != track.benchmark_slug:
-        # A different benchmark: nothing measured under the old one compares,
-        # and the floors confirmed on it are not on this one.
-        track.benchmark_config_hashes = []
-        track.benchmark_origins = {}
-        track.quality_floors = {}
-        track.quality_sources = {}
-        track.reference = {}
-        track.metric_rules = {}
-    if binding.document.get("measurement_only"):
-        same = (
-            binding.slug == track.benchmark_slug
-            and track.measurement_only
-            and binding.config_hash == track.benchmark_config_hash
-            and binding.digest == track.benchmark_digest
-        )
-        if not same:
+    if (
+        binding.slug != track.benchmark_slug
+        or (track.benchmark_id and binding.benchmark_id != track.benchmark_id)
+        or binding.config_hash != track.benchmark_config_hash
+        or (track.benchmark_digest and binding.digest != track.benchmark_digest)
+    ):
+        _reset_binding(track)
+        if binding.document.get("measurement_only"):
             track.metric_rules = outcome.get("rules", {})
     track.benchmark_snapshot = binding.document
     track.benchmark_digest = binding.digest
@@ -855,23 +885,28 @@ async def set_track_benchmark(
     principal: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Change what a track measures against — the one rule of the track that
-    can be replaced rather than only re-read.
+    """Compatibility endpoint. New clients preview and apply a Track change."""
+    try:
+        return await _legacy_change(session, slug, principal, "benchmark", body)
+    except HTTPException as exc:
+        if exc.status_code != 502:
+            raise
+        # Retain the previous binding and report the remote error to legacy clients.
+        track = await _track_or_404(session, slug)
+        track.benchmark_error = str(exc.detail)
+        if not track.benchmark_slug:
+            track.status = BaselineTrackStatus.DRAFT.value
+        record_event(
+            session, "baseline_track_benchmark_refused", plugin="hub", actor=principal.actor,
+            payload={"track": track.id, "kept": track.benchmark_slug, "error": str(exc.detail)},
+        )
+        await session.commit()
+        raise
 
-    Two moves: create a fresh benchmark from a template (the old one is left
-    alone on LLMBench, locked, still the record of how the existing rows were
-    measured), or bind one that already exists. Binding the benchmark the
-    track already has is the third, quiet use: it re-reads the live config
-    hash, which is how an admin accepts a drift they made on purpose.
 
-    Rows already on the board are never deleted or edited. They stop ranking,
-    with the reason on the row — so `confirm` is required as soon as there is
-    a row to lose.
-    """
-    track = await _track_or_404(session, slug)
+async def _benchmark_request(session, track, body):
     previous = track.benchmark_slug
-    was_retired = track.status == BaselineTrackStatus.RETIRED.value
-
+    custom = await saved_templates(session)
     if body.mode == "bind":
         bind_slug = body.bind_benchmark_slug.strip()
         if not bind_slug:
@@ -884,30 +919,11 @@ async def set_track_benchmark(
         bind_slug = ""
         template = (body.template or track.template or await default_template(session)).strip()
         try:
-            load_template(template, await saved_templates(session))
+            load_template(template, custom)
         except TemplateError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     rebinding_the_same = bool(bind_slug) and bind_slug == previous
-    measured = 0
-    if previous and not rebinding_the_same:
-        measured = (
-            await session.execute(
-                select(func.count())
-                .select_from(BaselineMeasurement)
-                .where(BaselineMeasurement.track_id == track.id)
-            )
-        ).scalar() or 0
-        if measured and not body.confirm:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"{measured} measured "
-                f"{'row was' if measured == 1 else 'rows were'} taken under "
-                f"{previous!r}; they stay on the board but stop ranking. "
-                "Repeat with confirm=true to change the benchmark anyway.",
-            )
-
-    custom = await saved_templates(session)
     snapshot = _snapshot(
         track,
         bind_slug,
@@ -929,50 +945,11 @@ async def set_track_benchmark(
             if not any(module["key"] == module_key for module in info["modules"]):
                 ranking_metric = info["ranking_metric"]
     snapshot["ranking_metric"] = ranking_metric
-    outcome = await anyio.to_thread.run_sync(_bind, snapshot)
-    if not outcome["ok"]:
-        # A refusal over there must not take a working board down: the track
-        # keeps the benchmark it had, and only a track that never had one
-        # falls back to draft.
-        track.benchmark_error = outcome["error"]
-        if not previous:
-            track.status = BaselineTrackStatus.DRAFT.value
-        record_event(
-            session,
-            "baseline_track_benchmark_refused",
-            plugin="hub",
-            actor=principal.actor,
-            payload={"track": track.id, "kept": previous, "error": outcome["error"]},
-        )
-        await session.commit()
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, outcome["error"])
-
-    _apply_binding(track, outcome)
-    await _sync_contest(session, track)
-    track.template = template
+    if not rebinding_the_same:
+        track.template = template
     track.slo = snapshot["slo"]
     track.ranking_metric = ranking_metric
-    _validate_objective(track)
-    if was_retired:
-        track.status = BaselineTrackStatus.RETIRED.value
-    record_event(
-        session,
-        "baseline_track_benchmark_changed",
-        plugin="hub",
-        actor=principal.actor,
-        payload={
-                "track": track.id,
-                "from": previous,
-                "to": track.benchmark_slug,
-                "mode": body.mode,
-                "managed": track.benchmark_managed,
-                "unranked_rows": measured,
-            },
-    )
-    await session.commit()
-    await session.refresh(track)
-    stats = await _stats(session, [track])
-    return await _track_out(session, track, stats.get(track.id))
+    return snapshot
 
 
 @router.patch("/tracks/{slug}", response_model=BaselineTrackOut)
@@ -1205,17 +1182,10 @@ async def confirm_reference(
     principal: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Confirm a measured entry as the track's baseline and take the quality
-    floors from it.
+    """Preview or publish a reference and the floors supported by its evidence.
 
-    The chicken and egg this solves: the floor a quality suite should hold
-    entries to is not known until the first sound config has been measured,
-    and setting it from that measurement used to change the benchmark's hash
-    and throw the very entry off the board. Here the benchmark is rewritten
-    in place, the hash it had joins the track's lineage, and every row
-    measured so far keeps comparing. What DOES change is who passes: a row
-    whose score falls under the new floors stops ranking, with the floor on
-    the row. The plan says who before anything is written (`dry_run`).
+    Measurement-only tracks keep their sealed benchmark. Legacy native
+    floors use a compatible sibling, preserving the original measurements.
     """
     track = await _track_or_404(session, slug)
     if not track.measurement_only:

@@ -2575,19 +2575,17 @@ async def test_multi_module_rules_bind_instances_and_validate_limits(stack):
     assert (await http.get(url)).json()["board"][0]["rank"] == 1
 
 
-async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, monkeypatch):
+@pytest.fixture
+def managed_bfcl(monkeypatch):
     import yaml
     from app.plugin_api import compile_measurement
     from llm_metric_schema import MetricCatalog, registry
 
     class ManagedBinder(FakeBinder):
         prepare_template = staticmethod(compile_measurement)
+        preview_digest = "a" * 64
 
-        def create(self, *, slug, yaml_text, track_id, contract):
-            binding = super().create(slug=slug, yaml_text=yaml_text, track_id=track_id)
-            binding.document = yaml.safe_load(yaml_text)
-            assert binding.document["measurement_only"]
-            assert contract["rules"]["bfcl_v4.accuracy"]["category"] == "quality"
+        def catalog(self, module_id):
             keys = ["accuracy", "total_token_rate"]
             catalog = MetricCatalog(
                 definitions=[registry()[k] for k in keys],
@@ -2595,12 +2593,25 @@ async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, monkeypa
                     {
                         "instance": "bfcl_v4",
                         "module_name": "bfcl_v4",
-                        "benchmark_module_id": 1,
+                        "benchmark_module_id": module_id,
                         "axes": {"case_concurrency": "integer"},
                         "capabilities": [{"id": k} for k in keys],
                     }
                 ],
             )
+            return catalog
+
+        def preview_measurement(self, doc, contract):
+            return {"preview_digest": self.preview_digest,
+                    "metric_catalog": self.catalog(None).model_dump(mode="json")}
+
+        def create(self, *, slug, yaml_text, track_id, contract):
+            assert contract.get("preview_digest") in (None, self.preview_digest)
+            binding = super().create(slug=slug, yaml_text=yaml_text, track_id=track_id)
+            binding.document = yaml.safe_load(yaml_text)
+            assert binding.document["measurement_only"]
+            assert contract["rules"]["bfcl_v4.accuracy"]["category"] == "quality"
+            catalog = self.catalog(1)
             binding.digest = "seal"
             binding.metric_catalog = {
                 "metric_catalog": catalog.model_dump(mode="json"),
@@ -2611,6 +2622,31 @@ async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, monkeypa
             return binding
 
     monkeypatch.setattr(tracks_api, "BenchmarkBinder", ManagedBinder)
+    return ManagedBinder
+
+
+async def test_managed_template_replacement_checks_collection_preview(stack, managed_bfcl):
+    http, _, _ = stack
+    template = "bfcl-v4-tool-use-v1"
+    await _open_track(http, template=template, ranking_metric="bfcl_v4.total_tpm")
+    url = "/api/v1/hub/tracks/qwen-a100/changes"
+    body = {"benchmark": {"mode": "create", "template": template}}
+    prev = (await http.post(url + "/preview", json=body)).json()
+    managed_bfcl.preview_digest = "b" * 64
+    stale = await http.post(url + "/apply", json={**body, "preview_id": prev["preview_id"]})
+    assert stale.status_code == 409 and len(FakeBinder.created) == 1
+    plan = (await http.post(url + "/preview", json=body)).json()
+    assert plan["benchmark"] == prev["benchmark"]
+    applied = await http.post(url + "/apply", json={**body, "preview_id": plan["preview_id"]})
+    assert applied.status_code == 200, applied.text
+    saved = applied.json()["track"]
+    assert saved["benchmark_slug"] == plan["benchmark"]["to_slug"]
+    assert saved["measurement_only"] and saved["metric_choices"]
+    assert saved["measurement_batch"] == plan["measurement_batch"] == 1
+    assert len(FakeBinder.created) == 2
+
+
+async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, managed_bfcl):
     http, factory, _ = stack
     url = "/api/baseline-hub/tracks"
     response = await http.post(
@@ -2708,3 +2744,66 @@ def test_reread_same_managed_benchmark_keeps_local_rules():
     binding = Binding(1, "b", "abc", True, "active", True, document=doc, digest="sealed")
     tracks_api._apply_binding(track, {"ok": True, "binding": binding, "rules": {}})
     assert track.metric_rules["bfcl_v4.accuracy"]["min"] == 0.9
+
+
+async def test_publish_benchmark_previews_without_sealing_and_rejects_changed_input(stack):
+    http, factory, _ = stack
+    t = await _open_track(http)
+    base = "/api/v1/hub/tracks/qwen-a100"
+    url = base + "/changes"
+    async with factory() as s:
+        m = _measurement(1, t["id"], "measured", tpm=20000)
+        s.add(m)
+        await s.commit()
+    before = (await http.get(base + "/publications")).json()
+    original = list(FakeBinder.created)
+    body = {"expected_sequence": t["write_sequence"], "benchmark": {"mode": "create"}}
+    for other in ({"update": {"name": "edited"}}, {"params": {"params": {"key": 1}}}):
+        r = await http.post(url + "/preview", json={**body, **other})
+        assert r.status_code == 422
+    preview = await http.post(url + "/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    plan = preview.json()
+    assert plan["impact"] == "breaking" and plan["reference_required"]
+    assert plan["new_benchmark"] and plan["fresh_measurement"]
+    assert plan["remeasure_ids"] == [m.id]
+    assert plan["benchmark"]["to_slug"] == "bh-qwen-a100-v2"
+    assert FakeBinder.created == original
+    assert (await http.get(base + "/publications")).json() == before
+    FakeBinder.existing.add(plan["benchmark"]["to_slug"])
+    stale = await http.post(url + "/apply", json={**body, "preview_id": plan["preview_id"]})
+    assert stale.status_code == 409 and FakeBinder.created == original
+    assert (await http.get(base + "/publications")).json() == before
+    plan = (await http.post(url + "/preview", json=body)).json()
+    confirmed = {**body, "preview_id": plan["preview_id"]}
+    published = await http.post(url + "/apply", json=confirmed)
+    assert published.status_code == 200, published.text
+    saved = published.json()["track"]
+    assert saved["benchmark_slug"] == plan["benchmark"]["to_slug"] == "bh-qwen-a100-v3"
+    assert saved["measurement_batch"] == plan["measurement_batch"] == 1
+    assert saved["current_revision_id"] != t["current_revision_id"]
+    assert (await http.post(url + "/apply", json=confirmed)).status_code == 409
+    assert len(FakeBinder.created) == 2
+
+
+async def test_existing_benchmark_binding_rechecks_identity_without_import(stack, monkeypatch):
+    http, _, _ = stack
+    await _open_track(http)
+    url = "/api/v1/hub/tracks/qwen-a100/changes"
+    body = {"benchmark": {"mode": "bind", "bind_benchmark_slug": "other"}}
+    first = (await http.post(url + "/preview", json=body)).json()
+    assert not first["new_benchmark"] and first["fresh_measurement"]
+    assert first["benchmark"]["to_slug"] == "other"
+    monkeypatch.setattr(
+        FakeBinder, "bind_existing",
+        lambda self, slug, **kw: Binding(21, slug, "h2", True, "active", False),
+    )
+    resp = await http.post(url + "/apply", json={**body, "preview_id": first["preview_id"]})
+    assert resp.status_code == 409, resp.text
+    fresh = (await http.post(url + "/preview", json=body)).json()
+    resp = await http.post(url + "/apply", json={**body, "preview_id": fresh["preview_id"]})
+    assert resp.status_code == 200, resp.text
+    saved = resp.json()["track"]
+    assert saved["benchmark_slug"] == "other" and not saved["benchmark_managed"]
+    assert saved["benchmark_config_hash"] == "h2"
+    assert len(FakeBinder.created) == 1

@@ -146,7 +146,12 @@ from app.ledger.configs import out as config_out
 from app.ledger.configs import record as record_config
 from app.measures import Reader as MeasureReader
 from app.measures import problem_with as measure_problem
-from app.measures.capabilities import checked_metric_catalog, metric_options, metric_ref_problem
+from app.measures.capabilities import (
+    checked_metric_catalog,
+    checked_preview,
+    metric_options,
+    metric_ref_problem,
+)
 from app.metrics_catalog import DEFAULT_TARGET_METRIC, DEFAULT_VERIFY_TARGET_METRIC
 from app.objective import direction, evaluate_redlines, improvement_pct, sort_key, target_metric
 from app.plugins import (
@@ -422,6 +427,7 @@ __all__ = [
     "Gate",
     "LLMBenchClient",
     "checked_metric_catalog",
+    "checked_preview",
     "metric_options",
     "metric_ref_problem",
     "benchmark_reference",

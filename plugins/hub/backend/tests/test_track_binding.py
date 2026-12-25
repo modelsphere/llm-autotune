@@ -13,7 +13,7 @@ import re
 import httpx
 import pytest
 import yaml
-from app.evaluation import LLMBenchClient
+from app.plugin_api import LLMBenchClient
 
 from autotune_hub.benchmark_binding import (
     BenchmarkBinder,
@@ -219,7 +219,7 @@ def test_a_slug_clash_with_someone_elses_benchmark_is_refused_untouched():
 def test_our_own_marker_is_required_even_when_the_creator_matches():
     fake = FakeLLMBench({"bh-t": {"id": 5, "slug": "bh-t", "config_hash": "zzz", "is_locked": False,
                                   "status": "active", "created_by_user_id": ME["id"],
-                                  "description": f"made for another track [{marker_for(8)}]"}})
+                                  "description": f"made for another track [{marker_for(71)}]"}})
     with pytest.raises(BindingRefused):
         _create(fake)
     assert not any(m == "PUT" for m, _ in fake.calls)
@@ -564,3 +564,25 @@ def test_managed_gate_replacement_uses_track_contract(monkeypatch, template, gat
     module = binding.document["modules"][0]
     assert not module.get("metric_configs")
     assert "ttft_p99_ms" in module["params"]["required_metrics"]
+
+
+def test_binding_measurement_only_cannot_silently_fall_back_to_native():
+    bench = {**_catalog_bench(), "measurement_only": True, "description": "", "status": "active"}
+    fake = FakeLLMBench({"example": bench})
+    binder = binder_over(fake)
+    with pytest.raises(BindingRefused, match="export"):
+        binder.bind_existing("example")
+    del bench["metric_catalog"], bench["metric_catalog_digest"]
+    with pytest.raises(BindingRefused, match="catalog"):
+        binder.bind_existing("example")
+    assert all(method == "GET" for method, _ in fake.calls)
+
+
+def test_reused_slug_and_short_hash_do_not_keep_evidence_across_identities():
+    from autotune_hub.publications import needs_fresh_evidence
+
+    before = {"benchmark_slug": "example", "benchmark_config_hash": "feedface",
+              "benchmark_id": 11, "evaluation": {"benchmark_digest": "a" * 64}}
+    assert not needs_fresh_evidence(before, dict(before))
+    assert needs_fresh_evidence(before, {**before, "benchmark_id": 12})
+    assert needs_fresh_evidence(before, {**before, "evaluation": {"benchmark_digest": "b" * 64}})

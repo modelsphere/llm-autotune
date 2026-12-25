@@ -117,6 +117,8 @@ def needs_fresh_evidence(previous: dict, proposed: dict) -> bool:
             "gpu_type",
             "slo",
             "benchmark",
+            "benchmark_id",
+            "benchmark_digest",
         }
     ) or (
         "benchmark_config_hash" in fields

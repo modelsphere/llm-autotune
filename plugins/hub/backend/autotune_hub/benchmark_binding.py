@@ -28,6 +28,7 @@ import yaml
 from app.plugin_api import (
     LLMBenchClient,
     checked_metric_catalog,
+    checked_preview,
 )
 
 from autotune_hub import board
@@ -274,6 +275,14 @@ class BenchmarkBinder:
         if bench is None:
             raise BindingError(f"no benchmark {slug!r} on LLMBench")
         ours = track_id is not None and self._ours(bench, self.whoami(), track_id)
+        catalog = _catalog(bench)
+        document = {}
+        if bench.get("measurement_only"):
+            if not catalog:
+                raise BindingRefused("Missing sealed measurement catalog")
+            document = self.verified_export(slug, bench["id"], bench.get("config_hash") or "")
+            if document.get("measurement_only") is not True or not document.get("modules"):
+                raise BindingRefused("Cannot verify the measurement-only export")
         return Binding(
             benchmark_id=int(bench["id"]),
             slug=slug,
@@ -282,7 +291,8 @@ class BenchmarkBinder:
             status=bench.get("status") or "",
             managed=ours,
             digest=bench.get("sealed_digest") or "",
-            metric_catalog=_catalog(bench),
+            metric_catalog=catalog,
+            document=document,
             notes=(
                 ["re-bound to the benchmark this platform made for this track"]
                 if ours
@@ -295,6 +305,40 @@ class BenchmarkBinder:
         from app.plugin_api import compile_measurement
 
         return compile_measurement(document)
+
+    def preview_measurement(self, wanted: dict, contract=None) -> dict:
+        """Resolve collection capabilities without importing or sealing a benchmark."""
+        if wanted.get("contest_benchmark_id"):
+            raise BindingRefused("Measurement-only benchmarks cannot forward native verdicts")
+        modules = [
+            _module_update({"order_index": i, **mod}) for i, mod in enumerate(wanted["modules"])
+        ]
+        response = self._call(
+            "POST", f"{ADMIN_BENCHMARKS}/metric-preview",
+            json={"measurement_only": True, "modules": modules},
+        )
+        if response.status_code != 200 or response.json().get("measurement_only") is not True:
+            raise BindingRefused("LLMBench did not confirm measurement-only support")
+        if contract:
+            from app.plugin_api import metric_choices
+
+            try:
+                preview = checked_preview(response.json(), modules)
+                choices = metric_choices(preview["metric_catalog"], wanted)
+            except (KeyError, ValueError) as exc:
+                raise BindingRefused("No consistent measurement catalog in preview") from exc
+            rank = {
+                k for c in choices if "ranking" in c["uses"] for k in (c["key"], *c["aliases"])
+            }
+            available = {k for c in choices for k in (c["key"], *c["aliases"])}
+            if contract["objective"] not in rank:
+                raise BindingRefused(f"/ranking_metric: unavailable {contract['objective']}")
+            if missing := set(contract["rules"]) - available:
+                raise BindingRefused(f"/metric_rules: unavailable {sorted(missing)}")
+        preview_digest = response.json().get("preview_digest")
+        if not preview_digest:
+            raise BindingRefused("LLMBench did not provide a measurement preview digest")
+        return preview if contract else response.json()
 
     def create(self, *, slug: str, yaml_text: str, track_id: int, contract=None) -> Binding:
         """Create the benchmark from the filled template and lock it.
@@ -310,35 +354,11 @@ class BenchmarkBinder:
             raise BindingRefused("Invalid benchmark measurement mode")
         preview_digest = None
         if only:
-            if wanted.get("contest_benchmark_id"):
-                raise BindingRefused("Measurement-only benchmarks cannot forward native verdicts")
-            modules = [
-                _module_update({"order_index": i, **mod}) for i, mod in enumerate(wanted["modules"])
-            ]
-            response = self._call(
-                "POST", f"{ADMIN_BENCHMARKS}/metric-preview",
-                json={"measurement_only": True, "modules": modules},
-            )
-            if response.status_code != 200 or response.json().get("measurement_only") is not True:
-                raise BindingRefused("LLMBench did not confirm measurement-only support")
-            if contract:
-                from app.plugin_api import metric_choices
-
-                try:
-                    choices = metric_choices(response.json()["metric_catalog"], wanted)
-                except (KeyError, ValueError) as exc:
-                    raise BindingRefused("No consistent measurement catalog in preview") from exc
-                rank = {
-                    k for c in choices if "ranking" in c["uses"] for k in (c["key"], *c["aliases"])
-                }
-                available = {k for c in choices for k in (c["key"], *c["aliases"])}
-                if contract["objective"] not in rank:
-                    raise BindingRefused(f"/ranking_metric: unavailable {contract['objective']}")
-                if missing := set(contract["rules"]) - available:
-                    raise BindingRefused(f"/metric_rules: unavailable {sorted(missing)}")
-            preview_digest = response.json().get("preview_digest")
-            if not preview_digest:
-                raise BindingRefused("LLMBench did not provide a measurement preview digest")
+            preview = self.preview_measurement(wanted, contract)
+            preview_digest = preview["preview_digest"]
+            expected = (contract or {}).get("preview_digest")
+            if expected and preview_digest != expected:
+                raise BindingRefused("Measurement capabilities changed. Preview again.")
         group = f"llm-autotune/track-{track_id}"
         wanted["group_tags"] = list(dict.fromkeys([*(wanted.get("group_tags") or []), group]))
         wanted.setdefault("version", "v0")
@@ -618,7 +638,7 @@ class BenchmarkBinder:
     def _ours(bench: dict[str, Any], me: dict[str, Any], track_id: int) -> bool:
         return (
             bench.get("created_by_user_id") == me.get("id")
-            and marker_for(track_id) in str(bench.get("description") or "")
+            and f"[{marker_for(track_id)}]" in str(bench.get("description") or "")
         )
 
     def _seal(self, bench: dict[str, Any], *, preview_digest=None) -> dict[str, Any]:

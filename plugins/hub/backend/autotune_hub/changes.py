@@ -19,11 +19,22 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from autotune_hub import baselines, board
 from autotune_hub.api import tracks as api
-from autotune_hub.benchmark_binding import prepare_gate
-from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineTrack
+from autotune_hub.benchmark_binding import BindingError, prepare_gate
+from autotune_hub.models import (
+    BaselineMeasurement,
+    BaselineSubmission,
+    BaselineTrack,
+    BaselineTrackStatus,
+)
 from autotune_hub.publications import contract, find_track, prepare_batch
 from autotune_hub.revisions import classify_track_diff, content, track_revision_id
-from autotune_hub.schemas import BaselineTrackUpdate, TrackGateSet, TrackParamsSet, TrackRedlinesSet
+from autotune_hub.schemas import (
+    BaselineTrackUpdate,
+    TrackBenchmarkSet,
+    TrackGateSet,
+    TrackParamsSet,
+    TrackRedlinesSet,
+)
 from autotune_hub.templates import (
     Gate,
     TemplateError,
@@ -40,6 +51,7 @@ class TrackChange(BaseModel):
     redlines: TrackRedlinesSet | None = None
     gate: TrackGateSet | None = None
     params: TrackParamsSet | None = None
+    benchmark: TrackBenchmarkSet | None = None
 
 
 @dataclass
@@ -76,6 +88,50 @@ def _quality(track, floors, actor):
         }
     }
     track.quality_floors = updated
+
+
+def _preview_template(snapshot):
+    binder = api.BenchmarkBinder()
+    doc, rules, notes = api._render_template(binder, snapshot)
+    receipt = {}
+    if doc.get("measurement_only"):
+        receipt = binder.preview_measurement(
+            doc, {"objective": snapshot["ranking_metric"], "rules": rules},
+        )
+    return (doc, rules, notes), receipt
+
+
+async def _benchmark(session, track, body):
+    snapshot = await api._benchmark_request(session, track, body)
+    if body.mode == "bind":
+        # Re-read the remote identity on both preview and apply. Binding a
+        # third-party definition must never seal or import it.
+        outcome = await anyio.to_thread.run_sync(api._bind, snapshot)
+        if not outcome["ok"]:
+            raise HTTPException(502, outcome["error"])
+        retired = track.status == BaselineTrackStatus.RETIRED.value
+        api._apply_binding(track, outcome)
+        if retired:
+            track.status = BaselineTrackStatus.RETIRED.value
+        return None
+
+    try:
+        prepared, receipt = await anyio.to_thread.run_sync(_preview_template, snapshot)
+    except BindingError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    doc, rules, _ = prepared
+    api._reset_binding(track)
+    track.benchmark_id = None
+    track.benchmark_slug = doc["slug"]
+    track.benchmark_config_hash = ""
+    track.benchmark_digest = ""
+    track.benchmark_snapshot = doc
+    track.metric_rules = rules
+    track.metric_catalog = receipt
+    # The provisional document is detached. Only a verified receipt from
+    # create() may be copied to a published Track.
+    snapshot.update(prepared=prepared, preview_digest=receipt.get("preview_digest"))
+    return api._bind, snapshot, False
 
 
 def _remote(track, change, actor):
@@ -177,7 +233,9 @@ def _impact(session, original, candidate, change, remote, actor, *, lock):
             if (item.get("judgement") or {}).get("missing"):
                 missing.append(item["measurement_id"])
     tournaments = track_impacts(session, original.id, snap)
-    if remote or change.redlines or not any((change.gate, change.params, change.update)):
+    if remote or change.redlines or not any(
+        (change.gate, change.params, change.update, change.benchmark)
+    ):
         # The actual revision also includes a new seal or the confirmation time.
         for impact in tournaments:
             impact["to_revision"] = None
@@ -208,8 +266,20 @@ def _impact(session, original, candidate, change, remote, actor, *, lock):
         "in_flight": [dict(id=i, status=status) for i, status in pending],
         "tournaments": tournaments,
     }
+    if change.benchmark:
+        plan["benchmark"] = {
+            "mode": change.benchmark.mode,
+            "from_slug": original.benchmark_slug,
+            "to_slug": candidate.benchmark_slug,
+            "template": candidate.template,
+            "ranking_metric": candidate.ranking_metric,
+        }
     plan["preview_id"] = _digest([
-        actor, plan, change.model_dump(exclude={"params":{"confirm"}, "gate":{"confirm"}}), snap,
+        actor, plan, change.model_dump(exclude={
+            "params": {"confirm"}, "gate": {"confirm"}, "benchmark": {"confirm"},
+        }), snap,
+        candidate.metric_catalog if change.benchmark else None,
+        (candidate.benchmark_managed, candidate.benchmark_locked) if change.benchmark else None,
         [(m.id, m.config_id, m.benchmark_config_hash, m.objective_value, m.source) for m in rows],
     ])
     return plan, len(rows)
@@ -220,7 +290,10 @@ async def _prepare(session, slug, principal, raw, *, lock=False, legacy=False):
         change = TrackChange.model_validate(raw)
     except ValidationError as exc:
         raise HTTPException(422, exc.errors(include_context=False)) from exc
-    if not any((change.gate, change.params, change.redlines, change.update)):
+    edits = (change.gate, change.params, change.redlines, change.update)
+    if change.benchmark and any(edits):
+        raise HTTPException(422, "Preview a benchmark replacement separately from other edits")
+    if not change.benchmark and not any(edits):
         raise HTTPException(422, "Expected a Track edit")
     original = await session.run_sync(lambda db: find_track(db, slug, lock=lock))
     if not original:
@@ -236,7 +309,10 @@ async def _prepare(session, slug, principal, raw, *, lock=False, legacy=False):
     if writes > 1 or (writes and change.update and change.update.contest_benchmark_id is not None):
         raise HTTPException(422, "Only one benchmark replacement is allowed in a publication")
     try:
-        remote = _remote(track, change, principal.actor)
+        remote = (
+            await _benchmark(session, track, change.benchmark) if change.benchmark
+            else _remote(track, change, principal.actor)
+        )
         if track.measurement_only:
             api._validate_objective(track)
         preview, measured = await session.run_sync(
@@ -244,12 +320,16 @@ async def _prepare(session, slug, principal, raw, *, lock=False, legacy=False):
         )
     except (TemplateError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    requires_confirmation = (
+        preview["fresh_measurement"]
+        and (track.benchmark_slug != original.benchmark_slug or original.measurement_only)
+        if change.benchmark else remote and not remote[2]
+    )
     if (
         legacy
-        and remote
-        and not remote[2]
+        and requires_confirmation
         and measured
-        and not (change.gate or change.params).confirm
+        and not (change.benchmark or change.gate or change.params).confirm
     ):
         raise HTTPException(
             409, f"{measured} measured rows would stop ranking. Repeat with confirm=true."
@@ -273,16 +353,23 @@ async def apply_change(session, slug, principal, change, *, preview_id=None, leg
         outcome = await anyio.to_thread.run_sync(send, args)
         if not outcome["ok"]:
             raise HTTPException(outcome.get("status_code", 502), outcome["error"])
-        api._record_replacement(candidate, outcome)
-        if compatible:
-            api._keep_hash_in_lineage(candidate, outcome["config_hash"])
+        if plan.change.benchmark:
+            api._apply_binding(candidate, outcome)
+            if track.status == BaselineTrackStatus.RETIRED.value:
+                candidate.status = track.status
         else:
-            candidate.benchmark_config_hash = outcome["config_hash"]
-        if track.measurement_only:
+            api._record_replacement(candidate, outcome)
+            if compatible:
+                api._keep_hash_in_lineage(candidate, outcome["config_hash"])
+            else:
+                candidate.benchmark_config_hash = outcome["config_hash"]
+        if candidate.measurement_only or (track.measurement_only and not plan.change.benchmark):
             if not candidate.measurement_only or not candidate.benchmark_digest:
                 raise HTTPException(409, "Missing sealed measurement definition")
             api._validate_objective(candidate)
     update = plan.change.update
+    if plan.change.benchmark:
+        await api._sync_contest(session, candidate)
     if update and update.contest_benchmark_id is not None:
         await api._sync_contest(session, candidate, unbinding=not candidate.contest_benchmark_id)
     if plan.change.redlines and candidate.measurement_only:
@@ -302,6 +389,7 @@ async def apply_change(session, slug, principal, change, *, preview_id=None, leg
         raise HTTPException(409, "Concurrent Track publication. Preview again.") from exc
     await session.refresh(track)
     event = next((name for key, name in [
+        ("benchmark", "benchmark_changed"),
         ("gate", "gate_changed"), ("params", "params_changed"), ("redlines", "redlines_changed"),
     ] if getattr(plan.change, key)), "updated")
     record_event(

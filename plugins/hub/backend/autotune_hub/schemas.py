@@ -917,23 +917,12 @@ class TrackAdoptResult(BaseModel):
 
 
 class TrackReferenceSet(BaseModel):
-    """Confirm a measured entry as the track's baseline.
+    """Confirm a measured entry and the exact evidence for its configuration.
 
-    The quality floors are derived from the entry's own scores: every quality
-    metric the benchmark already holds a floor on (and any `floors` given by
-    hand) is set to the score less `margin_points` percentage POINTS (5 under
-    a GPQA of 0.85 is 0.80 — one question in twenty, the unit such a score
-    moves in), less a tiny epsilon so a later run landing exactly on that
-    floor passes rather than failing on a float's last bit. So a later entry
-    that serves faster by degrading the model fails the gate. The benchmark
-    is rewritten in place and the hash it had joins the track's lineage —
-    nothing measured so far stops comparing. Rows whose scores fall under the
-    new floors DO stop ranking, with the floor on the row; `dry_run` returns
-    the plan (floors, who drops) without writing anything.
-
-    `floors` overrides the derivation per metric (`{"opencompass.gpqa_diamond":
-    0.8}`) and may add metrics the benchmark only displays today; a metric the
-    entry never reported is refused.
+    Select quality metrics to derive floors from the measured scores minus
+    the percentage-point margin. Explicit floors override the derivation.
+    Managed quality limits live on the Track. Preview reports which existing
+    entries need a new judgement and records that cannot be compared.
     """
 
     measurement_id: int
@@ -974,18 +963,10 @@ class TrackReferencePlan(BaseModel):
 
 
 class TrackParamsSet(BaseModel):
-    """Change what a track's benchmark MEASURES — `{"perf_guidellm_sweep.
-    requests_per_concurrency": 20}`. Written in place, on the module the key
-    names; the gate's own params are refused, they have their own endpoint.
+    """Publish a sibling definition for changes to the module parameters.
 
-    A param change is not a floor: a level sampled twice as long is a
-    different measurement, and by default the rows taken under the old params
-    stop ranking, exactly as they do for a new gate. `comparable=true` is the
-    admin saying this particular change only sharpens the same measurement (a
-    longer sample, a warmup discarded) — the old hash then joins the lineage
-    and nothing drops off the board. `note` says why, on the record.
-
-    `confirm` is needed only for the un-ranking kind, once rows exist.
+    Managed measurement changes require a fresh batch. Only legacy definitions
+    permit a documented comparable lineage. Edit SLO settings through the gate.
     """
 
     params: dict[str, Any]
@@ -1074,14 +1055,10 @@ class ParamsRollout(BaseModel):
 
 
 class TrackRedlinesSet(BaseModel):
-    """Move minimum redlines on the track's benchmark without touching what it
-    measures — `{"perf_guidellm_sweep.uptime": 1.0}`. In place, hash kept in
-    the lineage, so no row stops comparing; unlike a confirmed quality floor,
-    nothing is re-judged (the row's own frozen verdict stands). For a rule
-    that is everyone's business rather than this model's.
+    """Set quality floors on a managed Track and rejudge applicable evidence.
 
-    A key the track already holds in `quality_floors` moves there too, so the
-    board never re-judges against a number the benchmark no longer has."""
+    Legacy native redlines are published on a separate benchmark definition.
+    """
 
     floors: dict[str, float]
 

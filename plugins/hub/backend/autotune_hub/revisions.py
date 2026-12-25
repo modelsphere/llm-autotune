@@ -276,6 +276,14 @@ def classify_track_diff(
         _note(
             "benchmark_slug", "rejudge" if compatible else "breaking", "Benchmark binding changed"
         )
+    elif old_hash and old_hash == new_hash:
+        # A short hash can be reused. A different object or seal under
+        # the same slug cannot authenticate the existing measurements.
+        for key in ("benchmark_id", "benchmark_digest"):
+            old = old_snapshot if key == "benchmark_id" else old_snapshot.get("evaluation") or {}
+            new = new_snapshot if key == "benchmark_id" else new_snapshot.get("evaluation") or {}
+            if (old.get(key) or None) != (new.get(key) or None):
+                _note(key, "breaking", "Benchmark identity or sealed definition changed")
     if old_hash != new_hash:
         if old_hash and new_hash and old_hash in new_accepted:
             _note(
