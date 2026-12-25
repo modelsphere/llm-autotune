@@ -10,7 +10,6 @@ from typing import Any
 
 from app.plugin_api import (
     Node,
-    direction,
     evaluate_track,
     resolve_placement_nodes,
 )
@@ -62,44 +61,68 @@ def track_nodes(
 
 def track_reference_summary(session: Session, track: BaselineTrack) -> dict[str, Any] | None:
     """Summary of the Track's confirmed reference baseline, or None if unconfirmed."""
+    from autotune_hub.board import benchmark_slug_differs
+
     ref = dict(track.reference or {})
     mid = ref.get("measurement_id")
     if not mid:
         return None
     m = session.get(BaselineMeasurement, int(mid))
     metric = track.ranking_metric or ""
-    obj_val: float | None = None
-    config_id: int | None = None
-    bench_hash = ""
-    if m is not None:
-        obj_val = m.objective_value
-        if obj_val is None and metric:
-            raw_v = (m.metrics or {}).get(metric)
-            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
-                obj_val = float(raw_v)
-        config_id = m.config_id
-        bench_hash = m.benchmark_config_hash or ""
-        result = evaluate_track(
-            m.metrics or {}, m.module_reports or [], (m.gpu_count or 0) * (m.machine_count or 1),
-            metric, track.quality_floors or {}, track.metric_rules,
-        )
-        if result["failures"]:
+    if (
+        m is None
+        or m.track_id != track.id
+        or benchmark_slug_differs(m, track.benchmark_slug, track.benchmark_origins)
+        or (ref.get("submission_id") and int(ref["submission_id"]) != m.submission_id)
+    ):
+        return None
+    bench_hash = m.benchmark_config_hash or ""
+    if track.measurement_only and (
+        not bench_hash or not any(r.get("measurement") for r in m.module_reports or [])
+    ):
+        return None
+    if (
+        bench_hash
+        and track.benchmark_config_hash
+        and bench_hash not in {track.benchmark_config_hash, *(track.benchmark_config_hashes or [])}
+    ):
+        return None
+    if (m.source or {}).get("measurement_batch", 0) != (track.measurement_batch or 0):
+        return None
+    config_id = m.config_id
+    if (m.source or {}).get("config_status") in ("conflict", "unverified"):
+        return None
+    if ref.get("config_id") and ref["config_id"] != config_id:
+        return None
+    result = evaluate_track(
+        m.metrics or {},
+        m.module_reports or [],
+        (m.gpu_count or 0) * (m.machine_count or 1),
+        metric,
+        track.quality_floors or {},
+        track.metric_rules,
+        direction=track.evaluation_target()["objective"]["direction"],
+        required_instances=track.required_instances,
+    )
+    if not m.passed and not track.measurement_only:
+        from autotune_hub.board import passes_confirmed_floors
+
+        if not passes_confirmed_floors(m,track.quality_floors):
             return None
-        if result["value"] is not None and (
-            metric != m.target_metric or obj_val is None
-            or metric.split(".")[0].split("#")[0] == "bfcl_v4"
-        ):
-            obj_val = result["value"]
-        elif result["value"] is None and metric and metric != m.target_metric:
-            return None
+    if result["failures"] or result["value"] is None:
+        return None
+    obj_val = result["value"]
     return {
         "measurement_id": int(mid),
+        "run_id": m.run_id,
+        "result_id": (m.source or {}).get("measured_result_id"),
+        "selected": result["selected"],
+        "decision_version": result["version"],
         "submission_id": int(ref["submission_id"]) if ref.get("submission_id") else None,
         "config_id": config_id,
         "objective_value": obj_val,
         "metric": metric,
-        "direction": track.metric_rules.get(metric, {}).get("direction")
-                     or (direction({"target_metric": metric}) if metric else "maximize"),
+        "direction": result["direction"],
         "benchmark_config_hash": bench_hash,
         "quality_floors": dict(track.quality_floors or {}),
         "confirmed_at": ref.get("confirmed_at"),
@@ -119,14 +142,17 @@ def track_snapshot(
     ref = dict(track.reference or {})
     return {
         "slug": track.slug,
+        **({"measurement_batch": track.measurement_batch} if track.measurement_batch else {}),
         "evaluation": track.evaluation_spec,
         "metric_categories": track.metric_categories,
         "model_path": track.model_path or "",
         "engine_images": list(track.images or []),
         "benchmark_id": track.benchmark_id,
-        "direction": track.metric_rules.get(track.ranking_metric, {}).get("direction")
-                     or direction({"target_metric": track.ranking_metric}),
-
+        "direction": track.evaluation_target()["objective"]["direction"],
+        **(
+            {"required_instances": list(track.required_instances)} if track.measurement_only else {}
+        ),
+        **({"objective": track.evaluation_target()["objective"]} if track.measurement_only else {}),
         "model_name": track.model_name or "",
         "served_model_name": track.served_model_name or "",
         "precision": track.precision or "",
@@ -147,6 +173,16 @@ def track_snapshot(
     }
 
 
+def content(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Stable across address changes, display preferences and taxonomy labels."""
+    snap = dict(snapshot)
+    for k in ("slug", "title", "name", "metric_categories", "board_columns"):
+        snap.pop(k, None)
+    if "evaluation" in snap:
+        snap["evaluation"] = {k: v for k, v in snap["evaluation"].items() if k != "columns"}
+    return snap
+
+
 def track_revision_id(snapshot_or_track: dict[str, Any] | BaselineTrack) -> str:
     """Deterministic 16-char hash of a Track's evaluation contract snapshot."""
     snap = (
@@ -154,7 +190,8 @@ def track_revision_id(snapshot_or_track: dict[str, Any] | BaselineTrack) -> str:
         if isinstance(snapshot_or_track, BaselineTrack)
         else dict(snapshot_or_track)
     )
-    canonical = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
+    canonical = json.dumps(content(snap), sort_keys=True, separators=(",", ":"),
+                           allow_nan=False).encode()
     return hashlib.sha256(canonical).hexdigest()[:16]
 
 
@@ -201,7 +238,6 @@ def classify_track_diff(
         ("precision", "precision"),
         ("gpu_type", "card type"),
         ("ranking_metric", "ranking metric"),
-        ("benchmark_slug", "benchmark slug"),
     ):
         if old_snapshot.get(key) != new_snapshot.get(key):
             _note(
@@ -210,10 +246,11 @@ def classify_track_diff(
                 f"{label} changed ({old_snapshot.get(key)!r} -> {new_snapshot.get(key)!r})",
             )
 
-    if "model_path" in old_snapshot and old_snapshot["model_path"] != new_snapshot.get(
-        "model_path"
-    ):
+    if old_snapshot.get("model_path") != new_snapshot.get("model_path"):
         _note("model_path", "breaking", "model path changed")
+
+    if old_snapshot.get("measurement_batch", 0) != new_snapshot.get("measurement_batch", 0):
+        _note("measurement_batch", "breaking", "different measurement batch")
 
     # 2. SLO gate
     if (old_snapshot.get("slo") or {}) != (new_snapshot.get("slo") or {}):
@@ -231,6 +268,14 @@ def classify_track_diff(
     new_accepted = set(new_snapshot.get("accepted_benchmark_hashes") or [])
     if new_hash:
         new_accepted.add(new_hash)
+    if old_snapshot.get("benchmark_slug") != new_snapshot.get("benchmark_slug"):
+        compatible = bool(old_hash and old_hash in new_accepted and (
+            (new_snapshot.get("evaluation") or {}).get("benchmark_origins", {}).get(old_hash)
+            == old_snapshot.get("benchmark_slug")
+        ))
+        _note(
+            "benchmark_slug", "rejudge" if compatible else "breaking", "Benchmark binding changed"
+        )
     if old_hash != new_hash:
         if old_hash and new_hash and old_hash in new_accepted:
             _note(
@@ -299,7 +344,7 @@ def classify_track_diff(
             changed.append("allow_custom_image")
 
     if old_snapshot.get("served_model_name") != new_snapshot.get("served_model_name"):
-        changed.append("served_model_name")
+        _note("served_model_name", "breaking", "served model changed")
 
     if breaking:
         return TrackDiff(impact="breaking", changed_fields=changed, reasons=breaking + rejudge)

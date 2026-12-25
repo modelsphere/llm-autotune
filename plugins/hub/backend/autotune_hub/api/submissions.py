@@ -67,6 +67,7 @@ from autotune_hub.models import (
     BaselineTrack,
     BaselineTrackStatus,
 )
+from autotune_hub.publications import find_track
 from autotune_hub.schemas import (
     BaselineLeaderboardRow,
     BaselineMeasurementOut,
@@ -244,9 +245,7 @@ async def parse_command(
     track_report = None
     track_slug = str(body.get("track") or "").strip()
     if track_slug:
-        track = (
-            await session.execute(select(BaselineTrack).where(BaselineTrack.slug == track_slug))
-        ).scalar_one_or_none()
+        track = await session.run_sync(lambda db: find_track(db, track_slug))
         if track is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no track {track_slug!r}")
         track_report = _apply_track(parsed, track)

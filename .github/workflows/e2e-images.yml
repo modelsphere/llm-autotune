@@ -1,0 +1,84 @@
+name: E2E images
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Repository branch, tag or commit to build
+        required: true
+        default: rework
+
+permissions:
+  contents: read
+
+jobs:
+  revision:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+  build:
+    needs: revision
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: llm-autotune-backend
+            context: backend
+            dockerfile: deploy/docker/Dockerfile.backend
+          - name: llm-autotune-frontend
+            context: frontend
+            dockerfile: deploy/docker/Dockerfile.frontend
+          - name: llm-autotune-mock-engine
+            context: mock-engine
+            dockerfile: mock-engine/Dockerfile
+    concurrency:
+      group: e2e-${{ matrix.name }}-${{ needs.revision.outputs.sha }}
+      cancel-in-progress: false
+    env:
+      IMAGE: docker.io/4pdosc/${{ matrix.name }}:${{ needs.revision.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Keep an existing SHA tag on reruns
+        id: lookup
+        run: |
+          if docker buildx imagetools inspect "$IMAGE" > manifest.txt 2> lookup.err; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -Eiq 'manifest unknown|not found' lookup.err; then
+            cat lookup.err >&2
+            exit 1
+          fi
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        if: steps.lookup.outputs.exists != 'true'
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.revision.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Report the published manifest
+        run: |
+          docker buildx imagetools inspect "$IMAGE" > manifest.txt
+          digest=$(awk '/^Digest:/ { print $2; exit }' manifest.txt)
+          test -n "$digest"
+          printf '%s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

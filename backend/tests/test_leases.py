@@ -21,14 +21,15 @@ from app.db.models import (
     Event,
     LeaseEndMode,
     LeaseState,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunKind,
     RunStatus,
     User,
 )
 from tests.fakes import CompletingDriver, StubEvaluator
+from tests.resources import resource_pool
 
 
 def _platform(
@@ -45,8 +46,8 @@ def _platform(
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
         session.add(
-            Machine(id=1, name="node-24", host="10.0.0.1", gpu_count=8,
-                    state=MachineState.AVAILABLE.value,
+            Node(pool=resource_pool(), id=1, name="node-24", host="10.0.0.1", gpu_count=8,
+                    state=NodeState.AVAILABLE.value,
                     lease_state=lease_state.value, lease_holder="key:fleet",
                     lease_end_mode=end_mode, lease_deadline_at=deadline_at,
                     lease_due_at=due_at, leased_at=datetime.now(UTC))
@@ -64,7 +65,7 @@ def _platform(
         )
         if live_run:
             session.add(
-                Run(id=1, campaign_id=21, candidate_id=1, machine_id=1,
+                Run(id=1, campaign_id=21, candidate_id=1, node_id=1,
                     kind=RunKind.EXPERIMENT.value, status=RunStatus.BENCHING.value,
                     gpu_indices=[0, 1], started_at=datetime.now(UTC))
             )
@@ -79,9 +80,9 @@ def _platform(
     return supervisor, factory
 
 
-def _machine(factory) -> Machine:
+def _machine(factory) -> Node:
     with factory() as session:
-        return session.get(Machine, 1)
+        return session.get(Node, 1)
 
 
 def _kinds(factory) -> list[str]:
@@ -110,7 +111,7 @@ def test_a_polite_end_lets_a_running_benchmark_finish():
 def test_a_draining_machine_takes_no_new_work():
     """The promise made to the lease holder is that nothing new starts. A
     placement after that promise is one that has to be killed to keep it."""
-    machine = Machine(name="node-24", state=MachineState.AVAILABLE.value,
+    machine = Node(pool=resource_pool(), name="node-24", state=NodeState.AVAILABLE.value,
                       lease_state=LeaseState.DRAINING.value)
     assert not lifecycle.accepts_new_work(machine)
     machine.lease_state = LeaseState.ACTIVE.value
@@ -125,7 +126,7 @@ def test_a_polite_end_with_nothing_running_releases_at_once():
 
     machine = _machine(factory)
     assert machine.lease_state == LeaseState.RELEASED.value
-    assert machine.state == MachineState.AWAY.value
+    assert machine.state == NodeState.AWAY.value
 
 
 # -- an eager hand-back does not ----------------------------------------------
@@ -210,7 +211,7 @@ def test_a_lease_inside_its_term_is_left_alone():
 def test_readiness_reports_busy_while_our_runs_hold_the_machine():
     _, factory = _platform(live_run=True)
     with factory() as session:
-        machine = session.get(Machine, 1)
+        machine = session.get(Node, 1)
         assert lifecycle.readiness(session, machine) == lifecycle.BUSY
         free_at = lifecycle.returnable_at(session, machine)
     assert free_at is not None, "a busy machine must say when it will be free"
@@ -223,25 +224,25 @@ def test_returnable_at_is_the_worst_case_not_an_average():
     with factory() as session:
         run = session.get(Run, 1)
         started = run.started_at
-        free_at = lifecycle.returnable_at(session, session.get(Machine, 1))
+        free_at = lifecycle.returnable_at(session, session.get(Node, 1))
     assert free_at == lifecycle.as_utc(started) + timedelta(minutes=150)
 
 
 def test_readiness_reports_returnable_once_the_lease_is_closed():
     _, factory = _platform(lease_state=LeaseState.RELEASED)
     with factory() as session:
-        assert lifecycle.readiness(session, session.get(Machine, 1)) == lifecycle.RETURNABLE
+        assert lifecycle.readiness(session, session.get(Node, 1)) == lifecycle.RETURNABLE
 
 
 def test_an_idle_leased_machine_is_idle_not_returnable():
     """Ours and free: the holder can end the lease, but it is not theirs yet."""
     _, factory = _platform(lease_state=LeaseState.ACTIVE)
     with factory() as session:
-        assert lifecycle.readiness(session, session.get(Machine, 1)) == lifecycle.IDLE
+        assert lifecycle.readiness(session, session.get(Node, 1)) == lifecycle.IDLE
 
 
 def test_hand_back_says_only_our_runs_stop():
     _, factory = _platform(live_run=True)
     with factory() as session:
-        summary = lifecycle.hand_back(session, session.get(Machine, 1)).summary
+        summary = lifecycle.hand_back(session, session.get(Node, 1)).summary
     assert "Nothing else on it is touched" in summary

@@ -18,6 +18,7 @@ import type {
   SmokeCheckHistory,
   SmokeCheckItem,
   SyncPreview,
+  ScoringPreview,
 } from './types'
 
 const BASE = '/v1/arena'
@@ -93,11 +94,23 @@ export const arenaApi = {
     )
     return data
   },
-  async syncTrack(slug: string, trackSlug: string, dryRun: boolean): Promise<SyncPreview> {
+  async previewScoring(slug: string, scoring?: Record<string, unknown>) {
+    const { data } = await api.post<ScoringPreview>(
+      `${BASE}/tournaments/${encodeURIComponent(slug)}/scoring/preview`, { scoring },
+    )
+    return data
+  },
+  async scoringHistory(slug: string) {
+    const { data } = await api.get<{ items: { actor: string; at: string; standings: LeaderboardResponse }[] }>(
+      `${BASE}/tournaments/${encodeURIComponent(slug)}/scoring/history`,
+    )
+    return data.items
+  },
+  async syncTrack(slug: string, trackSlug: string, dryRun: boolean, revision?: string, previewId?: string): Promise<SyncPreview> {
     const { data } = await api.post<SyncPreview>(
       `${BASE}/tournaments/${encodeURIComponent(slug)}/tracks/${encodeURIComponent(trackSlug)}/sync`,
       null,
-      { params: { dry_run: dryRun } },
+      { params: { dry_run: dryRun, revision_id: revision, preview_id: previewId } },
     )
     return data
   },

@@ -14,7 +14,18 @@ from app.api.v1 import ApiError
 from app.control import pools as pool_book
 from app.core.auth import Principal, get_principal, require_admin_principal
 from app.db.base import get_async_session
-from app.db.models import Event, GangMode, Node, Pool
+from app.db.models import (
+    JOB_TERMINAL,
+    Allocation,
+    AllocationStatus,
+    Campaign,
+    CampaignStatus,
+    Event,
+    GangMode,
+    Job,
+    Node,
+    Pool,
+)
 
 router = APIRouter(prefix="/pools", tags=["Pools"])
 
@@ -99,10 +110,17 @@ async def preflight_placement(
     _: Principal = Depends(get_principal),
 ):
     pool_ref = body.get("pool") if body.get("pool") is not None else body.get("pool_id")
-    node_refs = list(body.get("nodes") or body.get("node_ids") or [])
-    model_path = str(body.get("model_path") or "")
-    images = [str(i) for i in (body.get("images") or [])]
-    min_cards = int(body.get("min_cards") or 0)
+    try:
+        return await _preflight(db, body, pool_ref)
+    except pool_book.PlacementRefused as exc:
+        raise _refused(exc) from exc
+
+
+async def _preflight(db: AsyncSession, body: dict, pool_ref):
+    node_refs = body.get("nodes", body.get("pinned_node_ids", body.get("node_ids", [])))
+    if not isinstance(node_refs, list):
+        raise ApiError(422, "invalid", "nodes must be a list")
+    shape = pool_book.placement_shape(body, default_cards=0)
 
     def _load(session: Session):
         try:
@@ -112,16 +130,40 @@ async def preflight_placement(
         except pool_book.PlacementRefused as exc:
             raise _refused(exc) from exc
         assert pool is not None
-        nodes = pinned if pinned else pool_book.pool_nodes(session, pool.id, include_away=True)
-        return pool.name, nodes
+        return pool, pinned or pool_book.pool_nodes(session, pool.id, include_away=True)
 
-    pool_name, nodes = await db.run_sync(_load)
-    result = await anyio.to_thread.run_sync(
-        lambda: pool_book.preflight_pool(
-            nodes, model_path=model_path, images=images, min_cards=min_cards
+    pool, nodes = await db.run_sync(_load)
+    images = [str(i) for i in body.get("images") or []]
+    model = str(body.get("model_path") or "")
+
+    def _inspect():
+        result = pool_book.preflight_pool(
+            nodes, model_path=model, images=images, min_cards=shape.cards_per_node,
+            nodes_count=shape.nodes_count, gang_name=shape.gang_name, max_gpus=shape.max_gpus,
         )
-    )
-    return {"pool": pool_name, **result}
+        if shape.gang_name and pool.driver == "ssh_docker" and result["choices"]:
+            from app.control.launch import preflight
+
+            ordered = {n.id: n for n in nodes}
+            ranked = [(i, pool_book.MachineInfo.of(ordered[nid]))
+                      for i, nid in enumerate(result["choices"][0]["node_ids"])]
+            checks = preflight.inspect_group(
+                pool_book.get_driver(pool.driver, cluster_id=pool.cluster_id), ranked,
+                image=images[0] if images else "", model_path=model,
+                volumes=pool.extra_volumes or {}, service_port=28200, nccl_env=pool.nccl_env or {},
+            )
+            by_name = {v["machine"]: v for v in checks}
+            for item in result["nodes"]:
+                if item["node"] in by_name:
+                    report = by_name[item["node"]]
+                    item["checks"].extend(report["checks"])
+                    item["ok"] = item["ok"] and report["ok"]
+            if not all(row["ok"] for row in checks):
+                result.update(ok=False, all_ok=False, choices=[])
+        return {"pool": pool.name, **result}
+
+    return await anyio.to_thread.run_sync(_inspect)
+
 
 
 @router.get("/{pool_ref}", summary="Get one pool, its nodes, and PP gang topology status")
@@ -160,11 +202,28 @@ async def update_pool(
             pool.gang_mode = mode
         if "gang_groups" in body and body["gang_groups"] is not None:
             try:
-                pool.gang_groups = pool_book.validate_gang_groups(
+                groups = pool_book.validate_gang_groups(
                     session, pool.id, list(body["gang_groups"])
                 )
             except pool_book.PlacementRefused as exc:
                 raise _refused(exc) from exc
+            changed = {g["name"] for g in pool.gang_groups or [] if g not in groups}
+            if changed:
+                campaign = session.scalar(select(Campaign.id).where(
+                    Campaign.node_group.in_(changed),
+                    Campaign.status.in_((CampaignStatus.ACTIVE, CampaignStatus.SCHEDULED)),
+                ))
+                job = session.scalar(select(Job.id).where(
+                    Job.pool_id == pool.id, Job.gang_name.in_(changed),
+                    Job.status.not_in(JOB_TERMINAL),
+                ))
+                allocation = session.scalar(select(Allocation.id).where(
+                    Allocation.pool_id == pool.id, Allocation.gang_name.in_(changed),
+                    Allocation.status != AllocationStatus.RELEASED,
+                ))
+                if campaign or job or allocation:
+                    raise ApiError(409, "conflict", "a campaign, job or allocation pins this gang")
+            pool.gang_groups = groups
         if "nccl_env" in body and body["nccl_env"] is not None:
             pool.nccl_env = dict(body["nccl_env"])
         if "dist_port" in body and body["dist_port"] is not None:
@@ -220,28 +279,7 @@ async def preflight_pool_route(
     db: AsyncSession = Depends(get_async_session),
     _: Principal = Depends(get_principal),
 ):
-    model_path = str(body.get("model_path") or "")
-    images = [str(i) for i in (body.get("images") or [])]
-    min_cards = int(body.get("min_cards") or 0)
-    node_refs = list(body.get("nodes") or body.get("node_ids") or [])
-
-    def _load(session: Session):
-        pool = _get_or_404(session, pool_ref)
-        if node_refs:
-            try:
-                _, nodes = pool_book.resolve_placement(
-                    session, pool_ref=pool.id, node_refs=node_refs
-                )
-            except pool_book.PlacementRefused as exc:
-                raise _refused(exc) from exc
-        else:
-            nodes = pool_book.pool_nodes(session, pool.id, include_away=True)
-        return pool.name, nodes
-
-    pool_name, nodes = await db.run_sync(_load)
-    result = await anyio.to_thread.run_sync(
-        lambda: pool_book.preflight_pool(
-            nodes, model_path=model_path, images=images, min_cards=min_cards
-        )
-    )
-    return {"pool": pool_name, **result}
+    try:
+        return await _preflight(db, body, pool_ref)
+    except pool_book.PlacementRefused as exc:
+        raise _refused(exc) from exc

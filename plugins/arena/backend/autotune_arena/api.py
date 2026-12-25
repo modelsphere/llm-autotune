@@ -267,7 +267,7 @@ async def create_tournament(
             rules=rules,
             schedule=schedule,
             scoring=sc_cfg,
-            pin_sync_policy="auto_rejudge",
+            pin_sync_policy=pin_policy,
             pool_id=pool_id,
             pinned_node_ids=pinned_node_ids,
             created_by=principal.actor,
@@ -312,12 +312,16 @@ async def update_tournament(
 ):
     def _update(session: Session) -> int:
         t = _tournament_or_404(session, slug)
+        session.refresh(t, with_for_update=True)
         if "name" in body and body["name"]:
             t.name = str(body["name"]).strip()[:128]
         if "description" in body and body["description"] is not None:
             t.description = str(body["description"])
         if isinstance(body.get("budget"), dict):
-            budget = h.default_budget({**(t.budget or {}), **body["budget"]})
+            base = dict(t.budget or {})
+            if "max_gpus" in body["budget"] and "cards_per_node" not in body["budget"]:
+                base.pop("cards_per_node", None)
+            budget = h.default_budget({**base, **body["budget"]})
             endpoint = budget["llm_endpoint_id"]
             if endpoint and not session.get(LlmEndpoint, endpoint):
                 raise ApiError(422, "invalid", f"no LLM endpoint {endpoint}")
@@ -326,13 +330,26 @@ async def update_tournament(
             t.rules = h.default_rules({**(t.rules or {}), **body["rules"]})
         if isinstance(body.get("schedule"), dict):
             t.schedule = h.default_schedule({**(t.schedule or {}), **body["schedule"]})
-        if isinstance(body.get("scoring"), dict):
-            t.scoring = h.validate_scoring({**(t.scoring or {}), **body["scoring"]})
+        if "scoring" in body and body.get("scoring_preview_id"):
+            _publish_scoring(session, t, body["scoring"], body["scoring_preview_id"], principal)
+        elif "scoring" in body:
+            if t.scoring_version == 1:
+                raise ApiError(
+                    409, "preview_required", "Review the ranking change before upgrading"
+                )
+            if not isinstance(body["scoring"], dict):
+                raise ApiError(422, "invalid", "scoring must be an object")
+            cfg = h.validate_scoring({**(t.scoring or {}), **body["scoring"]})
+            if cfg != t.scoring and session.scalar(
+                select(ArenaRun.id).where(ArenaRun.tournament_id == t.id).limit(1)
+            ):
+                raise ApiError(409, "preview_required", "Review the ranking change before applying")
+            t.scoring = cfg
         if "pin_sync_policy" in body and body["pin_sync_policy"] is not None:
             pol = str(body["pin_sync_policy"])
             if pol not in h.PIN_SYNC_POLICIES:
                 raise ApiError(422, "invalid", "unknown pin_sync_policy")
-            t.pin_sync_policy = "auto_rejudge"
+            t.pin_sync_policy = pol
         if any(k in body for k in ("pool_id", "pool", "pinned_node_ids", "nodes")):
             pool_ref = (
                 body.get("pool_id")
@@ -362,6 +379,14 @@ async def update_tournament(
                     parent_pool_id=t.pool_id,
                     parent_node_ids=t.pinned_node_ids,
                 )
+        if any(k in body for k in ("budget", "pool", "pool_id", "nodes", "pinned_node_ids")):
+
+            for slot in session.scalars(select(ArenaTrackSlot).where(
+                ArenaTrackSlot.tournament_id == t.id, ArenaTrackSlot.status != "removed"
+            )):
+                track = sync.slot_track(session, slot)
+                if track is not None:
+                    h.run_placement(session, t, slot, track, require_pool=False)
         h.touch(t)
         return t.id
 
@@ -703,7 +728,11 @@ async def list_runs(
         if enrollment_id:
             q = q.where(ArenaRun.enrollment_id == enrollment_id)
         if track:
-            slot_ids = [sid for sid, s in slots.items() if s.track_slug == track]
+            slot_ids = [
+                sid
+                for sid, s in slots.items()
+                if track in (s.track_slug, sync.slot_name(session, s))
+            ]
             q = q.where(ArenaRun.track_slot_id.in_(slot_ids or [-1]))
         items = []
         for r in session.scalars(q).all():
@@ -712,7 +741,7 @@ async def list_runs(
             items.append(
                 h.run_out(
                     r,
-                    track_slug=s.track_slug if s else "",
+                    track_slug=sync.slot_name(session, s) if s else "",
                     agent=f"{e.agent_kind}@{e.agent_version}" if e else "",
                 )
             )
@@ -738,7 +767,7 @@ async def get_run(
         e = session.get(ArenaEnrollment, r.enrollment_id)
         return h.run_out(
             r,
-            track_slug=s.track_slug if s else "",
+            track_slug=sync.slot_name(session, s) if s else "",
             agent=f"{e.agent_kind}@{e.agent_version}" if e else "",
         )
 
@@ -826,7 +855,7 @@ async def retry_run(
         )
         session.add(new_run)
         session.flush()
-        return h.run_out(new_run, track_slug=slot.track_slug)
+        return h.run_out(new_run, track_slug=sync.slot_name(session, slot))
 
     out = await db.run_sync(_retry)
     await db.commit()
@@ -877,7 +906,10 @@ async def approve_hub_handoff(
         label = (
             f"arena:{t.slug}:{enr.agent_kind}@{enr.agent_version}" if enr else f"arena-run-{r.id}"
         )
-        return slot.track_slug, cfg.id, evidence, label
+        track = sync.slot_track(session, slot)
+        if not track or (r.scoring_revision_id or r.pinned_revision_id) != slot.pinned_revision_id:
+            raise ApiError(409, "state_conflict", "Cannot hand off an archived result")
+        return track.slug, cfg.id, evidence, label
 
     track_slug, cfg_id, evidence, label = await db.run_sync(_prep)
     cfg = await db.get(ConfigRecord, cfg_id)
@@ -906,6 +938,116 @@ async def approve_hub_handoff(
 # -- Leaderboard, Matrix & Convergence -------------------------------------------------
 
 
+def _standings(session, t, *, include_provisional=True, include_archived=False, override=None):
+    slots = list(
+        session.scalars(
+            select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id)
+        ).all()
+    )
+    # Legacy external/unverified entries stay inspectable in run history only.
+    verified = (
+        select(ArenaAgentCheck.id)
+        .where(
+            ArenaAgentCheck.agent_kind == ArenaEnrollment.agent_kind,
+            ArenaAgentCheck.agent_version == ArenaEnrollment.agent_version,
+            ArenaAgentCheck.status == AgentCheckStatus.PASSED.value,
+        )
+        .exists()
+    )
+    entrants = session.execute(
+        select(ArenaEnrollment, AgentKindRow)
+        .join(
+            AgentKindRow,
+            (AgentKindRow.kind == ArenaEnrollment.agent_kind)
+            & (AgentKindRow.version == ArenaEnrollment.agent_version),
+        )
+        .where(ArenaEnrollment.tournament_id == t.id, verified)
+    )
+    enrs = [e for e, ag in entrants if h.pinned_hosted(ag)]
+    runs = list(session.scalars(select(ArenaRun).where(ArenaRun.tournament_id == t.id)).all())
+    runs = [
+        r
+        for r in runs
+        if r.status != ArenaRunStatus.COMPLETED.value or (r.final_result_id and r.final_job_id)
+    ]
+    for slot in slots:
+        slot.canonical_slug = sync.slot_name(session, slot)
+    return scoring.rank_tournament(
+        t, slots, enrs, runs, include_provisional=include_provisional,
+        include_archived=include_archived, scoring_override=override,
+    )
+
+
+def _scoring_diff(session, t, requested):
+    previous = _standings(session, t)
+    if requested is None:
+        proposed = scoring.upgrade_options(t.scoring)
+    else:
+        proposed = scoring.validate_scoring(requested)
+    current = _standings(session, t, override=proposed)
+    history = {row["enrollment_id"]: row for row in previous["rows"]}
+    changes = []
+    for row in current["rows"]:
+        old = history.get(row["enrollment_id"], {})
+        if any(row[k] != old.get(k) for k in ("score", "rank")):
+            changes.append({
+                "agent": row["agent"], "enrollment_id": row["enrollment_id"],
+                "before_rank": old.get("rank"), "rank": row["rank"],
+                "before_score": old.get("score"), "score": row["score"],
+            })
+    reasons = scoring.upgrade_reasons(previous["scoring"], proposed)
+    return {
+        "preview_id": sync._fingerprint([t.id, t.scoring_version, len(t.scoring_history or []),
+                                         previous, current]),
+        "before": previous, "after": current, "changes": changes, "reasons": reasons,
+    }
+
+
+@router.get("/tournaments/{slug}/scoring/history")
+async def scoring_history(slug: str, db: AsyncSession = Depends(get_async_session),
+                          _: Principal = Depends(require_admin_principal)):
+    return await db.run_sync(lambda s: {"items": _tournament_or_404(s, slug).scoring_history})
+
+
+@router.post("/tournaments/{slug}/scoring/preview")
+async def preview_scoring(slug: str, body: dict[str, Any] = Body(...),
+                          db: AsyncSession = Depends(get_async_session),
+                          _: Principal = Depends(require_admin_principal)):
+    return await db.run_sync(
+        lambda s: _scoring_diff(s, _tournament_or_404(s, slug), body.get("scoring"))
+    )
+
+
+def _publish_scoring(session, t, requested, preview_id, principal):
+    plan = _scoring_diff(session, t, requested)
+    if preview_id != plan["preview_id"]:
+        raise ApiError(409, "preview_stale", "Standings or scoring changed. Preview again.")
+    t.scoring_history = [*(t.scoring_history or []), {
+        "actor": principal.actor, "at": now().isoformat(), "standings": plan["before"],
+        "preview_id": plan["preview_id"], "changes": plan["changes"], "reasons": plan["reasons"],
+    }]
+    t.scoring = plan["after"]["scoring"]
+    t.scoring_version = 2
+    record_event(session, "arena_scoring_published", plugin="arena", actor=principal.actor,
+                 payload={"tournament": t.slug, "preview_id": plan["preview_id"]})
+    return plan
+
+
+@router.post("/tournaments/{slug}/scoring/apply")
+async def apply_scoring(slug: str, body: dict[str, Any] = Body(...),
+                        db: AsyncSession = Depends(get_async_session),
+                        principal: Principal = Depends(require_admin_principal)):
+    def publish(session):
+        t = session.scalar(select(ArenaTournament).where(
+            ArenaTournament.slug == slug).with_for_update())
+        if t is None:
+            raise ApiError(404, "not_found", "Unknown tournament")
+        return _publish_scoring(session, t, body.get("scoring"), body.get("preview_id"), principal)
+    data = await db.run_sync(publish)
+    await db.commit()
+    return data
+
+
 @router.get("/tournaments/{slug}/leaderboard", summary="Ranked Tournament leaderboard")
 @contestant_access
 async def get_leaderboard(
@@ -925,50 +1067,21 @@ async def get_leaderboard(
         override["aggregator"] = aggregator
     if failure_policy:
         override["failure_policy"] = failure_policy
-    if override:
-        h.validate_scoring(override)
-
-    def _rank(session: Session) -> dict[str, Any]:
+    def _rank(session):
         t = _tournament_or_404(session, slug)
-        slots = list(
-            session.scalars(
-                select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id)
-            ).all()
-        )
-        # Legacy external/unverified entries stay inspectable in run history only.
-        verified = (
-            select(ArenaAgentCheck.id)
-            .where(
-                ArenaAgentCheck.agent_kind == ArenaEnrollment.agent_kind,
-                ArenaAgentCheck.agent_version == ArenaEnrollment.agent_version,
-                ArenaAgentCheck.status == AgentCheckStatus.PASSED.value,
+        # A leaderboard query supplies a partial view over the tournament rules.
+        # Publication previews, in contrast, pass complete validated proposals.
+        proposal = None
+        if override:
+            base = (
+                scoring.upgrade_options(t.scoring)
+                if t.scoring_version == 1
+                else scoring.validate_scoring(t.scoring)
             )
-            .exists()
-        )
-        entrants = session.execute(
-            select(ArenaEnrollment, AgentKindRow)
-            .join(
-                AgentKindRow,
-                (AgentKindRow.kind == ArenaEnrollment.agent_kind)
-                & (AgentKindRow.version == ArenaEnrollment.agent_version),
-            )
-            .where(ArenaEnrollment.tournament_id == t.id, verified)
-        )
-        enrs = [e for e, ag in entrants if h.pinned_hosted(ag)]
-        runs = list(session.scalars(select(ArenaRun).where(ArenaRun.tournament_id == t.id)).all())
-        runs = [
-            r
-            for r in runs
-            if r.status != ArenaRunStatus.COMPLETED.value or (r.final_result_id and r.final_job_id)
-        ]
-        return scoring.rank_tournament(
-            t,
-            slots,
-            enrs,
-            runs,
-            include_provisional=include_provisional,
-            include_archived=include_archived,
-            scoring_override=override or None,
+            proposal = {**base, **override}
+        return _standings(
+            session, t, include_provisional=include_provisional,
+            include_archived=include_archived, override=proposal,
         )
 
     return await db.run_sync(_rank)
@@ -1040,7 +1153,11 @@ async def get_convergence(
             .order_by(ArenaRun.finished_at, ArenaRun.id)
         )
         if track:
-            sids = [sid for sid, s in slots.items() if s.track_slug == track]
+            sids = [
+                sid
+                for sid, s in slots.items()
+                if track in (s.track_slug, sync.slot_name(session, s))
+            ]
             q = q.where(ArenaRun.track_slot_id.in_(sids or [-1]))
         series: dict[str, list[dict[str, Any]]] = {}
         for r in session.scalars(q).all():
@@ -1053,7 +1170,7 @@ async def get_convergence(
             series.setdefault(key, []).append(
                 {
                     "run_id": r.id,
-                    "track_slug": s.track_slug,
+                    "track_slug": sync.slot_name(session, s),
                     "at": h.iso(r.finished_at),
                     "normalized_score": r.normalized_score,
                     "gpu_hours": float(u.get("gpu_hours") or 0.0),

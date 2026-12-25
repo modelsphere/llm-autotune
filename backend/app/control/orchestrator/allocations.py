@@ -44,8 +44,21 @@ def request_allocation(
 ) -> Allocation:
     """A waiting allocation, flushed, committing with the caller."""
     ids = [int(i) for i in (node_ids or [])]
-    if pool_id is None and not ids:
-        raise AllocationRefused("an allocation names the pool (or nodes) it holds cards on")
+    if (annotations or {}).get("candidate_pool_ids"):
+        if pool_id is not None or ids or gang_name:
+            raise AllocationRefused("alternative pools cannot override an explicit pin")
+    else:
+        from app.control import pools as pool_book
+
+        try:
+            pool, resolved = pool_book.resolve_placement(
+                session, pool_ref=pool_id, node_refs=ids
+            )
+        except pool_book.PlacementRefused as exc:
+            raise AllocationRefused(str(exc)) from exc
+        pool_id, ids = pool.id, [n.id for n in resolved]
+        if ids and len(ids) < nodes_count:
+            raise AllocationRefused("fewer candidates than requested nodes")
     if nodes_count < 1:
         raise AllocationRefused("nodes_count must be >= 1")
     if cards < 0:
@@ -103,7 +116,8 @@ def grant(session: Session, row: Allocation, cards: dict[str, list[int]]) -> Non
     row.granted_at = moment
     row.deadline = moment + timedelta(minutes=row.minutes)
     session.add(Event(actor="worker", kind="allocation_granted", payload={
-        "allocation": row.id, "cards": row.held_cards,
+        "allocation": row.id, "cards": row.held_cards, "pool_id": row.pool_id,
+        "node_ids": (row.annotations or {}).get("assigned_node_ids", []),
         "deadline": row.deadline.isoformat(),
     }))
 

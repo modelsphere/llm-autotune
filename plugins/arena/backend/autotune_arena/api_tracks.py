@@ -12,22 +12,20 @@ from app.plugin_api import (
     Principal,
     get_async_session,
     get_principal,
+    grant_nodes,
     now,
     parse_recipe,
     preflight_pool,
     record_config,
     record_event,
     require_admin_principal,
-    resolve_placement_nodes,
 )
 from autotune_hub.public import (
-    BaselineTrack,
+    apply_change,
     create_track_for_arena,
-    set_track_gate_for_arena,
-    set_track_redlines_for_arena,
+    find_track,
+    plan_change,
     submit_baseline_init_entry,
-    track_nodes,
-    update_track_for_arena,
 )
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -35,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from autotune_arena import api_helpers as h
-from autotune_arena import sync
+from autotune_arena import scoring, sync
 from autotune_arena.models import (
     ArenaTournament,
     ArenaTrackSlot,
@@ -53,10 +51,12 @@ def _tournament_or_404(session: Session, slug: str) -> ArenaTournament:
 
 
 def _slot_or_404(session: Session, tournament_id: int, track_slug: str) -> ArenaTrackSlot:
+    track = find_track(session, track_slug)
     s = session.scalars(
         select(ArenaTrackSlot).where(
             ArenaTrackSlot.tournament_id == tournament_id,
-            ArenaTrackSlot.track_slug == track_slug,
+            ArenaTrackSlot.track_id == track.id if track else
+            (ArenaTrackSlot.track_id.is_(None) & (ArenaTrackSlot.track_slug == track_slug)),
         )
     ).first()
     if s is None:
@@ -132,14 +132,12 @@ async def add_track_to_tournament(
 
     def _prepare(session: Session) -> tuple[int, bool, int | None]:
         t = _tournament_or_404(session, slug)
-        track = session.scalars(
-            select(BaselineTrack).where(BaselineTrack.slug == track_slug)
-        ).first()
+        track = find_track(session, track_slug)
         if track is None:
             raise ApiError(404, "not_found", f"no Hub track {track_slug!r}")
         existing = session.scalars(
             select(ArenaTrackSlot).where(
-                ArenaTrackSlot.tournament_id == t.id, ArenaTrackSlot.track_slug == track_slug
+                ArenaTrackSlot.tournament_id == t.id, ArenaTrackSlot.track_id == track.id
             )
         ).first()
         if existing is not None:
@@ -155,14 +153,13 @@ async def add_track_to_tournament(
             parent_pool_id=t.pool_id,
             parent_node_ids=list(t.pinned_node_ids or []) or None,
         )
-        weight = float(body.get("weight", 1.0))
-        if weight <= 0:
-            raise ApiError(
-                422, "invalid", "weight must be > 0", [{"path": "/weight", "message": ">0"}]
-            )
+        weight = scoring.weight(body.get("weight", 1.0))
 
         baseline_cfg = _resolve_baseline_config(
             session, body.get("baseline_config"), principal.actor, track.model_name
+        )
+        start_cfg = _resolve_baseline_config(
+            session, body.get("start_config"), principal.actor, track.model_name
         )
         need_init = ref is None
         if need_init and baseline_cfg is None and not body.get("allow_uninitialized"):
@@ -176,7 +173,8 @@ async def add_track_to_tournament(
 
         slot = ArenaTrackSlot(
             tournament_id=t.id,
-            track_slug=track_slug,
+            track_id=track.id,
+            track_slug=track.slug,
             weight=weight,
             status=(
                 TrackSlotStatus.INITIALIZING.value if need_init else TrackSlotStatus.ACTIVE.value
@@ -186,7 +184,8 @@ async def add_track_to_tournament(
             pinned_reference_value=ref.get("objective_value") if ref else None,
             pinned_reference_measurement_id=ref.get("measurement_id") if ref else None,
             pinned_start_config_id=(
-                (ref.get("config_id") if ref else None)
+                (start_cfg.id if start_cfg else None)
+                or (ref.get("config_id") if ref else None)
                 or (baseline_cfg.id if baseline_cfg else None)
             ),
             budget_override=dict(body.get("budget_override") or {}),
@@ -196,6 +195,7 @@ async def add_track_to_tournament(
             added_at=now(),
             synced_at=None if need_init else now(),
         )
+        h.run_placement(session, t, slot, track, require_pool=False)
         session.add(slot)
         session.flush()
         if not need_init:
@@ -246,9 +246,7 @@ async def update_track_slot(
         t = _tournament_or_404(session, slug)
         slot = _slot_or_404(session, t.id, track_slug)
         if "weight" in body and body["weight"] is not None:
-            w = float(body["weight"])
-            if w <= 0:
-                raise ApiError(422, "invalid", "weight must be > 0")
+            w = scoring.weight(body["weight"])
             slot.weight = w
         if "status" in body and body["status"] is not None:
             st = str(body["status"])
@@ -283,6 +281,9 @@ async def update_track_slot(
                 parent_pool_id=t.pool_id,
                 parent_node_ids=list(t.pinned_node_ids or []) or None,
             )
+        track = sync.slot_track(session, slot)
+        if track is not None:
+            h.run_placement(session, t, slot, track, require_pool=False)
         if slot.status == TrackSlotStatus.ACTIVE.value and body.get("status") == "active":
             if not slot.pinned_reference_measurement_id:
                 raise ApiError(409, "reference_required", "a baseline must be confirmed first")
@@ -301,6 +302,8 @@ async def update_track_slot(
 async def sync_track_slot(
     slug: str,
     track_slug: str,
+    revision_id: str | None = Query(None),
+    preview_id: str | None = Query(None),
     dry_run: bool = Query(True),
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(require_admin_principal),
@@ -308,14 +311,20 @@ async def sync_track_slot(
     def _do(session: Session) -> dict[str, Any]:
         t = _tournament_or_404(session, slug)
         slot = _slot_or_404(session, t.id, track_slug)
-        track = session.scalars(
-            select(BaselineTrack).where(BaselineTrack.slug == track_slug)
-        ).first()
-        if track is None:
+        track = find_track(session, track_slug, lock=not dry_run)
+        if track is None or track.id != slot.track_id:
             raise ApiError(404, "not_found", f"Hub track {track_slug!r} no longer exists")
         if dry_run:
-            return {**sync.preview_sync(session, t, slot, track), "dry_run": True}
-        return {**sync.apply_sync(session, t, slot, track, actor=principal.actor), "dry_run": False}
+            return {**sync.preview_sync(session, t, slot, track, revision_id=revision_id),
+                    "dry_run": True}
+        if not preview_id:
+            raise ApiError(
+                409, "preview_required", "Preview the selected revision before switching"
+            )
+        session.refresh(slot, with_for_update=True)
+        result = sync.apply_sync(session, t, slot, track, actor=principal.actor,
+                                 revision_id=revision_id, preview_id=preview_id)
+        return {**result, "dry_run": False}
 
     res = await db.run_sync(_do)
     if not dry_run:
@@ -335,89 +344,40 @@ async def edit_hub_track_from_tournament(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(require_admin_principal),
 ):
-    """Edit the underlying Hub Track directly from the Tournament.
-
-    `dry_run=true` previews the exact impact class (`metadata` | `rejudge` | `breaking`)
-    before mutating the Hub Track; `dry_run=false` applies the Hub Track edit and runs
-    Pin & Sync on this Tournament slot automatically.
-    """
-    if not body or any(
-        k not in {"gate", "redlines", "update"} or not isinstance(v, dict) for k, v in body.items()
-    ):
-        raise ApiError(422, "invalid", "expected update, gate or redlines")
-    if "slug" in body.get("update", {}):
-        raise ApiError(422, "invalid", "a slot cannot rename its Hub track slug")
-    if "gate" in body:
-        gate = body["gate"].get("gate") or body["gate"]
-        if not isinstance(gate, dict) or not {"ttft_ms", "min_request_output_tps"} <= gate.keys():
-            raise ApiError(422, "invalid", "gate requires both TTFT and minimum output TPS")
-        body["gate"] = {"gate": gate, "confirm": body["gate"].get("confirm") is True}
-        if not dry_run and not body["gate"]["confirm"]:
-            raise ApiError(422, "invalid", "confirm the benchmark change before applying")
-    if dry_run:
-
-        def _preview(session: Session) -> dict[str, Any]:
-            t = _tournament_or_404(session, slug)
-            slot = _slot_or_404(session, t.id, track_slug)
-            track = session.scalars(
-                select(BaselineTrack).where(BaselineTrack.slug == track_slug)
-            ).first()
-            if track is None:
-                raise ApiError(404, "not_found", f"no Hub track {track_slug!r}")
-            sim_snap, _, _ = sync.live_track_snapshot(session, track)
-            if isinstance(body.get("update"), dict):
-                u = body["update"]
-                if "ranking_metric" in u and u["ranking_metric"] is not None:
-                    sim_snap["ranking_metric"] = str(u["ranking_metric"])
-                if isinstance(u.get("metric_rules"), dict):
-                    sim_snap["evaluation"]["metrics"] = u["metric_rules"]
-                    rule = u["metric_rules"].get(sim_snap["ranking_metric"]) or {}
-                    sim_snap["direction"] = rule.get("direction") or sim_snap["direction"]
-                if "images" in u and u["images"] is not None:
-                    sim_snap["images"] = sorted(
-                        str(i.get("image") if isinstance(i, dict) else i) for i in u["images"]
-                    )
-                if "allow_custom_image" in u and u["allow_custom_image"] is not None:
-                    sim_snap["allow_custom_image"] = bool(u["allow_custom_image"])
-            if isinstance(body.get("gate"), dict):
-                sim_snap["slo"] = dict(body["gate"].get("gate") or body["gate"])
-            if isinstance(body.get("redlines"), dict):
-                floors = dict(sim_snap.get("quality_floors") or {})
-                floors.update(body["redlines"].get("floors") or {})
-                sim_snap["quality_floors"] = floors
-            return {**sync.preview_sync(session, t, slot, track, sim_snap), "dry_run": True}
-
-        return await db.run_sync(_preview)
-
-    # Validate the slot before any Hub service commits its own changes.
-    await db.run_sync(lambda s: _slot_or_404(s, _tournament_or_404(s, slug).id, track_slug))
+    """Publish a shared change; switching a breaking slot requires its own confirmation."""
+    slot_id = await db.run_sync(
+        lambda s: _slot_or_404(s, _tournament_or_404(s, slug).id, track_slug).id
+    )
+    if "gate" in body and isinstance(body["gate"], dict) and "gate" not in body["gate"]:
+        body["gate"] = {"gate": body["gate"]}
     try:
-        if isinstance(body.get("update"), dict):
-            await update_track_for_arena(db, principal, track_slug, body["update"])
-        if isinstance(body.get("gate"), dict):
-            await set_track_gate_for_arena(db, principal, track_slug, body["gate"])
-        if isinstance(body.get("redlines"), dict):
-            await set_track_redlines_for_arena(db, principal, track_slug, body["redlines"])
-    except ValueError as exc:
-        raise ApiError(422, "invalid", str(exc)) from exc
+        if dry_run:
+            plan = await plan_change(db, track_slug, principal, body)
+        else:
+            token = body.pop("preview_id", None)
+            plan = await apply_change(db, track_slug, principal, body, preview_id=token)
     except HTTPException as exc:
         raise ApiError(exc.status_code, "invalid", str(exc.detail)) from exc
 
-    def _sync(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
-        slot = _slot_or_404(session, t.id, track_slug)
-        track = session.scalars(
-            select(BaselineTrack).where(BaselineTrack.slug == track_slug)
-        ).first()
-        assert track is not None
-        preview = sync.preview_sync(session, t, slot, track)
-        if preview["reference_required"]:
-            return {**preview, "dry_run": False, "applied": False}
-        return {**sync.apply_sync(session, t, slot, track, actor=principal.actor), "dry_run": False}
+    local = next((item for item in plan["tournaments"] if item["slot_id"] == slot_id), None)
+    if not local:
+        raise ApiError(409, "preview_stale", "Tournament binding changed. Preview again.")
+    if not dry_run:
+        def _sync(session):
+            slot = session.get(ArenaTrackSlot, slot_id)
+            t = _tournament_or_404(session, slug)
+            track = sync.slot_track(session, slot)
+            preview = sync.preview_sync(session, t, slot, track)
+            if preview["impact"] == "breaking" or preview["reference_required"] or (
+                t.pin_sync_policy == "manual"
+            ):
+                return {**preview, "applied": False}
+            return sync.apply_sync(session, t, slot, track, actor=principal.actor)
 
-    res = await db.run_sync(_sync)
-    await db.commit()
-    return res
+        local = await db.run_sync(_sync)
+        await db.commit()
+    return {**local, "dry_run": dry_run, "published": not dry_run, "hub": plan,
+            "preview_id": plan["preview_id"]}
 
 
 @router.post(
@@ -433,34 +393,28 @@ async def preflight_track_slot(
     def _load(session: Session):
         t = _tournament_or_404(session, slug)
         slot = _slot_or_404(session, t.id, track_slug)
-        track = session.scalars(
-            select(BaselineTrack).where(BaselineTrack.slug == track_slug)
-        ).first()
+        track = find_track(session, track_slug)
         if track is None:
             raise ApiError(404, "not_found", f"no Hub track {track_slug!r}")
-        if slot.pool_id or slot.pinned_node_ids:
-            nodes = resolve_placement_nodes(
-                session,
-                pool_id=slot.pool_id,
-                node_ids=list(slot.pinned_node_ids or []) or None,
-                include_away=True,
-            )
-        elif t.pool_id or t.pinned_node_ids:
-            nodes = resolve_placement_nodes(
-                session,
-                pool_id=t.pool_id,
-                node_ids=list(t.pinned_node_ids or []) or None,
-                include_away=True,
-            )
-        else:
-            nodes = track_nodes(session, track, include_away=True)
-        budget = {**(t.budget or {}), **(slot.budget_override or {})}
-        min_cards = int(budget.get("max_gpus") or 1)
-        imgs = [str(i.get("image") or "") for i in (track.images or []) if isinstance(i, dict)]
-        return nodes, track.model_path or "", imgs, min_cards
+        pin = h.run_placement(session, t, slot, track)
+        nodes = grant_nodes(session, {**pin, "pool_id": pin.get("pool"),
+                                      "node_ids": pin.get("nodes")})
+        budget = h.effective_budget(t, slot)
+        snapshot = slot.pinned_snapshot or {}
+        images = snapshot.get("images", track.images) or []
+        imgs = [str(i.get("image") or "") if isinstance(i, dict) else str(i) for i in images]
+        return nodes, snapshot.get("model_path", track.model_path) or "", imgs, budget
 
-    nodes, model_path, imgs, min_cards = await db.run_sync(_load)
+    nodes, model_path, imgs, budget = await db.run_sync(_load)
     res = await anyio.to_thread.run_sync(
-        lambda: preflight_pool(nodes, model_path=model_path, images=imgs, min_cards=min_cards)
+        lambda: preflight_pool(
+            nodes,
+            model_path=model_path,
+            images=imgs,
+            min_cards=budget["cards_per_node"],
+            nodes_count=budget["nodes_count"],
+            max_gpus=budget["max_gpus"],
+            gang_name=budget["gang_name"],
+        )
     )
     return {"tournament": slug, "track_slug": track_slug, **res}

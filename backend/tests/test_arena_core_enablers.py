@@ -949,3 +949,58 @@ async def test_arena_network_settings_fail_closed(env, monkeypatch):
     monkeypatch.setattr(hosting, "kube_for", lambda *args: pytest.fail("unverified CNI"))
     with env["factory"]() as s:
         assert not hosting.arena_hosting_ready(s)
+
+
+@pytest.mark.asyncio
+async def test_allocation_rechecks_caps_membership_and_weights_in_candidate_order(env):
+    from app.control import pools
+    from app.control.orchestrator import allocations
+    from app.workspaces import core
+
+    sup = env["sup"]
+    with env["factory"].begin() as s:
+        a, b = s.get(Node, 1), s.get(Node, 2)
+        grant = core._grant({"candidate_pool_ids": [1, 2], "nodes_count": 1,
+                             "cards_per_node": 4, "hours": 1}, s)
+        assert grant["gpu_type"] == "H100"
+        check = pools.preflight_pool(pools.grant_nodes(s, grant), min_cards=4)
+        assert check["ok"] and [c["pool_id"] for c in check["choices"]] == [1, 2]
+        assert not pools.preflight_pool([a, b], min_cards=4, nodes_count=2)["ok"]
+
+        def request(**kwargs):
+            return allocations.request_allocation(s, minutes=60, cards=4, **kwargs)
+
+        row = request(annotations=grant)
+        a.capacity_issue = "cordon"
+        assert sup._grant_allocation(s, row)
+        assert row.held_cards == {"h100-b": [0, 1, 2, 3]} and row.pool_id == 2
+        assert row.annotations["assigned_node_ids"] == [2]
+        assert "cordon" in row.annotations["placement_blockers"]["h100-a"]
+        allocations.release_allocation(s, row)
+        assert not allocations.taken_on(s, b)
+        a.capacity_issue = ""
+        b.pool = a.pool
+        s.flush()
+        sup.driver.model_presence = lambda info, **kw: [{"present": info.name == "h100-b"}]
+        row = request(pool_id=1, node_ids=[1, 2], annotations={"model_path": "/weights"})
+        assert sup._grant_allocation(s, row)
+        assert row.annotations["assigned_node_ids"] == [2]
+        allocations.release_allocation(s, row)
+        row = request(pool_id=1, node_ids=[1, 2], nodes_count=2)
+        assert sup._grant_allocation(s, row)
+        assert row.annotations["assigned_node_ids"] == [1, 2]
+        assert sum(map(len, row.held_cards.values())) == 8
+        allocations.release_allocation(s, row)
+        row = request(pool_id=1, node_ids=[1, 2])
+        b.pool_id = 2
+        s.flush()
+        assert not sup._grant_allocation(s, row)
+        assert row.status == "released" and not row.held_cards
+        for invalid in (
+            {"pool_id": 1, "nodes_count": 2, "cards_per_node": 4, "max_gpus": 7},
+            {"candidate_pool_ids": [1, 3]},
+            {"pool_id": 1, "candidate_pool_ids": [2]},
+            {"pool_id": 1, "node_ids": [1, 1]},
+        ):
+            with pytest.raises(core.WorkspaceRefused):
+                core._grant({"hours": 1, **invalid}, s)

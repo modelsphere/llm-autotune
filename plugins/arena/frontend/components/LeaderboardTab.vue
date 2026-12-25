@@ -22,7 +22,7 @@ const emit = defineEmits<{
   changed: []
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 
 const loading = ref(false)
@@ -96,7 +96,8 @@ function fmtCell(cell: LeaderboardTrackCell | undefined, rowStatus: string): str
   if (cell.status === 'cancelled') return t('arena.leaderboard.cancelled')
   if (cell.status === 'invalid') return t('arena.leaderboard.invalid')
   if (cell.status === 'failed' || !cell.feasible) return t('arena.leaderboard.failQual')
-  if (cell.ratio != null) return fmtGain((cell.ratio - 1) * 100, 1)
+  const ratio = cell.measured_ratio ?? cell.ratio
+  if (ratio != null) return fmtGain((ratio - 1) * 100, 1)
   return cell.normalized_score != null ? cell.normalized_score.toFixed(2) : '—'
 }
 
@@ -106,7 +107,7 @@ const lossColors = ['#e89c99', '#fce6e4']
 
 function trackGain(cell?: LeaderboardTrackCell): number {
   if (cell?.status !== 'completed' || !cell.feasible || cell.ratio == null || !Number.isFinite(cell.ratio)) return 0
-  return cell.ratio - 1
+  return (cell.measured_ratio ?? cell.ratio) - 1
 }
 
 const heatRange = computed(() => {
@@ -331,6 +332,19 @@ defineExpose({ reload: load })
                       {{ (row.tracks[tr.slug].judged_objective ?? row.tracks[tr.slug].raw_objective)?.toFixed(1) }}
                       <span class="muted">/ ref {{ row.tracks[tr.slug].reference_value?.toFixed(1) ?? '—' }}</span>
                     </div>
+                    <div class="small">
+                      {{ locale === 'zh' ? '调优' : 'Tuned' }} {{ row.tracks[tr.slug].pinned_revision_id?.slice(0, 8) || '—' }} ·
+                      {{ locale === 'zh' ? '计分' : 'Scored' }} {{ row.tracks[tr.slug].scoring_revision_id?.slice(0, 8) || '—' }}
+                    </div>
+                    <div v-if="row.tracks[tr.slug].floor_applied" class="small">
+                      {{ locale === 'zh' ? '保底分' : 'Score floor' }} · 1×
+                    </div>
+                    <details v-if="row.tracks[tr.slug].judgement_history?.length" class="small">
+                      <summary>{{ locale === 'zh' ? '历史判定' : 'Earlier judgements' }}</summary>
+                      <div v-for="(item, i) in row.tracks[tr.slug].judgement_history" :key="i">
+                        {{ item.revision_id?.slice(0, 8) }} · {{ item.objective ?? '—' }} · {{ item.score ?? '—' }}
+                      </div>
+                    </details>
                     <div v-if="row.tracks[tr.slug].gpu_hours" class="small muted mono">
                       {{ row.tracks[tr.slug].gpu_hours?.toFixed(1) }} GPU-h
                       <template v-if="row.tracks[tr.slug].llm_cost_usd">

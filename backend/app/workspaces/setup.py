@@ -28,7 +28,6 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     ConfigRecord,
     DatasetRecord,
-    NodeState,
     Pool,
     Workspace,
     WorkspaceStatus,
@@ -264,7 +263,10 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
                       [{"path": "/measurement/objective", "message": problem}])
                 return
             search = lock({"spec": search_spec})
+            dataset_book.remember_definition(dataset, search)
             final = lock({"spec": final_spec}) if final_spec else None
+            if final:
+                dataset_book.remember_definition(dataset, final)
             searched = _lock_search_on(session, ws, dataset, raw, lock)
     except measure.MeasurementRefused as exc:
         _fail(step, str(exc), exc.problems)
@@ -326,6 +328,7 @@ def _lock_search_on(session: Session, ws: Workspace, validation: DatasetRecord |
         row = session.get(DatasetRecord, int(ref))
         spec, _ = measure.specs(row, raw)
         locked = lock({"spec": spec})
+        dataset_book.remember_definition(row, locked)
         out[ref] = selected(locked, row)
     return out
 
@@ -355,31 +358,21 @@ def _preflight(session: Session, ws: Workspace, step: dict[str, Any]) -> None:
     from app.control import pools as pool_book
 
     grant = ws.grant or {}
-    pool_id = grant.get("pool_id")
-    node_ids = [int(i) for i in (grant.get("node_ids") or [])]
     cards_needed = int(grant.get("cards_per_node") or 0)
     nodes_count = max(1, int(grant.get("nodes_count") or 1))
-    candidates = pool_book.resolve_placement_nodes(
-        session, pool_id=pool_id, node_ids=node_ids or None, include_away=True
+    candidates = pool_book.grant_nodes(session, grant)
+    check = pool_book.preflight_pool(
+        candidates, min_cards=cards_needed, nodes_count=nodes_count,
+        gang_name=grant.get("gang_name", ""), max_gpus=grant.get("max_gpus"),
     )
     problems = []
-    if not candidates:
-        problems.append({"path": "/grant/pool", "message": "pool has no registered nodes"})
-    else:
-        ready = [
-            n for n in candidates
-            if n.state != NodeState.AWAY.value
-            and not n.needs_attention
-            and (n.gpu_count <= 0 or n.gpu_count >= cards_needed)
-        ]
-        if len(ready) < nodes_count:
-            problems.append({
-                "path": "/grant",
-                "message": (
-                    f"only {len(ready)} ready node(s) in pool with >= {cards_needed} cards "
-                    f"(needs {nodes_count})"
-                ),
-            })
+    if not check["ok"]:
+        count = sum(1 for result in check["nodes"] if result["ok"])
+        problems.append({
+            "path": "/grant",
+            "message": (f"only {count} ready node(s) with >= {cards_needed} cards "
+                        f"(needs {nodes_count} in one eligible topology)"),
+        })
     if problems:
         _fail(step, "the grant's pool/nodes are not ready", problems)
     else:

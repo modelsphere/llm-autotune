@@ -37,9 +37,9 @@ from typing import Any
 from app.plugin_api import (
     MeasureReader,
     bfcl_levels,
+    comparison,
     evaluate_track,
     scenarios,
-    select_bfcl_level,
     sort_key,
 )
 
@@ -111,7 +111,8 @@ def bfcl_accuracy_calibration_hashes(track: Any) -> set[str]:
 
 
 def stale_benchmark(
-    m: Any, benchmark_config_hash: str, accepted_hashes: list[str] | None = None
+    m: Any, benchmark_config_hash: str, accepted_hashes: list[str] | None = None,
+    measurement_batch: int = 0,
 ) -> bool:
     """True when this row was measured under a version of the track's
     benchmark that no longer compares — same slug, a config hash that is
@@ -120,6 +121,8 @@ def stale_benchmark(
     baseline, the uptime bar raised): the workload was the same, so the
     numbers still compare. Unknown (no recorded hash) is not stale: it is
     unjudgeable, which is a different thing."""
+    if (getattr(m, "source", None) or {}).get("measurement_batch", 0) != measurement_batch:
+        return True
     row_hash = getattr(m, "benchmark_config_hash", "") or ""
     if not benchmark_config_hash or not row_hash:
         return False
@@ -382,6 +385,8 @@ def _ranking_failure(
     accepted_hashes: list[str] | None = None,
     quality_floors: dict[str, float] | None = None,
     origins: dict | None = None,
+    verdict: dict | None = None,
+    measurement_batch: int = 0,
 ) -> RankingFailure | None:
     """Return the first reason a measurement cannot rank.
 
@@ -399,12 +404,23 @@ def _ranking_failure(
             f"measured under {m.benchmark_slug or 'no benchmark'}, "
             f"not the track's {benchmark_slug}", {"code": "stale_benchmark"},
         )
-    if stale_benchmark(m, benchmark_config_hash, accepted_hashes):
+    if stale_benchmark(m, benchmark_config_hash, accepted_hashes, measurement_batch):
         row_hash = getattr(m, "benchmark_config_hash", "") or ""
         return RankingFailure(
             f"measured under {m.benchmark_slug or 'the benchmark'} @ {row_hash}; "
             f"it now reads {benchmark_config_hash}", {"code": "stale_benchmark"},
         )
+    if verdict is not None and any(
+        r.get("measurement") is not None for r in m.module_reports or []
+    ):
+        if benchmark_config_hash and not getattr(m, "benchmark_config_hash", None):
+            return RankingFailure("Missing measurement identity", {"code": "stale_benchmark"})
+        if verdict["failures"]:
+            key, message = next(iter(verdict["failures"].items()))
+            return RankingFailure(message, {"code": "metric_limit", "metric": key})
+        if value is None:
+            return RankingFailure("Missing ranking metric", {"code": "missing_metric"})
+        return None
     if miss := _quality_floor_miss(m, quality_floors):
         key, actual, limit = miss
         missed = _quality_floor_message(key, actual, limit)
@@ -448,25 +464,46 @@ def _ranking_failure(
     return None
 
 
+def decision(m, metric, floors, rules, direction=None, unit=None, required_instances=()):
+    cards = (getattr(m, "gpu_count", 0) or 0) * (getattr(m, "machine_count", 1) or 1)
+    return evaluate_track(
+        m.metrics or {},
+        m.module_reports or [],
+        cards,
+        metric,
+        floors or {},
+        rules,
+        direction=direction,
+        unit=unit,
+        required_instances=required_instances,
+    )
+
+
 def rejudge_bfcl(
     m: Any, floors: dict | None = None, rules: dict | None = None, *, verdict: dict | None = None,
 ) -> Any:
     from types import SimpleNamespace
 
-    if not any(is_bfcl(r) and bfcl_levels(m.metrics or {}, r.get("module") or r.get("module_name"))
-               for r in m.module_reports or []):
+    structured = any(r.get("measurement") is not None for r in m.module_reports or [])
+    if not structured and not any(
+        is_bfcl(r) and bfcl_levels(m.metrics or {}, r.get("module") or r.get("module_name"))
+        for r in m.module_reports or []
+    ):
         return m
-    if any(is_bfcl(r) and (r.get("error") or r.get("status") == "failed")
-           for r in m.module_reports or []):
+    if any(
+        is_bfcl(r) and (r.get("error") or r.get("status") == "failed")
+        for r in m.module_reports or []
+    ):
         return m
     cards = (getattr(m, "gpu_count", 0) or 0) * (getattr(m, "machine_count", 1) or 1)
     verdict = verdict or evaluate_track(
         m.metrics or {}, m.module_reports or [], cards, "", floors or {}, rules,
-        selector=select_bfcl_level,
     )
     clone = SimpleNamespace(**{k: v for k, v in vars(m).items() if not k.startswith("_")})
     clone.metrics, clone.module_reports = verdict["metrics"], verdict["reports"]
     clone.passed = all(r.get("passed") is True and not r.get("error") for r in clone.module_reports)
+    if structured:
+        clone.passed = not verdict["failures"]
     clone.feasible = clone.passed
     return clone
 
@@ -477,23 +514,34 @@ def ranking_for(
     accepted_hashes: list[str] | None = None, quality_floors: dict[str, float] | None = None,
     metric_rules: dict | None = None, verdict: dict | None = None,
     origins: dict | None = None,
+    measurement_batch: int = 0,
 ) -> tuple[list[dict], float | None, RankingFailure | None]:
     scenarios = scenarios_of(
-        measurement.metrics or {}, measurement.module_reports or [], ttft_percentile,
+        measurement.metrics or {},
+        measurement.module_reports or [],
+        ttft_percentile,
         measurement=measurement,
     )
-    value = value_of(measurement, ranking_metric)
-    failure = _ranking_failure(
-        measurement, scenarios, value, ranking_metric, benchmark_slug, benchmark_config_hash,
-        accepted_hashes, quality_floors, origins,
+    if ranking_metric and verdict is None:
+        verdict = decision(measurement, ranking_metric, quality_floors, metric_rules)
+    value = (
+        verdict["value"] if ranking_metric and verdict else value_of(measurement, ranking_metric)
     )
-    if metric_rules and any(r.get("min") is not None or r.get("max") is not None
-                            for r in metric_rules.values()):
-        cards = (measurement.gpu_count or 0) * (getattr(measurement, "machine_count", 1) or 1)
-        verdict = verdict or evaluate_track(
-            measurement.metrics or {}, measurement.module_reports or [], cards,
-            ranking_metric, quality_floors or {}, metric_rules,
-        )
+    failure = _ranking_failure(
+        measurement,
+        scenarios,
+        value,
+        ranking_metric,
+        benchmark_slug,
+        benchmark_config_hash,
+        accepted_hashes,
+        quality_floors,
+        origins,
+        verdict,
+        measurement_batch,
+    )
+    if verdict is not None or metric_rules or quality_floors:
+        verdict = verdict or decision(measurement, ranking_metric,quality_floors,metric_rules)
         if not failure and verdict["failures"]:
             key, message = next(iter(verdict["failures"].items()))
             failure = RankingFailure(message, {"code": "metric_limit", "metric": key})
@@ -520,8 +568,12 @@ def rank(
     submitted_by: dict[int, str] | None = None,
     metric_rules: dict | None = None,
     direction: str | None = None,
+    unit: str | None = None,
+    required_instances: tuple[str, ...] = (),
+    reference_config_id: int | None = None,
     include_metrics: bool = False,
     origins: dict | None = None,
+    measurement_batch: int = 0,
 ) -> list[dict[str, Any]]:
     """Every measurement as a board row; rankable ones first in rank order,
     the rest newest-first with rank None and the reason."""
@@ -535,78 +587,140 @@ def rank(
     reference = next((m for m in measurements if m.id == reference_measurement_id), None)
     rows = []
     for original in measurements:
-        verdict = None
-        if metric_rules:
-            cards = (original.gpu_count or 0) * (getattr(original, "machine_count", 1) or 1)
-            verdict = evaluate_track(
-                original.metrics or {}, original.module_reports or [], cards, ranking_metric,
-                quality_floors or {}, metric_rules,
-            )
+        verdict = decision(
+            original,
+            ranking_metric,
+            quality_floors,
+            metric_rules,
+            direction,
+            unit,
+            required_instances,
+        )
         m = rejudge_bfcl(original, quality_floors, metric_rules, verdict=verdict)
         scenarios, value, failure = ranking_for(
-            m, ranking_metric=ranking_metric, ttft_percentile=ttft_percentile,
-            benchmark_slug=benchmark_slug, benchmark_config_hash=benchmark_config_hash,
-            accepted_hashes=accepted_hashes, quality_floors=quality_floors,
-            metric_rules=metric_rules, verdict=verdict, origins=origins,
+            m,
+            ranking_metric=ranking_metric,
+            ttft_percentile=ttft_percentile,
+            benchmark_slug=benchmark_slug,
+            benchmark_config_hash=benchmark_config_hash,
+            accepted_hashes=accepted_hashes,
+            measurement_batch=measurement_batch,
+            quality_floors=quality_floors,
+            metric_rules=metric_rules,
+            verdict=verdict,
+            origins=origins,
         )
         reason = failure.message if failure else ""
-        rows.append({
-            # Preserve the original projection for legacy tracks. Explicit rules
-            # can select another sweep point, whose metrics must match the score.
-            **({"metrics": dict((m if metric_rules else original).metrics or {})}
-               if include_metrics else {}),
-            "measurement_id": m.id,
-            "submission_id": m.submission_id,
-            # The platform's run behind the measurement: what the model
-            # catalog export and the agent API know it by.
-            "run_id": m.run_id or 0,
-            "name": m.name,
-            "version": m.version,
-            "is_baseline": bool(getattr(m, "is_baseline", False)),
-            "engine": m.engine,
-            "engine_version": m.engine_version or "",
-            "image": m.image or "",
-            "precision": m.precision or "",
-            "gpu_type": m.gpu_type,
-            "gpu_count": m.gpu_count,
-            "machine_name": m.machine_name or "",
-            "submitted_by": (submitted_by or {}).get(m.submission_id, ""),
-            # The whole config, not a summary of it: the top row is the one
-            # people copy, and a leader nobody can reproduce teaches nothing.
-            # `launch_command` is the exact line that ran.
-            "benchmark_slug": m.benchmark_slug or "",
-            "benchmark_config_hash": getattr(m, "benchmark_config_hash", "") or "",
-            "stale_benchmark": stale_benchmark(m, benchmark_config_hash, accepted_hashes),
-            "is_reference": (
-                reference_measurement_id is not None and m.id == reference_measurement_id
+        if failure:
+            if failure.details.get("code") == "stale_benchmark":
+                verdict["status"] = "incomparable"
+            elif verdict["status"] == "qualified":
+                verdict["status"] = "unqualified"
+            if not verdict["failures"]:
+                verdict["failures"][failure.details["code"]]=reason
+        rows.append(
+            {
+                **({"metrics": dict(verdict["metrics"])} if include_metrics else {}),
+                "judgement": {
+                    k: verdict[k]
+                    for k in (
+                        "version",
+                        "status",
+                        "selected",
+                        "missing",
+                        "failures",
+                        "limits",
+                        "checked",
+                        "unit",
+                        "direction",
+                        "rejected",
+                    )
+                },
+                "measurement_id": m.id,
+                "submission_id": m.submission_id,
+                # The platform's run behind the measurement: what the model
+                # catalog export and the agent API know it by.
+                "run_id": m.run_id or 0,
+                "name": m.name,
+                "version": m.version,
+                "is_baseline": bool(getattr(m, "is_baseline", False)),
+                "engine": m.engine,
+                "engine_version": m.engine_version or "",
+                "image": m.image or "",
+                "precision": m.precision or "",
+                "gpu_type": m.gpu_type,
+                "gpu_count": m.gpu_count,
+                "machine_name": m.machine_name or "",
+                "submitted_by": (submitted_by or {}).get(m.submission_id, ""),
+                # The whole config, not a summary of it: the top row is the one
+                # people copy, and a leader nobody can reproduce teaches nothing.
+                # `launch_command` is the exact line that ran.
+                "benchmark_slug": m.benchmark_slug or "",
+                "benchmark_config_hash": getattr(m, "benchmark_config_hash", "") or "",
+                "stale_benchmark": stale_benchmark(
+                    m, benchmark_config_hash, accepted_hashes, measurement_batch
+                ),
+                "is_reference": (
+                    reference_measurement_id is not None and m.id == reference_measurement_id
+                ),
+                # Where it came from, and what a reader should know about it.
+                "source": dict(getattr(original, "source", None) or {}),
+                "config_hash": getattr(original, "config_hash", "") or "",
+                # The shared config record of what this row's run ran (app/ledger).
+                "config_id": getattr(m, "config_id", None),
+                "warnings": warnings_for(
+                    original,
+                    benchmark_hash=getattr(original, "benchmark_config_hash", "") or "",
+                    reference=reference,
+                ),
+                "engine_args": m.engine_args or {},
+                "extra_env": m.extra_env or {},
+                "extra_volumes": m.extra_volumes or {},
+                "launch_command": m.launch_command or "",
+                "value": value,
+                "score": m.score,
+                "passed": bool(m.passed),
+                "feasible": False
+                if failure and failure.details.get("code") == "metric_limit"
+                else m.feasible,
+                "rank": None,
+                "unranked_reason": reason,
+                "scenarios": scenarios,
+                "quality": quality_of(
+                    m.metrics or {},
+                    m.module_reports or [],
+                    columns,
+                    quality_floors,
+                    metric_rules,
+                    (verdict or {}).get("checked"),
+                ),
+                "measured_at": m.measured_at,
+            }
+        )
+    baseline = next((r for r in rows if r["is_reference"]), None)
+    invalid = ""
+    if reference_measurement_id:
+        if not baseline:
+            invalid = "Reference measurement missing"
+        elif baseline["unranked_reason"]:
+            invalid = baseline["unranked_reason"]
+        elif (reference_config_id and baseline["config_id"] != reference_config_id) or baseline[
+            "source"
+        ].get("config_status") in ("conflict", "unverified"):
+            invalid = "Reference configuration could not be verified"
+        if invalid:
+            baseline = None
+    for row in rows:
+        row["comparison"] = {
+            "measurement_id": reference_measurement_id,
+            "reason": invalid,
+            "reference": baseline["value"] if baseline else None,
+            **comparison(
+                row["value"] if not row["unranked_reason"] else None,
+                baseline["value"] if baseline else None,
+                direction,
             ),
-            # Where it came from, and what a reader should know about it.
-            "source": dict(getattr(original, "source", None) or {}),
-            "config_hash": getattr(original, "config_hash", "") or "",
-            # The shared config record of what this row's run ran (app/ledger).
-            "config_id": getattr(m, "config_id", None),
-            "warnings": warnings_for(
-                original, benchmark_hash=getattr(original, "benchmark_config_hash", "") or "",
-                reference=reference,
-            ),
-            "engine_args": m.engine_args or {},
-            "extra_env": m.extra_env or {},
-            "extra_volumes": m.extra_volumes or {},
-            "launch_command": m.launch_command or "",
-            "value": value,
-            "score": m.score,
-            "passed": bool(m.passed),
-            "feasible": False if failure and failure.details.get("code") == "metric_limit"
-                        else m.feasible,
-            "rank": None,
-            "unranked_reason": reason,
-            "scenarios": scenarios,
-            "quality": quality_of(
-                m.metrics or {}, m.module_reports or [], columns, quality_floors, metric_rules,
-                (verdict or {}).get("checked"),
-            ),
-            "measured_at": m.measured_at,
-        })
+        }
     rankable = [r for r in rows if not r["unranked_reason"]]
     rankable.sort(key=lambda r: sort_key(r["value"], objective))
     for position, row in enumerate(rankable, start=1):

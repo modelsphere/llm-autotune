@@ -234,6 +234,12 @@ class LLMBenchClient:
             if (not result.get("execution_digest") or not result.get("benchmark_digest")
                     or (result.get("extra_params") or {}) != params):
                 raise EvaluatorRejected("LLMBench did not confirm the requested execution snapshot")
+            if result.get("measurement_only") is True:
+                if not result.get("measurement_digest"):
+                    raise EvaluatorRejected("LLMBench did not confirm the measurement manifest")
+                receipt["measurement_only"] = True
+            if result.get("measurement_digest") is not None:
+                receipt["measurement_digest"] = result["measurement_digest"]
             receipt.update({k: result.get(k) for k in (
                 "execution_digest", "benchmark_digest", "extra_params",
             )})
@@ -279,12 +285,16 @@ class LLMBenchClient:
         self._benchmarks = None          # the catalog just changed
         return response.json()
 
-    def preview_metrics(self, modules: list[dict]) -> dict[str, Any]:
-        response = self._send(
-            "POST", "/benchmarks/admin/benchmarks/metric-preview", json={"modules": modules},
-        )
+    def preview_metrics(self, modules: list[dict], *, measurement_only=False) -> dict[str, Any]:
+        body = {"modules": modules}
+        if measurement_only:
+            body["measurement_only"] = True
+        response = self._send("POST", "/benchmarks/admin/benchmarks/metric-preview", json=body)
         response.raise_for_status()
-        return response.json()
+        preview = response.json()
+        if preview.get("measurement_only", False) is not measurement_only:
+            raise EvaluatorRejected("LLMBench did not confirm the requested measurement mode")
+        return preview
 
     def seal_benchmark(
         self, benchmark_id: int, config_hash: str, *, preview_digest: str | None = None,
@@ -489,6 +499,28 @@ def module_reports(submission: dict[str, Any]) -> list[dict[str, Any]]:
     they came from can be edited afterwards.
     """
     reports: list[dict[str, Any]] = []
+    if submission.get("measurement_only"):
+        from app.measures.measurements import read_measurements
+
+        evidence = read_measurements(submission)
+        runs = {run["instance"]: run for run in submission["runs"]}
+        for name, measured in evidence.items():
+            run = runs[name]
+            reports.append(
+                {
+                    "module": name,
+                    "module_name": run["module_name"],
+                    "status": run["status"],
+                    "params": _frozen_params(run.get("params_json")),
+                    "measurement": measured.model_dump(mode="json"),
+                    "point_diagnostics": run.get("point_diagnostics") or {},
+                    "run_id": run["id"],
+                    "bounds": [],
+                    "passed": None,
+                    "error": "",
+                }
+            )
+        return reports
     for key, module_run in _keyed_runs(submission):
         metrics = module_run.get("metrics_json") or {}
         bounds: list[dict[str, Any]] = []
@@ -774,7 +806,7 @@ class LLMBenchEvaluator(Evaluator):
             "LLMBench preflight failed — " + ("; ".join(failed) or str(result)[:300])
         )
 
-    def poll(self, external_ref: str) -> EvalOutcome:
+    def poll(self, external_ref: str, *, managed=False) -> EvalOutcome:
         try:
             submission = self.client.get_submission(external_ref)
         except httpx.HTTPError as exc:
@@ -784,6 +816,25 @@ class LLMBenchEvaluator(Evaluator):
 
         status = submission.get("status", "")
         if status == "done":
+            from app.measures.measurements import read_measurements
+
+            try:
+                read_measurements(submission)
+            except (ValueError, TypeError, OverflowError):
+                error = "LLMBench returned invalid structured measurement evidence"
+                return EvalOutcome(status=EvalStatus.FAILED, error=error,
+                                   raw={"status": "rejected", "error": error})
+            if submission.get("measurement_only"):
+                if managed:
+                    # Never emit PASSED until the receipt and the job's frozen rules are checked.
+                    return EvalOutcome(
+                        status=EvalStatus.FAILED,
+                        raw=submission,
+                        error="awaiting AutoTune rule evaluation",
+                    )
+                error = "Measurement-only evidence requires an AutoTune rule evaluation"
+                return EvalOutcome(status=EvalStatus.FAILED, error=error,
+                                   raw={"status": "rejected", "error": error})
             # `done` only means the modules RAN. LLMBench reports the verdict
             # separately in `passed`: False when a module breached a redline or
             # threshold, or was skipped because an earlier one did. Treating
@@ -818,7 +869,7 @@ class LLMBenchEvaluator(Evaluator):
             return EvalOutcome(
                 status=EvalStatus.FAILED,
                 error=submission.get("error") or f"LLMBench submission {status}",
-                metrics=_flatten_metrics(submission),
+                metrics={} if submission.get("measurement_only") else _flatten_metrics(submission),
                 raw=submission,
             )
         # Still going: the modules already done are worth reading now.

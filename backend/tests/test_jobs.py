@@ -22,8 +22,8 @@ from app.db.models import (
     Event,
     Job,
     JobStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     QueueTicket,
     Result,
     Run,
@@ -33,6 +33,7 @@ from app.db.models import (
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from tests.fakes import CompletingDriver, EndlessEvaluator, NullDriver, StubEvaluator
+from tests.resources import resource_pool
 
 RECIPE = from_fields(
     engine="sglang", image="lmsysorg/sglang:v1", served_model_name="qwen",
@@ -67,8 +68,8 @@ def _stack(*, gpu_count: int = 8, driver=None, bench=None):
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as s:
         s.add(User(id=1, username="u", password_hash="x"))
-        s.add(Machine(id=1, name="node-1", host="10.0.0.1", gpu_count=gpu_count,
-                      gpu_type="H100", state=MachineState.AVAILABLE.value))
+        s.add(Node(pool=resource_pool(), id=1, name="node-1", host="10.0.0.1", gpu_count=gpu_count,
+                       state=NodeState.AVAILABLE.value))
         s.commit()
     sup = Supervisor(
         session_factory=factory,
@@ -86,7 +87,7 @@ def _job(factory, **kw) -> int:
                                        model="qwen", origin_kind="recipe")
         job = job_book.create_job(
             s, config=config, benchmark_slug=kw.pop("benchmark_slug", "track-bench"),
-            machine_names=kw.pop("machine_names", ["node-1"]), model_path="/models/qwen",
+            node_ids=kw.pop("node_ids", [1]), model_path="/models/qwen",
             actor="alice", origin_kind="api", **kw,
         )
         s.commit()
@@ -208,7 +209,7 @@ def test_a_queued_job_cancels_at_once():
 def test_an_allocation_and_a_job_are_served_in_arrival_order_on_one_machine():
     sup, factory = _stack(driver=NullDriver())
     with factory() as s:
-        row = alloc_book.request_allocation(s, machine_names=["node-1"], cards=8, minutes=60)
+        row = alloc_book.request_allocation(s, node_ids=[1], cards=8, minutes=60)
         s.commit()
         alloc_id = row.id
     job_id = _job(factory)
@@ -231,7 +232,7 @@ def test_a_job_that_arrived_first_keeps_its_machine_from_a_later_allocation():
     job_id = _job(factory)
     with factory() as s:
         alloc_id = alloc_book.request_allocation(
-            s, machine_names=["node-1"], cards=8, minutes=60).id
+            s, node_ids=[1], cards=8, minutes=60).id
         s.commit()
     _ticks(sup, 1)
     assert _get(factory, Job, job_id).status == JobStatus.LAUNCHING.value
@@ -242,7 +243,7 @@ def test_sharing_on_both_sides_puts_a_job_next_to_an_allocation():
     sup, factory = _stack(driver=NullDriver())
     with factory() as s:
         alloc_id = alloc_book.request_allocation(
-            s, machine_names=["node-1"], cards=4, minutes=60, share_machine=True).id
+            s, node_ids=[1], cards=4, minutes=60, share_machine=True).id
         s.commit()
     job_id = _job(factory, share_machine=True)
     _ticks(sup, 1)
@@ -256,7 +257,7 @@ def test_an_allocation_comes_back_at_its_deadline():
     sup, factory = _stack(driver=NullDriver())
     with factory() as s:
         alloc_id = alloc_book.request_allocation(
-            s, machine_names=["node-1"], cards=2, minutes=60).id
+            s, node_ids=[1], cards=2, minutes=60).id
         s.commit()
     _ticks(sup, 1)
     with factory() as s:
@@ -273,7 +274,7 @@ def test_a_finished_job_hands_its_machine_back():
     _job(factory)
     _ticks(sup, 7)
     with factory() as s:
-        assert s.get(Machine, 1).state == MachineState.AVAILABLE.value
+        assert s.get(Node, 1).state == NodeState.AVAILABLE.value
         assert all(r.status == RunStatus.SUCCEEDED.value for r in s.scalars(select(Run)))
 
 
@@ -318,8 +319,8 @@ async def http(monkeypatch):
     app.dependency_overrides[get_async_session] = _session
     async with factory() as session:
         session.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        session.add(Machine(id=1, name="node-1", host="h", gpu_count=8,
-                            state=MachineState.AVAILABLE.value))
+        session.add(Node(pool=resource_pool(), id=1, name="node-1", host="h", gpu_count=8,
+                            state=NodeState.AVAILABLE.value))
         await session.commit()
         token = create_token(await session.get(User, 1))
         config = await session.run_sync(
@@ -336,13 +337,13 @@ async def http(monkeypatch):
 
 async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
     client, factory, config_id = http
-    body = {"config": str(config_id), "benchmark": "track-bench", "machine": "node-1",
+    body = {"config": str(config_id), "benchmark": "track-bench", "nodes": ["node-1"],
             "model_path": "/models/qwen", "annotations": {"ticket": "T-1"}}
     made = await client.post("/api/v1/jobs", json=body, headers={"Idempotency-Key": "k1"})
     assert made.status_code == 202, made.text
     job = made.json()
     assert job["status"] == "queued" and job["config"]["id"] == str(config_id)
-    assert job["machine"] == "node-1" and job["benchmark"] == "track-bench"
+    assert job["nodes"] == ["node-1"] and job["benchmark"] == "track-bench"
     assert job["actor"] == "admin" and job["annotations"] == {"ticket": "T-1"}
     again = await client.post("/api/v1/jobs", json=body, headers={"Idempotency-Key": "k1"})
     assert again.json()["id"] == job["id"], "a retried POST gets the job it made"
@@ -360,7 +361,7 @@ async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
 async def test_a_job_log_is_its_latest_run_unless_one_is_named(http, monkeypatch):
     client, factory, config_id = http
     made = (await client.post("/api/v1/jobs", json={
-        "config": str(config_id), "benchmark": "track-bench", "machine": "node-1"})).json()
+        "config": str(config_id), "benchmark": "track-bench", "nodes": ["node-1"]})).json()
     early = await client.get(f"/api/v1/jobs/{made['id']}/log")
     assert early.status_code == 409 and early.json()["error"]["code"] == "state_conflict"
 
@@ -370,7 +371,7 @@ async def test_a_job_log_is_its_latest_run_unless_one_is_named(http, monkeypatch
     monkeypatch.setattr(route, "read_run_log", fake_log)
     async with factory() as session:
         for _ in range(2):
-            session.add(Run(job_id=int(made["id"]), machine_id=1, status="failed"))
+            session.add(Run(job_id=int(made["id"]), node_id=1, status="failed"))
         await session.commit()
         first, last = [r.id for r in (await session.execute(
             select(Run).where(Run.job_id == int(made["id"])).order_by(Run.id))).scalars()]
@@ -385,13 +386,13 @@ async def test_a_job_log_is_its_latest_run_unless_one_is_named(http, monkeypatch
 @pytest.mark.parametrize("change, status, path", [
     ({"benchmark": "draft"}, 409, "/benchmark"),
     ({"benchmark": "none-such"}, 404, "/benchmark"),
-    ({"machine": "nowhere"}, 404, "/machine"),
+    ({"nodes": ["nowhere"]}, 404, "/nodes"),
     ({"config": "999"}, 404, None),
     ({"max_minutes": 0}, 422, "/max_minutes"),
 ])
 async def test_a_job_is_refused_with_what_is_wrong(http, change, status, path):
     client, _, config_id = http
-    body = {"config": config_id, "benchmark": "track-bench", "machine": "node-1", **change}
+    body = {"config": config_id, "benchmark": "track-bench", "nodes": ["node-1"], **change}
     refused = await client.post("/api/v1/jobs", json=body)
     assert refused.status_code == status, refused.text
     error = refused.json()["error"]
@@ -434,7 +435,7 @@ def test_a_flag_driver_gets_the_context_length_the_chart_would_render():
     sup, factory = _stack(driver=NullDriver())
     with factory() as s:
         config = ledger_configs.record(s, recipe, model="qwen")
-        job_book.create_job(s, config=config, benchmark_slug="b", machine_names=["node-1"])
+        job_book.create_job(s, config=config, benchmark_slug="b", node_ids=[1])
         s.commit()
     _ticks(sup, 1)
     with factory() as s:
@@ -449,7 +450,7 @@ async def test_the_runs_list_shows_job_runs_with_who_asked(http):
     def seed(s):
         job = job_book.create_job(
             s, config=s.get(ConfigRecord, config_id), benchmark_slug="b",
-            machine_names=["node-1"], actor="alice", origin_kind="api",
+            node_ids=[1], actor="alice", origin_kind="api",
         )
         s.add(Run(id=77, status=RunStatus.SUCCEEDED.value))
         s.add(Run(id=78, job_id=job.id, status=RunStatus.SUCCEEDED.value))

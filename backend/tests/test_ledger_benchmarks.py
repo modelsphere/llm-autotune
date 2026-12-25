@@ -180,3 +180,18 @@ async def test_a_bad_param_or_another_benchmark_under_the_slug_is_refused(http):
     assert clash.status_code == 409 and clash.json()["error"]["problems"]
     missing = await http.get("/api/v1/benchmarks/none-such")
     assert missing.status_code == 404
+
+
+def test_measurement_only_yaml_does_not_turn_into_a_native_spec():
+    doc = compile_benchmark({"spec": SPEC}).doc
+    doc["measurement_only"] = True
+    for module in doc["modules"]:
+        module.update(metric_configs=[], weight=0, skip_if_prev_failed=False)
+    held = {**_held(doc), "id": 123, "config_hash": "abc", "is_locked": True}
+    assert not differences(doc, held)
+    assert differences(doc, {**held, "measurement_only": False}) == ["measurement_only differs"]
+    info = route._out(held, FakeClient())
+    assert info["measurement_only"] is True and info["spec"] is None
+    assert yaml.safe_load(info["llmbench_yaml"])["measurement_only"] is True
+    doc["measurement_only"] = "false"
+    assert compile_benchmark({"llmbench_yaml": yaml.safe_dump(doc)}).problems

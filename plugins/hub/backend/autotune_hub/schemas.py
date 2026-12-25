@@ -343,6 +343,8 @@ class TrackMetricRule(BaseModel):
 
 
 class BaselineTrackCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
     name: str = Field(min_length=1, max_length=128)
     # The Hugging Face model id (org/name). Fixed once the track exists.
@@ -384,9 +386,7 @@ class BaselineTrackCreate(BaseModel):
     max_run_minutes: int = Field(default=DEFAULT_RUN_MINUTES, ge=5, le=1440)
     cookbook_url: str = Field(default="", max_length=512)
     notes: str = ""
-    # The one machine entries may run on (its id), or None for any machine of
-    # the track's card type that holds the weights (weights.py checks). A pin
-    # is for keeping a track off boxes for another reason.
+    # Candidates within one pool. A node restriction never changes the requested count.
     pool_id: int | None = Field(default=None, ge=1)
     pinned_node_ids: list[int] = Field(default_factory=list)
 
@@ -407,8 +407,9 @@ class TrackBoardColumn(BaseModel):
 
 
 class BaselineTrackUpdate(BaseModel):
-    """What may change after the benchmark exists: everything that does not
-    alter what an entry is measured against."""
+    """Changes to an existing track. Reject obsolete or unrecognised placement keys."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
     slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
@@ -416,9 +417,7 @@ class BaselineTrackUpdate(BaseModel):
     model_name: str | None = Field(default=None, min_length=3, max_length=128,
                                    pattern=HF_MODEL_ID)
     served_model_name: str | None = Field(default=None, min_length=1, max_length=128)
-    # Where the same weights live on the machines. Moving them does not change
-    # what an entry measures, so the board keeps its rows; entries still queued
-    # follow the move.
+    # Changing a weight path requires fresh evidence.
     model_path: str | None = Field(default=None, min_length=1, max_length=255)
     images: list[TrackImage] | None = None
     _unique_images = field_validator("images")(_distinct_images)
@@ -458,13 +457,9 @@ class TrackBenchmarkSet(BaseModel):
 class TrackGateSet(BaseModel):
     """Change the SLO every entry is held to, on a track that already has one.
 
-    The gate WAS immutable: a new gate meant a new track, because rows measured
-    under the old rules cannot be compared with rows measured under the new
-    ones. That is still true — but it is handled rather than forbidden. The
-    track's existing benchmark is rewritten in place (its id is what an
-    external contest board binds to), its config hash changes, and every row
-    measured under the old gate stays on the board with its page intact and
-    stops ranking. `confirm` is the admin saying that out loud.
+    The previous benchmark stays sealed. Publishing a changed SLO creates
+    a sibling definition and starts a new measurement batch. Old results
+    remain readable in the original batch. Legacy clients confirm explicitly.
     """
 
     gate: TrackGateIn
@@ -517,7 +512,15 @@ class BaselineTrackOut(BaseModel):
     # the confirmation itself (empty until an admin confirms one).
     quality_floors: dict[str, float] = Field(default_factory=dict)
     current_revision_id: str | None = None
+    publication_no: int = 0
+    write_sequence: int = 1
+    measurement_batch: int = 0
+    target_id: int | None = None
+    target_revision: int | None = None
     benchmark_captured: bool = False
+    measurement_only: bool = False
+    metric_choices: list[dict[str, Any]] = Field(default_factory=list)
+    quality_sources: dict[str,Any] = Field(default_factory=dict)
     metric_keys: list[str] = Field(default_factory=list)
     metric_categories: dict[str, str] = Field(default_factory=dict)
     metric_rules: dict[str, TrackMetricRule] = Field(default_factory=dict)
@@ -589,6 +592,8 @@ class TrackScenario(BaseModel):
 
 
 class TrackBoardRow(BaseModel):
+    judgement: dict[str, Any] = Field(default_factory=dict)
+    comparison: dict[str, Any] = Field(default_factory=dict)
     """One measurement on its track's board. `rank` is None when the row
     cannot rank; `unranked_reason` says why in the words of the number."""
 
@@ -652,14 +657,14 @@ class WeightsNode(BaseModel):
     cards: int | None = None
 
 
-class MachineWeights(BaseModel):
+class NodeWeights(BaseModel):
     """Whether a machine holds the track's weights. `state`: present, absent,
     unknown (could not be told; entries may still go there), checking, or
     nocards (the weights are only on nodes that offer none of the cards a run
     asks for)."""
 
-    machine_id: int
-    machine: str
+    node_id: int
+    node: str
     state: str
     nodes: list[WeightsNode] = Field(default_factory=list)
     checked_at: datetime | None = None
@@ -683,7 +688,7 @@ class BaselineTrackDetailOut(BaselineTrackOut):
     board: list[TrackBoardRow] = Field(default_factory=list)
     entries: list[BaselineSubmissionOut] = Field(default_factory=list)
     pair: TrackPair = Field(default_factory=TrackPair)
-    weights: list[MachineWeights] = Field(default_factory=list)
+    weights: list[NodeWeights] = Field(default_factory=list)
 
 
 class BenchmarkMetric(BaseModel):
@@ -932,6 +937,8 @@ class TrackReferenceSet(BaseModel):
     """
 
     measurement_id: int
+    quality_metrics: list[str] | None = None
+    preview_id: str | None = None
     margin_points: float = Field(5.0, ge=0, le=100)
     floors: dict[str, float] = Field(default_factory=dict)
     dry_run: bool = False
@@ -957,6 +964,8 @@ class TrackReferencePlan(BaseModel):
     track after a real one."""
 
     measurement_id: int
+    preview_id: str | None = None
+    impact: dict[str, Any] | None = None
     floors: list[TrackReferenceFloor]
     # Rows on the board today whose scores fall under the planned floors.
     drops: list[TrackReferenceDrop] = Field(default_factory=list)
@@ -996,6 +1005,7 @@ class BenchmarkYamlOut(BaseModel):
 
 
 class ParamsRolloutTrackOut(BaseModel):
+    impact: dict[str, Any] | None = None
     slug: str
     ok: bool
     # What changed (or would change) on THIS track, against its own current
@@ -1054,6 +1064,7 @@ class ParamsRollout(BaseModel):
 
     base_yaml: str
     yaml: str
+    preview_ids: dict[str, str] | None = None
     # Slugs, applied in this order; a failure stops the roll where it stands.
     tracks: list[str] = Field(min_length=1)
     comparable: bool = False

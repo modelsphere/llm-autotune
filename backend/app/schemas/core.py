@@ -325,7 +325,8 @@ class RunOut(BaseModel):
     campaign_id: int | None = None
     candidate_id: int | None = None
     job_id: int | None = None
-    machine_id: int | None
+    node_id: int | None
+    pool_id: int | None
     kind: str
     # "screen" (the cheap benchmark, every candidate) or "verify" (the
     # expensive one, the shortlist). Read off the run's candidate, so every

@@ -20,6 +20,7 @@ from app.db.models import Event
 from app.plugins import ENTRY_POINT_GROUP, PLUGIN_API_VERSION, Plugin, PluginError
 from app.worker import _stamped
 from tests.fakes import NullDriver, StubEvaluator
+from tests.resources import resource_pool
 
 GOOD = Plugin(name="good", api_version=PLUGIN_API_VERSION)
 OLD = Plugin(name="old", api_version=PLUGIN_API_VERSION - 1)
@@ -263,17 +264,17 @@ def test_routes_are_mounted_and_their_tags_described():
 
 
 def _run_on_a_machine():
-    from app.db.models import Campaign, Candidate, Machine, MachineState, Run, User
+    from app.db.models import Campaign, Candidate, Node, NodeState, Run, User
 
     supervisor, factory = _supervisor()
     with factory() as session:
         session.add(User(id=1, username="alice", password_hash="x"))
-        session.add(Machine(id=1, name="node-1", host="h", gpu_count=8, gpu_type="H100",
-                            state=MachineState.AVAILABLE.value))
+        session.add(Node(pool=resource_pool(), id=1, name="node-1", host="h", gpu_count=8,
+                            state=NodeState.AVAILABLE.value))
         session.add(Campaign(id=1, owner_id=1, name="c", engine="sglang", image="i",
                              model_path="/m", served_model_name="m", search_space={}))
         session.add(Candidate(id=1, campaign_id=1, config={"tp": 2}, config_hash="h"))
-        session.add(Run(id=1, campaign_id=1, candidate_id=1, machine_id=1, status="benching"))
+        session.add(Run(id=1, campaign_id=1, candidate_id=1, node_id=1, status="benching"))
         session.commit()
     return supervisor, factory
 

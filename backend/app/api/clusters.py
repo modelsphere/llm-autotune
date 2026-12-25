@@ -600,14 +600,17 @@ async def _ensure_pool(
 ) -> Pool:
     existing = (
         await session.execute(
-            select(Pool).where(Pool.cluster_id == row.id, Pool.gpu_type == gpu_type)
+            select(Pool).where(Pool.cluster_id == row.id, Pool.gpu_type == gpu_type,
+                               Pool.node_selector == node_selector)
         )
     ).scalars().first()
     if existing is not None:
         return existing
     taken = set((await session.execute(select(Pool.name))).scalars().all())
     base = f"{row.name}-{(gpu_type or _slug(product) or 'default').lower()}"[:120]
-    name = base if base not in taken else f"{base}-{len(taken)}"
+    name = base if base not in taken else f"{row.name}-{_slug(product) or 'default'}"[:120]
+    if name in taken:
+        name = next(f"{base}-{i}" for i in range(2, len(taken) + 3) if f"{base}-{i}" not in taken)
     pool = Pool(
         cluster_id=row.id,
         name=name,
@@ -648,6 +651,8 @@ async def change_node_scope(
         raise HTTPException(404, "no such Kubernetes machine on this cluster")
     if machine.node_selector != body.current_selector:
         raise HTTPException(409, "machine scope changed, refresh the cluster and try again")
+    if machine.state == NodeState.RESERVED:
+        raise HTTPException(409, "a live run holds this node")
     if await session.run_sync(lambda db: _busy_by_node(db, [node_id]).get(node_id)):
         raise HTTPException(409, "cannot change the scope of a busy node")
     live = await session.scalar(
@@ -723,7 +728,10 @@ async def register_nodes(
         if node["registered_node"] or node["shared_node"]:
             continue
         pool = await _ensure_pool(
-            session, row, node["gpu_type"], product=node["gpu_product"], actor=user.username
+            session, row, node["gpu_type"], product=node["gpu_product"],
+            node_selector=(_pool_selector(node["gpu_product"], row.gpu_product_label)
+                           if node["gpu_product"] else ""),
+            actor=user.username,
         )
         name = node["node"] if node["node"] not in taken else f"{row.name}-{node['node']}"
         if name in taken or len(name) > 64:
@@ -783,6 +791,7 @@ async def register_pools(
             node_selector=_pool_selector(product, row.gpu_product_label),
             actor=user.username,
         )
+        before = len(registered_nodes)
         for disc in view["nodes"]:
             if disc["gpu_product"] != product or disc["registered_node"] or disc["shared_node"]:
                 continue
@@ -790,7 +799,7 @@ async def register_pools(
                 disc["node"] if disc["node"] not in taken_nodes else f"{row.name}-{disc['node']}"
             )
             if nname in taken_nodes or len(nname) > 64:
-                continue
+                raise HTTPException(409, f"no free node name for {disc['node']}")
             taken_nodes.add(nname)
             registered_nodes.append(nname)
             session.add(Node(
@@ -801,7 +810,8 @@ async def register_pools(
                 gpu_count=disc["gpu_count"],
                 state=NodeState.AWAY.value,
             ))
-        registered.append(pool.name)
+        if len(registered_nodes) > before:
+            registered.append(pool.name)
     session.add(Event(
         actor=user.username, kind="cluster_pools_registered",
         payload={"cluster": row.name, "pools": registered},
@@ -828,9 +838,13 @@ async def _register_namespace_pool(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"{row.namespace} has no readable GPU quota to size a pool by",
         )
+    if view.get("namespace_pool"):
+        raise HTTPException(409, "this namespace already has a quota pool")
     pool = await _ensure_pool(session, row, "", actor=user.username)
     taken_nodes = set((await session.execute(select(Node.name))).scalars().all())
     nname = next((c for c in (f"{row.name}-ns", f"{row.name}-quota") if c not in taken_nodes), "")
+    if not nname:
+        raise HTTPException(409, "no free node name for this namespace")
     if nname:
         session.add(Node(
             pool_id=pool.id,

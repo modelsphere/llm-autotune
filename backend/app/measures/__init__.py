@@ -155,6 +155,8 @@ class Reader:
         return main_scenario(self.scenarios, module) if dot else None
 
     def get(self, name: str, default: Any = None) -> Any:
+        if name in self.metrics:
+            return self.metrics[name]
         if name and is_measure_ref(name):
             try:
                 found = resolve(parse(name), self.scenarios)

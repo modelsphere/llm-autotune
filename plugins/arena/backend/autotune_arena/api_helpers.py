@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -17,7 +18,9 @@ from app.plugin_api import (
     agent_hosting_settings,
     arena_settings,
     export_agent,
+    normalize_gpu_type,
     now,
+    placement_shape,
     resolve_placement,
 )
 from autotune_hub.public import BaselineTrack
@@ -44,17 +47,94 @@ def iso(dt) -> str | None:
 
 
 def default_budget(raw: dict[str, Any] | None = None) -> dict[str, Any]:
-    b = dict(raw or {})
+    if raw is not None and not isinstance(raw, dict):
+        raise ApiError(422, "invalid", "budget must be an object")
+    b = {"max_gpus": 1, "wall_clock_hours": 2.0, **(raw or {})}
+    for key in ("wall_clock_hours", "gpu_hours", "llm_cost_usd", "llm_tokens", "max_deployments",
+                "llm_endpoint_id", "max_gpus"):
+        value = b.get(key)
+        if value is None and key not in ("max_gpus", "wall_clock_hours"):
+            continue
+        kind = (int, float) if key in ("wall_clock_hours", "gpu_hours", "llm_cost_usd") else int
+        if (
+            not isinstance(value, kind)
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ApiError(422, "invalid", f"{key} must be positive",
+                           [{"path": f"/budget/{key}", "message": "invalid"}])
+    try:
+        shape = placement_shape(b)
+    except PlacementRefused as exc:
+        raise ApiError(exc.status, exc.code, str(exc),
+                       [{**p, "path": "/budget" + p["path"]} for p in exc.problems]) from exc
+    hours = b["wall_clock_hours"]
+    if b.get("gpu_hours") is not None:
+        hours = min(hours, b["gpu_hours"] / shape.total_cards)
+    if hours * 60 < 1:
+        raise ApiError(422, "invalid", "budget must cover at least one minute for all GPUs")
     return {
-        "max_gpus": int(b.get("max_gpus") or 1),
-        "wall_clock_hours": float(b.get("wall_clock_hours") or 2.0),
-        "gpu_hours": float(b["gpu_hours"]) if b.get("gpu_hours") is not None else None,
-        "llm_tokens": int(b["llm_tokens"]) if b.get("llm_tokens") is not None else None,
-        "llm_cost_usd": float(b["llm_cost_usd"]) if b.get("llm_cost_usd") is not None else None,
+        "max_gpus": shape.max_gpus,
+        "nodes_count": shape.nodes_count,
+        "cards_per_node": shape.cards_per_node,
+        "gang_name": shape.gang_name,
+        "wall_clock_hours": b["wall_clock_hours"],
+        "gpu_hours": b.get("gpu_hours"),
+        "llm_tokens": b.get("llm_tokens"),
+        "llm_cost_usd": b.get("llm_cost_usd"),
         "llm_mode": str(b.get("llm_mode") or "fixed"),
-        "llm_endpoint_id": int(b["llm_endpoint_id"]) if b.get("llm_endpoint_id") else None,
-        "max_deployments": int(b["max_deployments"]) if b.get("max_deployments") else None,
+        "llm_endpoint_id": b.get("llm_endpoint_id"),
+        "max_deployments": b.get("max_deployments"),
     }
+
+
+def effective_budget(tournament: ArenaTournament, slot: ArenaTrackSlot) -> dict[str, Any]:
+    base = default_budget(tournament.budget)
+    override = slot.budget_override or {}
+    if not isinstance(override, dict):
+        raise ApiError(422, "invalid", "budget_override must be an object")
+    if "max_gpus" in override and "cards_per_node" not in override:
+        # Old slots used a single total for both shape and limit.
+        base.pop("cards_per_node")
+    budget = default_budget({**base, **override})
+    for key in ("max_gpus", "gpu_hours", "wall_clock_hours", "llm_cost_usd", "llm_tokens",
+                "max_deployments"):
+        limit = base[key]
+        if limit is not None and (budget[key] is None or budget[key] > limit):
+            raise ApiError(422, "invalid", f"slot exceeds tournament {key}",
+                           [{"path": f"/budget_override/{key}", "message": "over budget"}])
+    return budget
+
+
+def run_placement(session: Session, tournament: ArenaTournament, slot: ArenaTrackSlot,
+                  track: BaselineTrack, *, require_pool: bool = True) -> dict[str, Any]:
+    """Intersect Track and Tournament constraints, then narrow to the slot's pin."""
+    expected = (slot.pinned_snapshot or {}).get("gpu_type") or track.gpu_type
+    pool_id = None
+    allowed = []
+    for owner in (track, tournament, slot):
+        if not owner.pool_id and not owner.pinned_node_ids:
+            continue
+        pool, nodes = resolve_arena_placement(
+            session, pool_ref=owner.pool_id, node_refs=owner.pinned_node_ids,
+            parent_pool_id=pool_id, parent_node_ids=allowed,
+        )
+        pool_id, allowed = pool, nodes
+    budget = effective_budget(tournament, slot)
+    if pool_id is not None:
+        pool = session.get(Pool, pool_id)
+        if expected and normalize_gpu_type(pool.gpu_type) != normalize_gpu_type(expected):
+            raise ApiError(422, "invalid", "pool incompatible with the pinned card type")
+        if allowed and len(allowed) < budget["nodes_count"]:
+            raise ApiError(422, "invalid", "insufficient candidate nodes for this slot")
+        return {"pool": pool_id, "nodes": allowed}
+    if budget["gang_name"]:
+        raise ApiError(422, "invalid", "a named gang needs an explicit pool")
+    ids = list(session.scalars(select(Pool.id).where(Pool.gpu_type == expected).order_by(Pool.id)))
+    if not ids and require_pool:
+        raise ApiError(422, "invalid", "no compatible pool for the pinned card type")
+    return {"candidate_pool_ids": ids}
 
 
 def default_rules(raw: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -85,32 +165,7 @@ def default_schedule(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
-def validate_scoring(raw: dict[str, Any] | None) -> dict[str, Any]:
-    cfg = scoring.default_scoring(raw)
-    if not 0 <= cfg["min_track_coverage"] <= 1:
-        raise ApiError(422, "invalid", "min_track_coverage must be between zero and one")
-    if cfg["normalizer"] not in scoring.NORMALIZERS:
-        raise ApiError(
-            422,
-            "invalid",
-            f"normalizer must be one of {', '.join(scoring.NORMALIZERS)}",
-            [{"path": "/scoring/normalizer", "message": "unknown"}],
-        )
-    if cfg["aggregator"] not in scoring.AGGREGATORS:
-        raise ApiError(
-            422,
-            "invalid",
-            f"aggregator must be one of {', '.join(scoring.AGGREGATORS)}",
-            [{"path": "/scoring/aggregator", "message": "unknown"}],
-        )
-    if cfg["failure_policy"] not in scoring.FAILURE_POLICIES:
-        raise ApiError(
-            422,
-            "invalid",
-            f"failure_policy must be one of {', '.join(scoring.FAILURE_POLICIES)}",
-            [{"path": "/scoring/failure_policy", "message": "unknown"}],
-        )
-    return cfg
+validate_scoring = scoring.validate_scoring
 
 
 def resolve_arena_placement(
@@ -188,8 +243,10 @@ def tournament_out(
         "budget": default_budget(t.budget),
         "rules": default_rules(t.rules),
         "schedule": default_schedule(t.schedule),
-        "scoring": scoring.default_scoring(t.scoring),
-        "pin_sync_policy": "auto_rejudge",
+        "scoring": scoring.default_scoring(t.scoring, legacy=t.scoring_version == 1),
+        "scoring_version": t.scoring_version,
+        "proposed_scoring": scoring.upgrade_options(t.scoring) if t.scoring_version == 1 else None,
+        "pin_sync_policy": t.pin_sync_policy,
         "pool_id": t.pool_id,
         "pool_name": pool_name,
         "pinned_node_ids": list(t.pinned_node_ids or []),
@@ -209,30 +266,31 @@ def tournament_out(
 
 
 def slot_out(session: Session, s: ArenaTrackSlot) -> dict[str, Any]:
-    track = session.scalars(select(BaselineTrack).where(BaselineTrack.slug == s.track_slug)).first()
+    track = sync.slot_track(session, s)
     live_revision = sync.live_track_snapshot(session, track)[1] if track else None
     pool_name, pinned_node_names = _placement_names(session, s.pool_id, s.pinned_node_ids)
     return {
         "id": s.id,
         "tournament_id": s.tournament_id,
-        "track_slug": s.track_slug,
+        "track_id": s.track_id,
+        "track_slug": track.slug if track else s.track_slug,
+        "binding_version": s.binding_version,
+        "binding_history": [{k: v for k,v in b.items() if k != "snapshot"}
+                            for b in s.binding_history or []],
         "track_name": track.name if track else s.track_slug,
         "ranking_metric": (s.pinned_snapshot or {}).get("ranking_metric", ""),
+        "objective": (s.pinned_snapshot or {}).get("objective"),
         "metric_categories": (s.pinned_snapshot or {}).get("metric_categories", {}),
         "metric_rules": ((s.pinned_snapshot or {}).get("evaluation") or {}).get("metrics", {}),
         "weight": s.weight,
         "status": s.status,
         "pinned_revision_id": s.pinned_revision_id,
         "live_revision_id": live_revision,
+        "live_write_sequence": track.write_sequence if track else None,
+        "live_slo": track.slo if track else None,
         "target_id": s.target_id,
         "target_revision": s.target_revision,
-        "sync_required": not track
-        or not s.target_id
-        or not track.benchmark_config_hash
-        or (
-            (s.pinned_snapshot or {}).get("benchmark_config_hash") != track.benchmark_config_hash
-            or (s.pinned_snapshot or {}).get("benchmark_slug") != track.benchmark_slug
-        ),
+        "sync_required": not sync.dispatchable(session, s, track),
         "pinned_reference_value": s.pinned_reference_value,
         "pinned_reference_measurement_id": s.pinned_reference_measurement_id,
         "pinned_start_config_id": s.pinned_start_config_id,
@@ -285,6 +343,7 @@ def run_out(r: ArenaRun, *, track_slug: str = "", agent: str = "") -> dict[str, 
         "raw_objective": r.raw_objective,
         "judged_objective": r.judged_objective,
         "scoring_revision_id": r.scoring_revision_id or r.pinned_revision_id,
+        "judgement_history": list(r.judgement_history or []),
         "judgement": r.judgement,
         "reference_value": r.reference_value,
         "normalized_score": r.normalized_score,

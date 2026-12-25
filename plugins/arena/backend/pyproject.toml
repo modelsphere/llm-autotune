@@ -57,6 +57,7 @@ known-third-party = ["app", "autotune_hub", "autotune_plugin_testing"]
 # Required Hub plugin: public module only.
 "autotune_hub.agent".msg = "import from autotune_hub.public"
 "autotune_hub.api".msg = "import from autotune_hub.public"
+"autotune_hub.baselines".msg = "import from autotune_hub.public"
 "autotune_hub.benchmark_binding".msg = "import from autotune_hub.public"
 "autotune_hub.board".msg = "import from autotune_hub.public"
 "autotune_hub.configs".msg = "import from autotune_hub.public"
@@ -71,6 +72,8 @@ known-third-party = ["app", "autotune_hub", "autotune_plugin_testing"]
 "autotune_hub.provenance".msg = "import from autotune_hub.public"
 "autotune_hub.recipe_rules".msg = "import from autotune_hub.public"
 "autotune_hub.recipes".msg = "import from autotune_hub.public"
+"autotune_hub.changes".msg = "import from autotune_hub.public"
+"autotune_hub.publications".msg = "import from autotune_hub.public"
 "autotune_hub.revisions".msg = "import from autotune_hub.public"
 "autotune_hub.schemas".msg = "import from autotune_hub.public"
 "autotune_hub.templates".msg = "import from autotune_hub.public"

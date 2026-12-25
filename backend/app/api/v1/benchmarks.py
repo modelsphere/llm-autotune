@@ -13,13 +13,14 @@ import httpx
 import yaml
 from fastapi import APIRouter, Body, Depends
 from llm_metric_schema import MetricRef
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import ApiError
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import Workspace
+from app.evaluation.base import EvaluatorRejected
 from app.evaluation.benchmark_pin import reference
 from app.evaluation.benchmark_spec import QUALITY_MODULE, SWEEP_MODULE, replay_module
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_document
@@ -55,6 +56,7 @@ def _receipt(held: dict) -> dict | None:
 
 def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled | None = None):
     doc = {
+        **({"measurement_only": True} if held.get("measurement_only") else {}),
         "slug": held.get("slug"),
         "version": held.get("version"),
         "modules": [
@@ -97,8 +99,28 @@ def lock(
         raise ApiError(422, "invalid", "the benchmark is not valid", compiled.problems)
     slug = str(compiled.doc["slug"])
     try:
+        if compiled.doc.get("measurement_only"):
+            modules = [
+                {
+                    "module_name": m["module_name"], "params_json": m.get("params", {}),
+                    "order_index": m.get("order_index", i), "weight": m.get("weight", 0),
+                    "metric_configs": m.get("metric_configs", []),
+                    "skip_if_prev_failed": m.get("skip_if_prev_failed", False),
+                }
+                for i, m in enumerate(compiled.doc["modules"])
+            ]
+            preview = checked_preview(
+                client.preview_metrics(modules, measurement_only=True), modules,
+            )
+            if preview_digest is not None and preview_digest != preview["preview_digest"]:
+                raise ApiError(409, "conflict", "Benchmark changed. Preview it again.")
+            preview_digest = preview["preview_digest"]
         ensure_document(client, compiled.doc, slug)
-    except (BenchmarkRefused, ValueError) as exc:
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (400, 422):
+            raise ApiError(422, "invalid", "Invalid benchmark modules") from exc
+        raise ApiError(502, "preview_failed", "LLMBench refused the benchmark") from exc
+    except (BenchmarkRefused, EvaluatorRejected, ValueError) as exc:
         raise ApiError(409, "conflict", str(exc)) from exc
     held = client.get_benchmark(slug) or {}
     drift = forms.differences(compiled.doc, held)
@@ -119,6 +141,7 @@ def lock(
         if preview_digest is not None and not sealed.get("metric_catalog"):
             raise ApiError(409, "conflict", "LLMBench did not confirm the metric preview")
         if (not sealed.get("sealed_digest") or sealed.get("id") != held["id"]
+                or sealed.get("measurement_only", False) is not held.get("measurement_only", False)
                 or sealed.get("config_hash") != held["config_hash"]):
             raise ApiError(409, "conflict", "LLMBench did not seal the requested benchmark")
         # The admin seal response may contain unmasked judge credentials. Keep
@@ -144,9 +167,11 @@ class PreviewModule(BaseModel):
     order_index: int = Field(ge=0)
     metric_configs: list[dict] = Field(default_factory=list)
     weight: float = Field(default=0, ge=0, le=1)
+    skip_if_prev_failed: bool = Field(default=False, exclude_if=lambda v: not v)
 
 
 class PreviewRequest(BaseModel):
+    measurement_only: StrictBool = False
     modules: list[PreviewModule] = Field(min_length=1)
 
 
@@ -156,12 +181,13 @@ def preview_metrics(body: PreviewRequest, principal: Principal = Depends(get_pri
         raise ApiError(403, "forbidden", "Managed agents cannot preview benchmark drafts")
     modules = body.model_dump()["modules"]
     try:
-        return checked_preview(LLMBenchClient().preview_metrics(modules), modules)
+        response = LLMBenchClient().preview_metrics(modules, measurement_only=body.measurement_only)
+        return {**checked_preview(response, modules), "measurement_only": body.measurement_only}
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (400, 422):
             raise ApiError(422, "invalid", "Invalid benchmark modules") from exc
         raise ApiError(502, "preview_failed", "LLMBench could not preview this draft") from exc
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, EvaluatorRejected) as exc:
         raise ApiError(502, "preview_failed", "Cannot read LLMBench metric preview") from exc
 
 

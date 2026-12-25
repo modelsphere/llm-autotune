@@ -19,6 +19,7 @@ Unified placement pin:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -133,6 +134,18 @@ def load_nodes(session: Session, refs: list[int | str]) -> list[Node]:
     return out
 
 
+def grant_nodes(session: Session, grant: dict) -> list[Node]:
+    """A pool restriction and alternatives across pools are mutually exclusive."""
+    alternatives = grant.get("candidate_pool_ids") or []
+    if alternatives:
+        return [node for pid in alternatives for node in pool_nodes(session, pid)
+                if not grant.get("gpu_type") or node.gpu_type == grant["gpu_type"]]
+    return resolve_placement_nodes(
+        session, pool_id=grant.get("pool_id"), node_ids=grant.get("node_ids"),
+        gpu_type=grant.get("gpu_type") or "", include_away=True,
+    )
+
+
 def pool_nodes(session: Session, pool_id: int, *, include_away: bool = True) -> list[Node]:
     query = select(Node).where(Node.pool_id == pool_id).order_by(Node.name, Node.id)
     if not include_away:
@@ -173,6 +186,11 @@ def resolve_placement(
             )
 
     nodes = load_nodes(session, list(node_refs or []))
+    if len(nodes) != len(node_refs or []):
+        raise PlacementRefused(
+            "node restrictions must be distinct non-empty node references",
+            [{"path": "/nodes", "message": "duplicate or empty node"}],
+        )
 
     if nodes:
         node_pool_ids = {n.pool_id for n in nodes}
@@ -214,6 +232,8 @@ def resolve_placement(
         if not nodes:
             # Inherit parent's node restriction when child did not narrow further
             nodes = load_nodes(session, list(parent_node_ids))
+            if any(n.pool_id != pool.id for n in nodes):
+                raise PlacementRefused("parent node moved out of the selected pool")
         else:
             outside = [n.name for n in nodes if n.id not in allowed]
             if outside:
@@ -236,8 +256,7 @@ def resolve_placement_nodes(
     """Resolve live candidate `Node` rows for a placement pin or GPU type.
 
     Preserves explicit rank order when `node_ids` is non-empty. Deleted nodes
-    or nodes moved out of `pool_id` are skipped cleanly so live fleet edits
-    never break scheduling.
+    or moved nodes invalidate an explicit pin. Callers must not widen it.
     """
     if node_ids:
         ids = [int(i) for i in node_ids]
@@ -245,11 +264,11 @@ def resolve_placement_nodes(
             n.id: n
             for n in session.scalars(select(Node).where(Node.id.in_(ids))).all()
         }
-        nodes = [
-            by_id[i]
-            for i in ids
-            if i in by_id and (pool_id is None or by_id[i].pool_id == pool_id)
-        ]
+        if len(by_id) != len(ids) or any(
+            pool_id is not None and by_id[i].pool_id != pool_id for i in ids
+        ):
+            return []
+        nodes = [by_id[i] for i in ids]
     elif pool_id is not None:
         nodes = pool_nodes(session, pool_id, include_away=True)
     else:
@@ -322,6 +341,13 @@ def validate_gang_groups(
                 raise PlacementRefused(
                     f"gang {gname!r} references node(s) not in this pool: {', '.join(outside)}",
                     [{"path": f"/gang_groups/{idx}/nodes", "message": "outside pool"}],
+                )
+        if pool_id is not None:
+            members = load_nodes(session, deduped)
+            if len({n.gpu_count for n in members}) > 1:
+                raise PlacementRefused(
+                    f"gang {gname!r} requires equal per-node GPU counts",
+                    [{"path": f"/gang_groups/{idx}/nodes", "message": "unequal GPU counts"}],
                 )
         cleaned.append({"name": gname, "nodes": deduped})
     return cleaned
@@ -402,6 +428,102 @@ def gang_lease_warnings(nodes: list[Node]) -> list[str]:
     return warnings
 
 
+@dataclass(frozen=True)
+class PlacementShape:
+    nodes_count: int
+    cards_per_node: int
+    max_gpus: int | None
+    gang_name: str
+
+    @property
+    def total_cards(self) -> int:
+        return self.nodes_count * self.cards_per_node
+
+
+def placement_shape(raw: dict[str, Any], *, default_cards: int = 1) -> PlacementShape:
+    """Interpret cardinality and GPU limits independently of the candidate list."""
+    def number(key, value, low):
+        if not isinstance(value, int) or isinstance(value, bool) or value < low:
+            raise PlacementRefused(f"{key} must be an integer >= {low}",
+                                   [{"path": f"/{key}", "message": "invalid"}])
+        return value
+
+    count = number("nodes_count", raw.get("nodes_count", 1), 1)
+    maximum = raw.get("max_gpus")
+    if maximum is not None:
+        maximum = number("max_gpus", maximum, 1)
+    cards = raw.get("cards_per_node", raw.get("min_cards", raw.get("cards_per_run")))
+    if cards is None:
+        cards = maximum // count if maximum is not None else default_cards
+    cards = number("cards_per_node", cards, 0 if not default_cards else 1)
+    gang = str(raw.get("gang_name") or "").strip()
+    if gang and count < 2:
+        raise PlacementRefused("a named gang requires at least two nodes",
+                               [{"path": "/nodes_count", "message": "min 2 for a gang"}])
+    shape = PlacementShape(count, cards, maximum, gang)
+    if maximum is not None and shape.total_cards > maximum:
+        raise PlacementRefused(f"{count} × {cards} cards exceeds max_gpus ({maximum})",
+                               [{"path": "/max_gpus", "message": "total GPU budget exceeded"}])
+    return shape
+
+
+
+def capacity_problem(node: Node, cards: int, *, live: bool = True) -> str:
+    """A reported zero or failed capacity probe is never unlimited capacity."""
+    if cards <= 0:
+        return ""
+    if live and node.capacity_issue:
+        return f"{node.name}: {node.capacity_issue}"
+    count = int(node.gpu_count or 0)
+    if not count:
+        return f"{node.name}: GPU capacity unknown"
+    if node.node_gpu_max and node.node_gpu_max < count:
+        count = node.node_gpu_max
+    if live and node.driver == "k8s":
+        if node.gpu_free is None:
+            return f"{node.name}: free GPU capacity unknown"
+        count = min(count, node.gpu_free)
+    if count < cards:
+        return f"{node.name}: has {count} available cards, needs {cards}"
+    return ""
+
+
+def placement_groups(
+    nodes: list[Node], *, nodes_count: int = 1, gang_name: str = "",
+) -> list[tuple[str, list[Node]]]:
+    """Candidate nodes are a restriction, never permission to bypass a topology.
+
+    Keep the order of an explicit gang. Dynamic pools can also pick the first
+    fitting nodes in candidate order. Callers filter eligibility before grouping.
+    """
+    if nodes_count < 1 or (nodes_count == 1 and gang_name):
+        return []
+    by_pool: dict[int, list[Node]] = {}
+    for node in nodes:
+        by_pool.setdefault(node.pool_id, []).append(node)
+    groups: list[tuple[str, list[Node]]] = []
+    for candidates in by_pool.values():
+        by_name = {n.name: n for n in candidates}
+        if len(by_name) < nodes_count:
+            continue
+        if nodes_count == 1:
+            groups.extend(("", [n]) for n in by_name.values())
+            continue
+        pool = candidates[0].pool
+        for item in pool.gang_groups or []:
+            name = item["name"]
+            members = item["nodes"]
+            if gang_name and gang_name != name:
+                continue
+            if len(members) == nodes_count and all(n in by_name for n in members):
+                groups.append((name, [by_name[n] for n in members]))
+        if not gang_name and pool.gang_mode != GangMode.EXPLICIT.value:
+            chosen = list(by_name.values())[:nodes_count]
+            if not any(members == chosen for _, members in groups):
+                groups.append(("", chosen))
+    return groups
+
+
 def resolve_gang_candidates(
     session: Session,
     pool: Pool,
@@ -409,52 +531,24 @@ def resolve_gang_candidates(
     nodes_count: int,
     pinned_node_ids: list[int] | None = None,
     gang_name: str = "",
+    cards_per_node: int = 0,
+    blocked: set[int] | frozenset[int] = frozenset(),
+    eligible=None,
 ) -> list[tuple[str, list[Node]]]:
-    """Return candidate ordered `(gang_name, [Node, ...])` tuples of length `nodes_count`.
-
-    Resolution order:
-    1. Explicit `pinned_node_ids`: exact ordered nodes (must have `len >= nodes_count`).
-    2. Explicit `gang_name`: the named topology in `pool.gang_groups`.
-    3. `pool.gang_mode == "explicit"`: declared `gang_groups` of length `nodes_count`.
-    4. `pool.gang_mode == "dynamic"`: declared `gang_groups` of length `nodes_count`
-       first (preferred topologies), followed by a dynamic tuple of `nodes_count`
-       currently-idle nodes in the pool.
-    """
+    """Prefer deployable members, retaining structural candidates for blocker reports."""
     if nodes_count < 2:
         return []
+    nodes = resolve_placement_nodes(
+        session, pool_id=pool.id, node_ids=pinned_node_ids, include_away=True,
+    )
+    idle = [n for n in nodes if n.id not in blocked and not node_blockers(session, n)
+            and not capacity_problem(n, cards_per_node)
+            and (eligible is None or eligible(n))]
+    options = placement_groups(idle, nodes_count=nodes_count, gang_name=gang_name)
+    if options or cards_per_node or eligible is not None:
+        return options
+    return placement_groups(nodes, nodes_count=nodes_count, gang_name=gang_name)
 
-    if pinned_node_ids:
-        pinned = resolve_placement_nodes(
-            session, pool_id=pool.id, node_ids=pinned_node_ids, include_away=True
-        )
-        if len(pinned) == nodes_count:
-            return [(gang_name, pinned)]
-        if len(pinned) > nodes_count:
-            idle_pinned = [n for n in pinned if not node_blockers(session, n)]
-            if len(idle_pinned) >= nodes_count:
-                return [(gang_name, idle_pinned[:nodes_count])]
-            return [(gang_name, pinned[:nodes_count])]
-        return []
-
-    declared = pool_gangs(session, pool, size=nodes_count)
-    if gang_name:
-        return [(g, ns) for g, ns in declared if g == gang_name]
-
-    if (pool.gang_mode or GangMode.DYNAMIC.value) == GangMode.EXPLICIT.value:
-        return declared
-
-    # Dynamic mode: try preferred declared gangs first, then any N idle nodes in the pool
-    candidates = list(declared)
-    all_nodes = pool_nodes(session, pool.id, include_away=False)
-    idle = [n for n in all_nodes if not node_blockers(session, n)]
-    if len(idle) >= nodes_count:
-        picked = idle[:nodes_count]
-        picked_ids = [n.id for n in picked]
-        if not any([n.id for n in ns] == picked_ids for _, ns in candidates):
-            candidates.append(("", picked))
-    elif not candidates and len(all_nodes) >= nodes_count:
-        candidates.append(("", all_nodes[:nodes_count]))
-    return candidates
 
 
 # -- Pool & Node CRUD helpers ------------------------------------------------
@@ -595,6 +689,7 @@ def node_summary(
         and not node.needs_attention
         and accepts_new_work(node)
         and not lease_expired(node)
+        and not capacity_problem(node, 1)
     )
     return {
         "id": node.id,
@@ -614,7 +709,10 @@ def node_summary(
         "gpu_count": int(node.gpu_count or 0),
         "capacity_issue": node.capacity_issue,
         "node_gpu_total": node.node_gpu_total,
-        "gpus_free": max(0, int(node.gpu_count or 0) - in_use),
+        "gpus_free": min(max(0, int(node.gpu_count or 0) - in_use), node.gpu_free)
+        if node.gpu_free is not None else (
+            0 if node.driver == "k8s" else max(0, int(node.gpu_count or 0) - in_use)
+        ),
         "gpus_busy": in_use,
         "gpu_free": node.gpu_free,
         "node_count": node.node_count,
@@ -647,6 +745,11 @@ def pool_out(session: Session, pool: Pool) -> dict[str, Any]:
             "name": gname,
             "nodes": [n.name for n in gnodes],
             "node_ids": [n.id for n in gnodes],
+            "members": [
+                {"node_id": n.id, "node": n.name, "rank": i, "is_master": i == 0,
+                 "data_host": n.data_host or n.host, "nccl_ifname": n.nccl_ifname}
+                for i, n in enumerate(gnodes)
+            ],
             "size": len(gnodes),
             "deployable": not blockers,
             "blockers": blockers,
@@ -685,13 +788,16 @@ def preflight_pool(
     model_path: str = "",
     images: list[str] | tuple[str, ...] = (),
     min_cards: int = 0,
+    nodes_count: int = 1,
+    gang_name: str = "",
+    max_gpus: int | None = None,
 ) -> dict[str, Any]:
     """Run preconditions across every candidate node in a pool (or node pin):
     strict homogeneity check, availability/lease health, card capacity, model
     weights presence, and configured images."""
     pool_ids = {n.pool_id for n in nodes}
     homogeneous = len(pool_ids) <= 1
-    homogeneity_error = "" if homogeneous else "candidate nodes span multiple pools"
+    homogeneity_error = "" if homogeneous else "each run must fit inside one pool"
 
     image_probe = next((img.strip() for img in images if str(img).strip()), "")
     rows: list[dict[str, Any]] = []
@@ -721,18 +827,9 @@ def preflight_pool(
             checks.append({"key": "availability", "status": "pass", "detail": "ready for work"})
 
         if min_cards > 0:
-            if n.gpu_count >= min_cards:
-                checks.append({
-                    "key": "capacity",
-                    "status": "pass",
-                    "detail": f"holds {n.gpu_count}x {n.gpu_type or 'card'} (needs {min_cards})",
-                })
-            else:
-                checks.append({
-                    "key": "capacity",
-                    "status": "fail",
-                    "detail": f"holds {n.gpu_count} card(s), needs {min_cards}",
-                })
+            problem = capacity_problem(n, min_cards)
+            checks.append({"key": "capacity", "status": "fail" if problem else "pass",
+                           "detail": problem or f"{min_cards} cards available"})
 
         if model_path:
             try:
@@ -793,10 +890,20 @@ def preflight_pool(
             "checks": checks,
         })
 
-    any_ready = any(r["ok"] for r in rows)
+    groups = placement_groups(
+        [n for n, row in zip(nodes, rows, strict=True) if row["ok"]],
+        nodes_count=nodes_count, gang_name=gang_name,
+    )
+    total = min_cards * nodes_count
+    within_budget = max_gpus is None or total <= max_gpus
+    ok = bool(groups) and within_budget
     return {
-        "ok": homogeneous and bool(rows) and any_ready,
-        "all_ok": homogeneous and bool(rows) and all(r["ok"] for r in rows),
+        "ok": ok,
+        "all_ok": ok and all(r["ok"] for r in rows),
+        "nodes_count": nodes_count, "cards_per_node": min_cards, "total_cards": total,
+        "within_budget": within_budget,
+        "choices": [{"pool_id": members[0].pool_id, "gang_name": name,
+                     "node_ids": [n.id for n in members]} for name, members in groups],
         "homogeneous": homogeneous,
         "homogeneity_error": homogeneity_error,
         "nodes": rows,

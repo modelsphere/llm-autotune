@@ -20,14 +20,15 @@ from app.db.models import (
     CampaignStatus,
     Candidate,
     CandidateStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunStatus,
     User,
 )
 from app.evaluation.llmbench import LLMBenchClient, LLMBenchEvaluator
 from tests.fakes import NullDriver
+from tests.resources import resource_pool
 
 
 def _stack():
@@ -36,8 +37,16 @@ def _stack():
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
-        session.add(Machine(id=1, name="gpu-a", host="198.51.100.10", gpu_count=8,
-                            gpu_type="H100", state=MachineState.AVAILABLE.value))
+        session.add(
+            Node(
+                pool=resource_pool(),
+                id=1,
+                name="gpu-a",
+                host="198.51.100.10",
+                gpu_count=8,
+                state=NodeState.AVAILABLE.value,
+            )
+        )
         session.add(Campaign(id=1, owner_id=1, name="c", engine="sglang", image="img",
                              model_path="/m", served_model_name="m",
                              search_space={"grid": {"tp": [2]}},
@@ -45,7 +54,7 @@ def _stack():
                              status=CampaignStatus.ACTIVE.value, run_baseline_canary=False))
         session.add(Candidate(id=1, campaign_id=1, config={"tp": 2}, config_hash="h",
                               status=CandidateStatus.VALID.value))
-        session.add(Run(id=7, campaign_id=1, candidate_id=1, machine_id=1,
+        session.add(Run(id=7, campaign_id=1, candidate_id=1, node_id=1,
                         status=RunStatus.BENCHING.value,
                         endpoint_url="http://198.51.100.10:28200"))
         session.commit()

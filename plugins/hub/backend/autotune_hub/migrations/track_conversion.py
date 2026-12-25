@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from autotune_hub.models import BaselineTrack
-from autotune_hub.revisions import track_reference_summary, track_revision_id, track_snapshot
+from autotune_hub.revisions import track_reference_summary, track_snapshot
 
 FIELDS = {
     "slo": "search_gate",
@@ -74,8 +75,10 @@ def prepare(conn, table, archive, *, capture=False):
                 reference_objective_value=(ref or {}).get("objective_value"),
                 reference_config_id=(ref or {}).get("config_id"),
             )
-            json.dumps(snap, allow_nan=False)
-            prepared.append((row, track_revision_id(snap), snap))
+            # Freeze the v014 identity algorithm. In particular, older documents
+            # carried per-track display columns and slug in their digest.
+            raw = json.dumps(snap, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            prepared.append((row, hashlib.sha256(raw.encode()).hexdigest()[:16], snap))
     return prepared
 
 

@@ -8,10 +8,10 @@ from typing import Any
 
 from app.plugin_api import (
     AgentKindRow,
+    ApiError,
     Job,
     JobStatus,
     LLMBenchClient,
-    Pool,
     User,
     Workspace,
     WorkspaceStatus,
@@ -23,7 +23,6 @@ from app.plugin_api import (
     create_workspace,
     ensure_benchmark,
     get_settings,
-    normalize_gpu_type,
     now,
     recipe_from_fields,
     record_config,
@@ -40,7 +39,6 @@ from autotune_hub.public import (
     BaselineTrack,
     confirm_track_reference_sync,
     latest_measurement_for_submission,
-    track_nodes,
 )
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -86,11 +84,11 @@ def _resolve_run_grant(
     slot: ArenaTrackSlot,
     track: BaselineTrack,
 ) -> dict[str, Any]:
-    budget = {**(tournament.budget or {}), **(slot.budget_override or {})}
-    cards = int(budget.get("max_gpus") or 1)
-    hours = float(budget.get("wall_clock_hours") or 1.0)
-    if budget.get("gpu_hours") and cards > 0:
-        hours = min(hours, float(budget["gpu_hours"]) / float(cards))
+    budget = h.effective_budget(tournament, slot)
+    cards = budget["cards_per_node"]
+    hours = budget["wall_clock_hours"]
+    if budget.get("gpu_hours") is not None:
+        hours = min(hours, budget["gpu_hours"] / (cards * budget["nodes_count"]))
     llm: dict[str, Any] = {}
     if budget.get("llm_tokens") is not None:
         llm["tokens"] = int(budget["llm_tokens"])
@@ -98,41 +96,17 @@ def _resolve_run_grant(
         llm["cost_usd"] = float(budget["llm_cost_usd"])
 
     grant: dict[str, Any] = {
-        "hours": max(0.05, hours),
+        "hours": hours,
+        "nodes_count": budget["nodes_count"],
+        "max_gpus": budget["max_gpus"],
+        "gang_name": budget["gang_name"],
         "llm": llm,
         "cards_per_node": cards,
     }
     if budget.get("max_deployments") is not None:
         grant["max_deployments"] = int(budget["max_deployments"])
 
-    # Precedence: slot pin -> tournament pin -> track pin
-    if slot.pool_id or slot.pinned_node_ids:
-        if slot.pool_id:
-            grant["pool"] = slot.pool_id
-        if slot.pinned_node_ids:
-            grant["nodes"] = list(slot.pinned_node_ids)
-    elif tournament.pool_id or tournament.pinned_node_ids:
-        if tournament.pool_id:
-            grant["pool"] = tournament.pool_id
-        if tournament.pinned_node_ids:
-            grant["nodes"] = list(tournament.pinned_node_ids)
-    elif track.pool_id or track.pinned_node_ids:
-        if track.pool_id:
-            grant["pool"] = track.pool_id
-        if track.pinned_node_ids:
-            grant["nodes"] = list(track.pinned_node_ids)
-    else:
-        cands = track_nodes(session, track, include_away=True)
-        if cands:
-            grant["pool"] = cands[0].pool_id
-    pool = session.get(Pool, grant["pool"]) if grant.get("pool") else None
-    expected = (slot.pinned_snapshot or {}).get("gpu_type")
-    if pool is None or (
-        expected and normalize_gpu_type(pool.gpu_type) != normalize_gpu_type(expected)
-    ):
-        raise ValueError("no compatible pool for the pinned card type")
-    if tournament.pinned_node_ids and not grant.get("nodes"):
-        grant["nodes"] = list(tournament.pinned_node_ids)
+    grant.update(h.run_placement(session, tournament, slot, track))
     return grant
 
 
@@ -171,9 +145,7 @@ def launch_arena_workspace(
     run: ArenaRun,
 ) -> Workspace:
     """Create and confirm an isolated, hands-off Core Workspace for an ArenaRun."""
-    track = session.scalars(
-        select(BaselineTrack).where(BaselineTrack.slug == slot.track_slug)
-    ).first()
+    track = sync.slot_track(session, slot)
     if track is None:
         raise ValueError(f"track {slot.track_slug!r} not found")
     kind_row = _agent_kind_row(session, enrollment.agent_kind, enrollment.agent_version)
@@ -187,24 +159,29 @@ def launch_arena_workspace(
         raise ValueError("no owner user available to own arena workspace")
 
     start_config_id = slot.pinned_start_config_id
-    if not start_config_id or not slot.target_id or not slot.target_revision:
+    if not sync.dispatchable(session, slot, track):
         raise ValueError("track needs a pinned reference and target before dispatch")
     if run.pinned_revision_id != slot.pinned_revision_id:
         raise ValueError("scheduled track revision is no longer current")
 
     run.evidence = {
-        "target_id": slot.target_id, "target_revision": slot.target_revision,
-        "start_config_id": start_config_id, "reference_value": slot.pinned_reference_value,
+        "track_id": slot.track_id,
+        "target_id": slot.target_id,
+        "target_revision": slot.target_revision,
+        "start_config_id": start_config_id,
+        "reference_value": slot.pinned_reference_value,
+        "reference_measurement_id": slot.pinned_reference_measurement_id,
+        "track_revision": slot.pinned_revision_id,
     }
     rules = dict(tournament.rules or {})
     grant = _resolve_run_grant(session, tournament, slot, track)
     ws_name = (
-        f"arena:{tournament.slug}:{slot.track_slug}:"
+        f"arena:{tournament.slug}:{track.slug}:"
         f"{enrollment.agent_kind}@{enrollment.agent_version}"
     )
     ws_body: dict[str, Any] = {
         "name": ws_name,
-        "labels": ["arena", f"tournament:{tournament.slug}", f"track:{slot.track_slug}"],
+        "labels": ["arena", f"tournament:{tournament.slug}", f"track:{track.slug}"],
         "target": {"id": slot.target_id, "revision": slot.target_revision},
         "search": {
             "start": {"config": str(start_config_id)},
@@ -223,8 +200,18 @@ def launch_arena_workspace(
     }
     agent_spec = _agent_spec_for_run(kind_row, tournament, enrollment)
     ws = create_workspace(
-        session, ws_body, owner=owner, actor=f"arena:{tournament.slug}", agent=agent_spec
+        session, ws_body, owner=owner, actor=f"arena:{tournament.slug}", agent=agent_spec,
+        track_revision_id=slot.pinned_revision_id,
     )
+    ws.search = {
+        **ws.search,
+        "start_source": {
+            "kind": "arena_slot",
+            "slot_id": slot.id,
+            "config_id": str(start_config_id),
+            "revision": slot.pinned_revision_id,
+        },
+    }
     confirm_workspace(session, ws, actor=f"arena:{tournament.slug}")
     run.workspace_id = ws.id
     run.status = ArenaRunStatus.RUNNING.value
@@ -253,14 +240,14 @@ def smoke_placement(session: Session, tournament: ArenaTournament) -> dict[str, 
         .order_by(ArenaTrackSlot.id)
     )
     for slot in slots:
-        track = session.scalar(select(BaselineTrack).where(BaselineTrack.slug == slot.track_slug))
+        track = sync.slot_track(session, slot)
         if not track:
             continue
         try:
             grant = _resolve_run_grant(session, tournament, slot, track)
-        except ValueError:
+        except (ApiError, ValueError):
             continue
-        return {"pool": grant["pool"], "nodes": grant.get("nodes", [])}
+        return {key: grant[key] for key in ("pool", "nodes", "candidate_pool_ids") if key in grant}
     raise ValueError("bind a tournament pool or add an active track with a resource pool")
 
 
@@ -478,9 +465,7 @@ def _reconcile_initializing_slots(session: Session) -> None:
         ).all()
     )
     for slot in slots:
-        track = session.scalars(
-            select(BaselineTrack).where(BaselineTrack.slug == slot.track_slug)
-        ).first()
+        track = sync.slot_track(session, slot)
         if track is None:
             slot.init_error = f"track {slot.track_slug!r} vanished"
             continue
@@ -497,12 +482,13 @@ def _reconcile_initializing_slots(session: Session) -> None:
         if sub.status == BaselineSubmissionStatus.MEASURED.value:
             m = latest_measurement_for_submission(session, sub.id)
             if m is not None:
-                confirm_track_reference_sync(
-                    session,
-                    track,
-                    m,
-                    margin_points=float(slot.init_margin_points or 2.0),
-                )
+                try:
+                    confirm_track_reference_sync(
+                        session, track, m, margin_points=float(slot.init_margin_points or 2.0)
+                    )
+                except ValueError as exc:
+                    slot.init_error = str(exc)
+                    continue
                 snap, rev, ref = sync.live_track_snapshot(session, track)
                 if ref is not None:
                     _activate_slot(session, slot, snap, rev, ref)
@@ -522,14 +508,14 @@ def _activate_slot(
     rev: str,
     ref: dict[str, Any] | None,
 ) -> None:
-    sync.pin_target(session, slot)
     slot.pinned_snapshot = snap
     slot.pinned_revision_id = rev
+    sync.pin_target(session, slot)
     if ref is not None:
         slot.pinned_reference_measurement_id = ref.get("measurement_id")
         if ref.get("objective_value") is not None:
             slot.pinned_reference_value = float(ref["objective_value"])
-        if ref.get("config_id") is not None:
+        if not slot.pinned_start_config_id and ref.get("config_id") is not None:
             slot.pinned_start_config_id = int(ref["config_id"])
     slot.status = TrackSlotStatus.ACTIVE.value
     slot.init_error = ""
@@ -551,7 +537,7 @@ def _reconcile_pins(session: Session) -> set[int]:
     rows = session.execute(
         select(ArenaTrackSlot, ArenaTournament, BaselineTrack)
         .join(ArenaTournament, ArenaTournament.id == ArenaTrackSlot.tournament_id)
-        .outerjoin(BaselineTrack, BaselineTrack.slug == ArenaTrackSlot.track_slug)
+        .outerjoin(BaselineTrack, BaselineTrack.id == ArenaTrackSlot.track_id)
         .where(
             ArenaTrackSlot.status == TrackSlotStatus.ACTIVE.value,
             ArenaTournament.status == TournamentStatus.OPEN.value,
@@ -567,7 +553,7 @@ def _reconcile_pins(session: Session) -> set[int]:
                 if revision == slot.pinned_revision_id:
                     if not slot.target_id and ref:
                         sync.pin_target(session, slot)  # upgrade a matching legacy slot
-                elif ref:
+                elif ref and tournament.pin_sync_policy != "manual":
                     impact = sync.preview_sync(session, tournament, slot, track)["impact"]
                     if impact != "breaking":
                         sync.apply_sync(session, tournament, slot, track)
@@ -575,14 +561,7 @@ def _reconcile_pins(session: Session) -> set[int]:
             logger.exception("failed to synchronize track slot %s", slot.id)
             blocked.add(slot.id)
             continue
-        snap = slot.pinned_snapshot or {}
-        if (
-            not slot.target_id
-            or not slot.target_revision
-            or not track.benchmark_config_hash
-            or snap.get("benchmark_config_hash") != track.benchmark_config_hash
-            or snap.get("benchmark_slug") != track.benchmark_slug
-        ):
+        if not sync.dispatchable(session, slot, track):
             blocked.add(slot.id)
     return blocked
 
@@ -754,7 +733,15 @@ def _reconcile_runs(session: Session) -> None:
             tournament = session.get(ArenaTournament, run.tournament_id)
             slot = session.get(ArenaTrackSlot, run.track_slot_id)
             if tournament and slot:
-                _harvest_finished_run(session, tournament, slot, run, ws)
+                context = sync.scoring_slot(slot, run)
+                if context is None:
+                    run.status = ArenaRunStatus.INVALID.value
+                    run.invalidated_reason = "no verified historical Track binding"
+                    run.finished_at = now()
+                    continue
+                _harvest_finished_run(session, tournament, context, run, ws)
+                if context is not slot:
+                    run.hub_handoff_status = "skipped"
 
     # An unconfigured host must not reserve accelerators for an absent agent.
     if not arena_hosting_ready(session):

@@ -50,6 +50,11 @@ class FakeDriver(DeploymentDriver):
         self._gone: set[str] = set()
         self._ready: set[str] = set()
 
+    def probe_capacity(self, machine):
+        return {"supported": True, "node_count": 1, "gpu_count": machine.gpu_count,
+                "gpu_free": machine.gpu_count, "node_gpu_max": machine.gpu_count,
+                "gpu_type": machine.gpu_type}
+
     def launch(self, spec: LaunchSpec):
         self._gone.discard(spec.container_name)
         self.launched.append(spec.container_name)
@@ -732,6 +737,8 @@ def test_a_cpu_only_box_still_hosts_exactly_one_run():
     """The mock/test host has no cards to divide; sharing must not deadlock it."""
     supervisor, factory = make_supervisor()
     _grid(factory, [1, 1], gpu_count=0)
+    with factory.begin() as session:
+        session.get(Pool, 1).gpu_type = "CPU"
 
     supervisor.tick()
 
@@ -829,3 +836,12 @@ def test_a_crash_in_argument_parsing_names_the_refused_argument():
         assert run.failure_class == "bad_config"
         assert run.error == ("container crashed: vllm: error: unrecognized arguments: "
                              "--tool-call-parser qwen3-coder")
+
+
+def test_a_gpu_pool_of_unknown_width_cannot_host_cpu_only_work_by_accident():
+    supervisor, factory = make_supervisor()
+    _grid(factory, [1], gpu_count=0)
+    supervisor.tick()
+    with factory() as session:
+        assert session.scalars(select(Run)).all() == []
+        assert "unknown" in session.get(Job, 1).annotations["placement_blocker"]

@@ -135,8 +135,10 @@ from app.evaluation.benchmarks import GROUP_TAG as BENCHMARK_GROUP_TAG
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_benchmark, ensure_document
 from app.evaluation.bfcl_sweep import BFCLSweepPlan, bfcl_levels, select_bfcl_level
 from app.evaluation.gate import Gate
+from app.evaluation.history_v1 import backfill as backfill_history_v1
 from app.evaluation.llmbench import LLMBenchClient, instance_keys, module_reports
-from app.evaluation.track_metrics import evaluate_track
+from app.evaluation.track_metrics import comparison, evaluate_track
+from app.evaluation.track_rules import compile_limits, compile_measurement, metric_choices
 from app.hardware import GPU_TYPES, coerce_gpu_type, normalize_gpu_type
 from app.ledger.configs import Found as ConfigFound
 from app.ledger.configs import of_run as config_of_run
@@ -186,6 +188,15 @@ workspace_summary = _ws_core.summary
 workspace_results = _ws_core.results
 workspace_final_measurement = _ws_core.final_measurement
 target_of_track = _ws_targets.of_track
+bind_track_target = _ws_targets.bind_track_target
+
+
+def track_impacts(session, track_id, candidate):
+    from app import plugins
+
+    return [row for plugin in plugins.enabled() if getattr(plugin, "track_impact", None)
+            for row in plugin.track_impact(session, track_id, candidate)]
+
 create_target = _ws_targets.create
 target_document_from_input = _ws_targets.document_from_input
 PlacementRefused = _pools.PlacementRefused
@@ -201,6 +212,10 @@ node_blockers = _pools.node_blockers
 gang_blockers = _pools.gang_blockers
 gang_lease_warnings = _pools.gang_lease_warnings
 preflight_pool = _pools.preflight_pool
+capacity_problem = _pools.capacity_problem
+placement_groups = _pools.placement_groups
+grant_nodes = _pools.grant_nodes
+placement_shape = _pools.placement_shape
 
 __all__ = [
     # Hooks and the plugin itself
@@ -362,6 +377,8 @@ __all__ = [
     "stop_workspace",
     "target_document_from_input",
     "target_of_track",
+    "bind_track_target",
+    "track_impacts",
     "workspace_out",
     "workspace_final_measurement",
     "workspace_results",
@@ -369,6 +386,10 @@ __all__ = [
     "PlacementRefused",
     "pool_gangs",
     "pool_nodes",
+    "capacity_problem",
+    "placement_groups",
+    "grant_nodes",
+    "placement_shape",
     "preflight_pool",
     "resolve_cluster",
     "resolve_gang_candidates",
@@ -413,6 +434,11 @@ __all__ = [
     "BFCLSweepPlan",
     "bfcl_levels",
     "evaluate_track",
+    "backfill_history_v1",
+    "comparison",
+    "compile_limits",
+    "compile_measurement",
+    "metric_choices",
     "select_bfcl_level",
     "sort_key",
     "summary_of",

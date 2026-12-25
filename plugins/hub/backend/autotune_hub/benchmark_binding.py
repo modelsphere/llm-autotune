@@ -81,6 +81,7 @@ class Binding:
     document: dict = field(default_factory=dict)
     digest: str = ""
     metric_catalog: dict = field(default_factory=dict)
+    generated_rules: dict = field(default_factory=dict)
 
 
 def _catalog(bench: dict) -> dict:
@@ -101,6 +102,25 @@ def description_for(track_id: int, track_name: str, gate_text: str) -> str:
         f"creation — do not edit by hand. [{marker_for(track_id)}]"
     )
 
+
+def prepare_gate(doc, gate, rules):
+    # A managed export contains collection requirements only. Recover the
+    # gated BFCL instances from the Track contract, never from telemetry.
+    if doc.get("measurement_only"):
+        for name, mod in modules_by_key(doc).items():
+            if mod["module_name"] != "bfcl_v4" or not rules:
+                continue
+            if rules.get(name + ".request_output_tps", {}).get("min") is None:
+                continue
+            mod["metric_configs"] = [
+                {"key": "request_output_tps", "role": "redline"},
+                {
+                    "key": "uptime",
+                    "role": "redline",
+                    "min_val": rules.get(name + ".uptime", {}).get("min"),
+                },
+            ]
+    return apply_gate(doc, gate)
 
 class BenchmarkBinder:
     def __init__(self, client: LLMBenchClient | None = None):
@@ -270,7 +290,13 @@ class BenchmarkBinder:
             ),
         )
 
-    def create(self, *, slug: str, yaml_text: str, track_id: int) -> Binding:
+    @staticmethod
+    def prepare_template(document):
+        from app.plugin_api import compile_measurement
+
+        return compile_measurement(document)
+
+    def create(self, *, slug: str, yaml_text: str, track_id: int, contract=None) -> Binding:
         """Create the benchmark from the filled template and lock it.
 
         A slug clash is adopted only when the existing benchmark was created
@@ -279,6 +305,40 @@ class BenchmarkBinder:
         """
         me = self.whoami()
         wanted = yaml.safe_load(yaml_text)
+        only = wanted.get("measurement_only", False)
+        if type(only) is not bool:
+            raise BindingRefused("Invalid benchmark measurement mode")
+        preview_digest = None
+        if only:
+            if wanted.get("contest_benchmark_id"):
+                raise BindingRefused("Measurement-only benchmarks cannot forward native verdicts")
+            modules = [
+                _module_update({"order_index": i, **mod}) for i, mod in enumerate(wanted["modules"])
+            ]
+            response = self._call(
+                "POST", f"{ADMIN_BENCHMARKS}/metric-preview",
+                json={"measurement_only": True, "modules": modules},
+            )
+            if response.status_code != 200 or response.json().get("measurement_only") is not True:
+                raise BindingRefused("LLMBench did not confirm measurement-only support")
+            if contract:
+                from app.plugin_api import metric_choices
+
+                try:
+                    choices = metric_choices(response.json()["metric_catalog"], wanted)
+                except (KeyError, ValueError) as exc:
+                    raise BindingRefused("No consistent measurement catalog in preview") from exc
+                rank = {
+                    k for c in choices if "ranking" in c["uses"] for k in (c["key"], *c["aliases"])
+                }
+                available = {k for c in choices for k in (c["key"], *c["aliases"])}
+                if contract["objective"] not in rank:
+                    raise BindingRefused(f"/ranking_metric: unavailable {contract['objective']}")
+                if missing := set(contract["rules"]) - available:
+                    raise BindingRefused(f"/metric_rules: unavailable {sorted(missing)}")
+            preview_digest = response.json().get("preview_digest")
+            if not preview_digest:
+                raise BindingRefused("LLMBench did not provide a measurement preview digest")
         group = f"llm-autotune/track-{track_id}"
         wanted["group_tags"] = list(dict.fromkeys([*(wanted.get("group_tags") or []), group]))
         wanted.setdefault("version", "v0")
@@ -311,14 +371,17 @@ class BenchmarkBinder:
             )
         if not self._ours(bench, me, track_id) or bench.get("slug") != slug:
             raise BindingRefused("LLMBench returned an unexpected benchmark owner or slug")
+        if bench.get("measurement_only", False) is not only:
+            raise BindingRefused("LLMBench returned a different measurement mode")
         if adopted:
             current = self.verified_export(slug, bench["id"], bench.get("config_hash") or "")
-            if (not current or str(current.get("version")) != str(wanted["version"])
+            if (not current or current.get("measurement_only", False) is not only
+                    or str(current.get("version")) != str(wanted["version"])
                     or current.get("status") != wanted.get("status", "draft")
                     or [_module_update(m) for m in current["modules"]]
                     != [_module_update(m) for m in wanted["modules"]]):
                 raise BindingRefused("Existing benchmark has a different definition")
-        sealed = self._seal(bench)
+        sealed = self._seal(bench, preview_digest=preview_digest)
         locked = True
         notes = ["adopted the benchmark created earlier for this track"] if adopted else []
         return Binding(
@@ -335,10 +398,17 @@ class BenchmarkBinder:
             notes=notes,
         )
 
-    def reapply_gate(self, *, slug: str, gate: Gate, track_id: int,
-                     expected_config_hash: str = "") -> tuple[str, list[str]]:
+    def reapply_gate(
+        self,
+        *,
+        slug: str,
+        gate: Gate,
+        track_id: int,
+        expected_config_hash: str = "",
+        rules: dict | None = None,
+    ) -> tuple[str, list[str]]:
         return self._rewrite(
-            slug=slug, track_id=track_id, mutate=lambda doc: apply_gate(doc, gate),
+            slug=slug, track_id=track_id, mutate=lambda doc: prepare_gate(doc, gate, rules),
             what="the new gate", expected_config_hash=expected_config_hash,
         )
 
@@ -453,6 +523,14 @@ class BenchmarkBinder:
         if not bench.get("config_hash") or not bench.get("is_locked"):
             raise BindingRefused(f"Cannot verify the previous definition for {what}")
         notes = mutate(doc)
+        generated = {}
+        if doc.get("measurement_only"):
+            from app.plugin_api import compile_measurement
+
+            try:
+                doc, generated = compile_measurement(doc)
+            except ValueError as exc:
+                raise BindingRefused(str(exc)) from exc
         version = str(doc.get("version") or "0").removeprefix("v")
         number = int(version) + 1 if version.isdecimal() else 1
         doc["version"] = f"v{number}"
@@ -466,6 +544,7 @@ class BenchmarkBinder:
                 or current["config_hash"] != bench["config_hash"] or not current["is_locked"]):
             raise BindingRefused("Benchmark changed during export")
         binding = self.create(slug=doc["slug"], yaml_text=yaml.safe_dump(doc), track_id=track_id)
+        binding.generated_rules = generated
         self.written_binding = binding
         return binding.config_hash, notes
 
@@ -499,6 +578,8 @@ class BenchmarkBinder:
                 "created by this platform for this track"
             )
         benchmark_id = int(bench["id"])
+        if contest_benchmark_id and bench.get("measurement_only"):
+            raise BindingRefused("Measurement-only benchmarks cannot forward native verdicts")
         # 0 is LLMBench's "clear it" sentinel; None there means "leave alone".
         body: dict[str, Any] = {
             "contest_benchmark_id": contest_benchmark_id or 0,
@@ -540,17 +621,19 @@ class BenchmarkBinder:
             and marker_for(track_id) in str(bench.get("description") or "")
         )
 
-    def _seal(self, bench: dict[str, Any]) -> dict[str, Any]:
-        if bench.get("sealed_digest") and bench.get("is_locked"):
+    def _seal(self, bench: dict[str, Any], *, preview_digest=None) -> dict[str, Any]:
+        if not preview_digest and bench.get("sealed_digest") and bench.get("is_locked"):
             return bench
         response = self._call(
             "PUT", f"{ADMIN_BENCHMARKS}/{bench['id']}/seal",
-            params={"expected_config_hash": bench["config_hash"]},
+            params={"expected_config_hash": bench["config_hash"],
+                    **({"expected_preview_digest": preview_digest} if preview_digest else {})},
         )
         if response.status_code != 200:
             raise BindingError(f"LLMBench could not seal the definition ({response.status_code})")
         sealed = response.json()
         if (not sealed.get("is_locked") or not sealed.get("sealed_digest")
+                or sealed.get("measurement_only", False) is not bench.get("measurement_only", False)
                 or sealed.get("id") != bench["id"]
                 or sealed.get("config_hash") != bench["config_hash"]):
             raise BindingError("LLMBench did not confirm the sealed definition")

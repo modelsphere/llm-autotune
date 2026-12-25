@@ -208,7 +208,11 @@ def test_pluggable_normalizers_and_aggregators():
         slots,
         enrs,
         runs,
-        scoring_override={"normalizer": "sota_gap_closed", "aggregator": "weighted_mean"},
+        scoring_override={
+            "normalizer": "sota_gap_closed",
+            "aggregator": "weighted_mean",
+            "failure_policy": "zero",
+        },
     )
     assert b4["rows"][0]["agent"] == "alpha@1.0"
     assert b4["rows"][0]["tracks"]["track-b"]["normalized_score"] == 1.0
@@ -235,3 +239,120 @@ def test_withdrawn_agent_remains_ranked_with_status():
     assert by_agent["beta@1.0"]["rank"] == 2
     assert by_agent["beta@1.0"]["tracks"]["track-a"]["raw_objective"] == 150.0
     assert by_agent["alpha@1.0"]["rank"] == 1
+
+
+def test_strict_zero_never_falls_back_to_arithmetic_and_legacy_is_readable():
+    from autotune_arena.scoring import _weighted_geo
+
+    t, slots, enrs, runs = _fixture()
+    t.scoring["failure_policy"] = "zero"
+    runs[0].raw_objective = runs[2].raw_objective = 400
+    runs[1].raw_objective = 1000
+    rows = rank_tournament(t, slots, enrs[:2], runs[:4])["rows"]
+    assert [row["score"] for row in rows] == pytest.approx([0.894427, 0])
+    assert rows[1]["completed_tracks"] == 2 and rows[1]["rank"] == 2
+    t.scoring_version = 1
+    old = rank_tournament(t, slots, enrs[:2], runs[:4])["rows"]
+    assert [row["score"] for row in old] == pytest.approx([2, .894427])
+    assert old[0]["agent"] == rows[1]["agent"]
+    assert _weighted_geo([(4, 1), (0, 0)]) == 4
+    with pytest.raises(ValueError):
+        _weighted_geo([(-1, 1)])
+
+
+@pytest.mark.parametrize("invalid", [
+    {"failure_policy":"exclude"}, {"normalizer":"pct_gain", "aggregator":"geometric_mean"},
+    {"normalizer":"track_rank", "aggregator":"pairwise_win_rate"},
+    {"normalizer":"track_rank", "aggregator":"weighted_mean", "failure_policy":"clamp_1x"},
+    {"tie_breakers":["enrolled_at"]}, {"tie_breakers":["id"]}, {"tie_breakers":["gpu_hours"]*2},
+    {"min_track_coverage": True}, {"min_track_coverage": float("nan")}, {"bad": 1},
+])
+def test_invalid_combinations_fail_at_runtime_and_on_input(invalid):
+    from app.plugin_api import ApiError
+
+    from autotune_arena import scoring
+    t, slots, enrs, runs = _fixture()
+    with pytest.raises(ApiError):
+        scoring.validate_scoring(invalid)
+    with pytest.raises(ApiError):
+        rank_tournament(t, slots, enrs, runs, scoring_override=invalid)
+
+
+@pytest.mark.parametrize("agg", ["geometric_mean", "weighted_mean", "points", "pairwise_win_rate"])
+def test_shared_ranks_with_no_cost_rules_do_not_depend_on_enrollment_order(agg):
+    t, slots, enrs, runs = _fixture()
+    runs[3].status, runs[3].feasible, runs[3].raw_objective = "completed", True, 100.0
+    t.scoring.update(aggregator=agg, tie_breakers=[])
+    for order in [enrs, enrs[::-1]]:
+        rows = rank_tournament(t, slots, order, runs)["rows"]
+        assert [row["rank"] for row in rows] == [1, 1, None]
+        assert rows[0]["score"] == rows[1]["score"]
+        for row in rows[:2]:
+            assert row["tracks"]["track-a"]["track_rank"] == 1
+            assert row["tracks"]["track-b"]["track_rank"] == 1
+
+
+def test_failure_missing_zero_reference_and_floor_are_distinct():
+    t, slots, enrs, runs = _fixture()
+    runs[0].raw_objective, runs[1].reference_value = 25, 0
+    runs[2].status, runs[2].feasible = "failed", False
+    rows = rank_tournament(t, slots, enrs, runs)["rows"]
+    a, b, c = [next(row for row in rows if row["enrollment_id"] == i) for i in (1,2,3)]
+    assert a["rank"] == 1 and a["feasible_tracks"] == 1
+    assert a["tracks"]["track-a"]["ratio"] == 1
+    assert a["tracks"]["track-a"]["measured_ratio"] == .25
+    assert a["tracks"]["track-a"]["floor_applied"] is True
+    assert b["coverage"] == 1 and b["feasible_tracks"] == 0 and b["rank"] is None
+    assert c["coverage"] == .5 and c["rank"] is None
+    t.scoring.update(min_track_coverage=.5, failure_policy="zero")
+    rows = rank_tournament(t, slots, enrs, runs)["rows"]
+    assert next(row for row in rows if row["enrollment_id"] == 3)["score"] == 0
+    t.scoring.update(aggregator="weighted_mean", normalizer="pct_gain")
+    row = next(r for r in rank_tournament(t, slots, enrs, runs)["rows"] if r["enrollment_id"] == 1)
+    assert row["score"] == -87.5
+
+
+def test_single_track_improvement_is_monotone_for_every_accepted_formula():
+    from app.plugin_api import ApiError
+
+    from autotune_arena import scoring
+
+    t, slots, enrs, runs = _fixture()
+    count = 0
+    for normalizer in scoring.NORMALIZERS:
+        for aggregator in scoring.AGGREGATORS:
+            for failure_policy in scoring.FAILURE_POLICIES:
+                cfg = dict(
+                    normalizer=normalizer, aggregator=aggregator, failure_policy=failure_policy
+                )
+                try:
+                    scoring.validate_scoring(cfg)
+                except ApiError:
+                    continue
+                count += 1
+                scores = []
+                for value in (None, 0.0, 10., 80., 100., 150., 180., 200., 500.):
+                    runs[0].raw_objective = value
+                    runs[0].feasible = value is not None
+                    board = rank_tournament(t, slots, enrs, runs, scoring_override=cfg)
+                    scores.append(
+                        next(row["score"] for row in board["rows"] if row["enrollment_id"] == 1)
+                    )
+                assert scores == sorted(scores), (cfg, scores)
+    assert count == 12
+
+
+def test_unknown_legacy_options_remain_reviewable_and_unproven_runs_do_not_move_boards():
+    from autotune_arena.scoring import upgrade_options, validate_scoring
+
+    t, slots, enrs, runs = _fixture()
+    t.scoring_version = 1
+    t.scoring.update(normalizer="obsolete", failure_policy="ignore", old_setting=True)
+    runs[0].pinned_revision_id = ""
+    old = rank_tournament(t, slots, enrs, runs)
+    proposed = upgrade_options(t.scoring)
+    assert validate_scoring(proposed) == proposed and proposed["failure_policy"] == "zero"
+    new = rank_tournament(t, slots, enrs, runs, scoring_override=proposed)
+    assert next(r for r in old["rows"] if r["enrollment_id"] == 1)["completed_tracks"] == 2
+    assert next(r for r in new["rows"] if r["enrollment_id"] == 1)["completed_tracks"] == 1
+    assert t.scoring_version == 1

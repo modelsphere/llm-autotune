@@ -23,13 +23,14 @@ from app.db.models import (
     Candidate,
     Cluster,
     Event,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunKind,
     RunStatus,
     User,
 )
+from tests.resources import resource_pool
 
 REFUSED = (
     'client apply Service/autotune-run-7 failed: Unprocessable Entity: Service '
@@ -66,14 +67,22 @@ def _cluster(s, cid, *, host="198.51.100.84", port=31080, kind="deployment",
     s.add(Cluster(id=cid, name=f"c{cid}", workload_kind=kind, endpoint=endpoint,
                   node_host=host, service_nodeport=port, namespace="runs", api_mode="client",
                   kubeconfig_enc=encrypt_secret(_kubeconfig(server))))
-    s.add(Machine(id=cid, name=f"m{cid}", host="", driver="k8s", cluster_id=cid,
-                  gpu_count=8, state=MachineState.AVAILABLE.value))
+    s.add(
+        Node(
+            pool=resource_pool("H100", name=f"m{cid}", cluster_id=cid),
+            id=cid,
+            name=f"m{cid}",
+            host="",
+            gpu_count=8,
+            state=NodeState.AVAILABLE.value,
+        )
+    )
 
 
 def _run(s, rid, machine, status=RunStatus.BENCHING.value, **over):
     over.setdefault("candidate_id", 1)
     over.setdefault("campaign_id", 1)
-    s.add(Run(id=rid, machine_id=machine, status=status, **over))
+    s.add(Run(id=rid, node_id=machine, status=status, **over))
 
 
 # -- who holds the port --------------------------------------------------------
@@ -87,11 +96,11 @@ def test_two_registrations_of_one_cluster_share_its_port():
         _cluster(s, 2, server="https://other:6443")  # same node host
         _run(s, 10, machine=1)
         s.commit()
-        assert port_holder(s, s.get(Machine, 2)).id == 10
-        assert "node port 31080 is held by run 10" in port_busy_reason(s, s.get(Machine, 2))
+        assert port_holder(s, s.get(Node, 2)).id == 10
+        assert "node port 31080 is held by run 10" in port_busy_reason(s, s.get(Node, 2))
         # The holder itself, and a second run on its own machine.
-        assert port_holder(s, s.get(Machine, 1), exclude_run=10) is None
-        assert port_holder(s, s.get(Machine, 1)).id == 10
+        assert port_holder(s, s.get(Node, 1), exclude_run=10) is None
+        assert port_holder(s, s.get(Node, 1)).id == 10
 
 
 def test_the_same_api_server_is_the_same_cluster_whatever_the_host():
@@ -101,7 +110,7 @@ def test_the_same_api_server_is_the_same_cluster_whatever_the_host():
         _cluster(s, 2, host="b")
         _run(s, 10, machine=1)
         s.commit()
-        assert port_holder(s, s.get(Machine, 2)).id == 10
+        assert port_holder(s, s.get(Node, 2)).id == 10
 
 
 def test_a_different_port_or_cluster_or_no_fixed_port_is_free():
@@ -116,7 +125,7 @@ def test_a_different_port_or_cluster_or_no_fixed_port_is_free():
         _run(s, 10, machine=1)
         s.commit()
         for mid in (2, 3, 4, 5):
-            assert port_holder(s, s.get(Machine, mid)) is None, mid
+            assert port_holder(s, s.get(Node, mid)) is None, mid
 
 
 def test_a_run_holds_the_port_from_placement_until_its_teardown_is_confirmed():
@@ -129,14 +138,14 @@ def test_a_run_holds_the_port_from_placement_until_its_teardown_is_confirmed():
         _run(s, 11, machine=1, status=RunStatus.SUCCEEDED.value)
         _run(s, 12, machine=1, kind=RunKind.EXTERNAL.value)  # launched by nobody here
         s.commit()
-        assert port_holder(s, s.get(Machine, 2)) is None
+        assert port_holder(s, s.get(Node, 2)) is None
         s.get(Run, 11).teardown_pending = True
         s.commit()
-        assert port_holder(s, s.get(Machine, 2)).id == 11
+        assert port_holder(s, s.get(Node, 2)).id == 11
         s.get(Run, 11).teardown_pending = False
         _run(s, 13, machine=1, status=RunStatus.PENDING.value)
         s.commit()
-        assert port_holder(s, s.get(Machine, 2)).id == 13
+        assert port_holder(s, s.get(Node, 2)).id == 13
 
 
 def test_pending_runs_get_the_port_in_the_order_they_were_placed():
@@ -148,7 +157,7 @@ def test_pending_runs_get_the_port_in_the_order_they_were_placed():
         _run(s, 20, machine=1, status=RunStatus.PENDING.value)
         _run(s, 21, machine=1, status=RunStatus.PENDING.value)
         s.commit()
-        machine = s.get(Machine, 1)
+        machine = s.get(Node, 1)
         assert port_busy_reason(s, machine, exclude_run=20) is None
         assert "goes to run 20" in port_busy_reason(s, machine, exclude_run=21)
         s.get(Run, 20).status = RunStatus.LAUNCHING.value
@@ -184,9 +193,9 @@ def test_an_admission_on_another_registration_holds_the_port():
         original = plugins.enabled
         plugins.enabled = lambda: [held]
         try:
-            assert "held for submission #5" in port_busy_reason(s, s.get(Machine, 2))
-            assert port_busy_reason(s, s.get(Machine, 2), campaign_id=1) is None
-            assert port_busy_reason(s, s.get(Machine, 3)) is None
+            assert "held for submission #5" in port_busy_reason(s, s.get(Node, 2))
+            assert port_busy_reason(s, s.get(Node, 2), campaign_id=1) is None
+            assert port_busy_reason(s, s.get(Node, 3)) is None
         finally:
             plugins.enabled = original
 
@@ -303,8 +312,8 @@ def _on_a_fixed_port_cluster(factory):
     with factory() as s:
         _cluster(s, 7)
         _cluster(s, 8, kind="llmservice", endpoint="nodeport")
-        m = s.get(Machine, 1)
-        m.driver, m.cluster_id = "k8s", 7
+        m = s.get(Node, 1)
+        m.pool.cluster_id = 7
         s.commit()
 
 
@@ -319,7 +328,7 @@ def test_a_run_waits_while_another_registration_holds_the_port():
                        model_path="/models/m", served_model_name="m", search_space={},
                        status=CampaignStatus.DONE.value))
         s.add(Candidate(id=50, campaign_id=2, config={}, config_hash="h50"))
-        s.add(Run(id=50, campaign_id=2, candidate_id=50, machine_id=8,
+        s.add(Run(id=50, campaign_id=2, candidate_id=50, node_id=8,
                   status=RunStatus.BENCHING.value))
         s.commit()
 
@@ -360,7 +369,7 @@ def test_a_placed_run_whose_port_is_taken_stays_pending_and_says_why():
                        model_path="/models/m", served_model_name="m", search_space={},
                        status=CampaignStatus.DONE.value))
         s.add(Candidate(id=50, campaign_id=2, config={}, config_hash="h50"))
-        s.add(Run(id=50, campaign_id=2, candidate_id=50, machine_id=8,
+        s.add(Run(id=50, campaign_id=2, candidate_id=50, node_id=8,
                   status=RunStatus.BENCHING.value))
         s.commit()
     supervisor.tick()
@@ -488,7 +497,7 @@ def test_the_janitor_holds_the_port_until_what_the_run_left_is_gone():
         supervisor._reap_teardowns(s)
         s.commit()
         assert s.get(Run, 60).teardown_pending, "its port Service is still there"
-        assert port_holder(s, s.get(Machine, 1)).id == 60
+        assert port_holder(s, s.get(Node, 1)).id == 60
         supervisor._reap_teardowns(s)
         s.commit()
         assert not s.get(Run, 60).teardown_pending
@@ -506,7 +515,7 @@ def test_runs_waiting_for_the_port_get_it_in_order():
              waiting_for="node_port", waiting_reason="held")
         _run(s, 12, machine=1, status=RunStatus.PENDING.value)  # not refused yet
         s.commit()
-        machine = s.get(Machine, 1)
+        machine = s.get(Node, 1)
         assert port_holder(s, machine, exclude_run=10) is None
         assert port_holder(s, machine, exclude_run=11).id == 10
         assert "goes to run 10" in port_busy_reason(s, machine, exclude_run=11)

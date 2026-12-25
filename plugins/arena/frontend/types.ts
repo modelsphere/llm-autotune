@@ -17,6 +17,9 @@ export type DiffImpact = 'metadata' | 'rejudge' | 'breaking'
 
 export interface TournamentBudget {
   max_gpus: number
+  nodes_count: number
+  cards_per_node: number
+  gang_name: string
   wall_clock_hours: number
   gpu_hours: number | null
   llm_tokens: number | null
@@ -66,11 +69,17 @@ export interface ArenaPoolPreflight {
 }
 
 export interface ArenaTrackSlot {
+  track_id: number | null
+  binding_version: number
+  binding_history: { revision_id: string; reference_value: number; archived_at: string }[]
   ranking_metric: string
+  objective?: { name?: string; unit?: string; direction?: string } | null
   metric_categories: Record<string, 'performance' | 'quality'>
   metric_rules: Record<string, { category: 'performance' | 'quality'; min?: number; max?: number }>
   sync_required: boolean
   live_revision_id: string | null
+  live_write_sequence: number | null
+  live_slo: { ttft_ms?: number; ttft_percentile?: string; min_request_output_tps?: number } | null
   target_id: number | null
   target_revision: number | null
   id: number
@@ -99,6 +108,8 @@ export interface EndpointLabel {
 }
 
 export interface ArenaTournament {
+  scoring_version: 1 | 2
+  proposed_scoring?: TournamentScoring | null
   pool_name: string
   hosting_endpoint?: EndpointLabel | null
   fixed_endpoint?: EndpointLabel | null
@@ -179,6 +190,11 @@ export interface ArenaRun {
 }
 
 export interface LeaderboardTrackCell {
+  pinned_revision_id?: string
+  scoring_revision_id?: string
+  measured_ratio?: number | null
+  floor_applied?: boolean
+  judgement_history?: { revision_id: string; objective: number; score: number | null }[]
   status: string
   run_id: number | null
   workspace_id?: string | null
@@ -266,10 +282,28 @@ export interface ConvergenceResponse {
   series: Record<string, ConvergencePoint[]>
 }
 
+export interface ScoringPreview {
+  preview_id: string
+  changes: { agent: string; rank: number | null; before_rank: number | null
+    score: number | null; before_score: number | null }[]
+  before: LeaderboardResponse
+  after: LeaderboardResponse
+  reasons: string[]
+}
+
 export interface SyncPreview {
+  preview_id: string
+  rejudge_ids: number[]
+  remeasure_config_ids: number[]
+  missing_evidence_ids: number[]
+  retain_ids: number[]
+  reassign_ids: number[]
+  hub?: { from_revision: string; impact: DiffImpact; tournaments: {
+    tournament: string; from_revision: string; impact: DiffImpact
+  }[] }
   track_slug: string
   from_revision: string
-  to_revision: string
+  to_revision: string | null
   in_sync: boolean
   impact: DiffImpact
   changed_fields: string[]

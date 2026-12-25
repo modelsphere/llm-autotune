@@ -9,10 +9,12 @@ from enum import StrEnum
 
 from app.plugin_api import JsonType as JsonCol
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -80,6 +82,8 @@ class ArenaTournament(ArenaBase):
     """A regulated multi-track TuningAgent competition over Baseline Hub Tracks."""
 
     __tablename__ = "arena_tournaments"
+    # arena_001 created both the slug constraint and an explicit unique index.
+    __table_args__ = (UniqueConstraint("slug"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
@@ -88,17 +92,21 @@ class ArenaTournament(ArenaBase):
     status: Mapped[str] = mapped_column(
         String(16), default=TournamentStatus.DRAFT.value, server_default="draft", index=True
     )
-    budget: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    rules: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    schedule: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    scoring: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    budget: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    rules: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    schedule: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    scoring: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    scoring_version: Mapped[int] = mapped_column(Integer, default=2, server_default="2")
+    scoring_history: Mapped[list] = mapped_column(JsonCol, default=list, server_default="[]")
     pin_sync_policy: Mapped[str] = mapped_column(
         String(16), default="auto_rejudge", server_default="auto_rejudge"
     )
     pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    pinned_node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
+    pinned_node_ids: Mapped[list] = mapped_column(JSON, default=list)
     created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
@@ -108,12 +116,21 @@ class ArenaTrackSlot(ArenaBase):
     """One Baseline Hub Track pinned into an Arena Tournament."""
 
     __tablename__ = "arena_track_slots"
-    __table_args__ = (UniqueConstraint("tournament_id", "track_slug", name="uq_arena_slot"),)
+    __table_args__ = (
+        UniqueConstraint("tournament_id", "track_slug", name="uq_arena_slot"),
+        Index("uq_arena_track_id", "tournament_id", "track_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     tournament_id: Mapped[int] = mapped_column(
         ForeignKey("arena_tournaments.id", ondelete="CASCADE"), index=True
     )
+    # Slug at adoption remains readable for pre-v007 slots lacking a verified identity.
+    track_id: Mapped[int | None] = mapped_column(Integer)
+    binding_history: Mapped[list] = mapped_column(JsonCol, default=list, server_default="[]")
+    binding_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    __mapper_args__ = {"version_id_col": binding_version}
+
     track_slug: Mapped[str] = mapped_column(String(64), index=True)
     weight: Mapped[float] = mapped_column(Float, default=1.0, server_default="1")
     status: Mapped[str] = mapped_column(
@@ -122,17 +139,19 @@ class ArenaTrackSlot(ArenaBase):
     pinned_revision_id: Mapped[str] = mapped_column(String(32), default="", server_default="")
     target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     target_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    pinned_snapshot: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    pinned_snapshot: Mapped[dict | None] = mapped_column(JSON, default=dict)
     pinned_reference_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     pinned_reference_measurement_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pinned_start_config_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    budget_override: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    pinned_node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
+    budget_override: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    pool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    pinned_node_ids: Mapped[list] = mapped_column(JSON, default=list)
     init_submission_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     init_margin_points: Mapped[float] = mapped_column(Float, default=2.0, server_default="2")
     init_error: Mapped[str] = mapped_column(Text, default="", server_default="")
-    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    added_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -154,7 +173,7 @@ class ArenaEnrollment(ArenaBase):
     agent_version: Mapped[str] = mapped_column(String(64))
     owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     owner: Mapped[str] = mapped_column(String(128), default="", server_default="")
-    params: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    params: Mapped[dict | None] = mapped_column(JSON, default=dict)
     byo_llm_endpoint_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(
         String(16), default=EnrollmentStatus.ACTIVE.value, server_default="active", index=True
@@ -162,7 +181,7 @@ class ArenaEnrollment(ArenaBase):
     supersedes_id: Mapped[int | None] = mapped_column(
         ForeignKey("arena_enrollments.id", ondelete="SET NULL"), nullable=True
     )
-    enrolled_at: Mapped[datetime] = mapped_column(
+    enrolled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
     updated_at: Mapped[datetime | None] = mapped_column(
@@ -174,6 +193,7 @@ class ArenaRun(ArenaBase):
     """One (Enrollment × TrackSlot) evaluation, executed as a standard Core Workspace."""
 
     __tablename__ = "arena_runs"
+    historical_evidence: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     tournament_id: Mapped[int] = mapped_column(
@@ -198,23 +218,26 @@ class ArenaRun(ArenaBase):
     final_result_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     final_config_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # The execution pin and original observations are never changed by rejudging.
+    judgement_history: Mapped[list] = mapped_column(JsonCol, default=list, server_default="[]")
     scoring_revision_id: Mapped[str] = mapped_column(String(32), default="", server_default="")
     judged_objective: Mapped[float | None] = mapped_column(Float, nullable=True)
-    evidence: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    judgement: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+    judgement: Mapped[dict] = mapped_column(JSON, default=dict)
     raw_objective: Mapped[float | None] = mapped_column(Float, nullable=True)
     reference_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     normalized_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     feasible: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    metrics: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    usage: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    metrics: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    usage: Mapped[dict | None] = mapped_column(JSON, default=dict)
     hub_handoff_status: Mapped[str] = mapped_column(
         String(24), default="none", server_default="none"
     )
     hub_entry_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     invalidated_reason: Mapped[str] = mapped_column(Text, default="", server_default="")
     error: Mapped[str] = mapped_column(Text, default="", server_default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -234,8 +257,10 @@ class ArenaAgentCheck(ArenaBase):
         String(16), default=AgentCheckStatus.QUEUED.value, server_default="queued", index=True
     )
     workspace_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    checks: Mapped[list] = mapped_column(JsonCol, default=list)
+    checks: Mapped[list | None] = mapped_column(JSON, default=list)
     error: Mapped[str] = mapped_column(Text, default="", server_default="")
     triggered_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

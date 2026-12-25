@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import math
 import re
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -57,54 +56,16 @@ def bfcl_levels(metrics: dict, key: str) -> list[dict]:
              "error": str(values.get("error") or "")} for c, values in sorted(levels.items())]
 
 
-def _within(value: Any, low: Any, high: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and (low is None or value >= low)
-        and (high is None or value <= high)
-    )
-
-
 def select_bfcl_level(metrics: dict, report: dict, floors: dict | None = None) -> dict | None:
-    """Highest-TPM valid point clearing frozen redlines and confirmed floors.
+    """Compatibility view of the shared judgement, preserving the original level payload."""
+    from app.evaluation.track_metrics import evaluate_track
 
-    A diagnostic representative remains in raw scalars when no point passes;
-    it must never become a best_level or a ranked row.
-    """
     key = str(report.get("module") or report.get("module_name") or "bfcl_v4")
-    canceled = metrics.get(f"{key}.sweep_canceled") in (1, True, "1", "true")
-    status = str(report.get("status") or "").lower()
-    error = str(report.get("error") or "").strip()
-    if canceled or status in ("canceled", "cancelled", "aborted", "failed") or error:
+    evidence = {k: v for k, v in metrics.items() if k.startswith(key + ".")}
+    limits = {k: v for k, v in (floors or {}).items() if k.startswith((key + ".", key + "/"))}
+    verdict = evaluate_track(evidence, [dict(report, module=key)], None, "", limits)
+    selected = verdict["selected"].get(key)
+    if verdict["failures"] or not selected:
         return None
-    bounds = [b for b in report.get("bounds") or [] if b.get("role") == "redline"]
-    wanted = {k[len(key) + 1:]: v for k, v in (floors or {}).items()
-              if k.startswith(f"{key}.")}
-    scan_checks: dict[str, tuple[Any, Any]] = {}
-    point_checks: dict[str, tuple[Any, Any]] = {}
-    for b in bounds:
-        name = b["metric"]
-        target = scan_checks if name in BFCL_SCAN_METRIC_KEYS else point_checks
-        target[name] = (b.get("min"), b.get("max"))
-    for name, floor in wanted.items():
-        target = scan_checks if name in BFCL_SCAN_METRIC_KEYS else point_checks
-        target[name] = (floor, None)
-    reported_limits = scan_checks.pop("reported_concurrency", None)
-    for name, limits in scan_checks.items():
-        if not _within(metrics.get(f"{key}.{name}"), *limits):
-            return None
-    choices = []
-    for level in bfcl_levels(metrics, key):
-        values = level["metrics"]
-        if values.get("valid") != 1:
-            continue
-        if reported_limits is not None and not _within(level["concurrency"], *reported_limits):
-            continue
-        if (_within(values.get("total_tpm"), None, None)
-                and all(_within(values.get(name), *limits)
-                        for name, limits in point_checks.items())):
-            choices.append(level)
-    return max(choices, key=lambda lv: (lv["metrics"]["total_tpm"], -lv["concurrency"])) \
-        if choices else None
+    levels = bfcl_levels(metrics, key) or bfcl_levels(verdict["metrics"], key)
+    return next((p for p in levels if p["concurrency"] == selected["concurrency"]), None)

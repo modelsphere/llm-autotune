@@ -21,8 +21,21 @@ def test_resource_upgrade(tmp_path, monkeypatch, source, orphan_status):
     monkeypatch.setattr(get_settings(), "sync_database_url", url)
     engine = sa.create_engine(url)
     with engine.begin() as db:
-        for name in ("agent_kinds", "llm_endpoints", "workspaces"):
+        for name in ("agent_kinds", "llm_endpoints", "targets"):
             db.exec_driver_sql(f"CREATE TABLE {name} (id INTEGER PRIMARY KEY)")
+        db.exec_driver_sql(
+            "CREATE TABLE workspaces (id INTEGER PRIMARY KEY, target_id INTEGER, "
+            "target_revision INTEGER)"
+        )
+        db.exec_driver_sql(
+            "CREATE TABLE target_revisions (target_id INTEGER, revision INTEGER, document JSON)"
+        )
+        db.exec_driver_sql("INSERT INTO targets VALUES (4)")
+        db.exec_driver_sql("INSERT INTO workspaces VALUES (1,4,1),(2,4,2)")
+        db.exec_driver_sql("INSERT INTO target_revisions VALUES (4,1,'{}'),(4,2,?)",
+                           (json.dumps({"track_revision":"proven"}),))
+        db.exec_driver_sql("CREATE TABLE workload_datasets (id INTEGER PRIMARY KEY, name TEXT)")
+        db.exec_driver_sql("INSERT INTO workload_datasets VALUES (13,'previous')")
         db.exec_driver_sql("CREATE TABLE clusters (id INTEGER PRIMARY KEY, name TEXT)")
         db.exec_driver_sql("INSERT INTO clusters VALUES (4, 'lab')")
         db.exec_driver_sql(
@@ -48,6 +61,16 @@ def test_resource_upgrade(tmp_path, monkeypatch, source, orphan_status):
             " REFERENCES machines(id), node_group TEXT)"
         )
         db.exec_driver_sql("INSERT INTO runs VALUES (1,17,'')")
+        # The upgrade goes all the way to head, including the historical
+        # measurements belonging to this run on both legacy branches.
+        db.exec_driver_sql(
+            "CREATE TABLE results (id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id),"
+            " source TEXT, metrics JSON, raw JSON)"
+        )
+        db.exec_driver_sql(
+            "INSERT INTO results VALUES (1,1,'llmbench',?,'{}')",
+            (json.dumps({"bfcl_v4.c4.total_tpm": 6000, "bfcl_v4.c4.valid": 1}),),
+        )
         db.exec_driver_sql(
             "CREATE TABLE jobs (id INTEGER PRIMARY KEY, machine_names JSON,"
             " status TEXT, annotations JSON)"
@@ -70,6 +93,19 @@ def test_resource_upgrade(tmp_path, monkeypatch, source, orphan_status):
     with engine.connect() as db:
         inspector = sa.inspect(db)
         assert not inspector.has_table("machines")
+        assert db.exec_driver_sql(
+            "SELECT id, name, cleanup_attempts, cleanup_retry_at, frozen_build_id, "
+            "managed_benchmarks FROM workload_datasets"
+        ).one() == (13, "previous", 0, None, "", "[]")
+        assert db.exec_driver_sql(
+            "SELECT id, track_revision_id FROM workspaces ORDER BY id"
+        ).all() == [(1, None), (2, "proven")]
+        result = db.exec_driver_sql(
+            "SELECT run_id, metrics, historical_evidence FROM results"
+        ).one()
+        assert result.run_id == 1 and json.loads(result.metrics)["bfcl_v4.c4.total_tpm"] == 6000
+        evidence = json.loads(result.historical_evidence)["instances"]["bfcl_v4"]
+        assert evidence["points"][0]["readings"][0]["value"] == pytest.approx(100)
         for name in ("runs", "external_binding"):
             assert any(fk["referred_table"] == "nodes" for fk in inspector.get_foreign_keys(name))
         assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()

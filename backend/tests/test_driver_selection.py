@@ -24,7 +24,7 @@ def test_worker_adopts_edited_cluster_endpoint(monkeypatch):
     monkeypatch.setattr(
         "app.control.orchestrator.supervisor.resolve_cluster", lambda _: current,
     )
-    sup = _supervisor_with(NullDriver())
+    sup = Supervisor(session_factory=lambda: None)
     machine = MachineInfo(name="gpu", host="h", driver="k8s", cluster_id=1)
     original = sup._driver_for(machine)
     assert sup._driver_for(machine) is original
@@ -62,7 +62,7 @@ def test_a_machine_that_names_nothing_uses_the_injected_default():
 
 
 def test_a_machine_that_names_k8s_gets_the_k8s_driver_cached():
-    sup = _supervisor_with(NullDriver())
+    sup = Supervisor(session_factory=lambda: None)
     info = MachineInfo(name="pool", host="svc", driver="k8s")
     first = sup._driver_for(info)
     assert isinstance(first, K8sDriver)
@@ -71,8 +71,16 @@ def test_a_machine_that_names_k8s_gets_the_k8s_driver_cached():
 
 
 def test_mixed_fleet_routes_each_machine_to_its_own_substrate():
-    sup = _supervisor_with(NullDriver())
+    sup = Supervisor(session_factory=lambda: None)
     ssh_machine = MachineInfo(name="node-24", host="10.0.0.1", driver="ssh_docker")
     k8s_machine = MachineInfo(name="pool-a", host="svc", driver="k8s")
     assert isinstance(sup._driver_for(ssh_machine), SshDockerDriver)
     assert isinstance(sup._driver_for(k8s_machine), K8sDriver)
+
+
+def test_explicit_driver_injection_takes_precedence_over_cluster_routing():
+    driver = NullDriver()
+    sup = _supervisor_with(driver)
+    for substrate in ("k8s", "ssh_docker"):
+        info = MachineInfo(name="n", host="h", driver=substrate, cluster_id=1)
+        assert sup._driver_for(info) is driver

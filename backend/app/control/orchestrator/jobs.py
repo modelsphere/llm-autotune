@@ -55,7 +55,6 @@ from app.db.models import (
     Job,
     JobMode,
     JobStatus,
-    Pool,
     Result,
     Run,
     RunStatus,
@@ -289,18 +288,20 @@ def create_job(
     engine = Recipe.model_validate(config.recipe or {}).engine
     if engine not in ALLOWED_ENGINES:
         raise JobRefused(f"engine must be {'|'.join(sorted(ALLOWED_ENGINES))}, not {engine!r}")
-    if pool_id is not None and session.get(Pool, pool_id) is None:
-        raise JobRefused(f"no pool {pool_id!r}")
-    clean_node_ids = [int(i) for i in (node_ids or [])]
-    if pool_id is None and clean_node_ids:
-        from app.control import pools as pool_book
+    from app.control import pools as pool_book
 
-        try:
-            pool, resolved = pool_book.resolve_placement(session, node_refs=clean_node_ids)
-        except pool_book.PlacementRefused as exc:
-            raise JobRefused(str(exc)) from exc
-        pool_id = pool.id if pool is not None else None
-        clean_node_ids = [n.id for n in resolved]
+    try:
+        pool, resolved = pool_book.resolve_placement(
+            session, pool_ref=pool_id, node_refs=list(node_ids or [])
+        )
+    except pool_book.PlacementRefused as exc:
+        raise JobRefused(str(exc)) from exc
+    pool_id = pool.id
+    clean_node_ids = [n.id for n in resolved]
+    if clean_node_ids and len(clean_node_ids) < nodes_count:
+        raise JobRefused("fewer candidate nodes than requested")
+    if gang_name and nodes_count < 2:
+        raise JobRefused("a gang requires at least two nodes")
     job = Job(
         config_id=config.id,
         config=config,

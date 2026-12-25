@@ -40,6 +40,11 @@ class FakeBinder:
     regated: list[tuple[str, int, dict]] = []
     regate_hash = "beef9999"
 
+    @staticmethod
+    def prepare_template(document):
+        # This fixture represents the pre-manifest service and its native archived rows.
+        return document, {}
+
     def __init__(self, client=None):
         pass
 
@@ -781,7 +786,8 @@ async def test_a_track_can_be_renamed_when_its_name_was_wrong(stack):
     # The benchmark keeps the slug it was created under: renaming here never
     # renames anything on LLMBench.
     assert renamed["benchmark_slug"] == "bh-qwen-a100"
-    assert (await http.get("/api/baseline-hub/tracks/qwen-a100")).status_code == 404
+    alias = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()
+    assert alias["slug"] == renamed["slug"] and alias["id"] == renamed["id"]
     assert (await http.get("/api/baseline-hub/tracks/qwen-fp8-a100")).status_code == 200
 
     same = await http.patch("/api/baseline-hub/tracks/qwen-fp8-a100",
@@ -918,9 +924,8 @@ async def test_a_benchmark_edited_in_place_stops_its_old_rows_from_ranking(stack
     )
 
 
-async def test_a_row_with_no_recorded_hash_is_judged_on_its_slug_alone(stack):
-    """Rows harvested before the platform recorded a hash are not invalidated
-    for a question they cannot answer."""
+async def test_a_row_with_no_recorded_hash_cannot_cross_measurement_batches(stack):
+    """Unverified historical evidence stays visible on the old batch."""
     http, factory, _ = stack
     track = await _open_track(http)
     entry = await http.post("/api/baseline-hub/tracks/qwen-a100/submissions",
@@ -934,8 +939,7 @@ async def test_a_row_with_no_recorded_hash_is_judged_on_its_slug_alone(stack):
         await session.commit()
 
     row = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()["board"][0]
-    # Unjudgeable is not stale: nothing is hidden for a question it cannot answer.
-    assert row["rank"] == 1 and row["stale_benchmark"] is False
+    assert row["rank"] is None and row["stale_benchmark"] is True
 
 
 # -- the external contest board -------------------------------------------
@@ -1166,10 +1170,8 @@ async def test_a_new_version_keeps_being_forwarded_like_the_one_it_supersedes(st
 
 # -- changing the gate -----------------------------------------------------
 #
-# The gate used to be immutable ("a new gate is a new track"). It is now
-# changeable, because the consequence is handled rather than forbidden: the
-# benchmark is rewritten IN PLACE — its id is what a contest board binds to —
-# and the rows measured under the old gate stop ranking via the config hash.
+# Gate changes publish a sealed sibling with a fresh measurement batch.
+# An external contest binding must first be removed.
 
 
 NEW_GATE = {"ttft_ms": 8000, "ttft_percentile": "p50", "min_request_output_tps": 20}
@@ -1926,7 +1928,7 @@ async def test_a_track_can_be_pinned_to_one_machine_of_its_card_type(stack):
     assert r.json()["pool_id"] is None and r.json()["pinned_node_ids"] == []
 
 
-async def test_moving_the_weights_moves_queued_entries_with_them(stack):
+async def test_moving_the_weights_keeps_queued_entries_on_their_original_pin(stack):
     http, _, _ = stack
     track = await _open_track(http)
     entry = await http.post(f"/api/baseline-hub/tracks/{track['slug']}/submissions",
@@ -1937,7 +1939,8 @@ async def test_moving_the_weights_moves_queued_entries_with_them(stack):
     assert r.status_code == 200, r.text
     assert r.json()["model_path"] == "/data/models/moved"
     sub = (await http.get(f"/api/baseline-hub/submissions/{entry.json()['id']}")).json()
-    assert sub["model_path"] == "/data/models/moved"
+    assert sub["model_path"] == track["model_path"]
+    assert r.json()["measurement_batch"] == track["measurement_batch"] + 1
 
 
 async def _llmservice_pool(factory, gpu_type="A100"):
@@ -2097,7 +2100,7 @@ async def test_the_track_says_where_its_weights_are_and_can_check_again(stack, m
     http, factory, _ = stack
     track = await _open_track(http)
     detail = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()
-    assert [(w["machine"], w["state"]) for w in detail["weights"]] == [("gpu-5", "checking")]
+    assert [(w["node"], w["state"]) for w in detail["weights"]] == [("gpu-5", "checking")]
     async with factory() as session:
         session.add(TrackWeights(track_id=track["id"], node_id=1, model_path=track["model_path"],
                                  present=True, nodes=[{"node": "gpu-5", "present": True,
@@ -2115,7 +2118,7 @@ async def test_the_track_says_where_its_weights_are_and_can_check_again(stack, m
     found = await http.post("/api/baseline-hub/weights-check",
                             json={"model_path": "/data/x", "gpu_type": "A100"})
     assert found.status_code == 200, found.text
-    assert [(w["machine"], w["state"]) for w in found.json()] == [("gpu-5", "absent")]
+    assert [(w["node"], w["state"]) for w in found.json()] == [("gpu-5", "absent")]
 
 
 async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monkeypatch):
@@ -2570,3 +2573,138 @@ async def test_multi_module_rules_bind_instances_and_validate_limits(stack):
     assert updated.status_code == 200, updated.text
     assert updated.json()["current_revision_id"] != track["current_revision_id"]
     assert (await http.get(url)).json()["board"][0]["rank"] == 1
+
+
+async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, monkeypatch):
+    import yaml
+    from app.plugin_api import compile_measurement
+    from llm_metric_schema import MetricCatalog, registry
+
+    class ManagedBinder(FakeBinder):
+        prepare_template = staticmethod(compile_measurement)
+
+        def create(self, *, slug, yaml_text, track_id, contract):
+            binding = super().create(slug=slug, yaml_text=yaml_text, track_id=track_id)
+            binding.document = yaml.safe_load(yaml_text)
+            assert binding.document["measurement_only"]
+            assert contract["rules"]["bfcl_v4.accuracy"]["category"] == "quality"
+            keys = ["accuracy", "total_token_rate"]
+            catalog = MetricCatalog(
+                definitions=[registry()[k] for k in keys],
+                instances=[
+                    {
+                        "instance": "bfcl_v4",
+                        "module_name": "bfcl_v4",
+                        "benchmark_module_id": 1,
+                        "axes": {"case_concurrency": "integer"},
+                        "capabilities": [{"id": k} for k in keys],
+                    }
+                ],
+            )
+            binding.digest = "seal"
+            binding.metric_catalog = {
+                "metric_catalog": catalog.model_dump(mode="json"),
+                "benchmark_digest": "seal",
+                "benchmark_id": 64,
+                "metric_catalog_digest": catalog.digest(),
+            }
+            return binding
+
+    monkeypatch.setattr(tracks_api, "BenchmarkBinder", ManagedBinder)
+    http, factory, _ = stack
+    url = "/api/baseline-hub/tracks"
+    response = await http.post(
+        url, json=_track(template="bfcl-v4-tool-use-v1", ranking_metric="bfcl_v4.total_tpm")
+    )
+    assert response.status_code == 201, response.text
+    track = response.json()
+    assert track["measurement_only"] and track["metric_choices"]
+    url += "/qwen-a100"
+    mids = []
+    for i, values in enumerate([(1500, 2000), (1000, 4000)]):
+        entry = await http.post(
+            url + "/submissions",
+            json={"name": f"test{i}", "image": IMAGE, "engine_args": {"tp": 2}},
+        )
+        assert entry.status_code == 201, entry.text
+        async with factory() as session:
+            sub = await session.get(BaselineSubmission, entry.json()["id"])
+            assert sub.benchmark_pin["measurement_only"] and sub.benchmark_pin["evaluation"]
+            m = _measurement(sub.id, track["id"], sub.name, tpm=5)
+            m.benchmark_config_hash = track["benchmark_config_hash"]
+            m.config_id = 42
+            m.source = {"measured_result_id": i + 55, "config_status": "result"}
+            m.module_reports = [
+                {
+                    "module": "bfcl_v4",
+                    "module_name": "bfcl_v4",
+                    "status": "done",
+                    "params": {"concurrency_grid": [1, 4]},
+                    "measurement": {
+                        "version": 1,
+                        "points": [
+                            {
+                                "id": j,
+                                "phase": "measure",
+                                "status": "completed",
+                                "axes": {"case_concurrency": c},
+                                "readings": [
+                                    {"id": "accuracy", "value": acc},
+                                    {"id": "total_token_rate", "value": v / 60},
+                                ],
+                            }
+                            for j, (c, acc, v) in enumerate(
+                                zip([1, 4], [0.95, 0.8], values, strict=True), 1
+                            )
+                        ],
+                    },
+                }
+            ]
+            session.add(m)
+            await session.commit()
+            mids.append(m.id)
+    from app.db.models import Job
+
+    async def job_ids():
+        async with factory() as session:
+            return set(await session.scalars(select(Job.id)))
+
+    before = await job_ids()
+    reference = await http.post(
+        url + "/reference", json={"measurement_id": mids[0], "quality_metrics": []}
+    )
+    assert reference.status_code == 200, reference.text
+    assert reference.json()["floors"] == []
+    duplicate = await http.post(
+        url + "/redlines", json={"floors": {"bfcl_v4/accuracy": 0.9, "bfcl_v4.accuracy": 0.8}}
+    )
+    assert duplicate.status_code == 422
+    for key, floor, gain in (
+        ("bfcl_v4.accuracy", 0.8, 1),
+        ("bfcl_v4/accuracy", 0.9, -1 / 3),
+        ("bfcl_v4.accuracy", 0.8, 1),
+    ):
+        changed = await http.post(url + "/redlines", json={"floors": {key: floor}})
+        assert changed.status_code == 200, changed.text
+        detail = (await http.get(url)).json()
+        assert detail["quality_floors"] == {key: floor}
+        assert detail["reference"]["measurement_id"] == mids[0]
+        row = next(r for r in detail["board"] if r["measurement_id"] == mids[1])
+        assert row["comparison"]["gain"] == pytest.approx(gain), row
+    assert await job_ids() == before
+    assert not FakeBinder.floored and len(FakeBinder.created) == 1
+    invalid = await http.post(url + "/redlines", json={"floors": {"bfcl_v4/accuracy": 0.99}})
+    assert invalid.status_code == 200
+    rows = (await http.get(url)).json()["board"]
+    assert all(r["comparison"]["gain"] is None and r["comparison"]["reason"] for r in rows)
+    assert await job_ids() == before
+
+
+def test_reread_same_managed_benchmark_keeps_local_rules():
+    doc = {"measurement_only": True, "modules": [{"module_name": "bfcl_v4"}]}
+    track = BaselineTrack(benchmark_slug="b", benchmark_config_hash="abc",
+                          benchmark_digest="sealed", benchmark_snapshot=doc,
+                          metric_rules={"bfcl_v4.accuracy": {"min": 0.9, "category": "quality"}})
+    binding = Binding(1, "b", "abc", True, "active", True, document=doc, digest="sealed")
+    tracks_api._apply_binding(track, {"ok": True, "binding": binding, "rules": {}})
+    assert track.metric_rules["bfcl_v4.accuracy"]["min"] == 0.9

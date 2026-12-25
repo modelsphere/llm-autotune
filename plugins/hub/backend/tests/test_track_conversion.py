@@ -28,7 +28,8 @@ def _old_table(engine):
             server_default=c.server_default,
         )
         for c in BaselineTrack.__table__.columns
-        if c.name != "current_revision_id"
+        if c.name not in {"current_revision_id", "write_sequence", "measurement_batch",
+                          "publication_no", "display_columns"}
     ]
     table = sa.Table(
         "baseline_tracks",
@@ -50,6 +51,10 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
     cfg.set_main_option("script_location", plugin.migrations)
     cfg.set_main_option("sqlalchemy.url", url)
     engine = sa.create_engine(url)
+    from app.plugin_api import Target, TargetRevision
+
+    Target.__table__.create(engine)
+    TargetRevision.__table__.create(engine)
     table = _old_table(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE baseline_submissions (id INTEGER PRIMARY KEY)")

@@ -22,9 +22,8 @@ from app.plugin_api import (
     ApiError,
     ConfigRecord,
     Job,
-    Node,
+    Pool,
     Principal,
-    direction,
     get_async_session,
     get_principal,
     job_out,
@@ -39,7 +38,7 @@ from autotune_hub.api import recipe_rules as recipe_rules_api
 from autotune_hub.api import submissions as submissions_api
 from autotune_hub.api import templates as templates_api
 from autotune_hub.api import tracks as tracks_api
-from autotune_hub.api.tracks import _rank_rules, _track_or_404, enter_track, gate_of
+from autotune_hub.api.tracks import _rank_rules, _track_or_404, enter_track
 from autotune_hub.models import (
     BaselineMeasurement,
     BaselineSubmission,
@@ -51,7 +50,7 @@ from autotune_hub.schemas import (
     BaselineTrackCreate,
     BaselineTrackOut,
     BaselineTrackUpdate,
-    MachineWeights,
+    NodeWeights,
     ParamsRollout,
     ParamsRolloutOut,
     RecipeRuleIn,
@@ -89,59 +88,37 @@ def _iso(moment) -> str | None:
     return moment.isoformat() if moment is not None else None
 
 
-def _redlines(track: BaselineTrack) -> list[dict[str, Any]]:
-    """The track's gate as redlines, by measure name."""
-    gate = gate_of(track)
-    out = []
-    if gate.ttft_ms:
-        out.append({"metric": f"ttft_ms@{gate.ttft_percentile}", "op": "<=",
-                    "value": gate.ttft_ms, "source": "track"})
-    if gate.min_request_output_tps:
-        out.append({"metric": "request_output_tps", "op": ">=",
-                    "value": gate.min_request_output_tps, "source": "track"})
-    return out
-
-
 def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
-    metric = track.ranking_metric or ""
-    hashes = [h for h in [*(track.benchmark_config_hashes or []),
-                          track.benchmark_config_hash] if h]
+    from autotune_hub.publications import target_document
+
+    binding = track.publication
     return {
         "slug": track.slug,
         "title": track.name,
+        "track_id": track.id,
         "current_revision_id": track.current_revision_id,
+        "publication_no": track.publication_no,
+        "write_sequence": track.write_sequence,
+        "measurement_batch": track.measurement_batch,
+        "pool_id": track.pool_id,
+        "pinned_node_ids": list(track.pinned_node_ids or []),
         "metric_categories": track.metric_categories,
+        "metric_choices": track.metric_choices,
+        "quality_sources": track.quality_sources,
+        "measurement_only": track.measurement_only,
         "status": track.status,
         "allow_custom_image": track.allow_custom_image,
         "target": {
-            # A track is its target until targets are the platform's (P3).
-            "id": f"track:{track.slug}",
-            "revision": len(hashes) or 1,
-            "model": {"hf_id": track.model_name, "served_name": track.served_model_name},
-            # Where the weights are on the track's machines: what a job
-            # launches from, and what a workspace's target is checked against.
-            "model_path": track.model_path or "",
-            "checkpoints": [],
-            "card_type": track.gpu_type,
-            "images": [{"tag": str(i.get("image") or ""), "digest": str(i.get("digest") or "")}
-                       for i in track.images or [] if isinstance(i, dict)],
-            "benchmark": track.benchmark_ref(),
-            "track_revision": track.current_revision_id,
-            "validation_dataset": None,
-            "objective": {"metric": metric,
-                          "direction": (track.metric_rules.get(metric, {}).get("direction")
-                                      or direction({"target_metric": metric})) if metric else None},
-            "redlines": _redlines(track),
-            "metric_rules": track.metric_rules,
-            "quality": [{"task": task, "floor": floor}
-                        for task, floor in sorted((track.quality_floors or {}).items())],
-            "accepted_benchmark_hashes": list(dict.fromkeys(hashes)),
+            **target_document(track),
+            "id": str(binding.target_id) if binding and binding.target_id else None,
+            "revision": binding.target_revision if binding else None,
             "track": track.slug,
             "created_at": _iso(track.created_at),
         },
         "reference_entry": (
             str((track.reference or {}).get("submission_id"))
-            if (track.reference or {}).get("submission_id") else None
+            if (track.reference or {}).get("submission_id")
+            else None
         ),
         "entries": entries,
         "created_at": _iso(track.created_at),
@@ -310,7 +287,10 @@ async def list_all_entries(
     elif submitted_by:
         query = query.where(BaselineSubmission.created_by_name == submitted_by)
     if track:
-        query = query.where(BaselineTrack.slug == track)
+        from autotune_hub.models import TrackAddress
+
+        query = query.where(BaselineTrack.id == select(TrackAddress.track_id)
+                            .where(TrackAddress.slug == track).scalar_subquery())
     if status:
         inner = [k for k, v in _ENTRY_STATUS.items() if v == status]
         query = query.where(BaselineSubmission.status.in_(inner or [status]))
@@ -534,6 +514,47 @@ async def get_entry_job(
     return await session.run_sync(lambda s: job_out(s, s.get(Job, job_id)))
 
 
+@router.get("/configs/{config_id}/measurements")
+async def config_measurements(
+    config_id: int,
+    session: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    from sqlalchemy.orm import undefer
+
+    from autotune_hub.baselines import source
+
+    if principal.managed:
+        raise ApiError(404, "not_found", "No Hub measurement history")
+    rows = await session.scalars(
+        select(BaselineMeasurement)
+        .options(undefer(BaselineMeasurement.historical_evidence))
+        .where(BaselineMeasurement.config_id == config_id)
+        .order_by(BaselineMeasurement.id)
+    )
+    items = []
+    for row in rows:
+        track = await session.get(BaselineTrack, row.track_id) if row.track_id else None
+        uses = []
+        if track and track.reference.get("measurement_id") == row.id:
+            uses.append("reference")
+        if track:
+            uses.extend(
+                f"quality:{k}"
+                for k, v in track.quality_sources.items()
+                if v.get("measurement_id") == row.id
+            )
+        items.append(
+            {
+                **source(row),
+                "track": track.slug if track else None,
+                "uses": uses,
+                "historical_evidence": row.historical_evidence,
+            }
+        )
+    return {"items": items}
+
+
 @router.get("/tracks/{slug}/board", summary="The ranking of a track's entries")
 async def get_board(
     slug: str,
@@ -555,21 +576,25 @@ async def get_board(
     for row in rows:
         m = by_id[row["measurement_id"]]
         agent = _agent(row.get("source") or {})
-        out.append({
-            "rank": row["rank"],
-            "entry": str(row["submission_id"]),
-            "config": str(row["config_id"]) if row.get("config_id") else None,
-            "objective": row["value"],
-            "metrics": row["metrics"],
-            "verdict": "pass" if row["passed"] and row["feasible"] is not False else "fail",
-            "benchmark_hash": row["benchmark_config_hash"],
-            "stale_benchmark": row["stale_benchmark"],
-            "unranked_reason": row["unranked_reason"] or None,
-            "agent": f"{agent['kind']}@{agent['version']}" if agent else None,
-            "measurement": str(m.id),
-            "job": str(m.job_id) if m.job_id else None,
-            "run": str(m.run_id) if m.run_id else None,
-        })
+        out.append(
+            {
+                "rank": row["rank"],
+                "entry": str(row["submission_id"]),
+                "config": str(row["config_id"]) if row.get("config_id") else None,
+                "objective": row["value"],
+                "metrics": row["metrics"],
+                "judgement": row["judgement"],
+                "comparison": row["comparison"],
+                "verdict": "pass" if row["passed"] and row["feasible"] is not False else "fail",
+                "benchmark_hash": row["benchmark_config_hash"],
+                "stale_benchmark": row["stale_benchmark"],
+                "unranked_reason": row["unranked_reason"] or None,
+                "agent": f"{agent['kind']}@{agent['version']}" if agent else None,
+                "measurement": str(m.id),
+                "job": str(m.job_id) if m.job_id else None,
+                "run": str(m.run_id) if m.run_id else None,
+            }
+        )
     return {"track": track.slug, "revision": _track(track, 0)["target"]["revision"],
             "rows": out}
 
@@ -694,19 +719,17 @@ async def delete_recipe_rule(
     await recipe_rules_api.delete_recipe_rule(name, principal, session)
 
 
-@router.get("/machines", summary="Minimal node selector list for track pinning (admins only)")
-async def list_machines(
+@router.get("/machines", include_in_schema=False)
+@router.get("/nodes", summary="Pool and node choices for track placement (admins only)")
+async def list_nodes(
     _: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
-    rows = (
-        await session.execute(select(Node).order_by(Node.name, Node.id))
-    ).scalars().all()
+    rows = await tracks_api.pinnable_machines(_, session)
+    pools = (await session.scalars(select(Pool).order_by(Pool.name, Pool.id))).all()
     return {
-        "items": [
-            {"id": n.id, "name": n.name, "pool_id": n.pool_id, "gpu_type": n.gpu_type or ""}
-            for n in rows
-        ]
+        "pools": [{"id": p.id, "name": p.name, "gpu_type": p.gpu_type} for p in pools],
+        "items": rows
     }
 
 
@@ -735,6 +758,53 @@ async def create_track(
     session: AsyncSession = Depends(get_async_session),
 ):
     return await tracks_api.create_track(body, principal, session)
+
+
+@router.post("/tracks/{slug}/changes/preview")
+async def preview_change(
+    slug: str, body: dict[str, Any] = Body(...),
+    principal: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    from autotune_hub.changes import plan_change
+
+    return await plan_change(session, slug, principal, body)
+
+
+@router.post("/tracks/{slug}/changes/apply")
+async def publish_change(
+    slug: str, body: dict[str, Any] = Body(...),
+    principal: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    from autotune_hub.changes import apply_change
+
+    result = await apply_change(
+        session, slug, principal, body, preview_id=body.pop("preview_id", None)
+    )
+    await session.commit()
+    return result
+
+
+@router.get("/tracks/{slug}/publications")
+async def publications(
+    slug: str, _: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    from autotune_hub.models import TrackPublication, TrackRevision
+
+    track = await tracks_api._track_or_404(session, slug)
+    rows = await session.execute(
+        select(TrackPublication, TrackRevision.document)
+        .join(TrackRevision, TrackRevision.id == TrackPublication.revision_id)
+        .where(TrackPublication.track_id == track.id).order_by(TrackPublication.sequence.desc())
+    )
+    return {"track_id": track.id, "slug": track.slug, "items": [
+        {"revision_id": row.revision_id, "sequence": row.sequence,
+         "target_id": row.target_id, "target_revision": row.target_revision,
+         "measurement_batch": row.measurement_batch, "actor": row.actor,
+         "created_at": _iso(row.created_at), "document": doc} for row, doc in rows
+    ]}
 
 
 @router.patch("/tracks/{slug}", response_model=BaselineTrackOut,
@@ -855,7 +925,7 @@ async def adopt_submissions(
     return await tracks_api.adopt_submissions(slug, principal, session)
 
 
-@router.post("/tracks/{slug}/weights/check", response_model=list[MachineWeights],
+@router.post("/tracks/{slug}/weights/check", response_model=list[NodeWeights],
              summary="Recheck weights presence on every candidate machine for a track")
 async def recheck_weights(
     slug: str,
@@ -865,7 +935,7 @@ async def recheck_weights(
     return await tracks_api.recheck_weights(slug, principal, session)
 
 
-@router.post("/weights-check", response_model=list[MachineWeights],
+@router.post("/weights-check", response_model=list[NodeWeights],
              summary="Probe weights presence before creating a track")
 async def check_weights_now(
     body: WeightsCheckIn,
@@ -946,12 +1016,12 @@ async def get_legacy_calls(principal: Principal = Depends(get_principal)):
 def track_target(db, slug: str) -> dict[str, Any] | None:
     """`Plugin.track_targets`: the track's target document, for a workspace
     with `target: {"track": slug}`."""
-    track = db.scalars(select(BaselineTrack).where(BaselineTrack.slug == slug)).first()
+    from autotune_hub.publications import find_track, target_document
+
+    track = find_track(db, slug)
     if track is None:
         return None
-    target = _track(track, 0)["target"]
-    for key in ("id", "revision", "track", "created_at"):
-        target.pop(key, None)
+    target = target_document(track)
     return target
 
 

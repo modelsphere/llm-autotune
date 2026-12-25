@@ -41,7 +41,11 @@ def _final_measured(session: Session, ws: Workspace, check: dict[str, Any],
 
     job = session.get(Job, int(check["job"])) if str(check.get("job") or "").isdigit() else None
     result = core._measured(session, job) if job is not None else None
-    value = core._reader(job, result).get(metric) if result is not None else None
+    value = (
+        core._judgement(core.target_document(session, ws), job, result)["value"]
+        if result is not None
+        else None
+    )
     return f" It measured {metric} {_num(value)} on `{job.benchmark_slug}`." \
         if isinstance(value, (int, float)) else ""
 

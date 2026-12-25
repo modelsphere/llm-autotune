@@ -439,7 +439,8 @@ export interface Run {
   job_id?: number | null
   campaign_id: number | null
   candidate_id: number | null
-  machine_id: number | null
+  node_id: number | null
+  pool_id: number | null
   kind: string // experiment | policy_launch | external (| baseline, before 0.2.0)
   /** screen = the cheap benchmark every candidate gets; verify = the expensive
    *  one only the shortlist gets. Their metrics share no names. */

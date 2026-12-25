@@ -376,7 +376,7 @@ async function connectCluster() {
     addStep.value = 'nodes'
     await loadNodes(data)
   } catch (error: any) {
-    const detail = error?.response?.data?.detail
+    const detail = error?.response?.data?.error?.details ?? error?.response?.data?.detail
     if (detail?.probe) connectFailure.value = { message: detail.message, probe: detail.probe }
     else ElMessage.error(apiErrorText(error, t('resources.err.addCluster')))
   } finally {
@@ -645,7 +645,7 @@ async function saveCluster() {
     clusterForm.value = emptyClusterForm()
     await load()
   } catch (error: any) {
-    const detail = error?.response?.data?.detail
+    const detail = error?.response?.data?.error?.details ?? error?.response?.data?.detail
     if (detail?.runs || detail?.sessions) {
       liveWork.value = { open: true, message: detail.message,
                          runs: detail.runs ?? [], sessions: detail.sessions ?? [] }

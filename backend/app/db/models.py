@@ -1014,6 +1014,7 @@ def _sync_master_run_node(mapper, connection, target: Run) -> None:
 
 class Result(Base):
     __tablename__ = "results"
+    historical_evidence: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id"), index=True)
@@ -1163,6 +1164,12 @@ class DatasetRecord(Base):
     profile_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     build_row_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     frozen_name: Mapped[str] = mapped_column(String(128), default="")
+    frozen_build_id: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    managed_benchmarks: Mapped[list] = mapped_column(JsonCol, default=list, server_default="[]")
+    cleanup_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cleanup_status: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    cleanup_error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    cleanup_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str] = mapped_column(Text, default="")
     actor: Mapped[str] = mapped_column(String(128), default="")
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
@@ -2070,6 +2077,7 @@ class Target(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     track: Mapped[str] = mapped_column(String(64), default="", server_default="", index=True)
+    track_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)
     latest_revision: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(
@@ -2121,6 +2129,8 @@ class Workspace(Base):
     target_id: Mapped[int | None] = mapped_column(ForeignKey("targets.id"), index=True,
                                                   nullable=True)
     target_revision: Mapped[int] = mapped_column(Integer, default=1)
+    # An execution pin. Several Track publications can share one TargetRevision.
+    track_revision_id: Mapped[str | None] = mapped_column(String(32))
     # {start: config id, bases, levers, stop, notes, datasets, submit}
     search: Mapped[dict] = mapped_column(JsonCol, default=dict)
     # {cards: [{machine, count}], hours, llm: {tokens}, max_deployments}

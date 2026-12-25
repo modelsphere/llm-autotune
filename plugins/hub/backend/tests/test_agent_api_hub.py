@@ -966,6 +966,8 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
         )).scalar_one()
         track = await session.get(BaselineTrack, m.track_id)
         track.benchmark_managed = True
+        # This fixture replaces the OpenCompass suite with a BFCL-only benchmark.
+        track.quality_floors = {}
         m.gpu_count = 2
         m.machine_count = 2
         m.metrics = {"bfcl_v4.total_tpm": 12000, "bfcl_v4.accuracy": 0.8,

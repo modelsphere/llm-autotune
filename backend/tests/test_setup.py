@@ -18,7 +18,7 @@ from app.evaluation.benchmark_spec import BenchmarkSpec
 from app.workspaces import datasets as dataset_book
 from app.workspaces import discovery, live
 from app.workspaces import measurement as measure
-from tests.test_workspaces import METRIC, _ticks, stack  # noqa: F401
+from tests.test_workspaces import METRIC, _ticks, _workspace, stack  # noqa: F401
 
 MODEL = "Qwen/Qwen3.6-35B-A3B"
 SERVED = "qwen3.6"
@@ -60,7 +60,7 @@ class FakeProfiles:
         b = self.builds[row]
         b["looks"] += 1
         if b["looks"] >= 2:
-            b.update(status="ready", records=1500, sha256="feed",
+            b.update(status="ready", records=1500, sha256="feed" * 16, build_id=f"build-{row}",
                      stats_json={"load": {"category": "moderate", "c_typ": 6, "knee_group": 4},
                                  "summary": {"input_tokens": {"p50": 3100}},
                                  "timed": {"windows": 1}})
@@ -68,7 +68,13 @@ class FakeProfiles:
 
     def freeze(self, pid, row, name):
         self.frozen_names.append(name)
-        return {"name": name, "records": 1500, "sha256": "feed"}
+        return {"name": name, "records": 1500, "sha256": "feed" * 16,
+                "source_profile": name, "source_build_id": f"build-{row}"}
+
+    def release_frozen(self, name, **kwargs):
+        assert kwargs["profile"] == name and kwargs["sha256"] == "feed" * 16
+        assert kwargs["build"].startswith("build-")
+        self.deleted.append(name)
 
     def delete_frozen(self, name):
         self.deleted.append(name)
@@ -583,3 +589,100 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
     assert h["status"] == "preview", h["problems"]
     assert [v["role"] for v in h["preview"]["variants"]] == ["baseline", "optimized"], \
         "both from the final check: the only benchmark the config and the start both ran"
+
+
+async def test_two_refusals_leave_setup_and_an_unrelated_allocation_live(stack, monkeypatch):  # noqa: F811
+    from datetime import timedelta
+
+    from app.datasets.profiles import DatasetProfileError
+    from app.db.models import Allocation
+    from app.workspaces import core
+
+    http, sup, factory, configs = stack
+    ws = await _workspace(http, configs)
+    path = f"/workspaces/{ws['id']}"
+    await http.post(f"{path}/confirm")
+    moment = core.now()
+    monkeypatch.setattr(dataset_book, "now", lambda: moment)
+    attempts = []
+
+    def release(self, name, **kwargs):
+        attempts.append(name)
+        if name == "busy":
+            raise DatasetProfileError("still referenced", status=409)
+        if name == "foreign":
+            raise DatasetProfileError("forbidden", status=403)
+        if name == "offline":
+            raise TimeoutError("try later")
+        if name == "broken":
+            raise ValueError("bad data")
+
+    monkeypatch.setattr(FakeProfiles, "release_frozen", release)
+    with factory() as db:
+        for name in ("busy", "foreign", "offline", "broken", "gone"):
+            db.add(DatasetRecord(
+                name=name, origin={"online": {}}, frozen_name=name, status="frozen",
+                profile_name=name, frozen_build_id="b1", sha256="d" * 64,
+                retention_days=1, frozen_at=moment - timedelta(days=2),
+            ))
+        db.commit()
+    _ticks(sup, 1)
+    assert (await http.get(path)).json()["status"] == "running"
+    await http.post(f"{path}/stop")
+    monkeypatch.setattr(core, "STOP_GRACE", timedelta(0))
+    moment += timedelta(seconds=31)
+    _ticks(sup, 3)
+    done = (await http.get(path)).json()
+    assert done["status"] == "stopped"
+    with factory() as db:
+        rows = {row.name: row for row in db.query(DatasetRecord)}
+        assert rows["busy"].cleanup_attempts == 2
+        assert rows["busy"].cleanup_status == "in_use" and rows["busy"].cleanup_retry_at
+        assert rows["busy"].cleanup_error.endswith("still referenced")
+        assert rows["foreign"].cleanup_status == "permission_denied"
+        assert rows["offline"].cleanup_attempts == 2 and rows["broken"].cleanup_attempts == 2
+        assert rows["gone"].status == "content_deleted"
+        assert db.get(Allocation, int(done["allocation"]["id"])).status == "released"
+        assert db.get(Node, 1).state == NodeState.AVAILABLE
+    assert attempts.count("foreign") == attempts.count("gone") == 1
+    assert attempts.count("busy") == 2
+
+
+async def test_frozen_identity_and_local_execution_pins(stack, monkeypatch):  # noqa: F811
+    from app.db.models import Job
+
+    _, _, factory, configs = stack
+    with factory() as db:
+        row = DatasetRecord(origin={"online": {}}, profile_name="sample",
+                            profile_id=1, build_row_id=1, status="building")
+        db.add(row)
+        db.commit()
+        FakeProfiles.builds[1] = {"looks": 1}
+        original = FakeProfiles.freeze
+        monkeypatch.setattr(FakeProfiles, "freeze", lambda *a: {
+            **original(*a), "source_build_id": "someone-else",
+        })
+        dataset_book.advance(db)
+        assert row.status == "failed" and not row.frozen_name
+        row.status = "building"
+        monkeypatch.setattr(FakeProfiles, "freeze", original)
+        dataset_book.advance(db)
+        assert row.status == "frozen"
+        job = Job(config_id=int(configs[0]), benchmark_slug="p",
+                  benchmark_pin={"dataset_sha256": row.sha256})
+        db.add(job)
+        db.flush()
+        for state in ("queued", "benchmarking", "queued"):
+            job.status = state
+            with pytest.raises(dataset_book.DatasetRefused, match="job"):
+                dataset_book.delete_content(db, row, actor="test")
+        job.status = "done"
+        ws = Workspace(owner_id=1, status="draft",
+                       setup={"steps": {"workload": {"dataset": str(row.id)}}})
+        db.add(ws)
+        db.flush()
+        with pytest.raises(dataset_book.DatasetRefused, match="workspace"):
+            dataset_book.delete_content(db, row, actor="test")
+        ws.status = "stopped"
+        dataset_book.delete_content(db, row, actor="test")
+        assert row.status == "content_deleted" and job.benchmark_pin["dataset_sha256"] == row.sha256

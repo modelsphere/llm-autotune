@@ -8,7 +8,6 @@ the platform's `app.plugin_api`, one level up.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from typing import Any
 
 from app.plugin_api import ConfigRecord, Principal, record_event
@@ -21,6 +20,7 @@ from autotune_hub.api.tracks import _rank_rules as rank_rules
 from autotune_hub.api.tracks import enter_track
 from autotune_hub.api.v1_hub import handoff_to_track
 from autotune_hub.board import rank
+from autotune_hub.changes import apply_change, plan_change
 from autotune_hub.models import (
     BaselineMeasurement,
     BaselineSubmission,
@@ -28,6 +28,12 @@ from autotune_hub.models import (
     BaselineTrack,
     BaselineTrackStatus,
     HubBase,
+)
+from autotune_hub.publications import (
+    find_track,
+    publication,
+    published_contract,
+    revision_reference,
 )
 from autotune_hub.revisions import (
     TrackDiff,
@@ -140,36 +146,13 @@ def confirm_track_reference_sync(
     margin_points: float = 2.0,
     actor: str = "plugin:arena",
 ) -> dict[str, Any]:
-    """Confirm `measurement` as `track.reference` (sync, for the Arena tick worker).
+    """Arena initialization binds an exact measurement. No implicit calibration."""
+    from autotune_hub import baselines
 
-    Computes quality floors from any accuracy/quality metrics present on `measurement`
-    with `margin_points` headroom (without requiring a live LLMBench round-trip when
-    no quality modules exist or when running locally/in tests).
-    """
-    floors: dict[str, float] = {}
-    scores: dict[str, float] = {}
-    for k, v in (measurement.metrics or {}).items():
-        if not isinstance(v, (int, float)) or isinstance(v, bool):
-            continue
-        if any(tok in k.lower() for tok in ("accuracy", "score", "pass_rate", "gpqa", "mmlu")):
-            val = float(v)
-            scores[k] = val
-            # Margin is in percentage points when scores are 0..100, or fraction when 0..1.
-            delta = margin_points / 100.0 if val <= 1.0 else margin_points
-            floors[k] = max(0.0, round(val - delta, 6))
-    if floors:
-        track.quality_floors = {**dict(track.quality_floors or {}), **floors}
-    ref = {
-        "measurement_id": measurement.id,
-        "submission_id": measurement.submission_id,
-        "name": measurement.name,
-        "version": measurement.version,
-        "margin_points": margin_points,
-        "scores": scores,
-        "confirmed_by": actor,
-        "confirmed_at": datetime.now(UTC).isoformat(),
-    }
-    track.reference = ref
+    ref, floors, sources = baselines.plan(
+        track, measurement, metrics=[], floors={}, margin_points=margin_points, actor=actor
+    )
+    baselines.apply(track,ref,floors,sources)
     record_event(
         session,
         "baseline_track_reference_confirmed",
@@ -230,8 +213,14 @@ __all__ = [
     "confirm_track_reference_sync",
     "create_tables",
     "create_track_for_arena",
+    "find_track",
+    "publication",
+    "published_contract",
+    "revision_reference",
     "handoff_to_track",
     "latest_measurement_for_submission",
+    "plan_change",
+    "apply_change",
     "rank",
     "rank_rules",
     "set_track_gate_for_arena",

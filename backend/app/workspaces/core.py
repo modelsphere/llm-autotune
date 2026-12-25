@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import statistics
 from datetime import datetime, timedelta
 from typing import Any
@@ -58,7 +57,7 @@ from app.db.models import (
 )
 from app.evaluation.benchmark_pin import workspace_pin
 from app.evaluation.llmbench import module_reports
-from app.evaluation.track_metrics import only_metric_rejection, quality_key, target_verdict
+from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
 from app.workspaces import targets as target_book
 
@@ -123,7 +122,7 @@ def _allocated_cards(session: Session, ws: Workspace) -> int:
         if alloc is not None:
             if alloc.held_cards:
                 return sum(len(v) for v in alloc.held_cards.values())
-            return int(alloc.cards or 0)
+            return int(alloc.cards or 0) * max(1, int(alloc.nodes_count or 1))
     grant = ws.grant or {}
     if grant.get("cards_per_node") is not None:
         return int(grant["cards_per_node"]) * max(1, int(grant.get("nodes_count") or 1))
@@ -237,6 +236,46 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
 # -- making one -----------------------------------------------------------------
 
 
+def _constrain_grant(session, raw, binding):
+    """A caller may narrow a track's live placement but never discard its pins."""
+    from app.control import pools
+
+    if not isinstance(raw, dict):
+        return raw
+    pin = binding.get("placement") or {}
+    for names in (("pool", "pool_id"), ("nodes", "node_ids", "pinned_node_ids")):
+        if len([k for k in names if raw.get(k) is not None]) > 1:
+            raise WorkspaceRefused("specify only one of " + ", ".join(names))
+    pool = raw.get("pool_id") or raw.get("pool")
+    nodes = raw.get("node_ids") or raw.get("nodes") or raw.get("pinned_node_ids")
+    if raw.get("candidate_pool_ids"):
+        if pool or nodes or pin.get("pool_id") or pin.get("node_ids"):
+            raise WorkspaceRefused("alternative pools would widen a placement restriction")
+        ids = raw["candidate_pool_ids"]
+        if not isinstance(ids, list) or any(
+            (p := pools.resolve_pool(session, ref)) is None or p.gpu_type != pin["gpu_type"]
+            for ref in ids
+        ):
+            raise WorkspaceRefused("alternative pools must match the track card type")
+        return raw
+    try:
+        resolved, allowed = pools.resolve_placement(
+            session, pool_ref=pool, node_refs=nodes, parent_pool_id=pin.get("pool_id"),
+            parent_node_ids=pin.get("node_ids"), allow_empty=not pin.get("pool_id"),
+        )
+    except pools.PlacementRefused as exc:
+        raise WorkspaceRefused(str(exc), exc.problems) from exc
+    if resolved:
+        if resolved.gpu_type != pin["gpu_type"]:
+            raise WorkspaceRefused("pool does not match the track card type")
+        return {**raw, "pool": resolved.id, "nodes": [n.id for n in allowed]}
+    from app.db.models import Pool
+
+    ids = list(session.scalars(select(Pool.id).where(Pool.gpu_type == pin["gpu_type"])
+                               .order_by(Pool.id)))
+    return {**raw, "candidate_pool_ids": ids}
+
+
 def _grant(raw: Any, session: Session | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise WorkspaceRefused("a workspace needs a grant",
@@ -257,54 +296,49 @@ def _grant(raw: Any, session: Session | None = None) -> dict[str, Any]:
     from app.control import pools as pool_book
 
     pool_ref = raw.get("pool") if raw.get("pool") is not None else raw.get("pool_id")
-    node_refs = list(raw.get("nodes") or raw.get("node_ids") or [])
-    cards_per_node = raw.get("cards_per_node")
-    if cards_per_node is None:
-        cards_per_node = raw.get("cards_per_run")
-    if cards_per_node is None:
-        cards_per_node = 1
-    if (
-        not isinstance(cards_per_node, int)
-        or isinstance(cards_per_node, bool)
-        or cards_per_node < 0
-    ):
-        raise WorkspaceRefused(
-            "cards_per_node must be a non-negative integer",
-            [{"path": "/grant/cards_per_node", "message": "expected >= 0"}],
-        )
-    nodes_count = raw.get("nodes_count", 1)
-    if (
-        not isinstance(nodes_count, int)
-        or isinstance(nodes_count, bool)
-        or nodes_count < 1
-    ):
-        raise WorkspaceRefused(
-            "nodes_count must be a positive integer",
-            [{"path": "/grant/nodes_count", "message": "expected >= 1"}],
-        )
-    gang_name = str(raw.get("gang_name") or "").strip()
+    if any(k in raw for k in ("machine", "machines", "machine_ids", "pinned_machine_id")):
+        raise WorkspaceRefused("use a pool and candidate nodes",
+                               [{"path": "/grant", "message": "obsolete machine pin"}])
+    node_refs = raw.get("nodes") or raw.get("node_ids") or raw.get("pinned_node_ids") or []
+    if not isinstance(node_refs, list):
+        raise WorkspaceRefused("nodes must be a list")
     if session is None:
         raise WorkspaceRefused("placement validation requires a DB session")
+    alternatives = raw.get("candidate_pool_ids") or []
     try:
-        pool, pinned_nodes = pool_book.resolve_placement(
-            session, pool_ref=pool_ref, node_refs=node_refs
+        shape = pool_book.placement_shape(
+            raw, default_cards=1 if raw.get("cards_per_node") != 0 else 0
         )
+        if alternatives:
+            if not isinstance(alternatives, list) or node_refs or pool_ref or shape.gang_name:
+                raise WorkspaceRefused("alternative pools cannot override an explicit pin")
+            pools = [pool_book.resolve_pool(session, ref) for ref in alternatives]
+            if any(p is None for p in pools) or len({p.gpu_type for p in pools}) != 1:
+                raise WorkspaceRefused("alternative pools must have the same GPU type")
+            pool, pinned_nodes = None, []
+        else:
+            pool, pinned_nodes = pool_book.resolve_placement(
+                session, pool_ref=pool_ref, node_refs=node_refs
+            )
     except pool_book.PlacementRefused as exc:
-        raise WorkspaceRefused(str(exc), exc.problems, code=exc.code, status=exc.status) from exc
-    assert pool is not None
-    if pinned_nodes and nodes_count > len(pinned_nodes):
+        problems = [{**p, "path": "/grant" + p["path"]} for p in exc.problems]
+        raise WorkspaceRefused(str(exc), problems, code=exc.code, status=exc.status) from exc
+    if pinned_nodes and shape.nodes_count > len(pinned_nodes):
         raise WorkspaceRefused(
-            f"nodes_count ({nodes_count}) exceeds pinned nodes ({len(pinned_nodes)})",
+            f"nodes_count ({shape.nodes_count}) exceeds pinned nodes ({len(pinned_nodes)})",
             [{"path": "/grant/nodes_count", "message": "exceeds pinned nodes"}],
         )
     return {
-        "pool_id": pool.id,
-        "pool": pool.name,
+        "pool_id": pool.id if pool else None,
+        "pool": pool.name if pool else None,
+        **({"candidate_pool_ids": list(dict.fromkeys(p.id for p in pools)),
+            "gpu_type": pools[0].gpu_type} if alternatives else {}),
         "node_ids": [n.id for n in pinned_nodes],
         "nodes": [n.name for n in pinned_nodes],
-        "nodes_count": int(nodes_count),
-        "cards_per_node": int(cards_per_node),
-        "gang_name": gang_name,
+        "nodes_count": shape.nodes_count,
+        "cards_per_node": shape.cards_per_node,
+        "gang_name": shape.gang_name,
+        **({"max_gpus": shape.max_gpus} if shape.max_gpus is not None else {}),
         "hours": float(hours),
         "llm": llm_out,
         "max_deployments": _max_deployments(raw.get("max_deployments")),
@@ -382,6 +416,7 @@ def _search(session: Session, raw: Any, *, setup: bool = False) -> dict[str, Any
                                code="not_supported")
     out = {
         "start": str(start["config"]),
+        "start_source": {"config_id":str(start["config"]), "kind":"explicit"},
         "bases": [str(b) for b in raw.get("bases") or []],
         "levers": {k: (v if isinstance(v, dict) else {"allowed": bool(v)})
                    for k, v in (raw.get("levers") or {}).items()},
@@ -426,6 +461,7 @@ def search_benchmark(session: Session, ws: Workspace, dataset: Any) -> tuple[str
 def create(
     session: Session, body: dict[str, Any], *, owner, actor: str, agent: dict[str, Any],
     idempotency_key: str | None = None,
+    track_revision_id: str | None = None,
 ) -> Workspace:
     """A workspace ready to run, or a draft Setup builds (app/workspaces/setup.py).
     `agent` is the resolved agent kind."""
@@ -438,12 +474,17 @@ def create(
     if "model" in target_in:
         return setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
                                   idempotency_key=idempotency_key)
+    binding = None
     if "track" in target_in:
         try:
+            binding = target_book.track_binding(session, str(target_in["track"]))
             target = target_book.of_track(session, str(target_in["track"]), actor=actor)
         except target_book.TargetRefused as exc:
             raise WorkspaceRefused(str(exc), exc.problems, code="not_found", status=404) from exc
-        revision = target.latest_revision
+        revision = binding["target_revision"] if binding else target.latest_revision
+        if binding:
+            track_revision_id = binding["revision_id"]
+            body = {**body, "grant": _constrain_grant(session, body.get("grant"), binding)}
     elif "id" in target_in:
         target = (session.get(Target, int(str(target_in["id"])))
                   if str(target_in["id"]).isdigit() else None)
@@ -452,14 +493,23 @@ def create(
                                    [{"path": "/target/id", "message": "unknown"}],
                                    code="not_found", status=404)
         revision = int(target_in.get("revision") or target.latest_revision)
+        if target.track_id and not track_revision_id:
+            binding = target_book.track_binding(session, target.track)
+            if (not binding or binding["target_id"] != target.id
+                    or binding["target_revision"] != revision):
+                raise WorkspaceRefused("use a published track to select a tuning revision")
+            track_revision_id = binding["revision_id"]
+            body = {**body, "grant": _constrain_grant(session, body.get("grant"), binding)}
     else:
         raise WorkspaceRefused(
             "v1 takes a target by id or a track; building one from a model comes with Setup",
             [{"path": "/target", "message": "expected {id} or {track}"}], code="not_supported")
     if setup.wants_setup(body):
-        return setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
-                                  idempotency_key=idempotency_key, target_id=target.id,
-                                  revision=revision)
+        ws = setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
+                                idempotency_key=idempotency_key, target_id=target.id,
+                                revision=revision)
+        ws.track_revision_id = track_revision_id
+        return ws
     hands_off = bool(body.get("hands_off", False))
     isolated = bool(body.get("isolated", False))
     ws = Workspace(
@@ -470,6 +520,7 @@ def create(
         status=WorkspaceStatus.READY.value,
         target_id=target.id,
         target_revision=revision,
+        track_revision_id=track_revision_id,
         search=_search(session, body.get("search")),
         grant=_grant(body.get("grant"), session),
         agent=agent,
@@ -513,6 +564,17 @@ def _revoke_tokens(session: Session, ws: Workspace) -> None:
 # -- its life -----------------------------------------------------------------------
 
 
+def _placement_context(session: Session, ws: Workspace) -> dict[str, Any]:
+    doc = target_document(session, ws)
+    return {
+        "candidate_pool_ids": list(ws.grant.get("candidate_pool_ids") or []),
+        "gpu_type": ws.grant.get("gpu_type") or "",
+        "model_path": doc.get("model_path") or "",
+        "image": next((i.get("image") for i in doc.get("images") or []
+                       if isinstance(i, dict) and i.get("image")), ""),
+    }
+
+
 def confirm(session: Session, ws: Workspace, *, actor: str,
             body: dict[str, Any] | None = None, cpu_only: bool = False) -> None:
     """Ready → waiting: the allocation joins the queue. Refused while the
@@ -534,12 +596,7 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
         else grant.get("cards_per_run", 1)
     )
     gang_name = str(grant.get("gang_name") or "").strip()
-    candidates = pool_book.resolve_placement_nodes(
-        session,
-        pool_id=pool_id,
-        node_ids=node_ids or None,
-        include_away=True,
-    )
+    candidates = pool_book.grant_nodes(session, grant)
     if not candidates:
         raise WorkspaceRefused(
             "the workspace's pool has no registered nodes",
@@ -554,9 +611,12 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
             code="invalid",
             status=422,
         )
-    if not any(n.gpu_count <= 0 or n.gpu_count >= cards_needed for n in candidates):
+    if not cpu_only and cards_needed <= 0:
+        raise WorkspaceRefused("a GPU workspace needs at least one card per node")
+    fitting = [n for n in candidates if not pool_book.capacity_problem(n, cards_needed, live=False)]
+    if not pool_book.placement_groups(fitting, nodes_count=nodes_count, gang_name=gang_name):
         raise WorkspaceRefused(
-            f"no node in the pool has {cards_needed} cards",
+            f"no node group fits {nodes_count} node(s) with {cards_needed} cards each",
             [{"path": "/grant/cards_per_node", "message": "exceeds pool capacity"}],
             code="invalid",
             status=422,
@@ -574,7 +634,8 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
         cards=cards_needed,
         minutes=max(1, int(grant["hours"] * 60)),
         # Internal placement flag, never copied from a user-supplied grant or annotations.
-        annotations={"cpu_only": True} if cpu_only else None,
+        annotations={**_placement_context(session, ws), "cpu_only": True}
+        if cpu_only else _placement_context(session, ws),
         origin_kind="workspace",
         origin_ref=f"workspace {ws.id}",
         actor=actor,
@@ -674,6 +735,7 @@ def resume(session: Session, ws: Workspace, *, actor: str) -> None:
         gang_name=str(grant.get("gang_name") or ""),
         cards=cards_needed,
         minutes=left,
+        annotations=_placement_context(session, ws),
         origin_kind="workspace",
         origin_ref=f"workspace {ws.id}",
         actor=actor,
@@ -904,7 +966,10 @@ def _jobs(session: Session, ws: Workspace) -> list[Job]:
 
 def target_document(session: Session, ws: Workspace) -> dict[str, Any]:
     target = session.get(Target, ws.target_id)
-    return dict(target_book.revision(session, target, ws.target_revision).document or {})
+    doc = dict(target_book.revision(session, target, ws.target_revision).document or {})
+    if ws.track_revision_id:
+        doc["track_revision"] = ws.track_revision_id
+    return doc
 
 
 def _lever(ws: Workspace, name: str) -> bool:
@@ -1053,6 +1118,12 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
             actor=actor, annotations=annotations, mode=JobMode.DEPLOY.value,
         )
         needs = job_book.cards_of(job)
+        width = allocation.nodes_count or 1
+        if width > 1 and (needs < width or needs % width):
+            raise WorkspaceRefused(
+                f"{needs} GPU(s) cannot be split evenly across {width} nodes",
+                [{"path": "/config", "message": "incompatible parallelism"}],
+            )
         if cards is not None and cards != needs:
             raise WorkspaceRefused(
                 f"config {config.id} launches on {needs} card(s); a deployment takes what its "
@@ -1218,6 +1289,23 @@ def _reader(job: Job, result: Result) -> Reader:
     return Reader(result.metrics or {}, reports, cards, raw.get("benchmark_config_hash") or "")
 
 
+def _judgement(doc, job, result):
+    reader = _reader(job, result)
+    verdict = target_verdict(doc, reader)
+    raw = result.raw or {}
+    if raw.get("measurement_only") and not reader._reports:
+        verdict.update(value=None, status="insufficient_evidence")
+        verdict["failures"]["measurement"] = "missing verified evidence"
+    elif (
+        not result.passed
+        and not raw.get("measurement_only")
+        and not only_metric_rejection(doc, reader)
+    ):
+        verdict.update(status="failed")
+        verdict["failures"]["execution"] = "the benchmark's own verdict failed"
+    return verdict
+
+
 def final_measurement(session: Session, ws: Workspace) -> dict[str, Any] | None:
     """Evidence from the fresh validation job, independent of search statistics."""
     row = session.scalar(select(WorkspaceResult).where(
@@ -1243,24 +1331,18 @@ def final_measurement(session: Session, ws: Workspace) -> dict[str, Any] | None:
         return None
     doc = target_document(session, ws)
     reader = _reader(job, result)
-    if not result.passed and not only_metric_rejection(doc, reader):
+    verdict = _judgement(doc, job, result)
+    if verdict["status"] in ("failed","cancelled","incomparable"):
         return None
-    metric = doc["objective"]["metric"]
-    keys = [metric, *(line["metric"] for line in doc.get("redlines") or [])]
-    keys.extend(quality_key(q["task"]) for q in doc.get("quality") or [])
+    value = verdict["value"]
     metrics = dict(result.metrics or {})
-    for key in keys:
-        val = reader.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-            metrics[key] = val
-    value = target_verdict(doc, reader)["value"]
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+    if value is None and not (ws.isolated and ws.hands_off and verdict["rejected"]):
         return None
     return {
         "job_id": job.id, "result_id": result.id, "config_id": row.config_id,
         "reports": reader._reports or [], "cards": reader._cards,
         "benchmark_hash": (result.raw or {}).get("benchmark_config_hash") or result.benchmark_hash,
-        "value": float(value), "metrics": metrics,
+        "value": value, "metrics": metrics, "selected": verdict["selected"],
     }
 
 
@@ -1291,19 +1373,42 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
     measured = [(j, r) for j in jobs if (r := _measured(session, j)) is not None]
     names = [metric, *[line["metric"] for line in doc.get("redlines") or []]]
     series: dict[str, list[float]] = {name: [] for name in names}
+    decisions = []
+    hashes = {r.benchmark_hash for _, r in measured if r.benchmark_hash}
     for job, result in measured:
-        reader = _reader(job, result)
+        verdict = _judgement(doc, job, result)
+        decisions.append(
+            {
+                "result_id": result.id,
+                "job_id": job.id,
+                "run_id": result.run_id,
+                "config_id": job.config_id,
+                **{
+                    k: verdict[k]
+                    for k in (
+                        "status",
+                        "selected",
+                        "missing",
+                        "failures",
+                        "value",
+                        "unit",
+                        "version",
+                    )
+                },
+            }
+        )
         for name in names:
-            value = reader.get(name)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = verdict["value"] if name == metric else verdict["checked"].get(name)
+            if value is not None:
                 series[name].append(float(value))
-    stats = {name: s for name, values in series.items() if (s := _stat(values))}
+    stats = (
+        {name: s for name, values in series.items() if (s := _stat(values))}
+        if len(hashes) <= 1
+        else {}
+    )
     obj = dict(stats.get(metric) or {})
-    if obj and start_mean:
-        sign = 1 if better == "maximize" else -1
-        obj["gain"] = sign * (obj["mean"] - start_mean) / abs(start_mean) + 0.0  # never -0.0
-    elif obj:
-        obj["gain"] = None
+    if obj:
+        obj["gain"] = comparison(obj["mean"], start_mean, better)["gain"]
     margins = [
         {"metric": line["metric"], "margin": m}
         for line in doc.get("redlines") or []
@@ -1328,8 +1433,10 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
     at = [r.created_at for _, r in measured if r.created_at is not None]
     return {
         "id": str(row.id),
-        "config": {"id": str(row.config_id),
-                   "config_hash": session.get(ConfigRecord, row.config_id).config_hash},
+        "config": {
+            "id": str(row.config_id),
+            "config_hash": session.get(ConfigRecord, row.config_id).config_hash,
+        },
         "benchmark_hash": sorted(benchmark_hashes)[0] if benchmark_hashes else default_hash,
         "target_revision": ws.target_revision,
         "dataset": row.dataset,
@@ -1338,8 +1445,12 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
         "objective": obj or None,
         "metrics": stats,
         "redline_margins": margins,
-        "feasible": bool(measured) and all(r.passed for _, r in measured)
-        and all(m["margin"] >= 0 for m in margins),
+        "feasible": bool(measured)
+        and len(hashes) <= 1
+        and all(d["status"] == "qualified" for d in decisions),
+        "decisions": decisions,
+        "start_config_id": ws.search.get("start"),
+        "start_mean": start_mean,
         "declared": row.declared or None,
         "final_check": final_check,
         "jobs": [str(j.id) for j in jobs],
@@ -1353,12 +1464,23 @@ def results(session: Session, ws: Workspace) -> list[dict[str, Any]]:
     _ensure_results(session, ws)
     rows = list(session.scalars(select(WorkspaceResult).where(
         WorkspaceResult.workspace_id == ws.id).order_by(WorkspaceResult.id)))
-    start_means: dict[str, float | None] = {}
-    for r in rows:
-        if str(r.config_id) == ws.search.get("start"):
-            start_means[r.dataset] = (result_out(session, ws, r).get("objective") or {}).get(
-                "mean")
-    return [result_out(session, ws, row, start_means.get(row.dataset)) for row in rows]
+    summaries = [result_out(session, ws, r) for r in rows]
+    starts = {
+        (r["dataset"], r["benchmark_hash"]): r
+        for r in summaries
+        if r["config"]["id"] == ws.search.get("start") and r["feasible"]
+    }
+    for row in summaries:
+        start = starts.get((row["dataset"], row["benchmark_hash"]))
+        if row["objective"] and start and start["objective"]:
+            row["start_mean"] = start["objective"]["mean"]
+            row["start_result_ids"] = [d["result_id"] for d in start["decisions"]]
+            row["objective"]["gain"] = comparison(
+                row["objective"]["mean"],
+                row["start_mean"],
+                target_document(session, ws)["objective"]["direction"],
+            )["gain"]
+    return summaries
 
 
 def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
@@ -1415,18 +1537,16 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
                              f"{job.failure_class or job.status} {job.error}".strip()})
         else:
             doc = target_document(session, ws)
-            reader = _reader(job, result)
-            if not result.passed and not only_metric_rejection(doc, reader):
-                problems.append({"path": "", "message": "the benchmark's own verdict failed"})
-            for line in doc.get("redlines") or []:
-                value = reader.get(line["metric"])
-                margin = _margin(line, float(value) if isinstance(value, (int, float)) else None)
-                if margin is not None and margin < 0:
-                    problems.append({"path": line["metric"],
-                                     "message": f"{line['metric']} {value} breaks "
-                                                f"{line['op']} {line['value']}"})
-            for key, message in target_verdict(doc, reader)["failures"].items():
-                problems.append({"path": f"/metrics/{key}", "message": message})
+            verdict = _judgement(doc, job, result)
+            for key, message in verdict["failures"].items():
+                path = "" if key == "execution" else f"/metrics/{key}"
+                if (
+                    "/" not in key
+                    and "." not in key
+                    and any(q["task"] == key for q in doc.get("quality") or [])
+                ):
+                    path = f"accuracy[{key}]"
+                problems.append({"path":path,"message":message})
         if start_job is not None:
             row.annotations = {**(row.annotations or {}),
                                "final_check": _validation_gain(session, ws, job, start_job)}
@@ -1446,19 +1566,33 @@ def _follow_final_checks(session: Session, ws: Workspace) -> None:
 
 def _validation_gain(session: Session, ws: Workspace, job: Job, start_job: Job) -> dict:
     """The declared config against the start, both on the validation dataset."""
-    objective = target_document(session, ws)["objective"]
+    doc = target_document(session, ws)
 
-    def value(j: Job) -> float | None:
-        result = _measured(session, j) if j.status == JobStatus.DONE.value else None
-        v = _reader(j, result).get(objective["metric"]) if result is not None else None
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    def value(j):
+        r = _measured(session, j) if j.status == JobStatus.DONE.value else None
+        if r is None:
+            return None, None, None, {}
+        decision = _judgement(doc, j, r)
+        return (
+            decision["value"] if not decision["failures"] else None,
+            r.id,
+            r.benchmark_hash,
+            decision["selected"],
+        )
 
-    v, s = value(job), value(start_job)
-    gain = None
-    if v is not None and s:
-        sign = 1 if objective["direction"] == "maximize" else -1
-        gain = sign * (v - s) / abs(s) + 0.0
-    return {"value": v, "start_value": s, "gain": gain}
+    v, rid, h, point = value(job)
+    s, sid, sh, start_point = value(start_job)
+    gain = comparison(v, s, doc["objective"]["direction"])["gain"] if h == sh else None
+    return {
+        "value": v,
+        "start_value": s,
+        "gain": gain,
+        "result_id": rid,
+        "selected": point,
+        "start_result_id": sid,
+        "start_config_id": start_job.config_id,
+        "start_selected": start_point,
+    }
 
 
 # -- the agent's channel --------------------------------------------------------------
@@ -1535,37 +1669,66 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         "labels": list(ws.labels or []),
         "status": ws.status,
         "outcome": ws.outcome or None,
-        "target": None if target is None else {
-                   "id": str(ws.target_id), "revision": ws.target_revision,
-                   "track": target.track or None,
-                   "benchmark_hash": doc["benchmark"].get("benchmark_hash", ""),
-                   "validation_dataset": doc.get("validation_dataset")},
+        "target": None
+        if target is None
+        else {
+            "id": str(ws.target_id),
+            "revision": ws.target_revision,
+            "track": target.track or None,
+            "track_id": target.track_id,
+            "track_revision": doc.get("track_revision"),
+            "objective": doc.get("objective"),
+            "benchmark_hash": doc["benchmark"].get("benchmark_hash", ""),
+            "validation_dataset": doc.get("validation_dataset"),
+        },
         "search": dict((ws.search or {}).get("pending") or ws.search or {}),
-        **({"setup": {n: v.get("status") for n, v in (ws.setup.get("steps") or {}).items()}}
-           if ws.setup else {}),
+        **(
+            {"setup": {n: v.get("status") for n, v in (ws.setup.get("steps") or {}).items()}}
+            if ws.setup
+            else {}
+        ),
         **({"brief": {"status": ws.brief.get("status")}} if ws.brief else {}),
-        "grant": {**dict(ws.grant or {}),
-                  "deadline": ws.deadline.isoformat() if ws.deadline else None,
-                  "used": {
-                      "llm_tokens": total_llm_tokens(ws),
-                      "llm_input_tokens": int(ws.llm_input_tokens or 0),
-                      "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
-                      "llm_output_tokens": int(ws.llm_output_tokens or 0),
-                      "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
-                      "gpu_hours": round(float(ws.gpu_hours or 0.0), 4),
-                  }},
+        "grant": {
+            **dict(ws.grant or {}),
+            "deadline": ws.deadline.isoformat() if ws.deadline else None,
+            "used": {
+                "llm_tokens": total_llm_tokens(ws),
+                "llm_input_tokens": int(ws.llm_input_tokens or 0),
+                "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
+                "llm_output_tokens": int(ws.llm_output_tokens or 0),
+                "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+                "gpu_hours": round(float(ws.gpu_hours or 0.0), 4),
+            },
+        },
         "isolated": bool(ws.isolated),
         "hands_off": bool(ws.hands_off),
-        "agent": {**agent, "last_heartbeat": ws.last_heartbeat.isoformat()
-                  if ws.last_heartbeat else None,
-                  "stalled": stalled(ws), "doing": ws.doing or None,
-                  **({"pod": {k: v for k, v in (ws.hosting or {}).items()
-                              if k in ("name", "pod", "applied", "error", "applied_at")}}
-                     if agent.get("hosting") == "hosted" else {})},
+        "agent": {
+            **agent,
+            "last_heartbeat": ws.last_heartbeat.isoformat() if ws.last_heartbeat else None,
+            "stalled": stalled(ws),
+            "doing": ws.doing or None,
+            **(
+                {
+                    "pod": {
+                        k: v
+                        for k, v in (ws.hosting or {}).items()
+                        if k in ("name", "pod", "applied", "error", "applied_at")
+                    }
+                }
+                if agent.get("hosting") == "hosted"
+                else {}
+            ),
+        },
         "heartbeat_seconds": ws.heartbeat_seconds,
         "queue": queue,
-        "allocation": ({"id": str(allocation.id), "status": allocation.status,
-                        "cards": allocation.held_cards} if allocation is not None else None),
+        "allocation": (
+            {"id": str(allocation.id), "status": allocation.status, "cards": allocation.held_cards,
+             "pool_id": allocation.pool_id,
+             "node_ids": (allocation.annotations or {}).get("assigned_node_ids", []),
+             "blockers": (allocation.annotations or {}).get("placement_blockers", {})}
+            if allocation is not None
+            else None
+        ),
         "created_at": ws.created_at.isoformat() if ws.created_at else None,
         "updated_at": ws.updated_at.isoformat() if ws.updated_at else None,
         "annotations": dict(ws.annotations or {}),

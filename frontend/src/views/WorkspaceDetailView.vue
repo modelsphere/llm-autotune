@@ -275,6 +275,13 @@ onBeforeUnmount(() => {
           #{{ workspaceId }} {{ workspace?.name || '' }}
         </h2>
         <el-tag v-if="workspace?.status" size="small">{{ workspace.status }}</el-tag>
+        <span v-if="workspace?.target?.objective" class="muted">
+          {{ workspace.target.track }} {{ workspace.target.track_revision }}
+          · {{ workspace.target.objective.name || workspace.target.objective.metric }}
+          {{ workspace.target.objective.unit }}
+          <code v-if="workspace.target.objective.ref">{{ workspace.target.objective.metric }}</code>
+          · Config #{{ workspace.search?.start }}
+        </span>
         <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
           {{ workspace.agent.kind }} · {{ workspace.agent.hosting }}
         </el-tag>

@@ -1,10 +1,10 @@
 [project]
 name = "llm-autotune-backend"
-version = "0.4.0"
+version = "0.5.0-rc.1"
 description = "LLM Autotune platform — API server and orchestrator worker"
 requires-python = ">=3.12"
 dependencies = [
-    "llm-metric-schema==0.1.0",
+    "llm-metric-schema==0.3.0",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "sqlalchemy>=2.0",
@@ -56,4 +56,4 @@ select = ["E", "F", "I", "UP", "B"]
 ignore = ["B008"]
 
 [tool.uv.sources]
-llm-metric-schema = { path = "vendor/llm_metric_schema-0.1.0-py3-none-any.whl" }
+llm-metric-schema = { path = "vendor/llm_metric_schema-0.3.0-py3-none-any.whl" }

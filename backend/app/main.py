@@ -52,12 +52,12 @@ Measures and tunes LLM serving (sglang, vLLM) on GPU cards the platform holds.
 
 ### Integrating a fleet manager
 
-The **machine leases** section is the surface built for external callers:
+Lease an existing node after registering its cluster and pool.
 
 ```
-POST /api/machines/lease           {"name": "node-24", "host": "...", "due_at": ...}
-GET  /api/machines/node-24/lease     -> readiness: busy | idle | returnable
-POST /api/machines/node-24/lease/end {"mode": "polite"}
+POST /api/v1/nodes/node-24/lease     {"due_at": "2027-03-01T00:00:00Z"}
+GET  /api/v1/nodes/node-24           -> readiness, pool_id, live_runs
+POST /api/v1/nodes/node-24/lease/end {"mode": "polite"}
 ```
 
 Ending a lease is asynchronous. The machine is yours when `readiness` reads
@@ -132,7 +132,7 @@ class SpaStaticFiles(StaticFiles):
 
 app = FastAPI(
     title="LLM AutoTune",
-    version="0.4.0",
+    version="0.5.0-rc.1",
     description=DESCRIPTION,
     openapi_tags=TAGS,
     # The interactive docs are the integration guide for the lease API, so they

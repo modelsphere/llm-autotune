@@ -136,6 +136,7 @@ def out(session: Session, job: Job, known: list | None = None, *,
         "pool": pool.name if pool is not None else None,
         "pool_id": job.pool_id,
         "nodes": pinned_names,
+        "pinned_node_ids": list(job.node_ids or []),
         "nodes_count": int(job.nodes_count or 1),
         "gang_name": job.gang_name or "",
         "deployment": str(job.deployment_id) if job.deployment_id else None,
@@ -225,8 +226,13 @@ def _resolve_job_placement(
     from app.control import pools as pool_book
 
     pool_ref = body.get("pool") if body.get("pool") is not None else body.get("pool_id")
-    node_refs = list(body.get("nodes") or body.get("node_ids") or [])
-    nodes_count = int(body.get("nodes_count") or 1)
+    node_refs = body.get("nodes") or body.get("node_ids") or body.get("pinned_node_ids") or []
+    if not isinstance(node_refs, list):
+        raise ApiError(422, "invalid", "nodes must be a list")
+    try:
+        nodes_count = pool_book.placement_shape(body).nodes_count
+    except pool_book.PlacementRefused as exc:
+        raise ApiError(422, "invalid", str(exc), exc.problems) from exc
     gang_name = str(body.get("gang_name") or "").strip()
     try:
         pool, nodes = pool_book.resolve_placement(
@@ -261,7 +267,7 @@ async def create_job(
     principal: Principal = Depends(get_principal),
 ):
     missing = [k for k in ("config", "benchmark") if not body.get(k)]
-    if not any(body.get(k) for k in ("pool", "pool_id", "nodes", "node_ids")):
+    if not any(body.get(k) for k in ("pool", "pool_id", "nodes", "node_ids", "pinned_node_ids")):
         missing.append("pool")
     if missing:
         raise ApiError(422, "invalid", f"a job needs {', '.join(missing)}",

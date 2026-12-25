@@ -422,7 +422,7 @@ def _register_local_cluster(engine) -> None:
                 pool = Pool(
                     cluster_id=cluster.id,
                     name=f"{settings.local_cluster_name}-default",
-                    gpu_type="",
+                    gpu_type="" if settings.k8s_gpu_resource else "CPU",
                     description="Default pool registered automatically on an empty install.",
                 )
                 session.add(pool)
@@ -442,7 +442,7 @@ def _register_local_cluster(engine) -> None:
                 )
             session.commit()
         logger.info("registered the local cluster as %r%s", settings.local_cluster_name,
-                    " with machine 'local-cluster'" if settings.auto_register_machine else "")
+                    " with node 'local-cluster'" if settings.auto_register_machine else "")
     except Exception:  # noqa: BLE001 — never block a deploy
         logger.exception("could not register the local cluster")
 

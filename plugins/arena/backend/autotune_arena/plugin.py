@@ -6,6 +6,7 @@ from app.plugin_api import PLUGIN_API_VERSION, Plugin
 
 from autotune_arena.api import router
 from autotune_arena.controller import advance_arena
+from autotune_arena.sync import track_impact
 
 plugin = Plugin(
     name="arena",
@@ -21,5 +22,6 @@ plugin = Plugin(
         },
     ),
     tick_steps=(advance_arena,),
+    track_impact=track_impact,
     migrations=str(Path(__file__).parent / "migrations"),
 )

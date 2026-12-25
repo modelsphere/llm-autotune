@@ -478,3 +478,89 @@ def test_repeated_edit_reuses_only_the_exact_sibling():
     fake.benchmarks[binder.written_binding.slug]["export_modules"][0]["params"]["input_tokens"] = 1
     with pytest.raises(BindingRefused, match="different definition"):
         binder.set_params(slug="bh-t", params=change, track_id=7)
+
+
+def test_measurement_only_needs_preview_and_seal_confirmation():
+    fake = FakeLLMBench()
+    doc = yaml.safe_load(YAML.format(marker=marker_for(7)))
+    doc.update(measurement_only=True, modules=[dict(module_name="bfcl_v4", params={})])
+    capabilities = {"preview_digest": "c" * 64}
+
+    def handler(request):
+        if request.url.path.endswith("/metric-preview"):
+            assert json.loads(request.content)["measurement_only"]
+            return httpx.Response(200, json=capabilities)
+        if request.url.path.endswith("/seal"):
+            assert request.url.params["expected_preview_digest"] == capabilities["preview_digest"]
+        return fake(request)
+
+    binder = binder_over(handler)
+    args = dict(slug="bh-t", yaml_text=yaml.safe_dump(doc), track_id=7)
+    with pytest.raises(BindingRefused, match="support"):
+        binder.create(**args)
+    assert not fake.benchmarks
+    capabilities["measurement_only"] = True
+    with pytest.raises(BindingRefused, match="measurement mode"):
+        binder.create(**args)
+    assert not fake.benchmarks["bh-t"]["is_locked"]
+    fake.benchmarks.clear()
+
+    def supporting(request):
+        response = handler(request)
+        if request.url.path.endswith("/import"):
+            bench = fake.benchmarks["bh-t"]
+            bench["measurement_only"] = True
+            return httpx.Response(201, json=bench)
+        return response
+
+    binder = binder_over(supporting)
+    assert binder.create(**args).locked
+    with pytest.raises(BindingRefused, match="cannot forward"):
+        binder.set_contest(slug="bh-t", contest_benchmark_id=4913, track_id=7)
+
+
+@pytest.mark.parametrize(
+    "template,gated",
+    [
+        ("bfcl-v4-tool-use-v1", False),
+        ("bfcl-v4-multi-turn-long-context-v1", True),
+    ],
+)
+def test_managed_gate_replacement_uses_track_contract(monkeypatch, template, gated):
+    from app.plugin_api import compile_measurement
+
+    from autotune_hub.benchmark_binding import Binding
+    from autotune_hub.templates import Gate, TemplateError, fill, seed_template
+
+    before = Gate(ttft_ms=2000, ttft_percentile="p90", min_request_output_tps=12)
+    after = Gate(ttft_ms=3300, ttft_percentile="p99", min_request_output_tps=8)
+    filled, _ = fill(
+        seed_template(template),
+        slug="t",
+        name="t",
+        description="",
+        gate=before if gated else Gate(),
+    )
+    export, rules = compile_measurement(filled)
+    binder = BenchmarkBinder()
+    bench = {"id": 3, "config_hash": "abc", "is_locked": True}
+    monkeypatch.setattr(binder, "_open", lambda **kw: (bench, export))
+    monkeypatch.setattr(binder, "live", lambda slug: bench)
+
+    def create(slug, yaml_text, track_id):
+        return Binding(4, slug, "def", True, "active", True, document=yaml.safe_load(yaml_text))
+
+    monkeypatch.setattr(binder, "create", create)
+    if not gated:
+        with pytest.raises(TemplateError, match="no module"):
+            binder.reapply_gate(slug="t", track_id=9, gate=after, rules=rules)
+        assert binder.written_binding is None
+        return
+    binder.reapply_gate(slug="t", track_id=9, gate=after, rules=rules)
+    binding = binder.written_binding
+    assert binding.generated_rules["bfcl_v4.request_output_tps"]["min"] == 8
+    assert binding.generated_rules["bfcl_v4.ttft_p99_ms"]["max"] == 3300
+    assert "bfcl_v4.ttft_p90_ms" not in binding.generated_rules
+    module = binding.document["modules"][0]
+    assert not module.get("metric_configs")
+    assert "ttft_p99_ms" in module["params"]["required_metrics"]

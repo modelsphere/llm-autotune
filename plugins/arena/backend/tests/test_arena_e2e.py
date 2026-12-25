@@ -63,13 +63,17 @@ class _ScoringEvaluator(StubEvaluator):
             status=EvalStatus.PASSED,
             metrics={
                 METRIC: self.refs[ref],
+                # The smoke check has a different objective from the tournament.
+                "perf_guidellm_sweep.output_tps": 20.0,
                 "perf_guidellm_sweep.ttft_p50_ms": 200.0,
                 "perf_guidellm_sweep.request_output_tps": 40.0,
                 "opencompass.gpqa": 0.65,
             },
-            raw={"status": "done",
-                 "benchmark_id": self.expected[ref].get("expected_benchmark_id"),
-                 "benchmark_config_hash": self.expected[ref]["expected_benchmark_config_hash"]},
+            raw={
+                "status": "done",
+                "benchmark_id": self.expected[ref].get("expected_benchmark_id"),
+                "benchmark_config_hash": self.expected[ref]["expected_benchmark_config_hash"],
+            },
         )
 
 
@@ -212,6 +216,8 @@ async def stack(monkeypatch, tmp_path):
             images=[{"engine": "sglang", "image": "sglang:v1"}],
             slo={"ttft_ms": 500, "ttft_percentile": "p50", "min_request_output_tps": 20},
             benchmark_slug="bh-qwen-h100",
+            benchmark_id=41,
+            benchmark_managed=True,
             benchmark_config_hash="hash_v1",
             benchmark_config_hashes=[],
             ranking_metric=METRIC,
@@ -826,7 +832,8 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
     assert dry["impact"] == "rejudge"
     assert dry["scheduled_reruns"] == 0
 
-    applied = (await c.post(f"{sync_url}?dry_run=false", headers=admin)).json()
+    applied = (await c.post(f"{sync_url}?dry_run=false", headers=admin,
+                            params={"dry_run":"false", "preview_id":dry["preview_id"]})).json()
     assert applied["rejudged_runs"] == 1
     runs_after = (
         await c.get("/api/v1/arena/tournaments/evo-open/runs?track=qwen-h100", headers=admin)
@@ -846,15 +853,24 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
     assert edit_dry["impact"] == "breaking"
     assert edit_dry["affected_runs"] >= 1
 
-    # Breaking sync invalidates old runs & schedules rerun for active v2.0 only
+    # Breaking sync needs fresh evidence before the old board can be archived.
     with stack["factory"]() as s:
         tr = s.scalars(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100")).first()
         tr.slo = {"ttft_ms": 200, "ttft_percentile": "p50", "min_request_output_tps": 30}
         s.commit()
 
-    brk = (await c.post(f"{sync_url}?dry_run=false", headers=admin)).json()
+    blocked = (await c.post(sync_url, headers=admin)).json()
+    assert blocked["reference_required"]
+    assert (await c.post(sync_url, headers=admin, params={
+        "dry_run": False, "preview_id": blocked["preview_id"],
+    })).status_code == 409
+    with stack["factory"]() as s:
+        _fresh_reference(s, s.get(BaselineTrack, blocked["track_id"]))
+        s.commit()
+    brk = await _switch(c, admin, sync_url)
     assert brk["impact"] == "breaking"
-    assert brk["invalidated_runs"] >= 1
+    assert brk["invalidated_runs"] == 0
+    assert v2_run["id"] in brk["retain_ids"]
     assert brk["scheduled_reruns"] == 1  # only active v2.0
 
     # Preflight check on track slot
@@ -1027,7 +1043,9 @@ async def test_limited_signup_and_ownership(stack, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_auto_rejudge_blocks_overwritten_benchmark_and_stops_breaking_run(stack):
+async def test_manual_pin_blocks_overwritten_benchmark_and_preserves_running_workspace(
+    stack, monkeypatch
+):
     c, admin, alice, sup = stack["client"], stack["admin"], stack["alice"], stack["sup"]
     base = "/api/v1/arena/tournaments"
     setup = await c.put(
@@ -1087,24 +1105,94 @@ async def test_auto_rejudge_blocks_overwritten_benchmark_and_stops_breaking_run(
         wid = run.workspace_id
         running_id = run.id
         ws = s.get(Workspace, wid)
-        # A legacy "manual" request now follows compatible rules on dispatch.
-        assert ws.target_revision == added.json()["target_revision"] + 1
+        assert ws.target_revision == added.json()["target_revision"]
+        assert ws.track_revision_id == added.json()["pinned_revision_id"]
         assert run.evidence["target_revision"] == ws.target_revision
         assert ws.target_id == added.json()["target_id"]
         tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
         tr.slo = {**tr.slo, "ttft_ms": 30}
+        s.flush()
+        _fresh_reference(s, tr)
         s.commit()
     retry = await c.post(tour + f"/runs/{running_id}/retry", headers=admin)
     assert retry.status_code == 409, retry.text
-    changed = await c.post(slot + "/sync?dry_run=false", headers=admin)
-    assert changed.status_code == 200, changed.text
-    assert changed.json()["scheduled_reruns"] == 1
+    changed = await _switch(c, admin, slot + "/sync")
+    assert changed["scheduled_reruns"] == 1
     with stack["factory"]() as s:
-        assert s.get(Workspace, wid).status in ("stopping", "stopped")
+        assert s.get(Workspace, wid).status not in ("stopping", "stopped")
         assert [r.status for r in s.scalars(select(ArenaRun).order_by(ArenaRun.id))] == [
-            "invalid",
-            "scheduled",
+            "running", "scheduled",
         ]
+        assert s.get(Workspace, wid).track_revision_id == added.json()["pinned_revision_id"]
+
+        # The result arrives after the switch. It belongs to the archived board,
+        # even if the old and new benchmark happen to share the same short hash.
+        from autotune_arena import controller
+        from autotune_arena.models import ArenaTournament
+
+        old = s.get(ArenaRun, running_id)
+        tournament = s.get(ArenaTournament, old.tournament_id)
+        tournament.status = "paused"
+        s.get(Workspace, wid).status = "stopped"
+        monkeypatch.setattr(controller, "workspace_summary", lambda *args: {})
+        monkeypatch.setattr(controller, "workspace_final_measurement", lambda *args: {
+            "benchmark_hash": old.pinned_benchmark_hash, "value": 150,
+            "metrics": {METRIC: 150.0, "gpqa.accuracy": .98}, "cards": 2,
+            "config_id": stack["cfg_tuned"], "job_id": 801, "result_id": 812,
+        })
+        controller._reconcile_runs(s)
+        assert old.status == "completed" and old.feasible and old.final_result_id == 812
+        assert old.reference_value == 100 and old.normalized_score == 1.5
+        assert old.scoring_revision_id == added.json()["pinned_revision_id"]
+        assert old.hub_handoff_status == "skipped"
+        from autotune_arena.api import _standings
+
+        assert all(r["completed_tracks"] == 0 for r in _standings(s, tournament)["rows"])
+
+
+def _fresh_reference(s, track, value=110.0):
+    old = s.scalar(select(BaselineMeasurement).where(BaselineMeasurement.track_id == track.id))
+    m = BaselineMeasurement(
+        submission_id=old.submission_id,
+        track_id=track.id,
+        name="confirmed",
+        served_model_name="qwen",
+        engine="sglang",
+        image="sglang:v1",
+        gpu_type="H100",
+        gpu_count=2,
+        config_id=old.config_id,
+        config_hash=old.config_hash,
+        benchmark_slug=track.benchmark_slug,
+        benchmark_config_hash=track.benchmark_config_hash,
+        target_metric=METRIC,
+        metrics={METRIC: value, "gpqa.accuracy": 0.96},
+        objective_value=value,
+        passed=True,
+        feasible=True,
+        is_baseline=True,
+        source={
+            "measurement_batch": track.measurement_batch,
+            "track_revision": track.current_revision_id,
+        },
+    )
+    s.add(m)
+    s.flush()
+    track.reference = {"measurement_id": m.id, "submission_id": m.submission_id}
+    s.flush()
+
+
+async def _switch(c, admin, url, **options):
+    dry = await c.post(url, headers=admin, params=options)
+    assert dry.status_code == 200, dry.text
+    plan = dry.json()
+    applied = await c.post(url, headers=admin, params={
+        **options, "dry_run": False, "preview_id": plan["preview_id"],
+    })
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["scheduled_reruns"] == plan["scheduled_reruns"]
+    assert applied.json()["rejudged_runs"] == len(plan["rejudge_ids"])
+    return applied.json()
 
 
 def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
@@ -1157,6 +1245,7 @@ async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
         initial = s.get(BaselineMeasurement, track.reference["measurement_id"])
         base = BaselineMeasurement(
             submission_id=initial.submission_id, track_id=track.id, served_model_name="qwen",
+            benchmark_slug=track.benchmark_slug,
             metrics=points(800, 2000), target_metric=metric, objective_value=2000,
             config_id=initial.config_id, benchmark_config_hash=track.benchmark_config_hash,
             passed=True, feasible=True,
@@ -1248,3 +1337,244 @@ def test_arena_003_keeps_old_scores_and_marks_incomplete_evidence(tmp_path):
         assert slot.pinned_start_config_id == 8
         board = rank_tournament(t, [slot], [s.get(ArenaEnrollment, 1)], [run])
         assert board["rows"][0]["tracks"]["t"]["ratio"] == run.normalized_score == 1.5
+
+
+@pytest.mark.asyncio
+async def test_slot_preflight_and_run_use_the_same_gpu_limit_and_candidates(stack):
+    from autotune_arena.controller import _resolve_run_grant
+    from autotune_arena.models import ArenaTournament, ArenaTrackSlot
+
+    c, admin = stack["client"], stack["admin"]
+    tours = "/api/v1/arena/tournaments"
+    url = tours + "/shape"
+    budget = {"max_gpus": 8, "cards_per_node": 2, "nodes_count": 2,
+              "wall_clock_hours": 2, "gpu_hours": 1}
+    created = await c.post(tours, headers=admin, json={
+        "name": "Two nodes", "slug": "shape", "budget": budget,
+    })
+    assert created.status_code == 201, created.text
+    added = await c.post(url + "/tracks", headers=admin, json={"track_slug": "qwen-h100"})
+    assert added.status_code == 201, added.text
+    track_url = url + "/tracks/qwen-h100"
+    for patch in (
+        {"nodes": ["h100-2"]},
+        {"budget_override": {"max_gpus": 9}},
+        {"budget_override": {"gpu_hours": 0.01}},
+        {"budget_override": {"cards_per_node": 5}},
+    ):
+        assert (await c.patch(track_url, headers=admin, json=patch)).status_code == 422
+    res = await c.post(track_url + "/preflight", headers=admin)
+    assert res.status_code == 200, res.text
+    assert res.json()["total_cards"] == 4
+    assert res.json()["choices"][0]["node_ids"] == [2, 3]
+    with stack["factory"]() as s:
+        t = s.scalar(select(ArenaTournament).where(ArenaTournament.slug == "shape"))
+        slot = s.scalar(select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id))
+        tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+        grant = _resolve_run_grant(s, t, slot, tr)
+        assert grant["hours"] == 0.25 and grant["nodes_count"] == grant["cards_per_node"] == 2
+        tr.pool_id, tr.pinned_node_ids = None, []
+        s.add(Pool(name="another", gpu_type="H100", cluster_id=1))
+        s.flush()
+        assert _resolve_run_grant(s, t, slot, tr)["candidate_pool_ids"] == [2, 3]
+
+
+async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack):
+    from app.db.models import TargetRevision
+    from autotune_hub.public import find_track
+
+    from autotune_arena import sync
+    from autotune_arena.models import ArenaTrackSlot
+
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    base = "/api/v1/arena/tournaments"
+    hub = "/api/v1/hub/tracks/qwen-h100"
+    spring, autumn = base + "/spring", base + "/autumn"
+    slot_path = "/tracks/qwen-h100"
+
+    async def tournament(name):
+        created = await c.post(base, headers=admin, json={
+            "slug": name, "name": name.title(), "pool": "arena-h100",
+            "pin_sync_policy": "manual", "budget": {"max_gpus": 2},
+        })
+        assert created.status_code == 201, created.text
+        added = await c.post(base + "/" + name + "/tracks", headers=admin,
+                             json={"track_slug": "qwen-h100"})
+        assert added.status_code == 201, added.text
+        return added.json()
+
+    v2 = await tournament("spring")
+    with stack["factory"]() as s:
+        tr = find_track(s, "qwen-h100")
+        _fresh_reference(s, tr, 112.0)
+        s.commit()
+    v3 = await tournament("autumn")
+    assert v2["track_id"] == v3["track_id"]
+    assert v2["pinned_revision_id"] != v3["pinned_revision_id"]
+    assert v2["target_id"] == v3["target_id"]
+    assert v2["target_revision"] == v3["target_revision"]
+    assert v3["pinned_reference_value"] == 112.0
+    with stack["factory"]() as s:
+        assert len(list(s.scalars(select(TargetRevision)))) == 2  # two Tracks only
+    before = (await c.get(hub + "/publications", headers=admin)).json()
+    change = {"update":{"model_path": "/models/alternate"}}
+    url = spring + slot_path + "/edit-track"
+    dry = await c.post(url, json=change, headers=admin)
+    assert dry.status_code == 200, dry.text
+    plan = dry.json()
+    assert plan["impact"] == "breaking" and "model_path" in plan["changed_fields"]
+    assert plan["from_revision"] == v2["pinned_revision_id"]
+    assert plan["hub"]["from_revision"] == v3["pinned_revision_id"]
+    assert len(plan["hub"]["tournaments"]) == 2 and plan["reference_required"]
+    assert (await c.get(hub + "/publications", headers=admin)).json() == before
+
+    metadata = {"update":{"name": "New title", "slug":"new-qwen", "board_columns": []}}
+    check = await c.post(hub + "/changes/preview", json=metadata, headers=admin)
+    assert check.status_code == 200, check.text
+    assert check.json()["impact"] == "metadata"
+    renamed = await c.post(hub + "/changes/apply", headers=admin, json={
+        **metadata, "preview_id": check.json()["preview_id"]})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["to_revision"] == v3["pinned_revision_id"]
+    assert (await c.get(hub + "/publications", headers=admin)).json()["items"] == before["items"]
+    assert (await c.post(url + "?dry_run=false", headers=admin, json={
+        **change, "preview_id": plan["preview_id"]})).status_code == 409
+    assert (await c.post(spring + "/tracks", headers=admin,
+                         json={"track_slug":"new-qwen"})).status_code == 409
+
+    # Publish a sealed sibling, keeping both existing boards available while awaiting evidence.
+    with stack["factory"]() as s:
+        tr = find_track(s, "new-qwen")
+        assert find_track(s, "qwen-h100").id == tr.id
+        tr.benchmark_slug = "bh-qwen-h100-v4"
+        tr.benchmark_config_hash = "hash_v4"
+        tr.benchmark_id = 44
+        tr.slo = {**tr.slo, "ttft_ms": 200}
+        s.commit()
+    url = spring + slot_path + "/sync"
+    plan = (await c.post(url, headers=admin)).json()
+    assert plan["reference_required"] and plan["impact"] == "breaking"
+    with stack["factory"]() as s:
+        tr = find_track(s, "new-qwen")
+        _fresh_reference(s, tr, 124.0)
+        v4 = tr.current_revision_id
+        s.commit()
+    assert (await c.post(url, headers=admin, params={
+        "dry_run":False, "preview_id":plan["preview_id"]})).status_code == 409
+    switched = await _switch(c, admin, spring + "/tracks/new-qwen/sync")
+    assert switched["to_revision"] == v4
+    assert switched["from_revision"] == v2["pinned_revision_id"]
+    with stack["factory"]() as s:
+        autumn_slot = s.get(ArenaTrackSlot, v3["id"])
+        assert autumn_slot.pinned_revision_id == v3["pinned_revision_id"]
+        track = sync.slot_track(s, autumn_slot)
+        assert sync.dispatchable(s, autumn_slot, track)
+        saved = autumn_slot.target_revision
+        autumn_slot.target_revision = saved + 1
+        with s.no_autoflush:
+            assert not sync.dispatchable(s, autumn_slot, track)
+        autumn_slot.target_revision = saved
+        reference = s.get(BaselineMeasurement, autumn_slot.pinned_reference_measurement_id)
+        reference.benchmark_slug = "another-benchmark-with-the-same-hash"
+        with s.no_autoflush:
+            assert not sync.dispatchable(s, autumn_slot, track)
+        s.rollback()
+    # Dispatch autumn *after* the spring upgrade, against its original version.
+    host = await c.put("/api/v1/agents/hosting", headers=admin, json={
+        "cluster": 2, "api_url": "http://test/api/v1", "arena": ARENA_HOST,
+    })
+    assert host.is_success
+    assert (await c.post("/api/v1/agents", headers=alice, json=hosted("late", "1"))).is_success
+    with stack["factory"]() as s:
+        s.add(ArenaAgentCheck(agent_kind="late", agent_version="1", status="passed"))
+        s.commit()
+    assert (await c.post(autumn + "/open", headers=admin)).is_success
+    assert (await c.post(autumn + "/enrollments", headers=alice,
+                         json={"agent_kind": "late", "agent_version": "1"})).is_success
+    stack["sup"].tick()
+    with stack["factory"]() as s:
+        r = s.scalar(select(ArenaRun).where(ArenaRun.track_slot_id == v3["id"]))
+        assert r.workspace_id, r.error
+        ws = s.get(Workspace, r.workspace_id)
+        assert ws.track_revision_id == v3["pinned_revision_id"]
+        assert ws.target_revision == v3["target_revision"]
+        assert r.pinned_benchmark_hash == "hash_v1"
+    restored = await _switch(c, admin, url, revision_id=v2["pinned_revision_id"])
+    assert restored["from_revision"] == v4 and restored["to_revision"] == v2["pinned_revision_id"]
+    assert restored["reference"]["objective_value"] == 100
+    assert (await c.get(autumn, headers=admin)).json()["tracks"][0]["track_slug"] == "new-qwen"
+
+
+async def test_legacy_scoring_requires_preview_and_keeps_the_previous_board(stack):
+    from autotune_arena.models import ArenaTournament
+    c, admin = stack["client"], stack["admin"]
+    base = "/api/v1/arena/tournaments"
+    with stack["factory"]() as s:
+        s.add(ArenaTournament(slug="past", name="Past", scoring_version=1,
+                              scoring={"normalizer":"pct_gain", "failure_policy":"exclude"}))
+        s.commit()
+    url = base + "/past"
+    assert (await c.post(base, headers=admin, json={
+        "slug":"invalid", "name":"Oops", "scoring":{"failure_policy":"exclude"}
+    })).status_code == 422
+    assert (await c.patch(url, headers=admin, json={"scoring":{}})).status_code == 409
+    preview = await c.post(url + "/scoring/preview", headers=admin, json={})
+    assert preview.is_success, preview.text
+    plan = preview.json()
+    assert plan["before"]["scoring_version"] == 1 and plan["after"]["scoring_version"] == 2
+    assert plan["after"]["scoring"]["aggregator"] == "weighted_mean"
+    assert plan["after"]["scoring"]["failure_policy"] == "zero"
+    assert (await c.get(url+"/leaderboard", headers=admin)).json() == plan["before"]
+    assert (await c.post(url + "/scoring/apply", headers=admin, json={})).status_code == 409
+    payload = {"preview_id":plan["preview_id"]}
+    result = await c.post(url + "/scoring/apply", headers=admin, json=payload)
+    assert result.status_code == 200, result.text
+    assert (await c.get(url+"/leaderboard", headers=admin)).json() == plan["after"]
+    assert (await c.post(url + "/scoring/apply", headers=admin, json=payload)).status_code == 409
+    history = (await c.get(url + "/scoring/history", headers=admin)).json()
+    assert history["items"][0]["standings"] == plan["before"]
+    assert (await c.get(url+"/leaderboard?aggregator=points", headers=admin)).status_code == 422
+    query = await c.get(url + "/leaderboard?failure_policy=clamp_1x", headers=admin)
+    assert query.json()["scoring"] == {**plan["after"]["scoring"], "failure_policy": "clamp_1x"}
+    assert (await c.get(url + "/leaderboard", headers=admin)).json() == plan["after"]
+
+
+def test_arena_pool_migration_preserves_restrictions_and_legacy_scoring(tmp_path):
+    import json
+
+    url = f"sqlite:///{tmp_path / 'arena-old.sqlite'}"
+    cfg = Config()
+    cfg.set_main_option("script_location", arena_plugin.migrations)
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "arena_001")
+    eng = create_engine(url)
+    with eng.begin() as db:
+        db.exec_driver_sql("CREATE TABLE nodes (id INTEGER, name TEXT, pool_id INTEGER)")
+        db.exec_driver_sql("INSERT INTO nodes VALUES (31, 'worker-b', 4), (24, 'worker-a', 4)")
+        db.exec_driver_sql(
+            "INSERT INTO arena_tournaments "
+            "(id, name, slug, machine_pool_id, pinned_machine_names) VALUES (1,'Old','old',4,?)",
+            (json.dumps(["worker-b", "worker-a"]),),
+        )
+        db.exec_driver_sql(
+            "INSERT INTO arena_track_slots (id, tournament_id, track_slug, pinned_machine_names) "
+            "VALUES (1,1,'old-track',?)", (json.dumps(["worker-a"]),),
+        )
+    command.upgrade(cfg, "head")
+    with eng.connect() as db:
+        pool, pins, version = db.exec_driver_sql(
+            "SELECT pool_id, pinned_node_ids, scoring_version FROM arena_tournaments"
+        ).one()
+        assert (pool, json.loads(pins), version) == (4, [31, 24], 1)
+        assert json.loads(db.exec_driver_sql(
+            "SELECT pinned_node_ids FROM arena_track_slots"
+        ).scalar_one()) == [24]
+    command.downgrade(cfg, "arena_001")
+    with eng.begin() as db:
+        assert json.loads(db.exec_driver_sql(
+            "SELECT pinned_machine_names FROM arena_tournaments"
+        ).scalar_one()) == ["worker-b", "worker-a"]
+        db.exec_driver_sql("DELETE FROM nodes WHERE id = 31")
+    with pytest.raises(ValueError, match="unresolved node pins"):
+        command.upgrade(cfg, "head")
+    eng.dispose()

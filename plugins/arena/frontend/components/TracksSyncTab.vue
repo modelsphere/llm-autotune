@@ -3,7 +3,7 @@
  *  baseline init), create Tournament-native tracks, edit Track gates/floors
  *  with dry-run preview, Pin & Sync evolution, and Resource Pool Preflight. */
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import {
   apiErrorText,
   useI18n,
@@ -24,7 +24,8 @@ const emit = defineEmits<{
   changed: []
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const zh = computed(() => locale.value === 'zh')
 
 // -- Adopt Track dialog ------------------------------------------------------
 const showAdopt = ref(false)
@@ -68,13 +69,18 @@ const syncBusy = ref(false)
 const syncSlot = ref<ArenaTrackSlot | null>(null)
 const syncPreview = ref<SyncPreview | null>(null)
 
-async function openSync(slot: ArenaTrackSlot) {
+const selectedRevision = ref('')
+const versions = computed(() => [...new Set((syncSlot.value?.binding_history ?? [])
+  .map(row => row.revision_id).filter(key => key && key !== syncSlot.value?.live_revision_id))])
+
+async function openSync(slot: ArenaTrackSlot, revision = '') {
+  selectedRevision.value = revision
   syncSlot.value = slot
   syncPreview.value = null
   syncOpen.value = true
   syncBusy.value = true
   try {
-    syncPreview.value = await arenaApi.syncTrack(props.tournament.slug, slot.track_slug, true)
+    syncPreview.value = await arenaApi.syncTrack(props.tournament.slug, slot.track_slug, true, revision || undefined)
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.tracks.syncFailed')))
   } finally {
@@ -104,7 +110,8 @@ async function applySync() {
   }
   syncBusy.value = true
   try {
-    await arenaApi.syncTrack(props.tournament.slug, syncSlot.value.track_slug, false)
+    await arenaApi.syncTrack(props.tournament.slug, syncSlot.value.track_slug, false,
+      selectedRevision.value || undefined, syncPreview.value.preview_id)
     syncOpen.value = false
     emit('changed')
     ElMessage.success(t('arena.tracks.synced'))
@@ -122,30 +129,37 @@ const editSlot = ref<ArenaTrackSlot | null>(null)
 const editPreview = ref<SyncPreview | null>(null)
 const editForm = reactive({
   name: '',
-  ttft_ms: null as number | null,
-  min_request_output_tps: null as number | null,
+  ttft_ms: 0,
+  ttft_percentile: 'p50',
+  min_request_output_tps: 0,
   quality_floors_json: '',
 })
+
+watch(editForm, () => { editPreview.value = null })
 
 function openEdit(slot: ArenaTrackSlot) {
   editSlot.value = slot
   editPreview.value = null
   editForm.name = slot.track_name || ''
-  editForm.ttft_ms = null
-  editForm.min_request_output_tps = null
+  editForm.ttft_ms = slot.live_slo?.ttft_ms ?? 0
+  editForm.ttft_percentile = slot.live_slo?.ttft_percentile ?? 'p50'
+  editForm.min_request_output_tps = slot.live_slo?.min_request_output_tps ?? 0
   editForm.quality_floors_json = ''
   editOpen.value = true
 }
 
 function buildEditBody(): Record<string, unknown> {
-  const body: Record<string, unknown> = {}
-  if (editForm.name.trim()) body.update = { name: editForm.name.trim() }
-  const gate: Record<string, unknown> = {}
-  if (editForm.ttft_ms != null) gate.ttft_ms = editForm.ttft_ms
-  if (editForm.min_request_output_tps != null) {
-    gate.min_request_output_tps = editForm.min_request_output_tps
+  const body: Record<string, unknown> = { expected_sequence: editSlot.value?.live_write_sequence }
+  if (editForm.name.trim() && editForm.name.trim() !== editSlot.value?.track_name) {
+    body.update = { name: editForm.name.trim() }
   }
-  if (Object.keys(gate).length) body.gate = { gate, confirm: true }
+  const current = editSlot.value?.live_slo
+  const { ttft_ms, ttft_percentile, min_request_output_tps } = editForm
+  if (ttft_ms !== (current?.ttft_ms ?? 0) ||
+      ttft_percentile !== (current?.ttft_percentile ?? 'p50') ||
+      min_request_output_tps !== (current?.min_request_output_tps ?? 0)) {
+    body.gate = { gate: { ttft_ms, ttft_percentile, min_request_output_tps }, confirm: true }
+  }
   if (editForm.quality_floors_json.trim()) {
     body.redlines = { floors: JSON.parse(editForm.quality_floors_json) }
   }
@@ -172,6 +186,7 @@ async function runEditPreview(dryRun: boolean) {
   editBusy.value = true
   try {
     const body = buildEditBody()
+    if (!dryRun) body.preview_id = editPreview.value?.preview_id
     const res = await arenaApi.editHubTrack(
       props.tournament.slug,
       editSlot.value.track_slug,
@@ -238,7 +253,8 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           <div class="mono"><b>{{ row.track_slug }}</b></div>
           <div class="muted small">{{ row.track_name }}</div>
           <div v-if="row.ranking_metric" class="mono small">
-            {{ row.ranking_metric }}
+            <span v-if="row.objective?.name">{{ row.objective.name }} · {{ row.objective.unit }}</span>
+            <div>{{ row.ranking_metric }}</div>
             <el-tag v-if="row.metric_categories?.[row.ranking_metric]" size="small">
               {{ t(`arena.tracks.${row.metric_categories[row.ranking_metric]}`) }}
             </el-tag>
@@ -358,6 +374,11 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
       :title="`${t('arena.tracks.syncTitle')} · ${syncSlot?.track_slug ?? ''}`"
       width="580px"
     >
+      <el-select v-if="syncSlot && versions.length" v-model="selectedRevision" class="mb"
+        :disabled="syncBusy" @change="(id: string) => syncSlot && openSync(syncSlot, id)">
+        <el-option value="" :label="(zh ? '当前发布版本' : 'Current publication') + ' · ' + syncSlot.live_revision_id" />
+        <el-option v-for="rev in versions" :key="rev" :value="rev" :label="(zh ? '历史版本' : 'Previous') + ' · ' + rev" />
+      </el-select>
       <el-skeleton v-if="syncBusy && !syncPreview" :rows="4" animated />
       <template v-else-if="syncPreview">
         <div class="sync-summary">
@@ -373,6 +394,16 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           {{ t('arena.tracks.affectedRuns', { n: syncPreview.affected_runs }) }} ·
           {{ t('arena.tracks.scheduledReruns', { n: syncPreview.scheduled_reruns }) }}
         </p>
+        <div class="small mb">
+          {{ zh ? '重判' : 'Rejudge' }} {{ syncPreview.rejudge_ids.length }} ·
+          {{ zh ? '证据不足' : 'Missing evidence' }} {{ syncPreview.missing_evidence_ids.length }} ·
+          {{ zh ? '保留原成绩和任务' : 'Keep previous results and runs' }} {{ syncPreview.retain_ids.length }} ·
+          {{ zh ? '调整未启动预约' : 'Reassign reservations' }} {{ syncPreview.reassign_ids.length }}
+          <p v-if="syncPreview.remeasure_config_ids.length">
+            {{ zh ? '可另行复测的 Config' : 'Configs available for separate remeasurement' }}
+            {{ syncPreview.remeasure_config_ids.join(', ') }}
+          </p>
+        </div>
         <el-alert v-if="syncPreview.reference_required" type="warning" :closable="false"
           :title="t('arena.tracks.referenceRequired')" />
         <ul v-if="syncPreview.reasons.length" class="reasons">
@@ -398,16 +429,26 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
       :title="`${t('arena.tracks.editTitle')} · ${editSlot?.track_slug ?? ''}`"
       width="560px"
     >
+      <el-alert v-if="editSlot" :closable="false" type="info" class="mb">
+        {{ zh ? '正在编辑 Hub 当前版本' : 'Editing the current Hub revision' }}
+        {{ editSlot.live_revision_id }} · {{ zh ? '本场锁定' : 'Tournament pin' }}
+        {{ editSlot.pinned_revision_id }}
+      </el-alert>
       <el-form label-position="top">
         <el-form-item :label="t('arena.tournament.name')">
           <el-input v-model="editForm.name" />
         </el-form-item>
         <div class="grid-2">
+          <el-form-item :label="zh ? 'TTFT 统计口径' : 'TTFT statistic'">
+            <el-select v-model="editForm.ttft_percentile">
+              <el-option v-for="opt in ['mean', 'p50', 'p90', 'p99']" :key="opt" :value="opt" :label="opt" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="TTFT Gate (ms)">
-            <el-input-number v-model="editForm.ttft_ms" :min="1" style="width: 100%" />
+            <el-input-number v-model="editForm.ttft_ms" :min="0" style="width: 100%" />
           </el-form-item>
           <el-form-item label="Min Output TPS">
-            <el-input-number v-model="editForm.min_request_output_tps" :min="1" style="width: 100%" />
+            <el-input-number v-model="editForm.min_request_output_tps" :min="0" style="width: 100%" />
           </el-form-item>
         </div>
         <el-form-item :label="t('arena.tracks.qualityFloorsJson')">
@@ -423,14 +464,23 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         :type="impactTag(editPreview.impact)"
         :closable="false"
         class="mb"
-        :title="`Dry-run impact: ${editPreview.impact.toUpperCase()} — affected: ${editPreview.affected_runs}, reruns: ${editPreview.scheduled_reruns}`"
-      />
+        :title="(zh ? '本场' : 'This tournament') + ' · ' + editPreview.impact.toUpperCase()"
+      >
+        <p>Hub {{ editPreview.hub?.from_revision }} · {{ editPreview.hub?.impact }}</p>
+        <div v-for="item in editPreview.hub?.tournaments" :key="item.tournament">
+          {{ item.tournament }} · {{ item.from_revision }} · {{ item.impact }}
+        </div>
+        <p>{{ editPreview.changed_fields.join(', ') }}</p>
+        <p>{{ zh ? '影响任务' : 'Affected runs' }} {{ editPreview.affected_runs }} ·
+          {{ zh ? '重新调优' : 'Retune' }} {{ editPreview.scheduled_reruns }}</p>
+        <span v-if="editPreview.impact === 'breaking'">{{ zh ? '发布后需单独确认本场切换。' : 'Confirm the switch separately after publication.' }}</span>
+      </el-alert>
       <template #footer>
         <el-button @click="editOpen = false">{{ t('common.cancel') }}</el-button>
         <el-button :loading="editBusy" @click="runEditPreview(true)">
           {{ t('arena.tracks.previewImpact') }}
         </el-button>
-        <el-button type="primary" :loading="editBusy" @click="runEditPreview(false)">
+        <el-button type="primary" :disabled="!editPreview" :loading="editBusy" @click="runEditPreview(false)">
           {{ t('arena.tracks.applyEdit') }}
         </el-button>
       </template>

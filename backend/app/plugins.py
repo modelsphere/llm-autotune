@@ -184,6 +184,10 @@ class Plugin:
         default_factory=dict
     )
     track_targets: Callable[[Session, str], dict[str, Any] | None] | None = None
+    # A versioned publisher resolves the actual target and resource scope.
+    track_binding: Callable[[Session, str], dict[str, Any] | None] | None = None
+    # Consumers can report the impact on their own live bindings without a reverse dependency.
+    track_impact: Callable[[Session, int, dict[str, Any]], list[dict]] | None = None
     handoff_destinations: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
 
     @property
@@ -269,7 +273,7 @@ def _in_dependency_order(plugins: list[Plugin]) -> list[Plugin]:
 
 
 def configured_names() -> list[str]:
-    return [n.strip() for n in get_settings().plugins.split(",") if n.strip()]
+    return get_settings().plugins.replace(",", " ").split()
 
 
 @lru_cache

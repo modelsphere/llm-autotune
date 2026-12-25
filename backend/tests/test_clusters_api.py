@@ -10,8 +10,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.auth import create_token
 from app.core.secrets import decrypt_secret
 from app.db.base import Base, get_async_session
-from app.db.models import Cluster, Machine, User
+from app.db.models import Cluster, Node, User
 from app.main import app
+from tests.resources import resource_pool
 
 _counter = count()
 
@@ -70,7 +71,7 @@ async def _add(client, name="gpu-cluster-a", **over) -> dict:
         "node_host": "198.51.100.10",
         **over,
     }
-    return (await client.post("/api/clusters", json=body)).json()
+    return (await client.post("/api/v1/clusters", json=body)).json()
 
 
 async def test_create_stores_encrypted_and_never_returns_the_kubeconfig(client):
@@ -85,7 +86,7 @@ async def test_create_stores_encrypted_and_never_returns_the_kubeconfig(client):
         assert "super-secret-token" not in row.kubeconfig_enc
         assert decrypt_secret(row.kubeconfig_enc) == KUBECONFIG
 
-    listed = (await client.get("/api/clusters")).json()
+    listed = (await client.get("/api/v1/clusters")).json()
     assert [c["name"] for c in listed] == ["gpu-cluster-a"]
     assert all("kubeconfig" not in c for c in listed)
 
@@ -96,7 +97,7 @@ async def test_update_with_empty_kubeconfig_keeps_the_stored_one(client):
         "name": "gpu-cluster-a", "kubeconfig": "", "namespace": "gpu-test",
         "workload_kind": "deployment",
     }
-    edited = (await client.put(f"/api/clusters/{created['id']}", json=body)).json()
+    edited = (await client.put(f"/api/v1/clusters/{created['id']}", json=body)).json()
     assert edited["has_kubeconfig"] is True
     async with client.factory() as session:
         stored = decrypt_secret((await session.get(Cluster, created["id"])).kubeconfig_enc)
@@ -109,21 +110,30 @@ async def test_update_with_a_new_kubeconfig_rotates_it(client):
         "name": "gpu-cluster-a", "kubeconfig": KUBECONFIG.replace("super-secret", "rotated"),
         "namespace": "gpu-test", "workload_kind": "deployment",
     }
-    await client.put(f"/api/clusters/{created['id']}", json=body)
+    await client.put(f"/api/v1/clusters/{created['id']}", json=body)
     async with client.factory() as session:
         stored = decrypt_secret((await session.get(Cluster, created["id"])).kubeconfig_enc)
     assert "rotated" in stored
 
 
+async def _pool(client, cid, name):
+    created = await client.post("/api/v1/pools", json={
+        "name": name, "cluster_id": cid, "gpu_type": "B300",
+    })
+    assert created.status_code == 201, created.text
+    return created.json()
+
+
 async def test_machine_carries_its_cluster(client):
     created = await _add(client)
-    body = {"name": "gpu-slice", "host": "k8s", "driver": "", "cluster_id": created["id"],
+    pool = await _pool(client, created["id"], "pool")
+    body = {"name": "gpu-slice", "host": "k8s", "pool_id": pool["pool_id"],
             "gpu_count": 8}
-    machine = (await client.post("/api/machines", json=body)).json()
+    machine = (await client.post("/api/v1/nodes", json=body)).json()
     assert machine["cluster_id"] == created["id"]
     assert machine["cluster_name"] == "gpu-cluster-a"
 
-    listed = (await client.get("/api/machines")).json()
+    listed = (await client.get("/api/v1/nodes")).json()["items"]
     assert listed[0]["cluster_name"] == "gpu-cluster-a"
 
 
@@ -132,37 +142,54 @@ async def test_a_k8s_machine_says_how_its_runs_launch(client):
     kind, or the platform default's for a k8s machine with no cluster."""
     created = await _add(client)
     async with client.factory() as session:
-        session.add(Machine(name="on-cluster", host="k8s", driver="k8s",
-                            cluster_id=created["id"], gpu_count=8))
-        session.add(Machine(name="on-default", host="k8s", driver="k8s", gpu_count=8))
-        session.add(Machine(name="by-ssh", host="10.0.0.1", gpu_count=8))
+        session.add(
+            Node(
+                pool=resource_pool("H100", name="on-cluster", cluster_id=created["id"]),
+                name="on-cluster",
+                host="k8s",
+                gpu_count=8,
+            )
+        )
+        session.add(
+            Node(
+                pool=resource_pool(driver="k8s", name="on-default"),
+                name="on-default",
+                host="k8s",
+                gpu_count=8,
+            )
+        )
+        session.add(Node(pool=resource_pool(), name="by-ssh", host="10.0.0.1", gpu_count=8))
         await session.commit()
-    listed = {m["name"]: m["launch_kind"] for m in (await client.get("/api/machines")).json()}
+    listed = {
+        m["name"]: m["launch_kind"] for m in (await client.get("/api/v1/nodes")).json()["items"]
+    }
     assert listed == {"on-cluster": "deployment", "on-default": "llmservice",
                       "by-ssh": "ssh_docker"}
 
 
 async def test_delete_refused_while_a_machine_names_the_cluster(client):
     created = await _add(client)
+    pool = await _pool(client, created["id"], "pool")
     await client.post(
-        "/api/machines",
-        json={"name": "gpu-slice", "host": "k8s", "cluster_id": created["id"], "gpu_count": 8},
+        "/api/v1/nodes",
+        json={"name": "gpu-slice", "host": "k8s", "pool_id": pool["pool_id"], "gpu_count": 8},
     )
-    refused = await client.delete(f"/api/clusters/{created['id']}")
+    refused = await client.delete(f"/api/v1/clusters/{created['id']}")
     assert refused.status_code == 409
-    assert "still name it" in refused.json()["detail"]
+    assert "still belong to it" in refused.json()["error"]["message"]
 
-    await client.delete("/api/machines/1")
-    assert (await client.delete(f"/api/clusters/{created['id']}")).status_code == 200
+    assert (await client.delete("/api/v1/nodes/1")).status_code == 200
+    assert (await client.delete("/api/v1/pools/pool")).status_code == 200
+    assert (await client.delete(f"/api/v1/clusters/{created['id']}")).status_code == 200
 
 
 async def test_public_endpoint_configuration_round_trips_on_create_and_edit(client):
     created = await _add(client, service_nodeport=31080)
     assert created["node_host"] == "198.51.100.10"
     assert created["service_nodeport"] == 31080
-    listed = (await client.get("/api/clusters")).json()[0]
+    listed = (await client.get("/api/v1/clusters")).json()[0]
     # The edit form sends these fields back while keeping the stored credential.
-    response = await client.put(f"/api/clusters/{created['id']}", json={
+    response = await client.put(f"/api/v1/clusters/{created['id']}", json={
         "name": listed["name"], "namespace": listed["namespace"],
         "node_host": listed["node_host"], "service_nodeport": listed["service_nodeport"],
         "kubeconfig": "", "notes": "edited",
@@ -185,29 +212,31 @@ async def test_public_endpoint_configuration_round_trips_on_create_and_edit(clie
 
 async def test_probe_reports_unavailable_without_touching_a_cluster(client):
     created = await _add(client, api_mode="unavailable")
-    resp = await client.post(f"/api/clusters/{created['id']}/probe")
+    resp = await client.post(f"/api/v1/clusters/{created['id']}/probe")
     assert resp.status_code == 200
     probe = resp.json()["probe"]
     assert probe["reachable"] is False
     assert any("unavailable" in w for w in probe["warnings"])
     # The result is stored so the page need not re-probe on every load.
-    assert (await client.get("/api/clusters")).json()[0]["last_probe"]["api_mode"] == "unavailable"
+    assert (await client.get("/api/v1/clusters")).json()[0]["last_probe"][
+        "api_mode"
+    ] == "unavailable"
 
 
 async def test_a_group_may_not_span_two_clusters(client):
     a = await _add(client, name="cluster-a")
     b = await _add(client, name="cluster-b")
     for name, cid in (("m-a", a["id"]), ("m-b", b["id"])):
-        await client.post(
-            "/api/machines",
-            json={"name": name, "host": "10.0.0.1", "gpu_type": "B300", "cluster_id": cid,
-                  "gpu_count": 8},
-        )
-    resp = await client.post(
-        "/api/machine-groups", json={"name": "gang", "members": ["m-a", "m-b"]}
-    )
+        pool = await _pool(client, cid, name)
+        reg = await client.post("/api/v1/nodes", json={
+            "name": name, "host": "10.0.0.1", "pool_id": pool["pool_id"], "gpu_count": 8,
+        })
+        assert reg.status_code == 201, reg.text
+    resp = await client.patch("/api/v1/pools/m-a", json={
+        "gang_groups": [{"name": "gang", "nodes": ["m-a", "m-b"]}],
+    })
     assert resp.status_code == 422
-    assert "one cluster" in resp.json()["detail"]
+    assert "not in this pool" in resp.json()["error"]["message"]
 
 
 async def test_create_requires_admin(client):
@@ -216,45 +245,42 @@ async def test_create_requires_admin(client):
         await session.commit()
         token = create_token(await session.get(User, 2))
     resp = await client.post(
-        "/api/clusters",
+        "/api/v1/clusters",
         json={"name": "nope", "kubeconfig": KUBECONFIG},
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 403
 
 
-async def test_a_machine_row_defaults_to_the_default_cluster(client):
-    """cluster_id is optional: an ssh machine (and every machine that predates
-    clusters) has no cluster and is served by the default settings."""
-    machine = (
-        await client.post("/api/machines", json={"name": "node-1", "host": "10.0.0.1",
-                                                 "gpu_count": 8})
-    ).json()
-    assert machine["cluster_id"] is None
-    assert machine["cluster_name"] == ""
-    assert machine["launch_kind"] == "ssh_docker"
-
+async def test_an_unbound_node_has_no_implicit_cluster(client):
+    refused = await client.post("/api/v1/nodes", json={
+        "name": "node-1", "host": "10.0.0.1", "gpu_count": 8,
+    })
+    assert refused.status_code == 422
+    assert refused.json()["error"]["problems"][0]["path"] == "/pool_id"
     async with client.factory() as session:
-        assert (await session.get(Machine, 1)).cluster_id is None
+        assert (await session.get(Node, 1)) is None
 
 
 async def test_only_an_admin_adds_edits_or_removes_machines(client):
     async with client.factory() as session:
         session.add(User(id=2, username="bob", password_hash="x", role="user"))
-        session.add(Machine(id=5, name="box", host="10.0.0.1", gpu_count=8))
+        session.add(Node(pool=resource_pool(), id=5, name="box", host="10.0.0.1", gpu_count=8))
         await session.commit()
         bob = {"Authorization": f"Bearer {create_token(await session.get(User, 2))}"}
     body = {"name": "mine", "host": "10.0.0.2", "gpu_count": 8}
-    assert (await client.post("/api/machines", json=body, headers=bob)).status_code == 403
-    assert (await client.put("/api/machines/5", json=body, headers=bob)).status_code == 403
-    assert (await client.delete("/api/machines/5", headers=bob)).status_code == 403
+    assert (await client.post("/api/v1/nodes", json=body, headers=bob)).status_code == 403
+    assert (await client.patch("/api/v1/nodes/5", json=body, headers=bob)).status_code == 403
+    assert (await client.delete("/api/v1/nodes/5", headers=bob)).status_code == 403
     group = {"name": "g", "members": ["box"]}
-    assert (await client.post("/api/machine-groups", json=group, headers=bob)).status_code == 403
+    assert (await client.post("/api/v1/pools", json=group, headers=bob)).status_code == 403
     # Leasing registers a machine the first time: that part is admin work too.
     lease = {"name": "new-box", "host": "10.0.0.3"}
-    assert (await client.post("/api/machines/lease", json=lease, headers=bob)).status_code == 403
+    assert (
+        await client.post("/api/v1/nodes/box/lease", json=lease, headers=bob)
+    ).status_code == 403
     # Everyone still sees them.
-    assert (await client.get("/api/machines", headers=bob)).status_code == 200
+    assert (await client.get("/api/v1/nodes", headers=bob)).status_code == 200
 
 
 async def _cluster_with_a_live_run(client, *, teardown_pending=False, status="serving"):
@@ -262,13 +288,20 @@ async def _cluster_with_a_live_run(client, *, teardown_pending=False, status="se
 
     created = await _add(client)
     async with client.factory() as session:
-        session.add(Machine(id=9, name="pool", host="", driver="k8s",
-                            cluster_id=created["id"], gpu_count=8))
+        session.add(
+            Node(
+                pool=resource_pool("H100", name="pool", cluster_id=created["id"]),
+                id=9,
+                name="pool",
+                host="",
+                gpu_count=8,
+            )
+        )
         session.add(Campaign(id=3, owner_id=1, name="night", engine="sglang", image="img",
                              model_path="/m", served_model_name="m", search_space={},
                              objective={}))
         session.add(Candidate(id=1, campaign_id=3, config={}, config_hash="h"))
-        session.add(Run(id=11, campaign_id=3, candidate_id=1, machine_id=9, status=status,
+        session.add(Run(id=11, campaign_id=3, candidate_id=1, node_id=9, status=status,
                         teardown_pending=teardown_pending))
         await session.commit()
     return created
@@ -278,18 +311,18 @@ async def test_kind_or_namespace_cannot_change_under_live_runs(client):
     created = await _cluster_with_a_live_run(client)
     body = {"name": "gpu-cluster-a", "kubeconfig": "", "namespace": "gpu-test",
             "workload_kind": "llmservice"}
-    resp = await client.put(f"/api/clusters/{created['id']}", json=body)
+    resp = await client.put(f"/api/v1/clusters/{created['id']}", json=body)
     assert resp.status_code == 409
-    detail = resp.json()["detail"]
+    detail = resp.json()["error"]["details"]
     assert detail["fields"] == ["workload_kind"]
-    runs = [(r["id"], r["campaign"], r["machine"]) for r in detail["runs"]]
+    runs = [(r["id"], r["campaign"], r["node"]) for r in detail["runs"]]
     assert runs == [(11, "night", "pool")]
-    live = (await client.get(f"/api/clusters/{created['id']}/live")).json()
+    live = (await client.get(f"/api/v1/clusters/{created['id']}/live")).json()
     assert [r["id"] for r in live["runs"]] == [11]
 
     # Anything else may change.
     same = {**body, "workload_kind": "deployment", "notes": "re-labelled"}
-    assert (await client.put(f"/api/clusters/{created['id']}", json=same)).status_code == 200
+    assert (await client.put(f"/api/v1/clusters/{created['id']}", json=same)).status_code == 200
 
 
 async def test_a_jobs_run_counts_as_live_work(client):
@@ -302,8 +335,15 @@ async def test_a_jobs_run_counts_as_live_work(client):
 
     created = await _add(client)
     async with client.factory() as session:
-        session.add(Machine(id=9, name="pool", host="", driver="k8s",
-                            cluster_id=created["id"], gpu_count=8))
+        session.add(
+            Node(
+                pool=resource_pool("H100", name="pool", cluster_id=created["id"]),
+                id=9,
+                name="pool",
+                host="",
+                gpu_count=8,
+            )
+        )
         await session.flush()
 
         def job(s):
@@ -311,17 +351,17 @@ async def test_a_jobs_run_counts_as_live_work(client):
                                  engine_args={})
             config = ledger_configs.record(s, recipe, {}, model="m", origin_kind="recipe")
             return job_book.create_job(s, config=config, benchmark_slug="b",
-                                       machine_names=["pool"], model_path="/m",
+                                       node_ids=[9], model_path="/m",
                                        actor="alice", origin_kind="api").id
 
         job_id = await session.run_sync(job)
-        session.add(Run(id=12, job_id=job_id, machine_id=9, status="serving"))
+        session.add(Run(id=12, job_id=job_id, node_id=9, status="serving"))
         await session.commit()
     body = {"name": "gpu-cluster-a", "kubeconfig": "", "namespace": "elsewhere",
             "workload_kind": "deployment"}
-    resp = await client.put(f"/api/clusters/{created['id']}", json=body)
+    resp = await client.put(f"/api/v1/clusters/{created['id']}", json=body)
     assert resp.status_code == 409, resp.text
-    runs = [(r["id"], r["job_id"], r["campaign"]) for r in resp.json()["detail"]["runs"]]
+    runs = [(r["id"], r["job_id"], r["campaign"]) for r in resp.json()["error"]["details"]["runs"]]
     assert runs == [(12, job_id, f"job {job_id}")]
 
 
@@ -329,9 +369,9 @@ async def test_a_run_still_tearing_down_counts_as_live(client):
     created = await _cluster_with_a_live_run(client, status="failed", teardown_pending=True)
     body = {"name": "gpu-cluster-a", "kubeconfig": "", "namespace": "other",
             "workload_kind": "deployment"}
-    resp = await client.put(f"/api/clusters/{created['id']}", json=body)
+    resp = await client.put(f"/api/v1/clusters/{created['id']}", json=body)
     assert resp.status_code == 409
-    assert resp.json()["detail"]["runs"][0]["teardown_pending"] is True
+    assert resp.json()["error"]["details"]["runs"][0]["teardown_pending"] is True
 
 
 async def test_an_edit_keeps_what_the_form_does_not_send(client):
@@ -345,7 +385,7 @@ async def test_an_edit_keeps_what_the_form_does_not_send(client):
         await session.commit()
     form = {"name": "local", "kubeconfig": "", "namespace": "runs",
             "workload_kind": "llmservice", "endpoint": "dns", "notes": "edited"}
-    resp = await client.put("/api/clusters/9", json=form)
+    resp = await client.put("/api/v1/clusters/9", json=form)
     assert resp.status_code == 200, resp.text
     async with client.factory() as session:
         row = await session.get(Cluster, 9)
@@ -357,11 +397,11 @@ async def test_a_chart_repo_llm_operator_would_refuse_is_refused(client):
     """llm-operator accepts only https:// and oci:// chart repositories; an
     http:// one saved, and every run then failed at launch with a bare 422."""
     body = {"name": "plain", "kubeconfig": KUBECONFIG, "chart_repo": "http://charts.local"}
-    resp = await client.post("/api/clusters", json=body)
+    resp = await client.post("/api/v1/clusters", json=body)
     assert resp.status_code == 422
     assert "https:// or oci://" in resp.text
     for repo in ("https://charts.example.com", "oci://registry.example/charts", ""):
-        assert (await client.post("/api/clusters", json={**body, "name": f"ok{len(repo)}",
+        assert (await client.post("/api/v1/clusters", json={**body, "name": f"ok{len(repo)}",
                                                          "chart_repo": repo})).status_code == 201
 
 
@@ -373,7 +413,7 @@ async def test_the_scheduler_and_card_request_name_round_trip(client):
         "workload_kind": "llmservice", "gpu_resource": "huawei.com/npu",
         "scheduler_name": "volcano", "gpu_request_resource": "volcano.sh/Ascend910B4-1",
     }
-    edited = (await client.put(f"/api/clusters/{created['id']}", json=body)).json()
+    edited = (await client.put(f"/api/v1/clusters/{created['id']}", json=body)).json()
     assert edited["scheduler_name"] == "volcano"
     assert edited["gpu_request_resource"] == "volcano.sh/Ascend910B4-1"
 
@@ -393,7 +433,7 @@ async def test_pod_keys_round_trip_one_per_line_and_bad_ones_are_refused(client)
         "pod_labels": " example.com/pool = whole-card-pool ",
         "pod_annotations": "hami.io/resource-pool=whole-card-pool, hami.io/compute-mode=whole",
     }
-    edited = (await client.put(f"/api/clusters/{created['id']}", json=body)).json()
+    edited = (await client.put(f"/api/v1/clusters/{created['id']}", json=body)).json()
     assert edited["pod_labels"] == "example.com/pool=whole-card-pool"
     assert edited["pod_annotations"] == (
         "hami.io/resource-pool=whole-card-pool\nhami.io/compute-mode=whole")
@@ -404,10 +444,10 @@ async def test_pod_keys_round_trip_one_per_line_and_bad_ones_are_refused(client)
         ("pod_labels", "autotune.modelsphere.dev/run=1", "AutoTune sets"),
         ("pod_annotations", "Bad_Prefix/x=1", "DNS subdomain"),
     ):
-        resp = await client.put(f"/api/clusters/{created['id']}", json={**body, field: bad})
+        resp = await client.put(f"/api/v1/clusters/{created['id']}", json={**body, field: bad})
         assert resp.status_code == 422 and why in resp.text, (field, bad, resp.text)
     # An annotation's value is free text.
-    ok = await client.put(f"/api/clusters/{created['id']}",
+    ok = await client.put(f"/api/v1/clusters/{created['id']}",
                           json={**body, "pod_annotations": "note=any text: a/b c"})
     assert ok.status_code == 200
 

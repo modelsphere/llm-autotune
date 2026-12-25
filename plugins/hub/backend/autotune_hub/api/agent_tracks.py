@@ -32,6 +32,7 @@ from autotune_hub.agent import run_id_for_submission, track_platform
 from autotune_hub.api.tracks import _rank_rules
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineTrack
 from autotune_hub.pair import pair_of
+from autotune_hub.publications import find_track
 
 router = APIRouter(prefix="/agent/v1", tags=["agent"])
 
@@ -101,9 +102,7 @@ def _error(code: int, error: str, **extra: Any) -> HTTPException:
 
 
 async def _track_or_404(session: AsyncSession, slug: str) -> BaselineTrack:
-    track = (
-        await session.execute(select(BaselineTrack).where(BaselineTrack.slug == slug))
-    ).scalar_one_or_none()
+    track = await session.run_sync(lambda db: find_track(db, slug))
     if track is None:
         raise _error(status.HTTP_404_NOT_FOUND, "no_such_track", slug=slug)
     return track

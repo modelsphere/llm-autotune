@@ -37,6 +37,11 @@ class FakeBinder:
     regated: list[tuple[str, int, dict]] = []
     regate_hash = "beef9999"
 
+    @staticmethod
+    def prepare_template(document):
+        # The price fixture replays native, pre-manifest Hub measurements.
+        return document, {}
+
     def __init__(self, client=None):
         pass
 

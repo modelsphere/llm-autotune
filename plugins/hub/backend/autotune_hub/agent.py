@@ -117,18 +117,27 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
             r.get("module") or r.get("module_name") for r in measurement.module_reports or []
             if isinstance(r, dict) and board.is_bfcl(r)
         }
-        stale = bool(bfcl_keys and track and (
-            board.benchmark_slug_differs(
-                measurement, track.benchmark_slug, track.benchmark_origins,
+        stale = bool(
+            bfcl_keys
+            and track
+            and (
+                board.benchmark_slug_differs(
+                    measurement,
+                    track.benchmark_slug,
+                    track.benchmark_origins,
+                )
+                or board.stale_benchmark(
+                    measurement,
+                    track.benchmark_config_hash,
+                    track.benchmark_config_hashes,
+                    track.measurement_batch or 0,
+                )
             )
-            or board.stale_benchmark(
-                measurement, track.benchmark_config_hash, track.benchmark_config_hashes,
-            )
-        ))
+        )
         if stale:
             # Results and board cells must use the stale scan's frozen bounds.
             floors = {k: v for k, v in floors.items() if k.partition(".")[0] not in bfcl_keys}
-        elif bfcl_keys:
+        elif bfcl_keys or any(r.get("measurement") for r in measurement.module_reports or []):
             measurement = board.rejudge_bfcl(
                 measurement, floors, track.metric_rules if track else {},
             )
@@ -205,6 +214,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         overlay.platform = track_platform(track)
         overlay.gate = Gate.from_dict(track.slo) if track.slo else None
         overlay.quality_floors = floors
+        overlay.metric_rules = track.metric_rules if not (measurement and stale) else {}
         if track.ranking_metric:
             overlay.ranking_metric = track.ranking_metric
         overlay.group = track_group(track)

@@ -172,7 +172,8 @@ def gang_reject_reason(
 
 
 def _plausible_gangs(
-    db: Session, sub: BaselineSubmission, wanted: int
+    db: Session, sub: BaselineSubmission, wanted: int, *,
+    blocked: set[int] | frozenset[int] = frozenset(), eligible=None,
 ) -> list[tuple[Pool, str, list[Node]]]:
     track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
     if track is not None and track.pool_id:
@@ -190,7 +191,7 @@ def _plausible_gangs(
         if sub.gpu_type and pool.gpu_type != sub.gpu_type:
             continue
         for gname, members in resolve_gang_candidates(
-            db, pool, nodes_count=wanted, pinned_node_ids=pinned
+            db, pool, nodes_count=wanted, pinned_node_ids=pinned, blocked=blocked, eligible=eligible
         ):
             if len(members) == wanted:
                 out.append((pool, gname, members))
@@ -397,18 +398,26 @@ class BaselineHubController:
         if isinstance(shape, str):
             return None
         wanted, per_node = shape
-        for pool, gname, members in _plausible_gangs(db, sub, wanted):
+        track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
+
+        def eligible(node: Node) -> bool:
+            if machine_unusable(db, sub, node, per_node, weights_too=False) is not None:
+                return False
+            if weights.refresh_if_stale(db, track, node):
+                if busy is not None:
+                    busy.add(node.id)
+                return False
+            return weights.blocker(db, track, node) is None
+
+        for pool, gname, members in _plausible_gangs(
+            db, sub, wanted, blocked=blocked, eligible=eligible
+        ):
             if any(m.id in blocked for m in members) or gang_reject_reason(
                 db, sub, members, wanted, per_node
             ) is not None:
                 if busy is not None and not any(
                     machine_unusable(db, sub, m, per_node) for m in members
                 ):
-                    busy.update(m.id for m in members)
-                continue
-            track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
-            if [m for m in members if weights.refresh_if_stale(db, track, m)]:
-                if busy is not None:
                     busy.update(m.id for m in members)
                 continue
             return pool, gname, members
@@ -598,6 +607,14 @@ class BaselineHubController:
                     or (result.raw or {}).get("status") in ("canceled", "cancelled")):
                 self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
                 return
+            if (result.raw or {}).get("measurement_only") and len(reports) == 1:
+                points = reports[0]["measurement"]["points"]
+                # A partial scan is valid. Only attempted levels have observations.
+                levels = [point["axes"].get("case_concurrency") for point in points]
+                if levels and levels == expected[: len(levels)]:
+                    metrics = {"bfcl_v4.sweep_points_planned": len(expected)}
+                else:
+                    metrics = {}
             actual_hash = (result.raw or {}).get("benchmark_config_hash")
             if (len(reports) != 1 or reports[0].get("module_name") != "bfcl_v4"
                     or params.get("concurrency_grid") != expected
@@ -611,6 +628,7 @@ class BaselineHubController:
                 return
         summary = summary_of(result, sub.objective or {})
         snapshot = dict(run.env_snapshot or {})
+        managed = bool((result.raw or {}).get("measurement_only"))
         measurement = BaselineMeasurement(
             submission_id=sub.id,
             campaign_id=campaign_id,
@@ -631,7 +649,13 @@ class BaselineHubController:
             recipe_source=sub.recipe_source or "",
             files=dict(sub.files or {}),
             config_hash=ran,
-            source=dict(sub.source or {}),
+            source={
+                **(sub.source or {}),
+                "measured_result_id": result.id,
+                "entry_config_id": sub.config_id,
+                "track_revision": (sub.benchmark_pin or {}).get("track_revision"),
+                "measurement_batch": (sub.benchmark_pin or {}).get("measurement_batch", 0),
+            },
             precision=sub.precision,
             gpu_type=sub.gpu_type or snapshot.get("card_type", ""),
             gpu_count=sub.gpu_count,
@@ -647,11 +671,14 @@ class BaselineHubController:
             bfcl_sweep=dict(sub.bfcl_sweep or {}),
             metrics=dict(result.metrics or {}),
             score=result.score,
-            objective_value=summary.objective_value,
-            # The gate is the benchmark's own verdict: its redlines live in its
-            # metric_configs, not in anything the submission declared. A
-            # not-passed measurement stays a measurement — shown, never ranked.
-            feasible=bool(result.passed) and summary.feasible,
+            objective_value=(result.metrics or {}).get(
+                ((sub.benchmark_pin or {}).get("evaluation") or {})
+                .get("objective", {})
+                .get("metric")
+            )
+            if managed
+            else summary.objective_value,
+            feasible=bool(result.passed) and (managed or summary.feasible),
             passed=bool(result.passed),
             module_reports=module_reports(result.raw or {}),
             env_snapshot=snapshot,

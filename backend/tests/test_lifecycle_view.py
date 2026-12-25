@@ -20,17 +20,18 @@ from app.db.models import (
     CandidateStatus,
     LeaseEndMode,
     LeaseState,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunStatus,
     User,
 )
+from tests.resources import resource_pool
 
 
 def _platform(
     *,
-    machine_state=MachineState.AVAILABLE,
+    machine_state=NodeState.AVAILABLE,
     lease_state=LeaseState.ACTIVE,
     campaign_status=CampaignStatus.ACTIVE,
     candidates=1,
@@ -41,7 +42,7 @@ def _platform(
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
         session.add(
-            Machine(id=1, name="node-24", host="10.0.0.1", gpu_count=8,
+            Node(pool=resource_pool(), id=1, name="node-24", host="10.0.0.1", gpu_count=8,
                     state=machine_state.value, lease_state=lease_state.value)
         )
         session.add(
@@ -61,7 +62,7 @@ def _platform(
 
 def _live_run(factory) -> None:
     with factory() as session:
-        session.add(Run(campaign_id=21, candidate_id=1, machine_id=1,
+        session.add(Run(campaign_id=21, candidate_id=1, node_id=1,
                         status=RunStatus.BENCHING.value, gpu_indices=[0, 1],
                         started_at=datetime.now(UTC)))
         session.commit()
@@ -69,11 +70,11 @@ def _live_run(factory) -> None:
 
 def _describe(factory) -> lifecycle.MachineLifecycle:
     with factory() as session:
-        return lifecycle.describe(session, session.get(Machine, 1), 150)
+        return lifecycle.describe(session, session.get(Node, 1), 150)
 
 
 def test_a_machine_not_leased_is_at_the_start():
-    view = _describe(_platform(machine_state=MachineState.AWAY, lease_state=LeaseState.NONE))
+    view = _describe(_platform(machine_state=NodeState.AWAY, lease_state=LeaseState.NONE))
     assert (view.step, view.state) == (0, lifecycle.WAITING)
     assert "Lease it" in view.detail
     assert view.readiness == lifecycle.RETURNABLE
@@ -106,7 +107,7 @@ def test_runs_in_flight_are_counted_with_their_cards():
 def test_a_polite_hand_back_finishes_what_is_running():
     factory = _platform(lease_state=LeaseState.DRAINING)
     with factory() as session:
-        session.get(Machine, 1).lease_end_mode = LeaseEndMode.POLITE.value
+        session.get(Node, 1).lease_end_mode = LeaseEndMode.POLITE.value
         session.commit()
     _live_run(factory)
     view = _describe(factory)
@@ -116,20 +117,20 @@ def test_a_polite_hand_back_finishes_what_is_running():
 def test_an_eager_hand_back_stops_runs():
     factory = _platform(lease_state=LeaseState.DRAINING)
     with factory() as session:
-        session.get(Machine, 1).lease_end_mode = LeaseEndMode.EAGER.value
+        session.get(Node, 1).lease_end_mode = LeaseEndMode.EAGER.value
         session.commit()
     _live_run(factory)
-    assert _describe(factory).headline == "Stopping runs to hand the machine back"
+    assert _describe(factory).headline == "Stopping runs to hand the node back"
 
 
 def test_a_hand_back_with_nothing_running_closes_on_its_own():
     view = _describe(_platform(lease_state=LeaseState.DRAINING))
-    assert view.headline == "Handing the machine back"
+    assert view.headline == "Handing the node back"
     assert "straight back" in view.hand_back.summary
 
 
 def test_a_released_machine_is_done():
-    factory = _platform(machine_state=MachineState.AWAY, lease_state=LeaseState.RELEASED)
+    factory = _platform(machine_state=NodeState.AWAY, lease_state=LeaseState.RELEASED)
     view = _describe(factory)
     assert (view.step, view.state) == (2, lifecycle.DONE)
 
@@ -140,13 +141,13 @@ def test_a_paused_campaign_freezes_its_machine_lease():
     nothing."""
     factory = _platform(campaign_status=CampaignStatus.PAUSED)
     with factory() as session:
-        assert lifecycle.frozen_by_pause(session, session.get(Machine, 1))
+        assert lifecycle.frozen_by_pause(session, session.get(Node, 1))
 
 
 def test_an_active_campaign_does_not_freeze_the_lease():
     factory = _platform(campaign_status=CampaignStatus.ACTIVE)
     with factory() as session:
-        assert not lifecycle.frozen_by_pause(session, session.get(Machine, 1))
+        assert not lifecycle.frozen_by_pause(session, session.get(Node, 1))
 
 
 def test_the_worst_case_hand_back_follows_the_runs():

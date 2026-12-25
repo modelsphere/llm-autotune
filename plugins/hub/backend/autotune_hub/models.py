@@ -218,6 +218,7 @@ class BaselineMeasurement(HubBase):
     """
 
     __tablename__ = "baseline_measurements"
+    historical_evidence: Mapped[dict | None] = mapped_column(JsonCol, nullable=True, deferred=True)
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
@@ -330,6 +331,34 @@ def _spec_field(name, default):
     return property(get, put)
 
 
+class TrackAddress(HubBase):
+    """A slug, including a previously published one, always resolves to one identity."""
+
+    __tablename__ = "baseline_track_addresses"
+    slug: Mapped[str] = mapped_column(String(64), primary_key=True)
+    track_id: Mapped[int] = mapped_column(Integer, index=True)
+
+
+class TrackPublication(HubBase):
+    """Immutable publication log. Never infer a Core revision from a benchmark hash."""
+
+    __tablename__ = "baseline_track_publications"
+    track_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    revision_id: Mapped[str] = mapped_column(String(32), index=True)
+    target_id: Mapped[int | None] = mapped_column(Integer)
+    target_revision: Mapped[int | None] = mapped_column(Integer)
+    measurement_batch: Mapped[int] = mapped_column(Integer)
+    actor: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+@event.listens_for(TrackPublication, "before_update")
+@event.listens_for(TrackPublication, "before_delete")
+def _immutable_publication(mapper, connection, publication):
+    raise ValueError("published Track bindings are immutable")
+
+
 class BaselineTrack(HubBase):
     """One leaderboard: a model on a card type, with the rules fixed by an
     admin so an entry is nothing but a pasted cookbook command.
@@ -403,7 +432,17 @@ class BaselineTrack(HubBase):
         lazy="joined", viewonly=True,
     )
 
-    __mapper_args__ = {"version_id_col": current_revision_id, "version_id_generator": False}
+    write_sequence: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    publication_no: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    measurement_batch: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    display_columns: Mapped[list | None] = mapped_column(JsonCol, nullable=True)
+    publication: Mapped[TrackPublication | None] = relationship(
+        primaryjoin="and_(foreign(BaselineTrack.id) == TrackPublication.track_id, "
+                    "foreign(BaselineTrack.publication_no) == TrackPublication.sequence)",
+        lazy="joined", viewonly=True, uselist=False,
+    )
+
+    __mapper_args__ = {"version_id_col": write_sequence}
 
     def _rules(self) -> dict:
         if "_pending_rules" in self.__dict__:
@@ -426,8 +465,18 @@ class BaselineTrack(HubBase):
     # The original HTTP fields are projections. There are no legacy DB columns.
     ranking_metric = _spec_field("ranking_metric", str)
     quality_floors = _spec_field("quality_floors", dict)
+    quality_sources = _spec_field("quality_sources", dict)
     slo = _spec_field("search_gate", dict)
-    board_columns = _spec_field("columns", list)
+    @property
+    def board_columns(self):
+        if self.display_columns is not None:
+            return deepcopy(self.display_columns)
+        return deepcopy(self._rules().get("columns", []))
+
+    @board_columns.setter
+    def board_columns(self, value):
+        self.display_columns = deepcopy(value)
+
     reference = _spec_field("reference", dict)
     metric_rules = _spec_field("metrics", dict)
     benchmark_snapshot = _spec_field("benchmark", dict)
@@ -435,8 +484,58 @@ class BaselineTrack(HubBase):
     metric_catalog = _spec_field("metric_catalog", dict)
     benchmark_origins = _spec_field("benchmark_origins", dict)
 
+    @property
+    def measurement_only(self):
+        return bool(self.benchmark_snapshot.get("measurement_only"))
+
+    @property
+    def metric_choices(self):
+        from app.plugin_api import metric_choices
+
+        raw = self.metric_catalog.get("metric_catalog")
+        if not raw or not self.benchmark_snapshot.get("modules"):
+            return []
+        return metric_choices(raw, self.benchmark_snapshot)
+
+    @property
+    def required_instances(self):
+        if not self.measurement_only:
+            return ()
+        from autotune_hub.templates import module_keys
+
+        return tuple(module_keys(self.benchmark_snapshot))
+
+    def evaluation_target(self):
+        from app.plugin_api import direction
+
+        key = self.ranking_metric
+        rule = self.metric_rules.get(key, {})
+        choice = next(
+            (x for x in self.metric_choices if x["key"] == key or key in x["aliases"]), {}
+        )
+        better = rule.get("direction") or (
+            "minimize" if choice.get("direction") == "lower" else direction({"target_metric": key})
+        )
+        unit = choice.get("unit")
+        if key in choice.get("aliases", {}) and "_tpm" in key:
+            unit = "token/min/GPU" if key.endswith("_per_gpu") else "token/min"
+        return {
+            "objective": {
+                "metric": key,
+                "direction": better,
+                "unit": unit,
+                "name": choice.get("name"),
+                "ref": choice.get("ref"),
+            },
+            "quality": [{"task": k, "floor": v} for k, v in self.quality_floors.items()],
+            "metric_rules": self.metric_rules,
+            "redlines": [],
+        }
+
     def benchmark_ref(self) -> dict:
         ref = {"id": self.benchmark_slug, "benchmark_hash": self.benchmark_config_hash or ""}
+        if self.measurement_only:
+            ref["measurement_only"] = True
         if self.benchmark_id:
             ref["benchmark_id"] = self.benchmark_id
         if self.benchmark_digest:
@@ -444,7 +543,10 @@ class BaselineTrack(HubBase):
         return ref
 
     def entry_pin(self, scan: dict) -> dict:
-        pin = {**self.benchmark_ref(), "track_revision": self.current_revision_id}
+        pin = {**self.benchmark_ref(), "track_revision": self.current_revision_id,
+               "track_id": self.id, "measurement_batch": self.measurement_batch or 0}
+        if self.measurement_only:
+            pin["evaluation"] = self.evaluation_target()
         if scan:
             pin["bfcl_concurrency_grid"] = list(scan["resolved_concurrencies"])
         return pin
@@ -452,12 +554,27 @@ class BaselineTrack(HubBase):
     @property
     def metric_keys(self) -> list[str]:
         from autotune_hub.revisions import metric_keys
+
+        if self.measurement_only:
+            return list(
+                dict.fromkeys(
+                    [k for c in self.metric_choices for k in (c["key"], *c["aliases"])]
+                    + list(self.metric_rules)
+                )
+            )
         return metric_keys(self.benchmark_snapshot)
 
     @property
     def metric_categories(self) -> dict:
         from autotune_hub.revisions import categories
-        return categories(self.evaluation_spec)
+
+        labels = categories(self.evaluation_spec)
+        for c in self.metric_choices:
+            for name in [c["key"], *c["aliases"]]:
+                labels[name] = (
+                    "quality" if c["category"] in ("quality", "accuracy") else "performance"
+                )
+        return labels
 
     # -- the external contest binding -----------------------------------------
     # The leaderboard id on the external contest platform. Set here, pushed to
@@ -622,31 +739,19 @@ def _discard_pending_rules(track, attrs):
 
 
 @event.listens_for(Session, "before_flush")
-def _publish_revisions(session, flush_context, instances):
-    """Publish inside the writer's transaction. A rollback also removes the revision."""
-    from autotune_hub.revisions import track_reference_summary, track_revision_id, track_snapshot
+def _stage_revisions(session, flush_context, instances):
+    # Initial imports and service-created tracks share the same immutable write path.
+    from autotune_hub.publications import stage_revision
 
     pending = {}
-    for track in list(session.new) + list(session.dirty):
-        if not isinstance(track, BaselineTrack):
-            continue
-        ref = track_reference_summary(session, track)
-        snap = track_snapshot(
-            track, reference_objective_value=(ref or {}).get("objective_value"),
-            reference_config_id=(ref or {}).get("config_id"),
-        )
-        key = track_revision_id(snap)
-        if key != track.current_revision_id:
-            row = pending.get(key) or session.get(TrackRevision, key)
-            if row is None:
-                row = TrackRevision(id=key, document=snap)
-                session.add(row)
-                pending[key] = row
-            elif row.document != snap:
-                raise ValueError("conflicting track revision")
-            old = track.current_revision_id
-            track.current_revision_id = key
-            attributes.set_committed_value(track, "current_revision", row)
-            if old and not track.benchmark_config_hash and track.benchmark_snapshot:
-                raise ValueError("cannot attach a benchmark without a hash")
-        track.__dict__.pop("_pending_rules", None)
+    for track in [*session.new, *session.dirty]:
+        if isinstance(track, BaselineTrack):
+            stage_revision(session, track, pending)
+
+
+@event.listens_for(BaselineTrack, "after_insert")
+@event.listens_for(BaselineTrack, "after_update")
+def _record_publication(mapper, connection, track):
+    from autotune_hub.publications import persist_publication
+
+    persist_publication(connection, track)

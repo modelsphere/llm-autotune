@@ -22,6 +22,7 @@ from autotune_hub.api import (
 from autotune_hub.contest import submission_extras
 from autotune_hub.orchestrator import queue
 from autotune_hub.orchestrator.controller import advance_hub
+from autotune_hub.publications import track_binding
 from autotune_hub.weights import check_weights
 
 # The old /api/baseline-hub routes: counted, and deprecated where /api/v1/hub
@@ -50,6 +51,7 @@ plugin = Plugin(
     catalog_export_check=recipe_rules.catalog_export_check,
     config_sources={"hub_entry": configs.hub_entry_source},
     track_targets=v1_hub.track_target,
+    track_binding=track_binding,
     handoff_destinations={"track": v1_hub.handoff_to_track},
     on_bootstrap=configs.bootstrap,
 )

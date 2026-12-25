@@ -335,6 +335,15 @@ class Supervisor:
             self._release_allocated_machines(session)
             session.commit()
 
+        # Retention never participates in the lifecycle transaction. Even a
+        # failed connection or a rollback of this batch leaves the tick intact.
+        try:
+            with self.session_factory() as session:
+                workspace_datasets.cleanup(session)
+                session.commit()
+        except Exception:
+            logger.exception("dataset retention failed; retrying on the next tick")
+
     def _read_for_workspace(self, session: Session, ws) -> None:
         """Read, in the background, what a workspace's agent will ask about
         and the platform does not know yet: its images' flags and env vars,
@@ -993,6 +1002,9 @@ class Supervisor:
     def _job_nodes(self, session: Session, job: Job) -> list[Node]:
         from app.control import pools as pool_book
 
+        if not job.pool_id and not job.node_ids:
+            job.annotations = {**(job.annotations or {}), "placement_blocker": "missing placement"}
+            return []
         candidates = pool_book.resolve_placement_nodes(
             session,
             pool_id=job.pool_id,
@@ -1022,6 +1034,13 @@ class Supervisor:
         if int(job.nodes_count or 1) > 1 or job.gang_name:
             return self._place_job_gang(session, job, plan, world, blocked, busy)
         for node in self._job_nodes(session, job):
+            cpu = node.gpu_type == "CPU" and node.gpu_count == 0 and (
+                node.driver == "ssh_docker" or not node.pool.cluster.gpu_resource
+            )
+            problem = self._can_place(node, 0 if cpu else world, {"cpu_only": cpu})
+            if problem:
+                job.annotations = {**(job.annotations or {}), "placement_blocker": problem}
+                continue
             found = self._free_cards_for(
                 session, node, share=bool(job.share_machine), campaign_id=None,
                 blocked=blocked, busy=busy,
@@ -1037,6 +1056,10 @@ class Supervisor:
                 continue
             else:
                 cards = free[:world]
+            if "placement_blocker" in (job.annotations or {}):
+                job.annotations = {
+                    k: v for k, v in job.annotations.items() if k != "placement_blocker"
+                }
             self._create_run(session, plan, node, None, cards, blockers, job=job)
             return True
         return False
@@ -1179,7 +1202,8 @@ class Supervisor:
             pool,
             nodes_count=wanted,
             pinned_node_ids=list(job.node_ids or []) or None,
-            gang_name=job.gang_name or "",
+            gang_name=job.gang_name or "", blocked=blocked,
+            eligible=lambda n: not self._can_place(n, max(1, world // wanted), {}),
         )
         for gname, members in candidates:
             ready_members = self._gang_members(session, members, None, blocked, busy)
@@ -1206,6 +1230,44 @@ class Supervisor:
             return True
         return False
 
+    def _can_place(self, node: Node, cards: int, context: dict) -> str:
+        """Recheck volatile capacity and known weight availability at dispatch."""
+        from app.control import pools as pool_book
+
+        if not accepts_new_work(node) or node.needs_attention or lease_expired(node):
+            return "unavailable, quarantined or draining"
+        if not cards:
+            return "" if context.get("cpu_only") else "no GPU requested"
+        info = self._machine_info(node)
+        driver = self._driver_for(info)
+        if node.driver == "k8s":
+            try:
+                probe = driver.probe_capacity(info)
+                types = probe.get("gpu_types") or []
+                if len(set(types)) > 1 or (probe.get("gpu_type") and node.gpu_type
+                                            and probe["gpu_type"] != node.gpu_type):
+                    return "GPU type changed"
+                record_capacity(node, probe)
+            except Exception:
+                record_capacity(node, {"supported": False})
+        reason = pool_book.capacity_problem(node, cards)
+        if reason:
+            return reason
+        path = context.get("model_path")
+        if path:
+            try:
+                presence = driver.model_presence(
+                    info, image=context.get("image") or "", model_path=path
+                )
+            except Exception as exc:
+                return f"weight check failed: {str(exc)[:160]}"
+            if presence and not any(
+                p.get("present") is True and (p.get("cards") is None or p["cards"] >= cards)
+                for p in presence
+            ):
+                return "model weights unavailable on a node with sufficient cards"
+        return ""
+
     def _grant_allocation(
         self,
         session: Session,
@@ -1214,81 +1276,81 @@ class Supervisor:
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Hold the allocation's cards on node(s) matching its unified `{pool_id, node_ids}` pin."""
+        """Reserve exactly the requested shape in one pool. Never expand a stale pin."""
         from app.control import pools as pool_book
 
         busy = set() if busy is None else busy
+        context = row.annotations or {}
         nodes_count = max(1, int(row.nodes_count or 1))
-        if nodes_count > 1:
-            pool = session.get(Pool, row.pool_id) if row.pool_id else None
-            if pool is None:
-                return False
-            candidates = pool_book.resolve_gang_candidates(
-                session,
-                pool,
-                nodes_count=nodes_count,
-                pinned_node_ids=list(row.node_ids or []) or None,
-                gang_name=row.gang_name or "",
-            )
-            for _gname, members in candidates:
-                if any(0 < n.gpu_count < row.cards for n in members):
-                    continue
-                ready = self._gang_members(session, members, None, blocked, busy)
-                if ready is None:
-                    continue
-                granted = {
-                    n.name: (list(range(row.cards)) if n.gpu_count > 0 else [])
-                    for n in ready
-                }
-                alloc_book.grant(session, row, granted)
-                for n in ready:
-                    n.state = NodeState.RESERVED.value
-                return True
-            return False
-
-        candidates = pool_book.resolve_placement_nodes(
-            session,
-            pool_id=row.pool_id,
-            node_ids=list(row.node_ids or []) or None,
-            include_away=False,
-        )
+        candidates = pool_book.grant_nodes(session, {
+            "pool_id": row.pool_id, "node_ids": row.node_ids,
+            "candidate_pool_ids": context.get("candidate_pool_ids"),
+            "gpu_type": context.get("gpu_type"),
+        })
         if not candidates:
-            return False
-        fitting = [n for n in candidates if n.gpu_count <= 0 or n.gpu_count >= row.cards]
-        if not fitting:
             alloc_book.release_allocation(
-                session,
-                row,
-                reason=f"unplaceable: no pool node has {row.cards} cards",
+                session, row, reason="unplaceable: node or pool pin changed"
             )
             return False
         waiting: set[int] = set()
-        for node in fitting:
-            if not accepts_new_work(node) or node.needs_attention:
-                continue
-            if not is_node_pool(node) and node_has_live_session(session, node):
+        reasons = {}
+        eligible = []
+        for node in candidates:
+            if node.id in blocked or (
+                not is_node_pool(node) and node_has_live_session(session, node)
+            ):
                 waiting.add(node.id)
+                reasons[node.name] = "busy"
                 continue
-            found = self._free_cards_for(
-                session,
-                node,
-                share=bool(row.share_machine),
-                campaign_id=None,
-                blocked=blocked,
-                busy=waiting,
-            )
-            if found is None:
+            problem = self._can_place(node, row.cards, context)
+            if problem:
+                reasons[node.name] = problem
                 continue
-            free, _ = found
-            if node.gpu_count > 0 and len(free) < row.cards:
+            if nodes_count > 1 and pool_book.node_blockers(session, node):
                 waiting.add(node.id)
+                reasons[node.name] = "unavailable for gang"
                 continue
-            chosen = free[: row.cards] if node.gpu_count > 0 else []
-            alloc_book.grant(session, row, {node.name: chosen})
-            node.state = NodeState.RESERVED.value
+            eligible.append(node)
+        for name, members in pool_book.placement_groups(
+            eligible, nodes_count=nodes_count, gang_name=row.gang_name or "",
+        ):
+            if nodes_count > 1:
+                if self._gang_members(session, members, None, blocked, waiting) is None:
+                    continue
+                grants = {n.name: list(range(row.cards)) for n in members}
+            else:
+                node = members[0]
+                found = self._free_cards_for(
+                    session, node, share=bool(row.share_machine), campaign_id=None,
+                    blocked=blocked, busy=waiting,
+                )
+                if found is None or len(found[0]) < row.cards:
+                    waiting.add(node.id)
+                    reasons[node.name] = "insufficient unreserved cards"
+                    continue
+                grants = {node.name: found[0][:row.cards]}
+            row.pool_id = members[0].pool_id
+            row.gang_name = name
+            row.annotations = {**context, "placement_blockers": reasons,
+                               "assigned_node_ids": [n.id for n in members]}
+            alloc_book.grant(session, row, grants)
+            for n in members:
+                n.state = NodeState.RESERVED.value
             return True
+        if not pool_book.placement_groups(
+            candidates, nodes_count=nodes_count, gang_name=row.gang_name
+        ):
+            alloc_book.release_allocation(
+                session, row, reason="unplaceable: requested topology changed"
+            )
+        elif all(n.driver != "k8s" and 0 < n.gpu_count < row.cards for n in candidates):
+            alloc_book.release_allocation(
+                session, row, reason=f"unplaceable: no pool node has {row.cards} cards",
+            )
+        row.annotations = {**context, "placement_blockers": reasons}
         busy.update(waiting)
         return False
+
 
     def _gang_members(
         self,
@@ -1668,7 +1730,9 @@ class Supervisor:
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
-            outcome = self.bench.poll(run.llmbench_submission_id)
+            pin = (run.job.benchmark_pin if run.job else None) or {}
+            kwargs = {"managed": True} if pin.get("measurement_only") else {}
+            outcome = self.bench.poll(run.llmbench_submission_id, **kwargs)
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
@@ -1795,7 +1859,9 @@ class Supervisor:
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
-            outcome = self.bench.poll(run.llmbench_submission_id)
+            pin = (run.job.benchmark_pin if run.job else None) or {}
+            kwargs = {"managed": True} if pin.get("measurement_only") else {}
+            outcome = self.bench.poll(run.llmbench_submission_id, **kwargs)
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return

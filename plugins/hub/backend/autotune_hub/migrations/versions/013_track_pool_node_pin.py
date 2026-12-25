@@ -4,6 +4,7 @@ import logging
 
 import sqlalchemy as sa
 from alembic import op
+from app.plugin_api import JsonType
 
 revision = "hub_013_track_pool_node_pin"
 down_revision = "hub_012"
@@ -23,7 +24,7 @@ def upgrade() -> None:
     if "pool_id" not in cols:
         op.add_column(tracks, sa.Column("pool_id", sa.Integer()))
     if "pinned_node_ids" not in cols:
-        op.add_column(tracks, sa.Column("pinned_node_ids", sa.JSON(), nullable=False,
+        op.add_column(tracks, sa.Column("pinned_node_ids", JsonType, nullable=False,
                                         server_default="[]"))
 
     table = sa.Table(tracks, sa.MetaData(), autoload_with=conn, resolve_fks=False)

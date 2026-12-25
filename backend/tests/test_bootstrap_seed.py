@@ -126,7 +126,7 @@ IN_CLUSTER = dict(
 def test_an_empty_in_cluster_install_registers_its_cluster_and_one_machine(monkeypatch):
     from app.control.launch.clusters import K8sClusterSettings
     from app.core.config import get_settings
-    from app.db.models import Cluster, Machine
+    from app.db.models import Cluster, Node
 
     settings = _settings(monkeypatch, **IN_CLUSTER)
     engine = _engine()
@@ -134,7 +134,7 @@ def test_an_empty_in_cluster_install_registers_its_cluster_and_one_machine(monke
     bootstrap._register_local_cluster(engine)  # every deploy: still one of each
     with Session(engine) as session:
         cluster = session.query(Cluster).one()
-        machine = session.query(Machine).one()
+        machine = session.query(Node).one()
         assert (cluster.name, cluster.in_cluster, cluster.namespace, cluster.endpoint) == (
             "local", True, "llm-autotune-runs", "dns")
         assert (cluster.chart_repo, cluster.image_mirror) == (
@@ -148,18 +148,18 @@ def test_an_empty_in_cluster_install_registers_its_cluster_and_one_machine(monke
 
 
 def test_the_cluster_alone_when_its_machines_are_registered_by_hand(monkeypatch):
-    from app.db.models import Cluster, Machine
+    from app.db.models import Cluster, Node
 
     _settings(monkeypatch, **IN_CLUSTER, auto_register_machine=False, local_cluster_name="gpu-a")
     engine = _engine()
     bootstrap._register_local_cluster(engine)
     with Session(engine) as session:
         assert session.query(Cluster).one().name == "gpu-a"
-        assert session.query(Machine).count() == 0
+        assert session.query(Node).count() == 0
     # Its machines get registered later; deleting them never brings one back.
     bootstrap._register_local_cluster(engine)
     with Session(engine) as session:
-        assert session.query(Machine).count() == 0
+        assert session.query(Node).count() == 0
 
 
 def test_a_described_fleet_is_left_alone(monkeypatch):

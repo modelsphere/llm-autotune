@@ -194,6 +194,18 @@ async def get_config(
         res_query = res_query.where(Result.run_id.in_(ws_runs or {-1}))
     results = (await db.execute(res_query)).scalars().all()
     item = ledger.out(row, _summaries(list(results)))
+    if not principal.managed:
+        item["measurements"] = [
+            {
+                "result_id": r.id,
+                "run_id": r.run_id,
+                "config_id": row.id,
+                "benchmark_hash": r.benchmark_hash,
+                "submission_id": (r.raw or {}).get("id"),
+                "historical_evidence": r.historical_evidence,
+            }
+            for r in sorted(results, key=lambda x: x.id)
+        ]
     if principal.managed:
         item.pop("origin", None)
         item.pop("actor", None)

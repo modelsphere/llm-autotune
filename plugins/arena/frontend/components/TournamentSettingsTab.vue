@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, h, reactive, ref, watch } from 'vue'
 import { apiErrorText, InfoHint, SettingsRow, useI18n, type LlmEndpoint } from '@/plugins/api'
 
 import { arenaApi } from '../api'
@@ -37,7 +37,6 @@ const normalizerLabels: Record<string, string> = {
 const failurePolicyLabels: Record<string, string> = {
   clamp_1x: 'arena.scoring.optClamp1x',
   zero: 'arena.scoring.optZero',
-  exclude: 'arena.scoring.optExclude',
 }
 const scheduleModeLabels: Record<string, string> = {
   immediate: 'arena.settings.schedImmediate',
@@ -60,8 +59,13 @@ const form = reactive({
   aggregator: 'geometric_mean',
   failure_policy: 'clamp_1x',
   min_track_coverage: 1.0,
+  tie_breakers: ['gpu_hours', 'llm_cost_usd'],
+  pin_sync_policy: 'auto_rejudge',
   // Budget
   max_gpus: 4,
+  nodes_count: 1,
+  cards_per_node: 4,
+  gang_name: '',
   wall_clock_hours: 4,
   gpu_hours: 16 as number | null,
   llm_mode: 'fixed' as 'fixed' | 'byo',
@@ -78,7 +82,16 @@ const form = reactive({
   hub_handoff: 'approve' as 'off' | 'approve' | 'auto',
 })
 
+const upgrading = ref(false)
+const zh = computed(() => locale.value === 'zh')
+const legacy = computed(() => props.tournament?.scoring_version === 1 && !upgrading.value)
+const ratio = computed(() => form.normalizer === 'ratio_to_reference')
+const zeroOnly = computed(() => ['sota_gap_closed', 'track_rank'].includes(form.normalizer))
 function syncFromProps(row: ArenaTournament) {
+  upgrading.value = false
+  form.tie_breakers = [...row.scoring.tie_breakers]
+  form.pin_sync_policy = row.pin_sync_policy === 'manual' ? 'manual' : 'auto_rejudge'
+
   form.name = row.name
   form.description = row.description || ''
   form.pool = row.pool_id
@@ -87,6 +100,9 @@ function syncFromProps(row: ArenaTournament) {
   form.failure_policy = row.scoring.failure_policy
   form.min_track_coverage = row.scoring.min_track_coverage ?? 1
   form.max_gpus = row.budget.max_gpus
+  form.nodes_count = row.budget.nodes_count
+  form.cards_per_node = row.budget.cards_per_node
+  form.gang_name = row.budget.gang_name
   form.wall_clock_hours = row.budget.wall_clock_hours
   form.gpu_hours = row.budget.gpu_hours
   form.llm_mode = row.budget.llm_mode
@@ -103,10 +119,40 @@ function syncFromProps(row: ArenaTournament) {
 }
 
 watch(
-  () => props.tournament,
-  (row) => { if (row) syncFromProps(row) },
+  () => {
+    const row = props.tournament
+    return row && JSON.stringify([
+      row.id, row.name, row.description, row.pool_id, row.pin_sync_policy,
+      row.scoring, row.scoring_version, row.budget, row.rules, row.schedule,
+    ])
+  },
+  () => { if (props.tournament) syncFromProps(props.tournament) },
   { immediate: true },
 )
+
+function startUpgrade() {
+  if (!props.tournament?.proposed_scoring) return
+  Object.assign(form, props.tournament.proposed_scoring)
+  form.tie_breakers = [...props.tournament.proposed_scoring.tie_breakers]
+  upgrading.value = true
+}
+
+function alignScoring() {
+  if (!ratio.value) form.aggregator = 'weighted_mean'
+  if (zeroOnly.value) form.failure_policy = 'zero'
+}
+
+const history = ref<Awaited<ReturnType<typeof arenaApi.scoringHistory>>>([])
+const historyOpen = ref(false)
+async function showHistory() {
+  if (!props.tournament) return
+  try {
+    history.value = await arenaApi.scoringHistory(props.tournament.slug)
+    historyOpen.value = true
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, t('common.loadFailed')))
+  }
+}
 
 const coveragePct = computed({
   get: () => Number((form.min_track_coverage * 100).toFixed(8)),
@@ -150,10 +196,11 @@ const selectedEndpoint = computed(() => {
 // Arena applies the GPU-hour budget before Core allocates whole minutes.
 function limitedMinutes(gpus: number, hours: number, gpuHours: number | null) {
   if (!gpuHours || !gpus || !hours || gpuHours / gpus >= hours) return null
-  return Math.floor(60 * Math.max(0.05, gpuHours / gpus))
+  return Math.floor(60 * gpuHours / gpus)
 }
 
-const budgetMinutes = computed(() => limitedMinutes(form.max_gpus, form.wall_clock_hours, form.gpu_hours))
+const totalCards = computed(() => form.nodes_count * form.cards_per_node)
+const budgetMinutes = computed(() => limitedMinutes(totalCards.value, form.wall_clock_hours, form.gpu_hours))
 const trackOverrides = computed(() => {
   const rows = []
   for (const slot of props.tournament?.tracks ?? []) {
@@ -169,7 +216,10 @@ const trackOverrides = computed(() => {
     }
     if (values.length) {
       const minutes = limitedMinutes(
-        Number(max_gpus ?? form.max_gpus), Number(wall_clock_hours ?? form.wall_clock_hours),
+        Number(overrides.nodes_count ?? form.nodes_count)
+          * Number(overrides.cards_per_node ?? (max_gpus != null
+            ? Math.floor(Number(max_gpus) / Number(overrides.nodes_count ?? form.nodes_count))
+            : form.cards_per_node)), Number(wall_clock_hours ?? form.wall_clock_hours),
         'gpu_hours' in overrides ? Number(gpu_hours) : form.gpu_hours,
       )
       if (minutes != null) values.push(t('arena.settings.timeAfterBudget', { minutes }))
@@ -188,6 +238,10 @@ const trackOverrides = computed(() => {
 
 async function save() {
   if (!props.isAdmin || saving.value) return
+  if (totalCards.value > form.max_gpus || budgetMinutes.value === 0) {
+    ElMessage.error(t('arena.settings.invalidBudget'))
+    return
+  }
   const row = props.tournament
   if (row) {
     try {
@@ -201,16 +255,43 @@ async function save() {
   } else if (!form.slug.trim() || !form.name.trim()) return
   saving.value = true
   try {
+    const scoring = {
+      normalizer: form.normalizer, aggregator: form.aggregator, failure_policy: form.failure_policy,
+      min_track_coverage: form.min_track_coverage, tie_breakers: [...form.tie_breakers],
+    }
+    const changed = row && !legacy.value && (upgrading.value || Object.keys(scoring).some(
+      k => JSON.stringify(scoring[k as keyof typeof scoring]) !==
+        JSON.stringify(row.scoring[k as keyof typeof scoring]),
+    ))
+    let scoringPreviewId: string | undefined
+    if (changed && row) {
+      const plan = await arenaApi.previewScoring(row.slug, scoring)
+      try {
+        await ElMessageBox.confirm(
+          h('div', { style: 'max-height:52vh;overflow:auto' }, [
+            h('p', zh.value ? '保存后可在历史榜单中查看原有成绩。' : 'The previous standings will be archived.'),
+            h('p', plan.reasons.map(key => t('arena.scoring.changes.' + key)).join(' · ')),
+            ...plan.changes.map(item => h('p', [
+              h('strong', item.agent + ' '),
+              `#${item.before_rank ?? '—'} → #${item.rank ?? '—'} · ${item.before_score ?? '—'} → ${item.score ?? '—'}`,
+            ])),
+            ...(plan.changes.length ? [] : [h('p', zh.value ? '本次无名次或分数变化。' : 'No rank or score changes.')]),
+          ]),
+          zh.value ? '确认计分变化' : 'Review scoring changes',
+          { type: 'warning', confirmButtonText: t('common.save'), cancelButtonText: t('common.cancel') },
+        )
+      } catch { return }
+      scoringPreviewId = plan.preview_id
+    }
     const payload = {
       ...(form.pool !== (row?.pool_id ?? null) ? { pool_id: form.pool } : {}),
-      scoring: {
-        normalizer: form.normalizer,
-        aggregator: form.aggregator,
-        failure_policy: form.failure_policy,
-        min_track_coverage: form.min_track_coverage,
-      },
+      ...(!row || changed ? { scoring, scoring_preview_id: scoringPreviewId } : {}),
+      pin_sync_policy: form.pin_sync_policy,
       budget: {
         max_gpus: form.max_gpus,
+        nodes_count: form.nodes_count,
+        cards_per_node: form.cards_per_node,
+        gang_name: form.nodes_count > 1 ? form.gang_name.trim() : '',
         wall_clock_hours: form.wall_clock_hours,
         gpu_hours: form.gpu_hours ?? null,
         llm_mode: form.llm_mode,
@@ -276,6 +357,21 @@ async function save() {
         <el-input-number v-if="isAdmin" v-model="form.max_gpus" :min="1" :max="64" :precision="0" />
         <span v-else>{{ form.max_gpus }}</span>
       </SettingsRow>
+      <SettingsRow :label="t('arena.settings.nodesCount')">
+        <el-input-number v-if="isAdmin" v-model="form.nodes_count" :min="1" :max="64" :precision="0" />
+        <span v-else>{{ form.nodes_count }}</span>
+      </SettingsRow>
+      <SettingsRow :label="t('arena.settings.cardsPerNode')">
+        <el-input-number v-if="isAdmin" v-model="form.cards_per_node" :min="1" :max="64" :precision="0" />
+        <span v-else>{{ form.cards_per_node }}</span>
+        <el-tag size="small" :type="totalCards > form.max_gpus ? 'danger' : 'info'">
+          {{ t('arena.settings.gpuCount', { n: totalCards }) }}
+        </el-tag>
+      </SettingsRow>
+      <SettingsRow v-if="form.nodes_count > 1" :label="t('arena.settings.gangName')">
+        <el-input v-if="isAdmin" v-model="form.gang_name" clearable />
+        <span v-else>{{ form.gang_name || '—' }}</span>
+      </SettingsRow>
       <SettingsRow :label="t('arena.tournament.wallClockHours')" :hint="t('arena.settings.wallClockHint')">
         <el-input-number v-if="isAdmin" v-model="form.wall_clock_hours" :min="0.25" :max="168" :step="0.5" />
         <span v-else>{{ form.wall_clock_hours }}</span>
@@ -294,8 +390,23 @@ async function save() {
 
     <section>
       <h3>{{ t('arena.settings.evaluation') }}</h3>
+      <el-alert v-if="legacy" :closable="false" type="warning"
+        :title="zh ? '此赛事仍按旧规则计分。' : 'Legacy scoring is active.'">
+        <el-button v-if="isAdmin" link type="primary" @click="startUpgrade">
+          {{ zh ? '查看建议规则，保存前核对排名' : 'Review suggested rules and compare ranks on save' }}
+        </el-button>
+      </el-alert>
+      <el-button v-if="tournament && isAdmin" link type="primary" @click="showHistory">
+        {{ zh ? '历史榜单' : 'Archived standings' }}
+      </el-button>
+      <SettingsRow :label="zh ? '赛道版本' : 'Track revisions'">
+        <el-select v-model="form.pin_sync_policy">
+          <el-option value="manual" :label="zh ? '手动切换' : 'Manual'" />
+          <el-option value="auto_rejudge" :label="zh ? '自动跟进兼容变更' : 'Follow compatible changes'" />
+        </el-select>
+      </SettingsRow>
       <SettingsRow :label="t('arena.scoring.aggregator')" :hint="t('arena.settings.aggregatorHint')">
-        <el-select v-if="isAdmin" v-model="form.aggregator">
+        <el-select v-if="isAdmin" v-model="form.aggregator" :disabled="legacy || !ratio">
           <el-option v-for="(label, value) in aggregatorLabels" :key="value" :label="t(label)" :value="value" />
         </el-select>
         <span v-else>{{ t(aggregatorLabels[form.aggregator]) }}</span>
@@ -320,19 +431,26 @@ async function save() {
       <section>
         <h3>{{ t('arena.settings.scoringTitle') }}</h3>
         <SettingsRow :label="t('arena.scoring.normalizer')" :hint="t('arena.settings.normalizerHint')">
-          <el-select v-if="isAdmin" v-model="form.normalizer">
+          <el-select v-if="isAdmin" v-model="form.normalizer" :disabled="legacy" @change="alignScoring">
             <el-option v-for="(label, value) in normalizerLabels" :key="value" :label="t(label)" :value="value" />
           </el-select>
           <span v-else>{{ t(normalizerLabels[form.normalizer]) }}</span>
         </SettingsRow>
         <SettingsRow :label="t('arena.scoring.failurePolicy')" :hint="t('arena.settings.failureHint')">
-          <el-select v-if="isAdmin" v-model="form.failure_policy">
+          <el-select v-if="isAdmin" v-model="form.failure_policy" :disabled="legacy || zeroOnly">
             <el-option v-for="(label, value) in failurePolicyLabels" :key="value" :label="t(label)" :value="value" />
           </el-select>
-          <span v-else>{{ t(failurePolicyLabels[form.failure_policy]) }}</span>
+          <span v-else>{{ t(failurePolicyLabels[form.failure_policy] || 'arena.scoring.optExclude') }}</span>
+        </SettingsRow>
+        <SettingsRow :label="zh ? '同分时按成本排序' : 'Cost tie-breakers'"
+          :hint="zh ? '按选择顺序比较，数值低者优先。仍相同则并列。' : 'Lower costs win in selection order. Remaining ties share a rank.'">
+          <el-select v-model="form.tie_breakers" multiple clearable :disabled="legacy">
+            <el-option value="gpu_hours" :label="zh ? 'GPU 时长' : 'GPU hours'" />
+            <el-option value="llm_cost_usd" :label="zh ? 'LLM 费用' : 'LLM cost'" />
+          </el-select>
         </SettingsRow>
         <SettingsRow :label="t('arena.scoring.minCoverage')" :hint="t('arena.settings.coverageHint')">
-          <el-input-number v-if="isAdmin" v-model="coveragePct" :min="0" :max="100" :step="5" />
+          <el-input-number v-if="isAdmin" v-model="coveragePct" :disabled="legacy" :min="0" :max="100" :step="5" />
           <span v-if="isAdmin" class="muted">%</span>
           <span v-else>{{ coveragePct }}%</span>
         </SettingsRow>
@@ -392,6 +510,17 @@ async function save() {
         native-type="submit">{{ t(tournament ? 'common.save' : 'arena.tournament.create') }}</el-button>
     </div>
   </el-form>
+  <el-drawer v-model="historyOpen" :title="zh ? '历史榜单' : 'Archived standings'" size="min(640px,100vw)">
+    <el-empty v-if="!history.length" />
+    <section v-for="item in history" :key="item.at">
+      <p>{{ item.at }} · {{ item.actor }} · {{ item.standings.scoring.aggregator }}</p>
+      <el-table :data="item.standings.rows">
+        <el-table-column prop="rank" label="#" width="80" />
+        <el-table-column prop="agent" label="Agent" />
+        <el-table-column prop="score" :label="zh ? '分数' : 'Score'" />
+      </el-table>
+    </section>
+  </el-drawer>
 </template>
 
 <style scoped>
