@@ -14,7 +14,8 @@ commits only to the *lifecycle shape*: render a LaunchSpec into some object(s),
 deleting them, and gate readiness on the workload being Ready. WHAT object it
 renders is a setting, `k8s_workload_kind`:
 
-- "deployment" (default): a plain `Deployment` + `NodePort` Service. The
+- "deployment" (default): a plain Deployment with a Service. In-cluster DNS
+  uses ClusterIP, while external and fixed-port launches use NodePort. The
   universal k8s primitive — works on any cluster, needs no CRD or operator, and
   is the right shape for single-node. This is the concrete path we can run
   today (validated against a local k3d cluster).
@@ -321,7 +322,9 @@ def _engine_container(spec: LaunchSpec, settings: Settings) -> dict:
     # cards gets the configured resource request and runtimeClass. This is also
     # what lets the driver run on a GPU-less test cluster.
     gpus = _gpu_count(spec)
-    pod_spec: dict[str, Any] = {"containers": [container], "volumes": pod_volumes}
+    pod_spec: dict[str, Any] = {
+        "containers": [container], "volumes": pod_volumes, "automountServiceAccountToken": False,
+    }
     if spec.machine.cpu_only:
         pod_spec["automountServiceAccountToken"] = False
         container["resources"] = {
@@ -461,8 +464,11 @@ def _engine_volumes(
     pairs = sorted(merge_volumes({spec.model_path: MODEL_MOUNT}, spec.volumes).items())
     for i, (host_path, container_path) in enumerate(pairs):
         name = _vol_name(i)
+        container_path, _, options = container_path.partition(":")
         mount: dict[str, Any] = {"name": name, "mountPath": container_path}
-        if pvc and container_path == MODEL_MOUNT:
+        if container_path.rstrip("/") == MODEL_MOUNT or "ro" in options.split(","):
+            mount["readOnly"] = True
+        if pvc and container_path.rstrip("/") == MODEL_MOUNT:
             volumes.append({"name": name, "persistentVolumeClaim": {"claimName": pvc}})
             sub = _model_subpath(host_path, settings)
             if sub:
@@ -511,9 +517,21 @@ def node_port_taken(settings: K8sClusterSettings | Settings, holder: str = "") -
     )
 
 
+def _deployment_dns(settings: Settings | K8sClusterSettings, *, cpu_only: bool = False) -> bool:
+    """Keep in-cluster DNS launches internal. Preserve external clusters' fixed ports."""
+    if settings.k8s_endpoint == "nodeport":
+        return False
+    return cpu_only or (
+        settings.k8s_in_cluster
+        and settings.k8s_endpoint == "dns"
+        and not settings.k8s_service_nodeport
+        and not settings.k8s_node_host
+    )
+
+
 def _render_service(spec: LaunchSpec, settings: Settings) -> dict:
     port: dict[str, Any] = {"name": "http", "port": spec.port, "targetPort": spec.port}
-    internal = spec.machine.cpu_only and settings.k8s_endpoint != "nodeport"
+    internal = _deployment_dns(settings, cpu_only=spec.machine.cpu_only)
     if not internal and settings.k8s_service_nodeport:
         port["nodePort"] = settings.k8s_service_nodeport
     return {
@@ -1807,7 +1825,7 @@ class K8sDriver(DeploymentDriver):
         """`http://<node>:<nodePort>` — the NodePort Service reached via a node
         IP. Falls back to the spec's host:port until the Service has a port
         (right after apply) or if no node IP can be read."""
-        if spec.machine.cpu_only and self.settings.k8s_endpoint != "nodeport":
+        if _deployment_dns(self.settings, cpu_only=spec.machine.cpu_only):
             return f"http://{spec.container_name}.{self.settings.k8s_namespace}.svc:{spec.port}"
         # An existing Service keeps its allocated port when cluster defaults
         # change. Never point a running model at a newly configured port.
@@ -2191,7 +2209,9 @@ class K8sDriver(DeploymentDriver):
         s = self.settings
         if s.k8s_workload_kind == "custom":
             return smoke_check("endpoint", "skip", "custom workloads publish their own URL")
-        if s.k8s_workload_kind == "llmservice" and (s.k8s_endpoint or "dns") != "nodeport":
+        if (
+            s.k8s_workload_kind == "llmservice" and (s.k8s_endpoint or "dns") != "nodeport"
+        ) or (s.k8s_workload_kind == "deployment" and _deployment_dns(s)):
             local = same_cluster(s)
             if local is False:
                 return smoke_check(
