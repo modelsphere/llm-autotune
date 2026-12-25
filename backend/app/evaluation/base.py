@@ -38,6 +38,8 @@ class EvalOutcome:
     # While RUNNING: what is measured so far ({"modules": [...], "metrics":
     # {...}}), for an evaluator that can tell. Empty otherwise.
     progress: dict[str, Any] = field(default_factory=dict)
+    # A managed measurement can miss its pinned rules without a native LLMBench verdict.
+    unqualified: bool = False
 
 
 class Evaluator(ABC):

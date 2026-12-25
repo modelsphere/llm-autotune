@@ -205,7 +205,7 @@ def _bench_failure_class(outcome) -> str:
     """Separate "the benchmark could not run" from "the service ran and failed
     it". The second is a verdict on the config — a redline breach or a metric
     threshold — and the search should treat it as such, not as flaky infra."""
-    if (outcome.raw or {}).get("passed") is False:
+    if (outcome.raw or {}).get("passed") is False or outcome.unqualified:
         return "benchmark_not_passed"
     return "benchmark"
 

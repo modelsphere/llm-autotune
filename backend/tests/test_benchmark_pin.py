@@ -79,3 +79,34 @@ def test_only_a_split_quality_check_is_deferred_until_validation():
     assert search["evaluation"]["quality"] == []
     assert single["evaluation"]["quality"] == final["evaluation"]["quality"] == doc["quality"]
     assert final["evaluation"]["quality"][0]["task"] == "gpqa_diamond"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(0.7, "benchmark_not_passed"), (None, "benchmark")],
+)
+def test_managed_floor_failure_is_distinct_from_missing_evidence(monkeypatch, value, expected):
+    from app.control.orchestrator.supervisor import _bench_failure_class
+    from app.evaluation import benchmark_pin, llmbench
+
+    pin = {
+        "measurement_only": True,
+        "evaluation": {
+            "objective": {"metric": "replay.uptime"},
+            "metric_rules": {"replay.uptime": {"min": 0.9}},
+        },
+    }
+    raw = {"status": "done", "measurement_only": True, "passed": None}
+    run = SimpleNamespace(job=SimpleNamespace(benchmark_pin=pin))
+    point = {
+        "id": 1, "axes": {"concurrency": 1}, "phase": "measure", "status": "completed",
+        "readings": [{"id": "success_rate", "value": value}],
+    }
+    reports = [{"module": "replay", "status": "done", "measurement": {"points": [point]}}]
+    monkeypatch.setattr(benchmark_pin, "checked_measurements", lambda *_: None)
+    monkeypatch.setattr(llmbench, "module_reports", lambda _: reports)
+    monkeypatch.setattr("app.control.orchestrator.jobs.cards_of", lambda _: 1)
+    outcome = checked_outcome(run, EvalOutcome(EvalStatus.FAILED, raw=raw))
+    assert outcome.status == EvalStatus.FAILED
+    assert _bench_failure_class(outcome) == expected
+    assert outcome.raw is raw and raw["passed"] is None

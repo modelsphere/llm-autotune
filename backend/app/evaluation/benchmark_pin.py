@@ -150,6 +150,7 @@ def checked_outcome(run, outcome: EvalOutcome) -> EvalOutcome:
             return EvalOutcome(
                 status=EvalStatus.FAILED if verdict["failures"] else EvalStatus.PASSED,
                 metrics=verdict["metrics"],
+                unqualified=verdict["status"] == "unqualified",
                 raw=raw,
                 error="; ".join(verdict["failures"].values()),
             )
