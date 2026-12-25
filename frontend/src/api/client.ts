@@ -118,15 +118,15 @@ export interface Machine {
 }
 
 /** A Kubernetes GPU cluster the platform may launch onto. The kubeconfig is
- *  write-only: it goes in as plaintext and the API returns only
- *  `has_kubeconfig`, never the credential. `cluster_id == null` on a machine
- *  always means the platform-default cluster, whose values are the
+ *  write-only. The API returns a connection ID and a presence flag.
+ *  `cluster_id == null` on a machine always means the platform-default cluster, whose values are the
  *  AUTOTUNE_K8S_* settings — so a single-cluster deployment never needs a row. */
 export interface Cluster {
   id: number
   name: string
   notes: string
   api_mode: 'client' | 'kubectl' | 'unavailable'
+  connection_id?: number | null
   has_kubeconfig: boolean
   context: string
   namespace: string

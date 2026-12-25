@@ -16,7 +16,7 @@ reachable, can this credential read nodes (capacity probe + endpoint), is the
 operator's CRD installed when workload_kind=custom.
 """
 
-from datetime import UTC
+from datetime import UTC, datetime
 
 import anyio
 import yaml
@@ -25,7 +25,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.control.launch.clusters import K8sClusterSettings, invalidate_cluster
-from app.control.launch.k8s import K8sDriver, _node_takes_pods
+from app.control.launch.k8s import K8sDriver, _node_gpu_count, _node_takes_pods
 from app.control.launch.k8s_api import forget_transport, get_k8s_api
 from app.control.launch.locality import ANOTHER_CLUSTER, same_cluster, unreachable_by_name
 from app.core.auth import get_current_user, require_admin
@@ -37,6 +37,7 @@ from app.db.models import (
     TERMINAL_SESSION_STATES,
     Campaign,
     Cluster,
+    ClusterConnection,
     Event,
     Machine,
     MachineState,
@@ -126,6 +127,22 @@ async def list_clusters(
     return [_out(row, counts.get(row.id, 0)) for row in rows]
 
 
+async def _connection(session: AsyncSession, connection_id: int) -> ClusterConnection:
+    # Serialize reuse, rotation and last-reference deletion on the shared credential.
+    connection = await session.get(
+        ClusterConnection, connection_id, with_for_update=True, populate_existing=True,
+    )
+    if connection is None:
+        raise HTTPException(404, "no such cluster connection")
+    return connection
+
+
+async def _members(session: AsyncSession, connection_id: int) -> list[Cluster]:
+    return list(await session.scalars(
+        select(Cluster).where(Cluster.connection_id == connection_id).order_by(Cluster.id)
+    ))
+
+
 @router.post("", response_model=ClusterOut, status_code=status.HTTP_201_CREATED)
 async def create_cluster(
     body: ClusterIn,
@@ -141,24 +158,52 @@ async def create_cluster(
     ).scalar_one_or_none()
     if clash is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "cluster name taken")
-    data = body.model_dump(exclude={"kubeconfig"})
-    data["namespace"] = body.namespace or _kubeconfig_namespace(body.kubeconfig, body.context)
+    data = body.model_dump(exclude={"kubeconfig", "connection_id"})
+    if body.connection_id is not None:
+        if body.kubeconfig.strip() or body.in_cluster:
+            raise HTTPException(422, "choose a saved connection or a new credential")
+        connection = await _connection(session, body.connection_id)
+        members = await _members(session, body.connection_id)
+        if not members or members[0].in_cluster or not members[0].kubeconfig_enc:
+            raise HTTPException(422, "this connection cannot be reused")
+        source = members[0]
+        if source.legacy_kubeconfig_enc:
+            # Promote the original ciphertext in this same transaction. A failed
+            # node check leaves the original cluster completely unchanged.
+            connection.kubeconfig_enc = source.legacy_kubeconfig_enc
+            source.legacy_kubeconfig_enc = ""
+        if body.context and body.context != source.context:
+            raise HTTPException(422, "a shared kubeconfig must use its existing context")
+        data.update(connection=connection, context=source.context, api_mode=source.api_mode,
+                    namespace=body.namespace or source.namespace)
+        # Do not inherit a different resource's runtime or scheduling constraints.
+        if body.gpu_resource != "nvidia.com/gpu" and "runtime_class" not in body.model_fields_set:
+            data["runtime_class"] = ""
+        check = True
+    else:
+        data["kubeconfig_enc"] = encrypt_secret(body.kubeconfig)
+        data["namespace"] = body.namespace or _kubeconfig_namespace(body.kubeconfig, body.context)
     if not data["namespace"]:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "the kubeconfig's context names no namespace: give the namespace engine "
             "pods should run in",
         )
-    row = Cluster(**data, kubeconfig_enc=encrypt_secret(body.kubeconfig))
+    row = Cluster(**data)
     _refuse_unreachable(row)
     session.add(row)
     await session.flush()
     if check:
-        from datetime import datetime
-
         cluster = K8sClusterSettings.from_row(row, get_settings())
         result = await anyio.to_thread.run_sync(_probe, cluster)
         forget_transport(row.id)
+        if body.connection_id is not None and (
+            not result.get("nodes_readable") or not result.get("resource_node_count")
+        ):
+            await session.rollback()
+            raise HTTPException(
+                422, "cannot verify any nodes with the requested resource and product label",
+            )
         if not result["reachable"]:
             await session.rollback()
             raise HTTPException(
@@ -194,9 +239,21 @@ async def update_cluster(
     # Only what the request names: a form that does not show a setting (in_cluster
     # on the platform's own cluster, the deprecated kinds' fields) must not reset
     # it to the schema's default by saving.
-    data = body.model_dump(exclude={"kubeconfig"}, exclude_unset=True)
-    data["namespace"] = (body.namespace or _kubeconfig_namespace(body.kubeconfig, body.context)
-                         or row.namespace)
+    if body.connection_id is not None and body.connection_id != row.connection_id:
+        raise HTTPException(422, "a cluster cannot be moved to another connection")
+    data = body.model_dump(exclude={"kubeconfig", "connection_id"}, exclude_unset=True)
+    members = [row]
+    if row.connection_id:
+        await _connection(session, row.connection_id)
+        members = await _members(session, row.connection_id)
+        if len(members) > 1 and any(
+            field in data and data[field] != getattr(row, field)
+            for field in ("context", "api_mode", "in_cluster")
+        ):
+            raise HTTPException(409, "cannot switch context or API mode on a shared connection")
+    # A credential rotation must not move a shared resource to a new namespace.
+    default_ns = _kubeconfig_namespace(body.kubeconfig, body.context) if len(members) == 1 else ""
+    data["namespace"] = body.namespace or default_ns or row.namespace
     moved = [f for f in ("workload_kind", "namespace")
              if data.get(f, getattr(row, f)) != getattr(row, f)]
     if moved:
@@ -214,8 +271,22 @@ async def update_cluster(
         setattr(row, field, value)
     # Empty = keep the stored credential (the form cannot re-send what it never
     # received). Anything non-empty rotates it.
+    affected = [row]
     if body.kubeconfig.strip():
         row.kubeconfig_enc = encrypt_secret(body.kubeconfig)
+        affected = members
+        if len(members) > 1:
+            # Do not replace a working credential with one that loses access to a binding.
+            for member in members:
+                _refuse_unreachable(member)
+                settings = K8sClusterSettings.from_row(member, get_settings())
+                result = await anyio.to_thread.run_sync(_probe, settings)
+                forget_transport(member.id)
+                if not result.get("nodes_readable") or not result.get("namespace_readable"):
+                    await session.rollback()
+                    raise HTTPException(422, "cannot verify access to every shared cluster")
+                member.last_probe = result
+                member.last_probe_at = datetime.now(UTC)
     try:
         _refuse_unreachable(row)
     except HTTPException:
@@ -226,8 +297,9 @@ async def update_cluster(
     )
     await session.commit()
     await session.refresh(row)
-    invalidate_cluster(cluster_id)
-    forget_transport(cluster_id)
+    for member in affected:
+        invalidate_cluster(member.id)
+        forget_transport(member.id)
     return _out(row, (await _counts(session)).get(row.id, 0))
 
 
@@ -304,6 +376,10 @@ async def delete_cluster(
             "Re-point or remove them first.",
         )
     name = row.name
+    if row.connection_id:
+        connection = await _connection(session, row.connection_id)
+        if len(await _members(session, row.connection_id)) == 1:
+            await session.delete(connection)
     await session.delete(row)
     session.add(Event(actor=user.username, kind="cluster_removed", payload={"name": name}))
     await session.commit()
@@ -325,6 +401,8 @@ def _probe(cluster: K8sClusterSettings) -> dict:
         "namespace_readable": False,
         "nodes_readable": False,
         "node_count": 0,
+        "resource_node_count": 0,
+        "gpu_count": 0,
         "gpu_types": [],
         "crd_present": None,
         "same_cluster": same_cluster(cluster),
@@ -338,7 +416,7 @@ def _probe(cluster: K8sClusterSettings) -> dict:
     try:
         api = get_k8s_api(cluster)
     except Exception as exc:  # noqa: BLE001 — report, never raise
-        result["warnings"].append(f"transport unavailable: {exc}")
+        result["warnings"].append(f"transport unavailable: {type(exc).__name__}")
         return result
 
     try:
@@ -348,7 +426,7 @@ def _probe(cluster: K8sClusterSettings) -> dict:
         result["pods_visible"] = len(pods)
     except Exception as exc:  # noqa: BLE001
         result["warnings"].append(
-            f"cannot list pods in {cluster.k8s_namespace}: {str(exc)[:300]}"
+            f"cannot list pods in {cluster.k8s_namespace}: {type(exc).__name__}"
         )
 
     try:
@@ -358,15 +436,20 @@ def _probe(cluster: K8sClusterSettings) -> dict:
         result["node_count"] = len(nodes)
         types = set()
         for node in nodes:
+            count = _node_gpu_count(node, cluster.k8s_gpu_resource)
+            if count <= 0:
+                continue
             labels = (node.get("metadata") or {}).get("labels") or {}
             canon = normalize_gpu_type(str(labels.get(cluster.k8s_gpu_product_label) or ""))
             if canon:
+                result["resource_node_count"] += 1
+                result["gpu_count"] += count
                 types.add(canon)
         result["gpu_types"] = sorted(types)
     except Exception as exc:  # noqa: BLE001
         result["warnings"].append(
             "cannot read nodes (cluster-scoped): capacity probe, endpoint "
-            f"derivation and card-type provenance fall back — {str(exc)[:200]}"
+            f"derivation and card-type provenance fall back — {type(exc).__name__}"
         )
         if not cluster.k8s_node_host:
             result["warnings"].append(
@@ -384,7 +467,7 @@ def _probe(cluster: K8sClusterSettings) -> dict:
             result["crd_present"] = False
             result["warnings"].append(
                 f"workload_kind=llmservice but {LLMSVC_RESOURCE} cannot be listed — install "
-                f"llm-operator, or grant this credential llmservices ({str(exc)[:160]})"
+                f"llm-operator, or grant this credential llmservices ({type(exc).__name__})"
             )
     if cluster.k8s_workload_kind == "custom":
         cr = f"{cluster.k8s_cr_plural}.{cluster.k8s_cr_group}"
@@ -395,7 +478,7 @@ def _probe(cluster: K8sClusterSettings) -> dict:
             result["crd_present"] = False
             result["warnings"].append(
                 f"workload_kind=custom but {cr} is not installed — use "
-                f"'deployment' or install the operator ({str(exc)[:160]})"
+                f"'deployment' or install the operator ({type(exc).__name__})"
             )
     return result
 
@@ -422,8 +505,6 @@ async def probe_cluster(
 ):
     """Test a cluster the way a launch will use it, and store the result so the
     Resources page can show it without re-probing on every load."""
-    from datetime import datetime
-
     row = await _get(cluster_id, session)
     cluster = K8sClusterSettings.from_row(row, get_settings())
     result = await anyio.to_thread.run_sync(_probe, cluster)
@@ -456,10 +537,7 @@ def _gpu_nodes(cluster: K8sClusterSettings) -> list[dict]:
         meta = node.get("metadata") or {}
         labels = meta.get("labels") or {}
         status_ = node.get("status") or {}
-        try:
-            count = int((status_.get("allocatable") or {}).get(resource, 0) or 0)
-        except (TypeError, ValueError):
-            count = 0
+        count = _node_gpu_count(node, resource)
         raw_type = str(labels.get(cluster.k8s_gpu_product_label) or "")
         if count <= 0 and not raw_type:
             continue
@@ -526,7 +604,7 @@ async def _nodes_view(row: Cluster, session: AsyncSession) -> dict:
                     "path from the platform's cluster to it.")
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
-            f"could not read the cluster's nodes: {text[:300]}.{hint}",
+            f"could not read the cluster's nodes: {type(exc).__name__}.{hint}",
         ) from exc
     by_host = {_pinned_hostname(m): m for m in machines if _pinned_hostname(m)}
     present = {n["hostname"] for n in nodes}
@@ -584,6 +662,54 @@ def _pools_of(
         m = by_selector.get(_pool_selector(pool["product"], product_label))
         pool["machine"] = {"id": m.id, "name": m.name} if m else None
     return sorted(pools.values(), key=lambda p: p["product"])
+
+
+# Device plugins publish the model under different keys. A custom installation
+# can still supply its own pair in Advanced. Resource counts always come from
+# allocatable, never from a product label or the hardware vocabulary.
+_PRODUCT_LABELS = {
+    "nvidia.com/gpu": (_GPU_PRODUCT_LABEL,),
+    "huawei.com/npu": ("node.kubernetes.io/npu.chip.name",),
+    "huawei.com/Ascend910": ("accelerator/huawei-ascend910", "node.kubernetes.io/npu.chip.name"),
+    "huawei.com/Ascend310P": ("accelerator/huawei-ascend310p", "node.kubernetes.io/npu.chip.name"),
+    "amd.com/gpu": ("amd.com/gpu.product-name", "amd.com/gpu.product"),
+}
+
+
+@router.get("/{cluster_id}/accelerators")
+async def accelerator_resources(
+    cluster_id: int,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Read-only preview of possible resource configurations on a saved connection."""
+    row = await _get(cluster_id, session)
+    settings = K8sClusterSettings.from_row(row, get_settings())
+    try:
+        nodes = await anyio.to_thread.run_sync(lambda: get_k8s_api(settings).list("nodes"))
+    except Exception as exc:
+        raise HTTPException(422, "cannot read nodes with this connection") from exc
+    options = []
+    pairs = dict(_PRODUCT_LABELS)
+    pairs[row.gpu_resource] = (row.gpu_product_label, *pairs.get(row.gpu_resource, ()))
+    for resource, labels in pairs.items():
+        for label in dict.fromkeys(labels):
+            matches = []
+            for node in nodes:
+                meta = node.get("metadata") or {}
+                product = (meta.get("labels") or {}).get(label)
+                count = _node_gpu_count(node, resource)
+                if count > 0 and product:
+                    matches.append({
+                        "node": meta["name"], "gpu_count": count,
+                        "gpu_product": product, "gpu_type": normalize_gpu_type(product),
+                    })
+            if matches:
+                options.append({
+                    "gpu_resource": resource, "gpu_product_label": label, "nodes": matches,
+                    "gpu_count": sum(m["gpu_count"] for m in matches),
+                })
+    return {"resources": options}
 
 
 @router.get("/{cluster_id}/nodes")
@@ -697,7 +823,7 @@ async def register_pools(
         pool = pools[product]
         if pool["machine"]:
             continue
-        kind = (pool["gpu_type"] or product).lower()
+        kind = _slug(pool["gpu_type"] or product)
         # Two products can share a card type (two H100 variants): the second
         # takes the product's own name.
         candidates = [f"{row.name}-{kind}"[:64],

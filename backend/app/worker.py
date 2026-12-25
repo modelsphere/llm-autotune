@@ -17,6 +17,7 @@ from app.control.orchestrator.supervisor import Supervisor
 from app.core.config import get_settings
 from app.db.base import sync_session_factory
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_screen_benchmark
+from app.hardware import gpu_aliases
 
 logging.basicConfig(
     level=logging.INFO,
@@ -111,6 +112,7 @@ class ScreenBenchmarkEnsurer:
 
 
 def main() -> None:
+    gpu_aliases()
     settings = get_settings()
     wait_for_schema(settings.sync_database_url)
     lock = WorkerLock()

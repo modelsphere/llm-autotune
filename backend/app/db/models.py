@@ -251,6 +251,15 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ClusterConnection(Base):
+    """One encrypted kubeconfig shared by logical resource configurations."""
+
+    __tablename__ = "cluster_connections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kubeconfig_enc: Mapped[str] = mapped_column(Text)
+
+
 class Cluster(Base):
     """A Kubernetes GPU cluster the platform may launch onto.
 
@@ -277,9 +286,29 @@ class Cluster(Base):
     notes: Mapped[str] = mapped_column(Text, default="")
     # "client" (the Python client; the normal path), "kubectl", or "unavailable".
     api_mode: Mapped[str] = mapped_column(String(16), default="client")
-    # The scoped kubeconfig, Fernet-encrypted. Empty = the ambient/default
-    # credential (only sensible for the default cluster).
-    kubeconfig_enc: Mapped[str] = mapped_column(Text, default="")
+    # The pre-upgrade Job runs while old pods can still read this column. Leave
+    # existing credentials here until the first explicit reuse or rotation.
+    legacy_kubeconfig_enc: Mapped[str] = mapped_column("kubeconfig_enc", Text, default="")
+    connection_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cluster_connections.id", name="fk_clusters_connection"), index=True
+    )
+    # Workers resolve detached rows and async callers cannot lazy-load this relationship.
+    connection: Mapped[ClusterConnection | None] = relationship(lazy="joined")
+
+    @property
+    def kubeconfig_enc(self) -> str:
+        if self.connection and self.connection.kubeconfig_enc:
+            return self.connection.kubeconfig_enc
+        return self.legacy_kubeconfig_enc or ""
+
+    @kubeconfig_enc.setter
+    def kubeconfig_enc(self, value: str) -> None:
+        self.legacy_kubeconfig_enc = ""
+        if self.connection:
+            self.connection.kubeconfig_enc = value
+        elif value:
+            self.connection = ClusterConnection(kubeconfig_enc=value)
+
     context: Mapped[str] = mapped_column(String(128), default="")
     namespace: Mapped[str] = mapped_column(String(128), default="autotune")
     # "llmservice" (an LLMService per run), or the deprecated "deployment"

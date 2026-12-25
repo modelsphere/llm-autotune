@@ -26,6 +26,7 @@ class ClusterIn(BaseModel):
     notes: str = ""
     api_mode: ApiMode = "client"
     # The scoped kubeconfig YAML. Stored encrypted; "" on edit = keep existing.
+    connection_id: int | None = Field(None, gt=0)
     kubeconfig: str = ""
     context: str = ""
     # Where engine pods run. Empty = the namespace the kubeconfig's context
@@ -137,6 +138,7 @@ class ClusterOut(BaseModel):
     name: str
     notes: str
     api_mode: str
+    connection_id: int | None = None
     has_kubeconfig: bool = False
     context: str
     namespace: str

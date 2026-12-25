@@ -55,6 +55,9 @@ its old password. Reuse the old `postgresql.password`, or delete the claim
 tables migrate on their own chain, in their own version table
 ([plugins](plugins.md)).
 
+For `038_cluster_connections`, wait for the rollout to finish before sharing
+or rotating kubeconfigs. See [connection migration and rotation](accelerators.md).
+
 ## Versions
 
 The chart deploys the images tagged with its `appVersion`, so upgrading the chart

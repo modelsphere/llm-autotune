@@ -290,7 +290,7 @@ onMounted(() => {
               <InfoHint>The GPU model, e.g. A100. Leave blank to match any card.
                 A baseline is only compared against runs on the same card.</InfoHint>
             </template>
-            <el-select v-model="form.card_type" clearable placeholder="(any card)"
+            <el-select v-model="form.card_type" filterable clearable placeholder="(any card)"
               style="width: 100%">
               <el-option v-for="t in gpuTypes" :key="t" :label="t" :value="t" />
             </el-select>

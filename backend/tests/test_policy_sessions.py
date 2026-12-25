@@ -1175,6 +1175,7 @@ async def _seed_an_earlier_campaign(http) -> None:
             )
             run = Run(
                 id=300 + n, campaign_id=2, candidate_id=200 + n, machine_id=1,
+                env_snapshot={"card_type": "H100"},
                 kind=RunKind.EXPERIMENT.value, status=RunStatus.SUCCEEDED.value,
                 policy_session_id=102,
             )

@@ -228,6 +228,14 @@ llmbench:
   # An address an admin sets on the Settings page replaces it.
   victoriaLogsUrl: "http://victorialogs.logging:9428"
 
+# Optional exact product label corrections for all clusters, also usable with
+# helm upgrade ... -f gpu-aliases.yaml. Example:
+# gpuAliases:
+#   lab-geforce-12gb: RTX3060
+#   lab-3090: RTX3090
+#   lab-ascend-b3: ASCEND-910B3
+gpuAliases: {}
+
 # The GPU cluster runs land on.
 gpuCluster:
   # true = the cluster this release is installed into. The chart then grants

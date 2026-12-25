@@ -123,9 +123,7 @@ def load_labels(engine: str) -> tuple[Label, ...]:
 
 
 def _applies(label: Label, tags: frozenset[str]) -> bool:
-    # An unknown card keeps every label: better a lever that may not apply
-    # than hiding the right one.
-    return not label.hardware or not tags or bool(tags & set(label.hardware))
+    return not label.hardware or bool(tags.intersection(label.hardware))
 
 
 def annotate(vocab: Vocabulary, gpu_type: str = "") -> list[dict[str, Any]]:
@@ -137,9 +135,11 @@ def annotate(vocab: Vocabulary, gpu_type: str = "") -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for entry in vocab.entries:
         label = labels.get((entry.kind, entry.name))
-        if label is not None and not _applies(label, tags):
+        # An unfiltered vocabulary request still lists all switches. A discovered
+        # card without metadata gets only hardware-independent recommendations.
+        if gpu_type and label is not None and not _applies(label, tags):
             continue
-        if label is None and tags and entry.hardware and not tags & set(entry.hardware):
+        if gpu_type and entry.hardware and not tags.intersection(entry.hardware):
             continue
         row = asdict(entry)
         row["choices"] = list(entry.choices)
