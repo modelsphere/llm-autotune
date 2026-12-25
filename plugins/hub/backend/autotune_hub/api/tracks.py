@@ -390,16 +390,21 @@ def _apply_binding(track: BaselineTrack, outcome: dict[str, Any]) -> None:
         track.status = BaselineTrackStatus.DRAFT.value
         return
     binding = outcome["binding"]
-    if (
+    changed = (
         binding.slug != track.benchmark_slug
-        or (track.benchmark_id and binding.benchmark_id != track.benchmark_id)
+        or (track.benchmark_id is not None and binding.benchmark_id != track.benchmark_id)
         or binding.config_hash != track.benchmark_config_hash
         or (track.benchmark_digest and binding.digest != track.benchmark_digest)
-    ):
+    )
+    if changed:
         _reset_binding(track)
         if binding.document.get("measurement_only"):
             track.metric_rules = outcome.get("rules", {})
-    track.benchmark_snapshot = binding.document
+    # Exports normalize 0 to 0.0 and insert empty metric_configs. Keep
+    # the original snapshot on a re-read of the identical sealed object.
+    if (changed or not track.benchmark_digest or not track.benchmark_id
+            or not track.benchmark_snapshot.get("modules")):
+        track.benchmark_snapshot = binding.document
     track.benchmark_digest = binding.digest
     if binding.metric_catalog or track.metric_catalog:
         track.metric_catalog = binding.metric_catalog

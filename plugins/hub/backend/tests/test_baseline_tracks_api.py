@@ -2738,11 +2738,13 @@ async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, managed_
 
 def test_reread_same_managed_benchmark_keeps_local_rules():
     doc = {"measurement_only": True, "modules": [{"module_name": "bfcl_v4"}]}
-    track = BaselineTrack(benchmark_slug="b", benchmark_config_hash="abc",
+    track = BaselineTrack(benchmark_id=1, benchmark_slug="b", benchmark_config_hash="abc",
                           benchmark_digest="sealed", benchmark_snapshot=doc,
                           metric_rules={"bfcl_v4.accuracy": {"min": 0.9, "category": "quality"}})
-    binding = Binding(1, "b", "abc", True, "active", True, document=doc, digest="sealed")
+    exported = {**doc, "modules": [{**doc["modules"][0], "weight": 0.0, "metric_configs": []}]}
+    binding = Binding(1, "b", "abc", True, "active", True, document=exported, digest="sealed")
     tracks_api._apply_binding(track, {"ok": True, "binding": binding, "rules": {}})
+    assert track.benchmark_snapshot == doc
     assert track.metric_rules["bfcl_v4.accuracy"]["min"] == 0.9
 
 
