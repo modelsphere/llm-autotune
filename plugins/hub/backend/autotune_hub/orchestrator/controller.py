@@ -101,7 +101,7 @@ def machine_unusable(
     cards = cards_on_machine(sub) if cards is None else cards
     if sub.gpu_type and node.gpu_type != sub.gpu_type:
         return f"wrong GPU type ({node.gpu_type or 'unset'}, needs {sub.gpu_type})"
-    if sub.recipe and not runs_recipes(db, node):
+    if sub.recipe and not runs_recipes(db, node, sub.recipe, sub.files):
         return "not on an LLMService cluster, where a recipe entry runs as written"
     if node.gpu_count < cards:
         if node.capacity_issue == "cordon":

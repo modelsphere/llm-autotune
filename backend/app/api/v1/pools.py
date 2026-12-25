@@ -33,8 +33,12 @@ router = APIRouter(prefix="/pools", tags=["Pools"])
 
 def _gpu_type(body: dict[str, Any]) -> str:
     # Pool card types must match the vocabulary used for Track placement.
+    # CPU-only pools are a separate supported resource (e.g. isolated Arena checks).
+    raw = str(body.get("gpu_type") or "").strip()
+    if raw.upper() == "CPU":
+        return "CPU"
     try:
-        return coerce_gpu_type(str(body.get("gpu_type") or ""))
+        return coerce_gpu_type(raw)
     except ValueError as exc:
         raise ApiError(422, "invalid", str(exc),
                        [{"path": "/gpu_type", "message": str(exc)}]) from exc

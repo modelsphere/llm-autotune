@@ -40,7 +40,7 @@ from app.control.engines.flags import (
 from app.control.launch import DeploymentHandle, MachineInfo, get_driver, preflight
 from app.control.launch.base import LaunchSpec
 from app.control.launch_config import LaunchConfig
-from app.control.orchestrator.jobs import JobRefused, cancel_job, create_job
+from app.control.orchestrator.jobs import JobRefused, cancel_job, command_recipe, create_job
 from app.control.orchestrator.jobs import failure_kind as job_failure_kind
 from app.control.orchestrator.jobs import measurement_of as job_measurement_of
 from app.control.orchestrator.jobs import runs_of as job_runs
@@ -358,6 +358,7 @@ __all__ = [
     "JobRefused",
     "JobStatus",
     "cancel_job",
+    "command_recipe",
     "create_job",
     "job_failure_kind",
     "job_key",

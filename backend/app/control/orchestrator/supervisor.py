@@ -84,7 +84,6 @@ from app.control.orchestrator.packing import free_indices
 from app.control.orchestrator.queue_tickets import Entry, TicketBook, place_in_line
 from app.control.orchestrator.states import can_transition
 from app.control.recipe.campaign import base_recipe, config_cards, run_recipe, split_flat
-from app.control.recipe.check import CONTEXT_FLAGS
 from app.control.run_nodes import node_hosts_live_gang, nodes_of, run_ids_on_node
 from app.core.config import get_settings
 from app.datasets import pinning, refresh
@@ -2056,12 +2055,7 @@ class Supervisor:
         stored = base_recipe(campaign)
         recipe = run_recipe(campaign, config, run.image or "")
         if stored is not None:
-            engine_args, config_env = dict(recipe.flags()), dict(recipe.env())
-            context = str((recipe.values.get("model") or {}).get("contextLength") or "")
-            if context and not CONTEXT_FLAGS & set(engine_args):
-                engine_args["max_model_len" if recipe.engine == "vllm" else "context_length"] = (
-                    context
-                )
+            engine_args, config_env = job_book.engine_args(recipe), dict(recipe.env())
         else:
             flat, _ = split_flat(config)
             engine_args, config_env = split_env(flat)

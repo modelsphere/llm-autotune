@@ -78,6 +78,9 @@ async def test_an_entry_is_submitted_by_config_and_followed_through_its_job(stac
     job = (await http.get(f"{V1}/qwen-a100/entries/{entry['id']}/job")).json()
     assert job["id"] == read["job"] and job["config"]["id"] == config_id
     assert job["benchmark"] == "bh-qwen-a100" and job["status"] == "queued"
+    target = (await http.get(f"{V1}/qwen-a100")).json()["target"]
+    assert job["target_revision"] == target["revision"] == 1
+    assert str(job["benchmark_pin"]["target_id"]) == target["id"]
 
     listed = (await http.get(f"{V1}/qwen-a100/entries", params={"status": "measuring"})).json()
     assert [e["id"] for e in listed["items"]] == [entry["id"]]

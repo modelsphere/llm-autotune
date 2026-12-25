@@ -240,6 +240,48 @@ def test_a_measurement_records_what_its_run_ran_and_where_the_entry_came_from():
         assert m.config_hash.startswith("sha256:")
 
 
+def test_lossless_command_import_can_run_on_deployment():
+    from app.plugin_api import recipe_from_fields
+
+    recipe = recipe_from_fields(
+        engine="vllm", image="img:v1", served_model_name="glm-5",
+        engine_args={"tp": 1, "max_model_len": 2048, "max_num_seqs": 4, "enforce_eager": True},
+        extra_env={"FOO": "bar"}, extra_volumes={"/input": "/data:ro"},
+    )
+    sub = _recipe_submission()
+    sub.recipe, sub.engine, sub.gpu_count = recipe.model_dump(), "vllm", 1
+    sub.engine_args = recipe.flags()
+    ctrl, factory = _stack([_llmservice_cluster("deployment"), _pool(), sub])
+    _advance(ctrl, factory)
+    with factory() as s:
+        sub = s.get(BaselineSubmission, 1)
+        assert sub.status == BaselineSubmissionStatus.RUNNING.value, sub.error
+        job = s.get(Job, sub.job_id)
+        assert job.config.recipe == sub.recipe
+        run = s.scalars(select(Run).where(Run.job_id == job.id)).one()
+        spec = ctrl.sup._spec_for(s, run)
+        assert spec.engine_args == {**recipe.flags(), "max_model_len": "2048"}
+        assert spec.env["FOO"] == "bar"
+        assert spec.volumes == {"/input": "/data:ro"}
+
+
+def test_command_deployment_does_not_silently_discard_chart_settings():
+    from app.plugin_api import command_recipe, recipe_from_fields
+
+    recipe = recipe_from_fields(
+        engine="sglang", image="img:v1", served_model_name="glm", engine_args={"tp": 2}
+    ).model_dump()
+    assert command_recipe(recipe)
+    assert not command_recipe(recipe, {"/opt/special": "value"})
+    for setting in (
+        {"commandOverride": "run-custom"},
+        {"startupProbe": {"failureThreshold": 310}},
+        {"env": [{"name": "EXTRA", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}]},
+        {"lws": {"enabled": True, "size": 2}},
+    ):
+        assert not command_recipe({**recipe, "values": {**recipe["values"], **setting}})
+
+
 def test_a_recipe_entry_waits_for_an_llmservice_cluster():
     """Anywhere else only its flags, env and volumes would reach the engine."""
     for rows in ([_machine()], [_llmservice_cluster("deployment"), _pool()]):

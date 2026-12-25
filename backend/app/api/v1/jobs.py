@@ -84,7 +84,7 @@ def measurements(
             "module": scenario.key,
             "benchmark_hash": (result.benchmark_hash if result is not None else "")
             or job.benchmark_hash,
-            "target_revision": None,
+            "target_revision": (job.benchmark_pin or {}).get("target_revision"),
             "method": job.method,
             "metrics": {k: v for k, v in scenario.operating.items() if v is not None},
             "raw": {k: v for k, v in metrics.items() if k.startswith(prefix)},
@@ -131,7 +131,7 @@ def out(session: Session, job: Job, known: list | None = None, *,
         "benchmark": job.benchmark_slug,
         "benchmark_pin": job.benchmark_pin,
         "benchmark_hash": job.benchmark_hash,
-        "target_revision": None,
+        "target_revision": (job.benchmark_pin or {}).get("target_revision"),
         "dataset": job.dataset or ("validation" if job.workspace_id else ""),
         "pool": pool.name if pool is not None else None,
         "pool_id": job.pool_id,
@@ -163,7 +163,8 @@ def out(session: Session, job: Job, known: list | None = None, *,
         "objective": _objective(session, job, known),
     }
     if managed:
-        for key in ("nodes", "pool", "pool_id", "gang_name", "origin", "actor", "runs"):
+        for key in ("nodes", "pinned_node_ids", "pool", "pool_id", "gang_name", "origin",
+                    "actor", "runs"):
             item.pop(key)
         if failure:
             failure.pop("message", None)
@@ -341,7 +342,7 @@ async def list_jobs(
         more = len(page) > limit
         page = page[:limit]
         return {
-            "items": [out(session, job) for job in page],
+            "items": [out(session, job, managed=principal.managed) for job in page],
             "next_cursor": str(page[-1].id) if more and page else None,
         }
 

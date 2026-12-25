@@ -545,6 +545,9 @@ class BaselineTrack(HubBase):
     def entry_pin(self, scan: dict) -> dict:
         pin = {**self.benchmark_ref(), "track_revision": self.current_revision_id,
                "track_id": self.id, "measurement_batch": self.measurement_batch or 0}
+        binding = self.publication
+        if binding and binding.revision_id == self.current_revision_id and binding.target_id:
+            pin.update(target_id=binding.target_id, target_revision=binding.target_revision)
         if self.measurement_only:
             pin["evaluation"] = self.evaluation_target()
         if scan:

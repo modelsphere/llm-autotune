@@ -140,6 +140,9 @@ async def test_pool_card_type_is_canonical_on_creation_and_edit(client):
     assert (await client.get(pool)).json()["gpu_type"] == "RTX3090"
     updated = await client.patch(pool, json={"gpu_type": "A100-SXM4-80GB"})
     assert updated.json()["gpu_type"] == "A100"
+    cpu = await client.post(path, json={**body, "name": "cpu-only", "gpu_type": "cpu"})
+    assert cpu.status_code == 201
+    assert cpu.json()["gpu_type"] == "CPU"
 
 
 async def test_machine_carries_its_cluster(client):

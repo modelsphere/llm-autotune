@@ -45,6 +45,8 @@ from sqlalchemy.orm import Session, object_session
 from app.control.engines import ALLOWED_ENGINES
 from app.control.launch.failures import is_infrastructure
 from app.control.orchestrator.lifecycle import as_utc, now
+from app.control.recipe.check import CONTEXT_FLAGS
+from app.control.recipe.legacy import from_fields
 from app.control.recipe.model import Recipe
 from app.control.recipe.shape import shape
 from app.db.models import (
@@ -109,6 +111,34 @@ def host_volumes(recipe: Recipe) -> dict[str, str]:
             continue
         out[str(host)] = str(mount["mountPath"]) + (":ro" if mount.get("readOnly") else "")
     return out
+
+
+def engine_args(recipe: Recipe) -> dict[str, Any]:
+    """The exact flat flags used by the command drivers."""
+    flags = dict(recipe.flags())
+    context = str((recipe.values.get("model") or {}).get("contextLength") or "")
+    if context and not CONTEXT_FLAGS & set(flags):
+        flags["max_model_len" if recipe.engine == "vllm" else "context_length"] = context
+    return flags
+
+
+def command_recipe(document: dict, files: dict | None = None) -> bool:
+    """A Deployment can reproduce a command import only if it round-trips losslessly.
+
+    A chart may add scripts, inputs, env sources, mounts, probes or other behaviour
+    the command driver cannot preserve. Never infer compatibility from flags alone.
+    """
+    if files:
+        return False
+    try:
+        recipe = Recipe.model_validate(document)
+        return recipe == from_fields(
+            engine=recipe.engine, image=recipe.image, served_model_name=recipe.served_name,
+            engine_args=engine_args(recipe), extra_env=recipe.env(),
+            extra_volumes=host_volumes(recipe),
+        )
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return False
 
 
 @dataclass

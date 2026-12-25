@@ -2099,13 +2099,13 @@ def _same_weights(a: str, b: str) -> bool:
     return bool(a) and a.rstrip("/") == (b or "").rstrip("/")
 
 
-def _launches_recipes(sync, track: BaselineTrack) -> bool:
+def _launches_recipes(sync, track: BaselineTrack, config: _RunConfig) -> bool:
     from autotune_hub.orchestrator.queue import runs_recipes
 
-    nodes = sync.scalars(
-        select(Node).join(Pool, Pool.id == Node.pool_id).where(Pool.gpu_type == track.gpu_type)
-    ).all()
-    return any(runs_recipes(sync, n) for n in nodes)
+    return any(
+        runs_recipes(sync, node, config.recipe.model_dump(), config.files)
+        for node in hub_weights.machines_for(sync, track, away=True)
+    )
 
 
 @router.get("/runs/{run_id}/tracks", response_model=list[RunTrackOption])
@@ -2148,9 +2148,9 @@ async def enter_run(
 ):
     """Enter a measured run's config in a track, exactly as it ran: the
     recipe it rendered (its config and its own image applied) and the files it
-    mounted. A recipe runs as written only on an LLMService cluster, so a
-    track with none is refused. An admin entering a run whose image the track
-    does not list adds the image to the track's verified list on the way;
+    mounted. A plain Deployment can also run a lossless command import.
+    Reject incompatible tracks before accepting the entry. An admin entering a run
+    whose image the track does not list adds the image to the track's verified list on the way;
     anyone else is told to ask one."""
     config = await _run_config(session, run_id)
     track = await _track_or_404(session, body.track)
@@ -2161,12 +2161,11 @@ async def enter_run(
             f"{config.gpu_type or 'an unknown card'}; track {track.slug} is "
             f"{track.model_path} on {track.gpu_type}",
         )
-    if not await session.run_sync(lambda sync: _launches_recipes(sync, track)):
+    if not await session.run_sync(lambda sync: _launches_recipes(sync, track, config)):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"track {track.slug}'s {track.gpu_type} machines are not on an LLMService "
-            "cluster: a run is entered as the recipe it ran, and only an LLMService "
-            "cluster launches a recipe as written",
+            f"track {track.slug} has no compatible {track.gpu_type} node. Chart recipes "
+            "require LLMService. Plain commands can also use a Deployment.",
         )
     if not track.allow_custom_image and match_image(track.images or [], config.image) is None:
         if principal.user.role != UserRole.ADMIN.value:
@@ -2478,6 +2477,7 @@ async def preflight_entry(
             probe_sub = BaselineSubmission(
                 name="preflight", gpu_type=track.gpu_type, gpu_count=per_node,
                 machine_count=nodes_wanted, engine_args={}, recipe=recipe_dict,
+                files=dict(raw.get("files") or {}),
                 share_machine=bool(raw.get("share_machine")), track_id=track.id,
             )
             why = machine_unusable(sync, probe_sub, machine, per_node, weights_too=False)

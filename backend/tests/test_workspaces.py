@@ -15,12 +15,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from app import plugins
+from app.api.v1 import jobs as jobs_api
 from app.api.v1 import workspaces as route
 from app.control.orchestrator.supervisor import Supervisor
 from app.control.recipe.legacy import from_fields
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Allocation, Cluster, Node, NodeState, Pool, Run, User
+from app.db.models import Allocation, Cluster, Job, Node, NodeState, Pool, Run, User
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from app.main import app
@@ -167,7 +168,14 @@ async def test_the_main_flow_end_to_end(stack, monkeypatch):
             "two jobs at a time, on the allocation's four cards only")
     _ticks(sup, 12)
     for job in jobs:
-        assert (await http.get(f"/jobs/{job}", headers=agent)).json()["status"] == "done"
+        item = (await http.get(f"/jobs/{job}", headers=agent)).json()
+        assert item["status"] == "done"
+        assert item["target_revision"] == running["target"]["revision"] == 1
+        assert item["measurements"]
+        assert all(m["target_revision"] == 1 for m in item["measurements"])
+        with factory() as session:
+            managed = jobs_api.out(session, session.get(Job, int(job)), managed=True)
+            assert not {"pool_id", "nodes", "pinned_node_ids", "runs"} & managed.keys()
 
     results = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
     by_config = {r["config"]["id"]: r for r in results}
