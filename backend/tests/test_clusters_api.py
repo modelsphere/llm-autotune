@@ -124,6 +124,24 @@ async def _pool(client, cid, name):
     return created.json()
 
 
+async def test_pool_card_type_is_canonical_on_creation_and_edit(client):
+    cluster = await _add(client)
+    path = "/api/v1/pools"
+    body = {"name": "pool", "cluster_id": cluster["id"]}
+    invalid = await client.post(path, json={**body, "gpu_type": "RTX30900"})
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["problems"][0]["path"] == "/gpu_type"
+    created = await client.post(path, json={**body, "gpu_type": "NVIDIA-GeForce-RTX-3090"})
+    assert created.status_code == 201
+    assert created.json()["gpu_type"] == "RTX3090"
+    pool = path + "/pool"
+    invalid = await client.patch(pool, json={"gpu_type": "RTX3090-Ti"})
+    assert invalid.status_code == 422
+    assert (await client.get(pool)).json()["gpu_type"] == "RTX3090"
+    updated = await client.patch(pool, json={"gpu_type": "A100-SXM4-80GB"})
+    assert updated.json()["gpu_type"] == "A100"
+
+
 async def test_machine_carries_its_cluster(client):
     created = await _add(client)
     pool = await _pool(client, created["id"], "pool")

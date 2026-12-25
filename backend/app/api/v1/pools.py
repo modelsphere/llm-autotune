@@ -26,8 +26,18 @@ from app.db.models import (
     Node,
     Pool,
 )
+from app.hardware import coerce_gpu_type
 
 router = APIRouter(prefix="/pools", tags=["Pools"])
+
+
+def _gpu_type(body: dict[str, Any]) -> str:
+    # Pool card types must match the vocabulary used for Track placement.
+    try:
+        return coerce_gpu_type(str(body.get("gpu_type") or ""))
+    except ValueError as exc:
+        raise ApiError(422, "invalid", str(exc),
+                       [{"path": "/gpu_type", "message": str(exc)}]) from exc
 
 
 def _refused(exc: pool_book.PlacementRefused) -> ApiError:
@@ -83,7 +93,7 @@ async def create_pool(
                 session,
                 cluster_ref=cluster_ref,
                 name=str(body.get("name") or ""),
-                gpu_type=str(body.get("gpu_type") or ""),
+                gpu_type=_gpu_type(body),
                 node_selector=str(body.get("node_selector") or ""),
                 gang_mode=str(body.get("gang_mode") or GangMode.DYNAMIC.value),
                 gang_groups=list(body.get("gang_groups") or []),
@@ -187,7 +197,7 @@ async def update_pool(
         if "description" in body and body["description"] is not None:
             pool.description = str(body["description"]).strip()
         if "gpu_type" in body and body["gpu_type"] is not None:
-            pool.gpu_type = str(body["gpu_type"]).strip()
+            pool.gpu_type = _gpu_type(body)
         if "node_selector" in body and body["node_selector"] is not None:
             pool.node_selector = str(body["node_selector"]).strip()
         if "gang_mode" in body and body["gang_mode"] is not None:
