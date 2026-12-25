@@ -70,9 +70,11 @@ async def track_workspace(
     track = await _track_or_404(session, slug)
     warnings: list[str] = []
     body: dict[str, Any] = {"target": {"track": track.slug}}
+    if track.current_revision_id:
+        body["target"]["track_revision"] = track.current_revision_id
     ref_id = (track.reference or {}).get("measurement_id")
     reference = await session.get(BaselineMeasurement, ref_id) if ref_id else None
-    if reference is None:
+    if reference is None or reference.track_id != track.id:
         warnings.append("the track has no confirmed reference entry: name the config to "
                         "start from in search.start")
     else:

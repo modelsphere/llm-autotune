@@ -416,7 +416,7 @@ def _search(session: Session, raw: Any, *, setup: bool = False) -> dict[str, Any
                                code="not_supported")
     out = {
         "start": str(start["config"]),
-        "start_source": {"config_id":str(start["config"]), "kind":"explicit"},
+        "start_source": {"config_id": str(start["config"]), "kind": "explicit"},
         "bases": [str(b) for b in raw.get("bases") or []],
         "levers": {k: (v if isinstance(v, dict) else {"allowed": bool(v)})
                    for k, v in (raw.get("levers") or {}).items()},
@@ -478,7 +478,10 @@ def create(
     if "track" in target_in:
         try:
             binding = target_book.track_binding(session, str(target_in["track"]))
-            target = target_book.of_track(session, str(target_in["track"]), actor=actor)
+            target = (
+                session.get(Target, binding["target_id"]) if binding
+                else target_book.of_track(session, str(target_in["track"]), actor=actor)
+            )
         except target_book.TargetRefused as exc:
             raise WorkspaceRefused(str(exc), exc.problems, code="not_found", status=404) from exc
         revision = binding["target_revision"] if binding else target.latest_revision
@@ -504,12 +507,26 @@ def create(
         raise WorkspaceRefused(
             "v1 takes a target by id or a track; building one from a model comes with Setup",
             [{"path": "/target", "message": "expected {id} or {track}"}], code="not_supported")
+    if (target_in.get("track_revision") is not None
+            and target_in["track_revision"] != track_revision_id):
+        raise WorkspaceRefused(
+            "the track changed after this workspace was drafted; refresh the draft",
+            [{"path": "/target/track_revision", "message": "stale revision"}],
+            code="state_conflict", status=409,
+        )
     if setup.wants_setup(body):
         ws = setup.create_draft(session, body, owner=owner, actor=actor, agent=agent,
                                 idempotency_key=idempotency_key, target_id=target.id,
                                 revision=revision)
         ws.track_revision_id = track_revision_id
         return ws
+    search = _search(session, body.get("search"))
+    reference = (binding or {}).get("reference")
+    if reference and reference["config_id"] == search["start"]:
+        search["start_source"] = {
+            "kind": "track_reference", "track_id": binding["track_id"],
+            "revision": track_revision_id, **reference,
+        }
     hands_off = bool(body.get("hands_off", False))
     isolated = bool(body.get("isolated", False))
     ws = Workspace(
@@ -521,7 +538,7 @@ def create(
         target_id=target.id,
         target_revision=revision,
         track_revision_id=track_revision_id,
-        search=_search(session, body.get("search")),
+        search=search,
         grant=_grant(body.get("grant"), session),
         agent=agent,
         isolated=isolated,

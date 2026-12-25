@@ -36,7 +36,15 @@ def track_binding(session, slug: str) -> dict | None:
         from app.plugin_api import WorkspaceRefused
 
         raise WorkspaceRefused("track has no published target")
+    contract = published_contract(session, track.id, pin.revision_id)
+    reference = None
+    if contract.get("reference_config_id") and contract.get("reference_measurement_id"):
+        reference = {
+            "config_id": str(contract["reference_config_id"]),
+            "measurement_id": contract["reference_measurement_id"],
+        }
     return {
+        "reference": reference,
         "track_id": track.id, "revision_id": pin.revision_id, "target_id": pin.target_id,
         "target_revision": pin.target_revision, "placement": {
             "gpu_type": track.gpu_type, "pool_id": track.pool_id,
