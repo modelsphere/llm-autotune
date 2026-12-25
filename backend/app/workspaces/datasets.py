@@ -308,10 +308,22 @@ def _live_reference(session: Session, row: DatasetRecord) -> str | None:
         step = ((setup or {}).get("steps") or {}).get("workload") or {}
         refs = [workload.get("dataset"), step.get("dataset"),
                 (target or {}).get("validation_dataset")]
-        for source in (search, (search or {}).get("pending"), spec.get("search")):
-            refs.extend((source or {}).get("search_datasets") or [])
-            refs.extend((source or {}).get("datasets") or [])
         definitions = [(target or {}).get(k) or {} for k in ("benchmark", "final_benchmark")]
+        for source in (search, (search or {}).get("pending"), spec.get("search")):
+            if not isinstance(source, dict):
+                continue
+            refs.extend(source.get("search_datasets") or [])
+            # Setup has not normalized held-out search datasets yet. Iterating
+            # its dictionary would only give us the key "held_out".
+            datasets = source.get("datasets")
+            if isinstance(datasets, dict):
+                held_out = datasets.get("held_out")
+                if isinstance(held_out, dict) and isinstance(held_out.get("search_on"), list):
+                    refs.extend(held_out["search_on"])
+            elif isinstance(datasets, list):
+                refs.extend(datasets)
+            if isinstance(source.get("benchmarks"), dict):
+                definitions.extend(source["benchmarks"].values())
         if key in map(str, refs) or (row.sha256 and any(
             b.get("dataset_sha256") == row.sha256 for b in definitions if isinstance(b, dict)
         )):

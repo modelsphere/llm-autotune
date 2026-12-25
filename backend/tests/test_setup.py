@@ -683,6 +683,16 @@ async def test_frozen_identity_and_local_execution_pins(stack, monkeypatch):  # 
         db.flush()
         with pytest.raises(dataset_book.DatasetRefused, match="workspace"):
             dataset_book.delete_content(db, row, actor="test")
+        raw = {"datasets": {"held_out": {"search_on": [str(row.id)]}}}
+        for ws.setup, ws.search in (
+            ({"input": {"search": raw}}, {}),
+            ({}, {"pending": raw}),
+            ({}, {"search_datasets": [str(row.id)]}),
+            ({}, {"benchmarks": {"other": {"dataset_sha256": row.sha256}}}),
+        ):
+            db.flush()
+            with pytest.raises(dataset_book.DatasetRefused, match="workspace"):
+                dataset_book.delete_content(db, row, actor="test")
         ws.status = "stopped"
         dataset_book.delete_content(db, row, actor="test")
         assert row.status == "content_deleted" and job.benchmark_pin["dataset_sha256"] == row.sha256
