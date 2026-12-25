@@ -1340,7 +1340,7 @@ def test_arena_003_keeps_old_scores_and_marks_incomplete_evidence(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_slot_preflight_and_run_use_the_same_gpu_limit_and_candidates(stack):
+async def test_slot_preflight_and_run_use_the_same_gpu_limit_and_candidates(stack, monkeypatch):
     from autotune_arena.controller import _resolve_run_grant
     from autotune_arena.models import ArenaTournament, ArenaTrackSlot
 
@@ -1363,6 +1363,19 @@ async def test_slot_preflight_and_run_use_the_same_gpu_limit_and_candidates(stac
         {"budget_override": {"cards_per_node": 5}},
     ):
         assert (await c.patch(track_url, headers=admin, json=patch)).status_code == 422
+    # The HTTP preflight and the worker must use the same test driver.
+    driver = stack["sup"].driver
+    monkeypatch.setattr("app.control.pools.get_driver", lambda *a, **kw: driver)
+    hosts = {"h100-1": True, "h100-2": None}
+
+    def probe(info, *, model_path, image):
+        assert model_path == "/models/qwen" and image == "sglang:v1"
+        return [{"node": info.name, "present": hosts[info.name]}]
+
+    monkeypatch.setattr(driver, "model_presence", probe)
+    refused = await c.post(track_url + "/preflight", headers=admin)
+    assert refused.status_code == 200 and not refused.json()["choices"]
+    hosts["h100-2"] = True
     res = await c.post(track_url + "/preflight", headers=admin)
     assert res.status_code == 200, res.text
     assert res.json()["total_cards"] == 4
