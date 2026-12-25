@@ -86,13 +86,15 @@ def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled 
 
 def lock(
     body: dict[str, Any], client: LLMBenchClient | None = None, *,
-    preview_digest: str | None = None,
+    preview_digest: str | None = None, workspace_measurement: bool = False,
 ) -> dict[str, Any]:
     """Compile a benchmark in any form, create it on LLMBench and lock it.
     Blocking; ApiError says why not."""
     client = client or LLMBenchClient()
     try:
-        compiled = forms.compile_benchmark(body, client)
+        compiled = forms.compile_benchmark(
+            body, client, workspace_measurement=workspace_measurement,
+        )
     except ValueError as exc:  # the spec's own validation
         raise ApiError(422, "invalid", str(exc)) from exc
     if compiled.problems:

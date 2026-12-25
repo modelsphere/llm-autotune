@@ -38,10 +38,18 @@ def rule_pin(doc):
     }
 
 
-def workspace_pin(ws, doc, benchmark, label):
+def workspace_rules(doc: dict, *, final: bool) -> dict:
+    """A split target collects its quality tasks only on the final benchmark."""
+    if doc.get("final_benchmark") and not final:
+        return {**doc, "quality": []}
+    return doc
+
+
+def workspace_pin(ws, doc, benchmark, label, *, final=False):
+    rules = workspace_rules(doc, final=final)
     return {
         **selected(benchmark),
-        **({"evaluation": rule_pin(doc)} if benchmark.get("measurement_only") else {}),
+        **({"evaluation": rule_pin(rules)} if benchmark.get("measurement_only") else {}),
         "target_id": ws.target_id,
         "target_revision": ws.target_revision,
         "track_revision": doc.get("track_revision"),

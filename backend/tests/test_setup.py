@@ -98,7 +98,8 @@ def _llmbench(monkeypatch):
                             agent_hosting=platform_settings.merge_agent_hosting({})))
     locked: list[dict] = []
 
-    def _lock(body, client=None):
+    def _lock(body, client=None, *, workspace_measurement=False):
+        assert workspace_measurement
         spec = BenchmarkSpec.model_validate(body["spec"])
         locked.append(body["spec"])
         return {"id": spec.slug, "benchmark_hash": spec.slug[-8:]}
@@ -533,6 +534,8 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
     _ticks(sup, 12)
     rows = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
     assert {r["dataset"] for r in rows} == {screen}
+    assert all(r["feasible"] for r in rows), rows
+    assert all(not r["decisions"][0]["missing"] for r in rows)
     none = (await http.get(f"/workspaces/{wid}/results", params={"dataset": "validation"},
                            headers=agent)).json()["items"]
     assert none == [], "nothing was searched on the held-out dataset"

@@ -55,7 +55,7 @@ from app.db.models import (
     WorkspaceResult,
     WorkspaceStatus,
 )
-from app.evaluation.benchmark_pin import workspace_pin
+from app.evaluation.benchmark_pin import workspace_pin, workspace_rules
 from app.evaluation.llmbench import module_reports
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
@@ -1077,7 +1077,7 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
     ]
     job = job_book.create_job(
         session, config=config, benchmark_slug=bench["id"],
-        benchmark_pin=workspace_pin(ws, doc, bench, label),
+        benchmark_pin=workspace_pin(ws, doc, bench, label, final=final),
         pool_id=allocation.pool_id,
         node_ids=held_node_ids or list(allocation.node_ids or []),
         node_names=(allocation.annotations or {}).get("weight_hosts") or [],
@@ -1315,6 +1315,7 @@ def _reader(job: Job, result: Result) -> Reader:
 
 def _judgement(doc, job, result):
     reader = _reader(job, result)
+    doc = workspace_rules(doc, final=job.final)
     verdict = target_verdict(doc, reader)
     raw = result.raw or {}
     if raw.get("measurement_only") and not reader._reports:

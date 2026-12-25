@@ -195,3 +195,20 @@ def test_measurement_only_yaml_does_not_turn_into_a_native_spec():
     assert yaml.safe_load(info["llmbench_yaml"])["measurement_only"] is True
     doc["measurement_only"] = "false"
     assert compile_benchmark({"llmbench_yaml": yaml.safe_dump(doc)}).problems
+
+
+@pytest.mark.parametrize("kind", ["replay", "sweep"])
+def test_workspace_spec_collects_without_importing_native_defaults(kind):
+    class MeasurementClient:
+        def module_defaults(self, name):
+            pytest.fail("the Workspace must not inherit LLMBench score or redlines")
+
+    body = {"spec": {"kind": kind, "quality": {"tasks": ["gpqa_diamond"]}}}
+    native = compile_benchmark(body).doc
+    compiled = compile_benchmark(body, MeasurementClient(), workspace_measurement=True)
+    doc = compiled.doc
+    assert doc["measurement_only"] and doc["slug"] != native["slug"]
+    assert compiled.spec is None and not compiled.problems
+    assert all(not m.get("metric_configs") and not m["weight"] for m in doc["modules"])
+    assert doc["modules"][1]["params"]["selected_benchmarks"] == ["gpqa_diamond"]
+    assert not native.get("measurement_only") and native["modules"][0]["metric_configs"]

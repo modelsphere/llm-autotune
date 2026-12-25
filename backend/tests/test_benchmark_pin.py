@@ -18,7 +18,7 @@ def test_search_and_final_do_not_share_a_binding_and_plugin_cannot_replace_it():
     doc = {"track_revision": "t7", "benchmark": dict(PIN),
            "final_benchmark": {"id": "final", "benchmark_id": 45, "benchmark_hash": "h2"}}
     search = workspace_pin(ws, doc, doc["benchmark"], "search-1")
-    final = workspace_pin(ws, doc, doc["final_benchmark"], "validation")
+    final = workspace_pin(ws, doc, doc["final_benchmark"], "validation", final=True)
     doc["benchmark"]["benchmark_hash"] = "changed"
     assert search["benchmark_hash"] == "h1" and final["benchmark_hash"] == "h2"
     assert search["target_revision"] == 4 and search["track_revision"] == "t7"
@@ -65,3 +65,17 @@ def test_conflict_does_not_retry_with_a_new_version():
                             transport=httpx.MockTransport(lambda r: httpx.Response(409)))
     with pytest.raises(EvaluatorRejected):
         client.submit("original", "http://test/v1", "m", receipt={})
+
+
+def test_only_a_split_quality_check_is_deferred_until_validation():
+    ws = SimpleNamespace(target_id=2, target_revision=4)
+    bench = {**PIN, "measurement_only": True}
+    doc = {"quality": [{"task": "gpqa_diamond", "floor": None}],
+           "objective": {"metric": "total_tpm_per_gpu"}, "benchmark": bench}
+    single = workspace_pin(ws, doc, bench, "validation")
+    doc["final_benchmark"] = {**bench, "id": "final", "benchmark_id": 45}
+    search = workspace_pin(ws, doc, bench, "validation")
+    final = workspace_pin(ws, doc, doc["final_benchmark"], "validation", final=True)
+    assert search["evaluation"]["quality"] == []
+    assert single["evaluation"]["quality"] == final["evaluation"]["quality"] == doc["quality"]
+    assert final["evaluation"]["quality"][0]["task"] == "gpqa_diamond"

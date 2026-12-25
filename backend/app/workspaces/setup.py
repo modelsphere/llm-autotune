@@ -262,9 +262,9 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
                 _fail(step, f"the search benchmark can never report the objective: {problem}",
                       [{"path": "/measurement/objective", "message": problem}])
                 return
-            search = lock({"spec": search_spec})
+            search = lock({"spec": search_spec}, workspace_measurement=True)
             dataset_book.remember_definition(dataset, search)
-            final = lock({"spec": final_spec}) if final_spec else None
+            final = lock({"spec": final_spec}, workspace_measurement=True) if final_spec else None
             if final:
                 dataset_book.remember_definition(dataset, final)
             searched = _lock_search_on(session, ws, dataset, raw, lock)
@@ -327,7 +327,7 @@ def _lock_search_on(session: Session, ws: Workspace, validation: DatasetRecord |
                                                 "message": "the validation dataset"}])
         row = session.get(DatasetRecord, int(ref))
         spec, _ = measure.specs(row, raw)
-        locked = lock({"spec": spec})
+        locked = lock({"spec": spec}, workspace_measurement=True)
         dataset_book.remember_definition(row, locked)
         out[ref] = selected(locked, row)
     return out
@@ -339,6 +339,8 @@ def _objective_problem(chosen: dict[str, Any], spec: dict[str, Any]) -> str | No
     from app.evaluation.benchmark_spec import BenchmarkSpec, metric_problem
 
     metric = (chosen.get("objective") or {}).get("metric")
+    if metric == "score_total":
+        return "a measurement-only benchmark has no LLMBench score"
     return metric_problem(metric, BenchmarkSpec.model_validate(spec)) if metric else None
 
 
