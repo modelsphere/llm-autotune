@@ -1,0 +1,56 @@
+suite: Platform Pod capacity
+templates:
+  - templates/pod-capacity.yaml
+set:
+  nodeSelector:
+    kubernetes.io/hostname: host-1
+kubernetesProvider:
+  scheme:
+    v1/Node:
+      gvr: {version: v1, resource: nodes}
+      namespaced: false
+    v1/Pod:
+      gvr: {version: v1, resource: pods}
+      namespaced: true
+  objects:
+    - apiVersion: v1
+      kind: Node
+      metadata:
+        name: unit-node
+        labels:
+          kubernetes.io/hostname: host-1
+      spec: {}
+      status:
+        allocatable: {pods: "2"}
+        conditions: [{type: Ready, status: "True"}]
+    - apiVersion: v1
+      kind: Pod
+      metadata: {name: active, namespace: other}
+      spec: {nodeName: unit-node}
+      status: {phase: Running}
+    - apiVersion: v1
+      kind: Pod
+      metadata: {name: finished, namespace: other}
+      spec: {nodeName: unit-node}
+      status: {phase: Succeeded}
+tests:
+  - it: counts bound Pods across namespaces before install
+    set:
+      preflight.minFreePods: 2
+    asserts:
+      - failedTemplate:
+          errorMessage: Platform node unit-node has 1 free Pod slots, need 2. Choose another node or stagger installs
+  - it: ignores completed Pods
+    set:
+      preflight.minFreePods: 1
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: lets an operator upgrade a release to recover on a busy node
+    release:
+      upgrade: true
+    set:
+      preflight.minFreePods: 3
+    asserts:
+      - hasDocuments:
+          count: 0

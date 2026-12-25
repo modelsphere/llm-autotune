@@ -132,8 +132,16 @@ envFrom:
 {{- end }}
 {{- $env = mustAppend $env $e }}
 {{- end }}
-{{- if and .seedJob (or .Values.consoleApiKey.username .Values.consoleApiKey.existingSecret) }}
+{{- $console := .Values.consoleApiKey }}
+{{- if and .seedJob (or $console.username $console.existingSecret $console.createUser $console.revokePreviousSecret) }}
 {{- $env = concat $env (include "llm-autotune.consoleEnv" . | fromYamlArray) }}
+{{- with $console.revokePreviousSecret }}
+{{- if eq . $console.existingSecret }}
+{{- fail "consoleApiKey.revokePreviousSecret must differ from existingSecret" }}
+{{- end }}
+{{- $ref := dict "name" . "key" $console.key }}
+{{- $env = mustAppend $env (dict "name" "BOOTSTRAP_CONSOLE_REVOKE_KEY" "valueFrom" (dict "secretKeyRef" $ref)) }}
+{{- end }}
 {{- end }}
 {{- with $env }}
 env: {{- toYaml . | nindent 2 }}
@@ -188,7 +196,7 @@ covers both with (values.yaml).
 
 {{- define "llm-autotune.consoleEnv" -}}
 {{- $cfg := .Values.consoleApiKey -}}
-{{- if or $cfg.username $cfg.existingSecret $cfg.createUser -}}
+{{- if or $cfg.username $cfg.existingSecret $cfg.createUser $cfg.revokePreviousSecret -}}
 {{- range .Values.extraEnv -}}
 {{- if hasPrefix "BOOTSTRAP_CONSOLE_" .name -}}
 {{- fail "do not combine consoleApiKey with BOOTSTRAP_CONSOLE_* in extraEnv" -}}

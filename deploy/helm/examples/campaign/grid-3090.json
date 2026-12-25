@@ -1,0 +1,74 @@
+{
+  "name": "sglang-smoke-v1 / Qwen3-8B / 18k context",
+  "model_path": "/data/models/Qwen3-8B",
+  "recipe": {
+    "engine": "sglang",
+    "chart": {
+      "name": "sglang",
+      "version": "1.0.0"
+    },
+    "values": {
+      "image": {
+        "repository": "lmsysorg/sglang",
+        "tag": "v0.5.19"
+      },
+      "model": {
+        "name": "Qwen3-8B",
+        "gpus": "1",
+        "contextLength": "18432"
+      },
+      "extraArgs": [
+        "--attention-backend=triton",
+        "--disable-cuda-graph",
+        "--default-chat-template-kwargs={\"enable_thinking\":false}"
+      ],
+      "env": [
+        {
+          "name": "HF_HUB_OFFLINE",
+          "value": "1"
+        }
+      ]
+    }
+  },
+  "search_space": {
+    "name": "sglang-smoke-v1",
+    "base": {
+      "tp": 1
+    },
+    "grid": {
+      "mem_fraction_static": [
+        0.8,
+        0.85
+      ]
+    },
+    "tied": [],
+    "range": {},
+    "conditions": {}
+  },
+  "objective": {
+    "name": "Throughput per GPU",
+    "target_metric": "perf_guidellm_sweep.output_tpm_card_norm",
+    "direction": "maximize",
+    "redlines": []
+  },
+  "benchmark_slug": "bench-smoke-v1",
+  "machine_names": [
+    "local-cluster"
+  ],
+  "share_machine": false,
+  "run_baseline_canary": false,
+  "max_run_minutes": 20,
+  "ready_timeout_minutes": 10,
+  "daily_start": "",
+  "daily_end": "",
+  "confirm_top_k": 0,
+  "verify_top_k": 1,
+  "verify_max_run_minutes": 20,
+  "verify_benchmark_slug": "bench-quick-v1",
+  "verify_objective": {
+    "name": "Throughput per GPU",
+    "target_metric": "perf_guidellm_sweep.output_tpm_card_norm",
+    "direction": "maximize",
+    "redlines": []
+  }
+}

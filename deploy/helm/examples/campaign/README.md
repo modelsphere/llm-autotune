@@ -1,5 +1,10 @@
 # Campaign deployment with Helm
 
+[中文开发部署手册](../../../../docs/helm-install.zh-CN.md) covers a pinned
+one-card installation, Pod capacity checks, credential rotation and teardown.
+The paired Bench example enables a dedicated drain Job on uninstall. It needs
+namespaced RBAC and network access to the Kubernetes API.
+
 Use sibling `llm-bench` and `llm-autotune` checkouts of `poc/campaign`.
 Run commands from their common parent. Use a dedicated Kubernetes context,
 a default RWO StorageClass, working cluster DNS and image access. Keep the
@@ -122,10 +127,14 @@ checks the actual username from both APIs. Grant the proxy only the access
 its account needs. This reference does not set up the proxies or change
 their authorization behavior.
 
-A new key is additive. Upgrade the server first, check the new credential,
+A new key is additive by default. Upgrade the server first, check the new credential,
 update the consumer and explicitly revoke the old key. Remove all obsolete
 Secret references before the next upgrade. Disabling this option stops
-seeding and leaves the registered key in place.
+seeding and leaves the registered key in place. To retire a specific seeded
+key during the next upgrade, set consoleApiKey.revokePreviousSecret to the
+previous Secret name with the same data field. The analogous Bench service
+option is secrets.serviceApiKeySecret.revokePreviousSecret. Use each only
+after switching consumers. Remove these overrides before the following upgrade.
 
 ## Verify the deployment
 

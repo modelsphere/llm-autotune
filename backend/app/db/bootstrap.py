@@ -320,6 +320,7 @@ def _seed_console_key(engine) -> None:
     """Register a Console key, optionally provisioning a dedicated ordinary user."""
     import re
     import secrets
+    from datetime import UTC, datetime
 
     from sqlalchemy.orm import Session
 
@@ -329,7 +330,8 @@ def _seed_console_key(engine) -> None:
 
     username = os.environ.get("BOOTSTRAP_CONSOLE_USERNAME")
     token = os.environ.get("BOOTSTRAP_CONSOLE_API_KEY")
-    if username is None and token is None:
+    previous = os.environ.get("BOOTSTRAP_CONSOLE_REVOKE_KEY")
+    if username is None and token is None and previous is None:
         return
     if not username or not token:
         raise ValueError("Console bootstrap requires an existing username and a nonempty key")
@@ -358,12 +360,25 @@ def _seed_console_key(engine) -> None:
                     or existing.policy_session_id is not None or existing.expires_at is not None
                     or not apikeys.matches(token, existing.key_hash)):
                 raise ValueError("Console API key prefix is in use or revoked")
-            return
         name = "console-proxy"
-        session.add(ApiKey(name=name, owner_id=owner.id, prefix=prefix,
-                           key_hash=apikeys.digest(token)))
-        session.add(Event(actor="bootstrap", kind="api_key_created",
-                          payload={"name": name, "prefix": prefix, "owner": owner.username}))
+        if previous is not None:
+            # Match the full secret as well as the owner. Never rotate by display name.
+            old_prefix = apikeys.split(previous)
+            old = session.query(ApiKey).filter_by(prefix=old_prefix).one_or_none()
+            if (not old_prefix or old_prefix == prefix or old is None or old.name != name
+                    or old.owner_id != owner.id or old.policy_session_id is not None
+                    or old.expires_at is not None or not apikeys.matches(previous, old.key_hash)):
+                raise ValueError("Expected a different Console key seeded for this owner")
+            if old.revoked_at is None:
+                old.revoked_at = datetime.now(UTC)
+                session.add(Event(actor="bootstrap", kind="api_key_revoked",
+                                  payload={"name": name, "prefix": old_prefix,
+                                           "owner": owner.username}))
+        if existing is None:
+            session.add(ApiKey(name=name, owner_id=owner.id, prefix=prefix,
+                               key_hash=apikeys.digest(token)))
+            session.add(Event(actor="bootstrap", kind="api_key_created",
+                              payload={"name": name, "prefix": prefix, "owner": owner.username}))
         session.commit()
 
 

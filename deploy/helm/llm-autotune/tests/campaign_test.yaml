@@ -115,3 +115,29 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: BOOTSTRAP_CONSOLE_CREATE_USER, value: "true"}
+
+  - it: passes the previous Console credential to the seed job by reference
+    template: templates/migrate-job.yaml
+    set:
+      consoleApiKey:
+        username: proxy
+        existingSecret: console-v2
+        key: token
+        revokePreviousSecret: console-v1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BOOTSTRAP_CONSOLE_REVOKE_KEY
+            valueFrom:
+              secretKeyRef: {name: console-v1, key: token}
+
+  - it: rejects revoking the current Console Secret
+    set:
+      consoleApiKey:
+        username: proxy
+        existingSecret: console-v1
+        revokePreviousSecret: console-v1
+    asserts:
+      - failedTemplate:
+          errorMessage: consoleApiKey.revokePreviousSecret must differ from existingSecret

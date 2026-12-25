@@ -1,5 +1,7 @@
 # Installing
 
+[Campaign PoC 双平台 Helm 安装与验收（中文）](helm-install.zh-CN.md)
+
 LLM AutoTune uses two kinds of cluster:
 
 - **The platform cluster** runs LLM AutoTune and LLMBench: the APIs, the

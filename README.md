@@ -10,6 +10,9 @@ configs to try. The platform launches each config, benchmarks it with
 
 ![LLM AutoTune overview](docs/api/diagrams/platform-overview.png)
 
+**Campaign PoC** · [双平台 Helm 安装与验收（中文）](docs/helm-install.zh-CN.md)
+· [Helm examples](deploy/helm/examples/campaign/README.md)
+
 ## Features
 
 - **Pluggable search.** A policy is any container that implements a small HTTP

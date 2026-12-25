@@ -1,0 +1,34 @@
+{{- /* Run as the Helm caller before creating any release resources. */ -}}
+{{- $min := int .Values.preflight.minFreePods -}}
+{{- if and .Release.IsInstall (gt $min 0) -}}
+{{- $host := required "preflight.minFreePods requires nodeSelector.kubernetes.io/hostname" (index .Values.nodeSelector "kubernetes.io/hostname") -}}
+{{- $nodes := list -}}
+{{- range (lookup "v1" "Node" "" "").items -}}
+  {{- if eq (index (.metadata.labels | default dict) "kubernetes.io/hostname") $host -}}
+    {{- $nodes = append $nodes . -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len $nodes) 1 -}}
+  {{- fail (printf "Expected one live node with hostname %s. Check the selector and use --dry-run=server for a preview" $host) -}}
+{{- end -}}
+{{- $node := first $nodes -}}
+{{- $ready := false -}}
+{{- range $node.status.conditions -}}
+  {{- if and (eq .type "Ready") (eq .status "True") -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if or (not $ready) (dig "spec" "unschedulable" false $node) -}}
+  {{- fail (printf "Platform node %s is not ready or is cordoned" $node.metadata.name) -}}
+{{- end -}}
+{{- $used := 0 -}}
+{{- range (lookup "v1" "Pod" "" "").items -}}
+  {{- if and (eq .spec.nodeName $node.metadata.name) (not (has (dig "status" "phase" "" .) (list "Failed" "Succeeded"))) -}}
+    {{- $used = add1 $used -}}
+  {{- end -}}
+{{- end -}}
+{{- $free := sub (int $node.status.allocatable.pods) $used -}}
+{{- if lt $free $min -}}
+  {{- fail (printf "Platform node %s has %d free Pod slots, need %d. Choose another node or stagger installs" $node.metadata.name $free $min) -}}
+{{- end -}}
+{{- end -}}

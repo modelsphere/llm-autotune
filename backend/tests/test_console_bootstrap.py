@@ -16,6 +16,7 @@ from app.db.models import ApiKey, Event, SearchSpace, User
 def engine(monkeypatch):
     monkeypatch.delenv("BOOTSTRAP_CONSOLE_USERNAME", raising=False)
     monkeypatch.delenv("BOOTSTRAP_CONSOLE_API_KEY", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_CONSOLE_REVOKE_KEY", raising=False)
     db = create_engine("sqlite://")
     Base.metadata.create_all(db)
     with Session(db) as session:
@@ -100,4 +101,43 @@ def test_console_fresh_account(engine, monkeypatch):
         assert owner.role == "user" and session.query(ApiKey).one().owner_id == owner.id
     monkeypatch.setenv("BOOTSTRAP_CONSOLE_USERNAME", "other")
     with pytest.raises(ValueError, match="ordinary user"):
+        bootstrap._seed_console_key(engine)
+
+
+def test_console_rotation_targets_only_the_previous_seeded_key(engine, monkeypatch):
+    monkeypatch.setenv("BOOTSTRAP_CONSOLE_USERNAME", "owner")
+    old, spare, new = [apikeys.mint()[0] for _ in range(3)]
+    for token in (old, spare, new):
+        monkeypatch.setenv("BOOTSTRAP_CONSOLE_API_KEY", token)
+        bootstrap._seed_console_key(engine)
+    monkeypatch.setenv("BOOTSTRAP_CONSOLE_REVOKE_KEY", old)
+    for _ in range(2):
+        bootstrap._seed_console_key(engine)
+    with Session(engine) as session:
+        active = {k.prefix for k in session.query(ApiKey) if k.active}
+        assert active == {apikeys.split(spare), apikeys.split(new)}
+        event = session.query(Event).filter_by(kind="api_key_revoked").one()
+        assert event.payload["prefix"] == apikeys.split(old)
+        assert old not in str(event.payload)
+
+
+def test_rotation_rolls_back_on_mismatch(engine, monkeypatch):
+    old, prefix, _ = apikeys.mint()
+    new = apikeys.mint()[0]
+    monkeypatch.setenv("BOOTSTRAP_CONSOLE_USERNAME", "owner")
+    monkeypatch.setenv("BOOTSTRAP_CONSOLE_API_KEY", old)
+    bootstrap._seed_console_key(engine)
+    monkeypatch.setenv("BOOTSTRAP_CONSOLE_API_KEY", new)
+    for user, previous in [("owner", new), ("other", old), ("owner", old + "x")]:
+        monkeypatch.setenv("BOOTSTRAP_CONSOLE_USERNAME", user)
+        monkeypatch.setenv("BOOTSTRAP_CONSOLE_REVOKE_KEY", previous)
+        with pytest.raises(ValueError, match="different Console key"):
+            bootstrap._seed_console_key(engine)
+    with Session(engine) as session:
+        key = session.query(ApiKey).one()
+        assert key.prefix == prefix and key.active
+        key.name = "personal"
+        session.commit()
+    monkeypatch.setenv("BOOTSTRAP_CONSOLE_REVOKE_KEY", old)
+    with pytest.raises(ValueError, match="different Console key"):
         bootstrap._seed_console_key(engine)

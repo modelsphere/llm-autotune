@@ -9,9 +9,14 @@ replicaCount:
   worker: 1
 app:
   worker:
+    enablePtrace: false
     processes: 2
     threads: 1
 
 service:
   frontend:
     type: ClusterIP
+
+# In a dedicated namespace, drain before deleting Redis and PostgreSQL.
+uninstall:
+  drainWorkers: true

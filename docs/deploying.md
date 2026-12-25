@@ -1,5 +1,7 @@
 # Deploying LLM AutoTune
 
+[Campaign PoC 双平台 Helm 安装与验收（中文）](helm-install.zh-CN.md)
+
 For a versioned PoC or development build, use the [preview chart](../deploy/helm/PREVIEWS.md).
 See [paired installation](../deploy/helm/examples/campaign/README.md) for the LLMBench values and installation order.
 

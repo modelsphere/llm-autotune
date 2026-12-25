@@ -15,6 +15,9 @@ consoleApiKey:
   createUser: false
   username: ""
   existingSecret: ""
+  # Optional previous Secret name (same key field). Set once after consumer cutover.
+  # Only the seed Job reads this. Clear on the next upgrade.
+  revokePreviousSecret: ""
   key: AUTOTUNE_TOKEN
 
 nameOverride: ""
@@ -113,6 +116,12 @@ clusterDomain: cluster.local
 # overrides these for that component. Runs are placed by the GPU cluster
 # settings (gpuCluster.nodeSelector), not by these.
 nodeSelector: {}
+
+# Opt-in first-install guard for a platform pinned by kubernetes.io/hostname.
+# Helm needs list access to Nodes and Pods across namespaces. No workload grants.
+# Use a live install or --dry-run=server. Zero disables the guard.
+preflight:
+  minFreePods: 0
 tolerations: []
 
 api:
