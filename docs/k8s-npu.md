@@ -35,9 +35,9 @@ For the default cluster configured through environment variables, use
 `AUTOTUNE_K8S_RUNTIME_CLASS`. Registered clusters use their own stored settings.
 
 Register nodes or pools after configuring the resource and product label.
-The exact chip label `910B4-1` normalizes to `ASCEND-910B4-1`. Other models must
-be added to `app.hardware.GPU_TYPES` with explicit aliases as necessary; avoid
-merging distinct chip variants into one comparison group.
+The chip labels `910B3` and `910B4-1` normalize to distinct identities.
+See [accelerator discovery and aliases](accelerators.md) for sharing a saved
+connection with NVIDIA resources and correcting site-specific spellings.
 
 Use an Ascend-compatible engine image with matching CANN/TorchNPU dependencies
 and engine arguments. The device plugin/runtime must inject the assigned devices

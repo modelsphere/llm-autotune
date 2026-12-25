@@ -222,11 +222,15 @@ class K8sClusterSettings:
         if (policy := (getattr(row, "policy_node_selector", "") or "").strip()):
             values["k8s_policy_node_selector"] = policy
         values["k8s_api_mode"] = "unavailable" if not row.api_mode else row.api_mode
+        credential = decrypt_secret(row.kubeconfig_enc or "")
+        # A broken stored credential must never select the worker's ambient credentials.
+        if (getattr(row, "connection_id", None) or row.kubeconfig_enc) and not credential:
+            values["k8s_api_mode"] = "unavailable"
         return cls(
             cluster_id=row.id,
             cluster_name=row.name,
             revision=_revision(row),
-            kubeconfig_content=decrypt_secret(row.kubeconfig_enc or ""),
+            kubeconfig_content=credential,
             **values,
         )
 
@@ -250,7 +254,7 @@ def _revision(row: Any) -> str:
     that matter into one string — enough to rebuild a client when the
     credential or namespace changes."""
     return (
-        f"{row.id}:{row.workload_kind}:{row.namespace}:"
+        f"{row.id}:{row.workload_kind}:{row.namespace}:{row.context}:{row.in_cluster}:"
         f"{hash(str(row.kubeconfig_enc or '')) & 0xFFFFFFFF}"
     )
 

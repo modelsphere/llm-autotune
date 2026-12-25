@@ -213,6 +213,7 @@ const showAddCluster = ref(false)
 const addStep = ref<'connect' | 'nodes'>('connect')
 const clusterAdvanced = ref<string[]>([])
 const emptyNewCluster = () => ({
+  connection_id: null as number | null,
   name: '', kubeconfig: '', namespace: '', workload_kind: 'llmservice', endpoint: 'dns',
   node_host: '', service_nodeport: 0,
   runtime_class: 'nvidia', gpu_resource: 'nvidia.com/gpu',
@@ -282,14 +283,64 @@ function useLocality(
   watch(kubeconfig, check)
   return { same, detecting, reset: () => check(kubeconfig()) }
 }
+interface AcceleratorOption {
+  gpu_resource: string
+  gpu_product_label: string
+  gpu_count: number
+  nodes: Pick<GpuNode, 'node' | 'gpu_count' | 'gpu_type'>[]
+}
+const connections = computed(() => clusters.value.filter((c, index, rows) =>
+  c.connection_id && c.has_kubeconfig && !c.in_cluster &&
+  rows.findIndex(other => other.connection_id === c.connection_id) === index))
+const connection = computed(() => connections.value.find(c => c.connection_id === newCluster.value.connection_id))
+const sharedWith = computed(() => {
+  const id = clusters.value.find(c => c.id === editingClusterId.value)?.connection_id
+  return id ? clusters.value.filter(c => c.connection_id === id && c.id !== editingClusterId.value)
+    .map(c => c.name).join(', ') : ''
+})
 const addLocality = useLocality(
-  () => newCluster.value.kubeconfig, () => null, () => newCluster.value)
+  () => newCluster.value.kubeconfig, () => connection.value?.same_cluster ?? null, () => newCluster.value)
+const accelerators = ref<AcceleratorOption[]>([])
+const discovering = ref(false)
+const preview = computed(() => accelerators.value.find(a =>
+  a.gpu_resource === newCluster.value.gpu_resource && a.gpu_product_label === newCluster.value.gpu_product_label))
+function useAccelerator(index: number) {
+  const option = accelerators.value[index]
+  if (!option) return
+  newCluster.value.gpu_resource = option.gpu_resource
+  newCluster.value.gpu_product_label = option.gpu_product_label
+  newCluster.value.runtime_class = option.gpu_resource === 'nvidia.com/gpu' ? 'nvidia' : ''
+}
+async function changeConnection(id: number | null) {
+  newCluster.value = { ...emptyNewCluster(), connection_id: id || null }
+  const form = newCluster.value
+  accelerators.value = []
+  discovering.value = false
+  connectFailure.value = null
+  const source = connection.value
+  addLocality.reset()
+  if (!source) return
+  Object.assign(form, { namespace: source.namespace, endpoint: source.endpoint, node_host: source.node_host })
+  clusterAdvanced.value = []
+  discovering.value = true
+  try {
+    const { data } = await api.get(`/clusters/${source.id}/accelerators`)
+    if (form !== newCluster.value) return
+    accelerators.value = data.resources
+    const unused = accelerators.value.findIndex(a => !clusters.value.some(c =>
+      c.connection_id === id && c.gpu_resource === a.gpu_resource))
+    if (unused >= 0) useAccelerator(unused)
+    else clusterAdvanced.value = ['advanced']
+  } catch (error: any) {
+    if (form === newCluster.value) ElMessage.error(apiErrorText(error, t('resources.err.nodes')))
+  } finally {
+    if (form === newCluster.value) discovering.value = false
+  }
+}
 
 function openAddCluster() {
-  newCluster.value = emptyNewCluster()
-  connectFailure.value = null
+  void changeConnection(null)
   clusterAdvanced.value = []
-  addLocality.reset()
   addStep.value = 'connect'
   nodesView.value = null
   nodesError.value = ''
@@ -1241,7 +1292,7 @@ onMounted(() => {
               :value-on-clear="null" :placeholder="t('resources.readOnSave')" controls-position="right" />
           </el-form-item>
           <el-form-item :label="t('resources.gpuType')">
-            <el-select v-model="form.gpu_type" clearable :placeholder="t('resources.anyCard')"
+            <el-select v-model="form.gpu_type" filterable clearable :placeholder="t('resources.anyCard')"
               style="width: 100%">
               <el-option v-for="g in gpuTypes" :key="g" :label="g" :value="g" />
             </el-select>
@@ -1368,7 +1419,23 @@ onMounted(() => {
       </el-steps>
 
       <el-form v-if="addStep === 'connect'" label-position="top">
-        <el-form-item>
+        <el-form-item v-if="connections.length" :label="t('resources.connection')">
+          <el-select :model-value="newCluster.connection_id" clearable
+            :placeholder="t('resources.newConnection')" @change="changeConnection">
+            <el-option v-for="c in connections" :key="c.id" :value="c.connection_id!" :label="c.name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="connection" :label="t('resources.detectedResources')">
+          <el-select :model-value="preview ? accelerators.indexOf(preview) : undefined"
+            :loading="discovering" :placeholder="t('resources.advanced')" @change="useAccelerator">
+            <el-option v-for="(a, index) in accelerators" :key="index" :value="index"
+              :label="a.gpu_resource + ' · ' + a.gpu_product_label + ' × ' + a.gpu_count" />
+          </el-select>
+          <div v-if="preview" class="mono">
+            {{ preview.nodes.map(n => n.node + ' · ' + n.gpu_type + ' × ' + n.gpu_count).join(', ') }}
+          </div>
+        </el-form-item>
+        <el-form-item v-else>
           <template #label>
             Kubeconfig
             <InfoHint :width="380">
@@ -1641,7 +1708,7 @@ onMounted(() => {
           {{ addStep === 'connect' ? t('common.cancel') : t('common.close') }}
         </el-button>
         <el-button v-if="addStep === 'connect'" type="primary" :loading="busy"
-          :disabled="!newCluster.kubeconfig.trim() || !newCluster.name.trim()
+          :disabled="discovering || (!connection && !newCluster.kubeconfig.trim()) || !newCluster.name.trim()
             || (namespaceMissing && !newCluster.namespace.trim())"
           @click="connectCluster">{{ t('resources.connect') }}</el-button>
         <el-button v-else-if="nodesView && !nodesView.nodes_readable" type="primary" :loading="busy"
@@ -1670,6 +1737,8 @@ onMounted(() => {
             Kubeconfig
             <InfoHint>{{ t('resources.kubeconfigEditHint') }}</InfoHint>
           </template>
+          <el-alert v-if="sharedWith" type="warning" :closable="false"
+            :title="t('resources.sharedConnection', { names: sharedWith })" />
           <el-input v-model="clusterForm.kubeconfig" type="textarea" :rows="3" class="mono"
             :placeholder="t('resources.keepCred')" />
         </el-form-item>
