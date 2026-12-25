@@ -349,6 +349,10 @@ class Settings(BaseSettings):
     # `k8s_service_nodeport` pins the NodePort (0 = let k8s allocate one).
     k8s_node_host: str = ""
     k8s_service_nodeport: int = 0
+    # Optional site-local product label corrections. Shared by API and worker.
+    gpu_aliases: dict[str, str] = {}
+    gpu_aliases_file: str = ""
+
     # The scheduler's resource name for a GPU, requested per pod. Placement
     # (which node, which devices) is the cluster's job, so the spec asks for a
     # count and never names an index.

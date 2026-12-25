@@ -164,6 +164,9 @@ def test_labels_rank_entries_and_drop_what_does_not_apply(monkeypatch):
     assert "SGLANG_USE_1STAGE_ALLREDUCE" in {
         r["name"] for r in vocab_mod.annotate(vocab, "")  # unknown card keeps it
     }
+    assert "SGLANG_USE_1STAGE_ALLREDUCE" not in {
+        r["name"] for r in vocab_mod.annotate(vocab, "RAW:FUTURE-GPU")
+    }
     assert [r["name"] for r in vocab_mod.lookup(rows, kind="env", level="mid")] == [
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM"
     ]

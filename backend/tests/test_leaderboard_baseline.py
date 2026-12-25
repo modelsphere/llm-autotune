@@ -82,6 +82,7 @@ async def _seed(factory, rows):
             ))
             session.add(Run(
                 id=i, campaign_id=1, candidate_id=i, machine_id=None,
+                env_snapshot={"card_type": "A100"},
                 kind=RunKind.BASELINE.value if kind == CandidateKind.BASELINE.value
                 else RunKind.EXPERIMENT.value,
                 status=RunStatus.SUCCEEDED.value,
@@ -209,6 +210,7 @@ async def test_a_policys_search_runs_on_productions_config_are_baseline_measurem
                                   kind=CandidateKind.SEARCH.value,
                                   status=CandidateStatus.EXHAUSTED.value))
             session.add(Run(id=i, campaign_id=1, candidate_id=i, machine_id=None,
+                            env_snapshot={"card_type": "A100"},
                             kind=RunKind.EXTERNAL.value, status=RunStatus.SUCCEEDED.value))
             session.add(Result(run_id=i, source="llmbench", passed=True, score=score,
                                metrics={TARGET: score}, objective_value=score, feasible=True,
@@ -239,6 +241,7 @@ async def test_a_recipe_campaigns_unchanged_recipe_is_the_baseline(client):
                                   kind=CandidateKind.SEARCH.value,
                                   status=CandidateStatus.EXHAUSTED.value))
             session.add(Run(id=i, campaign_id=1, candidate_id=i, machine_id=None,
+                            env_snapshot={"card_type": "A100"},
                             kind=RunKind.EXTERNAL.value, status=RunStatus.SUCCEEDED.value))
             session.add(Result(run_id=i, source="llmbench", passed=True, score=score,
                                metrics={TARGET: score}, objective_value=score, feasible=True,
@@ -248,3 +251,26 @@ async def test_a_recipe_campaigns_unchanged_recipe_is_the_baseline(client):
     by_run = {e["run_id"]: e for e in board}
     assert by_run[1]["is_baseline"] and by_run[3]["is_baseline"] and not by_run[2]["is_baseline"]
     assert round(by_run[2]["vs_baseline"], 4) == round(103_000 / 101_000, 4)
+
+
+async def test_missing_or_different_hardware_cannot_claim_a_gain(client):
+    await _seed_cards(client.factory, [
+        (CandidateKind.BASELINE.value, 100.0, "A100"),
+        (CandidateKind.BASELINE.value, 110.0, ""),
+        (CandidateKind.SEARCH.value, 120.0, ""),
+        (CandidateKind.SEARCH.value, 120.0, "NVIDIA-L40S"),
+        (CandidateKind.SEARCH.value, 120.0, "A100"),
+    ])
+    board = (await client.get("/api/campaigns/1/leaderboard")).json()
+    by_run = {e["run_id"]: e["vs_baseline"] for e in board}
+    assert by_run == {1: 1.0, 2: None, 3: None, 4: None, 5: 1.2}
+
+
+async def test_no_card_evidence_means_no_ratio(client):
+    await _seed_cards(client.factory, [
+        (CandidateKind.BASELINE.value, 100.0, ""),
+        (CandidateKind.SEARCH.value, 120.0, ""),
+        (CandidateKind.SEARCH.value, 120.0, "RTX3090"),
+    ])
+    board = (await client.get("/api/campaigns/1/leaderboard")).json()
+    assert len(board) == 3 and all(e["vs_baseline"] is None for e in board)

@@ -3,7 +3,7 @@ import json
 import anyio
 import anyio.from_thread
 import anyio.lowlevel
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +15,7 @@ from app.core.config import get_settings
 from app.db.base import get_async_session, sync_session_factory
 from app.db.models import (
     TERMINAL_RUN_STATES,
+    Baseline,
     Campaign,
     CampaignStatus,
     Cluster,
@@ -193,12 +194,25 @@ def _apply_probe(machine: Machine, probe: dict) -> None:
 
 
 @router.get("/gpu-types")
-async def gpu_types(_: User = Depends(get_current_user)):
-    """The canonical GPU types the forms offer — one source of truth, so a card
-    the cluster grows into is added in the backend and every dropdown follows."""
-    from app.hardware import GPU_TYPES
+async def gpu_types(
+    product: list[str] = Query(default=[]),
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Optionally resolve a recipe's gpuProduct list against the same vocabulary."""
+    from app.hardware import GPU_TYPES, normalize_gpu_type
 
-    return {"gpu_types": list(GPU_TYPES)}
+    observed = await session.scalars(select(Machine.gpu_type).union(select(Baseline.card_type)))
+    extra = sorted(card for card in observed if card.startswith("RAW:"))
+    offered = [*GPU_TYPES, *extra]
+    if not product:
+        return {"gpu_types": offered}
+    resolved = []
+    available = set(offered)
+    for label in product:
+        card = normalize_gpu_type(label)
+        resolved.append({"product": label, "gpu_type": card if card in available else None})
+    return {"gpu_types": offered, "products": resolved}
 
 
 @router.post("", response_model=MachineOut)
@@ -251,7 +265,9 @@ async def probe_capacity(
             f"could not read {machine.name}'s cards: "
             + ("; ".join(probe.get("warnings") or []) or "the machine did not answer"),
         )
-    _apply_probe(machine, probe)
+    # A successful refresh can legitimately find zero devices. Persist that
+    # result rather than leaving stale capacity available to campaigns.
+    record_capacity(machine, probe)
     session.add(
         Event(
             actor=user.username,

@@ -36,11 +36,11 @@ def test_eight_h100s_are_counted_and_typed(driver, monkeypatch):
     assert not got["warnings"]
 
 
-def test_an_unknown_card_is_counted_but_not_typed(driver):
+def test_an_unknown_card_keeps_its_own_identity(driver):
     driver.out["stdout"] = "Mystery Accelerator 9000\n" * 2
     got = PROBE(driver, _Machine())
-    assert (got["gpu_count"], got["gpu_type"]) == (2, "")
-    assert "unknown card" in got["warnings"][0]
+    assert (got["gpu_count"], got["gpu_type"]) == (2, "RAW:MYSTERY-ACCELERATOR-9000")
+    assert "unrecognized product" in got["warnings"][0]
 
 
 def test_a_machine_without_nvidia_smi_is_not_probed(driver):
@@ -48,3 +48,18 @@ def test_a_machine_without_nvidia_smi_is_not_probed(driver):
     got = PROBE(driver, _Machine())
     assert got["supported"] is False
     assert "command not found" in got["warnings"][0]
+
+
+@pytest.mark.parametrize("name,card", [
+    ("NVIDIA GeForce RTX 3060", "RTX3060"), ("NVIDIA GeForce RTX 3090", "RTX3090"),
+])
+def test_geforce_probe(driver, name, card):
+    driver.out["stdout"] = name + "\n"
+    got = PROBE(driver, _Machine())
+    assert (got["gpu_count"], got["gpu_type"]) == (1, card)
+
+
+def test_no_discrete_devices_is_zero_not_a_product(driver):
+    driver.out.update(code=6, stdout="No devices were found\n")
+    got = PROBE(driver, _Machine())
+    assert (got["gpu_count"], got["gpu_type"]) == (0, "")

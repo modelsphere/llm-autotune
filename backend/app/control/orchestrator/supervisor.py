@@ -1820,13 +1820,11 @@ class Supervisor:
     def _campaign_card_type(
         self, session: Session, campaign: Campaign, machine: Machine | None = None
     ) -> str:
-        """A machine pins the card type; without one, the first usable
-        machine's does — a campaign's machines are one card type in practice."""
-        if machine is not None and machine.gpu_type:
-            return machine.gpu_type
-        return next(
-            (m.gpu_type for m in self._usable_machines(session, campaign) if m.gpu_type), ""
-        )
+        """Use an exact baseline only when the target hardware is unambiguous."""
+        if machine is not None:
+            return machine.gpu_type or ""
+        cards = {m.gpu_type or "" for m in self._usable_machines(session, campaign)}
+        return cards.pop() if len(cards) == 1 else ""
 
     def _has_baseline_candidate(
         self, session: Session, campaign: Campaign, stage: str

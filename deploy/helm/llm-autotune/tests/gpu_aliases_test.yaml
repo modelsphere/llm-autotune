@@ -1,0 +1,20 @@
+suite: GPU product corrections
+set:
+  jwtSecret: ci
+templates:
+  - templates/configmap.yaml
+tests:
+  - it: defaults to the platform vocabulary
+    asserts:
+      - notExists:
+          path: data.AUTOTUNE_GPU_ALIASES
+  - it: supplies the same aliases to the API and worker even for remote clusters
+    set:
+      gpuCluster.inCluster: false
+      gpuAliases:
+        lab-3060: RTX3060
+        lab-3090: RTX3090
+    asserts:
+      - equal:
+          path: data.AUTOTUNE_GPU_ALIASES
+          value: '{"lab-3060":"RTX3060","lab-3090":"RTX3090"}'

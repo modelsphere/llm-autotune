@@ -1757,14 +1757,13 @@ class K8sDriver(DeploymentDriver):
                 total += count
                 largest = max(largest, count)
                 free_total += free or 0
-            if gpu_type:
+            if count > 0:
                 types.add(gpu_type)
-            else:
+            if count > 0 and (not gpu_type or gpu_type.startswith("RAW:")):
                 labels = (node.get("metadata") or {}).get("labels") or {}
                 raw = labels.get(self.settings.k8s_gpu_product_label)
                 warnings.append(
-                    f"{_node_name(node)}: unknown GPU product {raw!r} — add it to "
-                    "app.hardware.GPU_TYPES" if raw
+                    f"{_node_name(node)}: unrecognized GPU product {raw!r}" if raw
                     else f"{_node_name(node)}: no GPU product label"
                 )
             detail.append({
@@ -1794,7 +1793,7 @@ class K8sDriver(DeploymentDriver):
             "supported": True,
             "gpu_count": total,
             "gpu_type": next(iter(types)) if len(types) == 1 else "",
-            "gpu_types": sorted(types),
+            "gpu_types": sorted(t or "(unknown)" for t in types),
             "node_count": len(nodes),
             # The widest pod that could ever be placed here: the biggest node
             # that takes new pods.

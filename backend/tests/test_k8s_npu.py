@@ -45,8 +45,8 @@ def test_chip_names_normalize_without_losing_the_variant(raw):
 
 
 def test_other_variants_are_not_silently_conflated():
-    assert normalize_gpu_type("910B4-10") == ""
-    assert normalize_gpu_type("910B3") == ""
+    assert normalize_gpu_type("910B4-10") == "RAW:910B4-10"
+    assert normalize_gpu_type("910B3") == "ASCEND-910B3"
 
 
 @pytest.mark.parametrize("runtime", ["", "ascend"])

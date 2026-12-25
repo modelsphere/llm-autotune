@@ -1,98 +1,88 @@
-"""Canonical accelerator types, and how to recognize one from the cluster.
+"""Use one accelerator identity for discovery, recipes, baselines and run snapshots."""
 
-A card type is not decoration: the platform's whole comparison model leans on
-it. Throughput "per card" (`output_tpm_card_norm`) is normalized by card
-*count*, never by card *type* — so an H100 result and an A100 result are not on
-one scale, and ranking them together, or against a baseline captured on the
-other chip, silently compares different silicon. That only stays correct if the
-card type is a controlled value the whole platform agrees on, not a free string
-one person writes "A100" and another "A100-SXM4-80GB".
-
-So there is one vocabulary here, one function that maps a configured cluster product
-label (e.g. `nvidia.com/gpu.product` = "NVIDIA-H100-80GB-HBM3") or a legacy hand-typed
-value onto it, and one list the forms offer. Teaching the platform a new card the
-cluster grows into (B300 today, whatever is next) is a single line in GPU_TYPES.
-"""
-
+import hashlib
 import re
+from functools import cache
+from pathlib import Path
 
-# Canonical short names, roughly oldest -> newest. The forms offer these; a k8s
-# machine's type is probed from the cluster and normalized to one of them. This
-# tuple drives the dropdowns and validation. Extend the normalizer too when
-# the cluster uses a different spelling (e.g. Ascend's bare chip name).
-GPU_TYPES: tuple[str, ...] = (
-    "A100",
-    "A800",
-    "H100",
-    "H800",
-    "H200",
-    "H20",
-    "B200",
-    "B300",
-    "ASCEND-910B4-1",
-)
+import yaml
+
+from app.core.accelerators import TAGS, builtin_card, product_key
+from app.core.config import get_settings
+
+GPU_TYPES = tuple(TAGS)
+_RAW = "RAW:"
+
+
+def _raw_type(key: str) -> str:
+    # Keep unseen products distinct even in the existing VARCHAR(64) columns.
+    # Only discovery mints these keys. Forms must send the explicit identity.
+    if not key or key in {"UNKNOWN", "NONE", "N/A", "MIXED", "ANY"}:
+        return ""
+    if len(key) > 60 or not re.fullmatch(r"[A-Z0-9][A-Z0-9.+-]*", key):
+        slug = re.sub(r"[^A-Z0-9.+]+", "-", key).strip("-.+")[:39].rstrip("-") or "GPU"
+        key = f"{slug}-{hashlib.sha256(key.encode()).hexdigest()[:20].upper()}"
+    return _RAW + key
+
+
+def _aliases(entries: list[tuple[str, str]]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for source, target in entries:
+        if not (isinstance(source, str) and isinstance(target, str)):
+            raise ValueError("GPU aliases must map product strings to card names")
+        key = product_key(source)
+        card = builtin_card(product_key(target))
+        if target.startswith(_RAW) and target == _raw_type(product_key(target[len(_RAW):])):
+            card = target
+        if not key or key.startswith(_RAW) or not card:
+            raise ValueError(f"invalid GPU alias {source!r} or unknown target {target!r}")
+        # Preserve stored canonical identities, even across a configuration change.
+        if (key in TAGS and key != card) or aliases.setdefault(key, card) != card:
+            raise ValueError(f"conflicting GPU alias {source!r}")
+    return aliases
+
+
+@cache
+def gpu_aliases() -> dict[str, str]:
+    settings = get_settings()
+    entries = list(settings.gpu_aliases.items())
+    if settings.gpu_aliases_file:
+        # compose() preserves duplicate keys so conflicting entries cannot silently win.
+        root = yaml.compose(Path(settings.gpu_aliases_file).read_text(), Loader=yaml.SafeLoader)
+        if not isinstance(root, yaml.MappingNode) or any(
+            not isinstance(item, yaml.ScalarNode) for pair in root.value for item in pair
+        ):
+            raise ValueError("GPU aliases file must be a mapping of products to card names")
+        entries.extend((key.value, value.value) for key, value in root.value)
+    return _aliases(entries)
 
 
 def normalize_gpu_type(raw: str) -> str:
-    """A cluster GPU product string or a legacy value -> a canonical GPU_TYPES
-    entry, or "" when it matches none.
-
-    "" is the deliberate answer for an unknown card: better to flag it (and add
-    it to GPU_TYPES) than to keep a one-off string that no baseline or dropdown
-    will ever match. Case- and separator-insensitive, and the model token is
-    matched on a boundary so "A100" is not read out of "A1000" and "H20" is not
-    read out of "H200".
-    """
-    if not raw:
-        return ""
-    s = raw.upper().replace("NVIDIA-", "").replace("NVIDIA ", "").replace("_", "-")
-    # Cluster chip labels omit the vendor; accept common qualified spellings too.
-    if s in {"910B4-1", "ASCEND910B4-1", "ASCEND 910B4-1", "HUAWEI-ASCEND910B4-1"}:
-        return "ASCEND-910B4-1"
-    for gpu in GPU_TYPES:
-        if re.search(rf"(?<![A-Z0-9]){gpu}(?![A-Z0-9])", s):
-            return gpu
-    return ""
-
-
-# What a card is, in the words engine docs use when a switch only applies to
-# some hardware ("AMD only", "Hopper and newer"): vendor and architecture.
-_HARDWARE_TAGS: dict[str, frozenset[str]] = {
-    "A100": frozenset({"nvidia", "ampere"}),
-    "A800": frozenset({"nvidia", "ampere"}),
-    "H100": frozenset({"nvidia", "hopper"}),
-    "H800": frozenset({"nvidia", "hopper"}),
-    "H200": frozenset({"nvidia", "hopper"}),
-    "H20": frozenset({"nvidia", "hopper"}),
-    "B200": frozenset({"nvidia", "blackwell"}),
-    "B300": frozenset({"nvidia", "blackwell"}),
-    "ASCEND-910B4-1": frozenset({"npu", "ascend"}),
-}
+    """Resolve a product or snapshot. Only an absent identity yields the empty string."""
+    key = product_key(raw or "")
+    if key.startswith(_RAW):
+        return _raw_type(key[len(_RAW):])
+    return gpu_aliases().get(key) or builtin_card(key) or _raw_type(key)
 
 
 def hardware_tags(gpu_type: str) -> frozenset[str]:
-    """Vendor and architecture of a canonical GPU type; empty when unknown."""
-    return _HARDWARE_TAGS.get(normalize_gpu_type(gpu_type), frozenset())
+    """Missing metadata never prevents exact product matching."""
+    return TAGS.get(normalize_gpu_type(gpu_type), frozenset())
 
 
 def is_known_gpu_type(value: str) -> bool:
-    """True for a canonical entry. "" (any card) is not a type, so it is False —
-    callers that allow the wildcard check for it themselves."""
-    return value in GPU_TYPES
+    return value in TAGS
 
 
 def coerce_gpu_type(raw: str) -> str:
-    """Normalize for storage, raising ValueError on an unrecognized non-empty
-    value. "" passes through as the "any card" wildcard. Used by the request
-    schemas so a typo is a 422 at entry, not a card type nothing compares to."""
+    """Reject free-form typos while accepting discovered identities and explicit Any."""
     if not raw or not raw.strip():
         return ""
     canonical = normalize_gpu_type(raw)
-    if not canonical:
-        raise ValueError(
-            f"unknown GPU type {raw!r}; expected one of {', '.join(GPU_TYPES)} "
-            "(or empty for any card)"
-        )
+    if not canonical or (
+        canonical.startswith(_RAW) and raw != canonical and product_key(raw) not in gpu_aliases()
+    ):
+        raise ValueError(f"unknown GPU type {raw!r}; select a discovered card or a built-in type")
     return canonical
 
 
@@ -122,7 +112,7 @@ def record_capacity(machine, probe: dict) -> bool:
     if not (probe.get("supported") and (probe.get("node_count") or probe.get("quota"))):
         return False
     machine.gpu_count = probe.get("gpu_count", machine.gpu_count)
-    if probe.get("gpu_type"):
+    if "gpu_type" in probe and not probe.get("quota"):
         machine.gpu_type = probe["gpu_type"]
     machine.node_count = int(probe.get("node_count") or 0)
     machine.node_gpu_max = int(probe.get("node_gpu_max") or 0)

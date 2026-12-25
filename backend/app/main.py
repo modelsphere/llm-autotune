@@ -28,6 +28,9 @@ from app.api import (
     settings,
 )
 from app.core.config import get_settings
+from app.hardware import gpu_aliases
+
+gpu_aliases()  # Validate site corrections before serving requests.
 
 DESCRIPTION = """
 Automated parameter search for LLM inference engines (sglang, vLLM).

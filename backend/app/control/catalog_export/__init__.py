@@ -104,6 +104,10 @@ VENDORS = ("nvidia", "ascend", "cambricon", "hygon", "amd")
 # this is the one place a card is taught its catalog name; a card missing here
 # gets no gpuProduct and a warning, never a guessed name that matches no node.
 GPU_PRODUCTS: dict[str, list[str]] = {
+    "RTX3060": ["NVIDIA-GeForce-RTX-3060"],
+    "RTX3090": ["NVIDIA-GeForce-RTX-3090"],
+    "L40S": ["NVIDIA-L40S"],
+    "ASCEND-910B3": ["Ascend-910B3"],
     "A100": ["NVIDIA-A100-SXM4-80GB"],
     "H100": ["NVIDIA-H100-80GB-HBM3"],
     "H800": ["NVIDIA-H800"],

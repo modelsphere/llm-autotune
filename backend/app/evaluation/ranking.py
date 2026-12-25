@@ -88,8 +88,9 @@ def leaderboard_entries(campaign, rows: list[tuple[Any, Any, Any]]) -> list[Lead
             continue
         stage = stage_of(candidate)
         value = _score(result, summary_of(result, stage_objective(campaign, stage)))
-        if value:  # a zero or missing reference cannot normalize anything
-            measured.setdefault(stage, []).append((value, card_type_of(_run)))
+        card = card_type_of(_run)
+        if value and card:  # Two missing identities are not evidence of the same device.
+            measured.setdefault(stage, []).append((value, card))
     baseline_by_stage: dict[str, float] = {}
     baseline_card_by_stage: dict[str, str] = {}
     noise_by_stage: dict[str, float] = {}
@@ -120,10 +121,10 @@ def leaderboard_entries(campaign, rows: list[tuple[Any, Any, Any]]) -> list[Lead
         # the ratio and let it sink rather than presenting an H100 candidate as
         # "1.8x production" when production was measured on A100.
         ref_card = baseline_card_by_stage.get(stage, "")
-        off_card = bool(card_type and ref_card and card_type != ref_card)
+        off_card = bool(ref_card and card_type != ref_card)
         reference = None if off_card else baseline_by_stage.get(stage)
         vs = (score / reference) if (reference and score is not None) else None
-        noise = noise_by_stage.get(stage)
+        noise = None if off_card else noise_by_stage.get(stage)
         entries.append(
             LeaderboardEntry(
                 run_id=run.id,
@@ -152,7 +153,7 @@ def leaderboard_entries(campaign, rows: list[tuple[Any, Any, Any]]) -> list[Lead
 
     def _off_card(entry) -> bool:
         ref = baseline_card_by_stage.get(entry.stage, "")
-        return bool(entry.card_type and ref and entry.card_type != ref)
+        return bool(ref and entry.card_type != ref)
 
     entries.sort(
         key=lambda e: (
