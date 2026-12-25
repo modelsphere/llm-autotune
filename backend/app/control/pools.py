@@ -510,6 +510,10 @@ def placement_groups(
             groups.extend(("", [n]) for n in by_name.values())
             continue
         pool = candidates[0].pool
+        # The gang launcher supports SSH ranks only. Never offer a group
+        # that the supervisor will refuse indefinitely.
+        if effective_driver(pool) != "ssh_docker":
+            continue
         for item in pool.gang_groups or []:
             name = item["name"]
             members = item["nodes"]
@@ -782,6 +786,33 @@ def pool_out(session: Session, pool: Pool) -> dict[str, Any]:
     }
 
 
+def weight_hosts(
+    node: Node, probes: list[dict[str, Any]], cards: int,
+) -> tuple[list[str], str]:
+    """Keep weights and requested devices on the same physical host.
+
+    An empty response means the driver has no probe. A driver that did probe
+    must establish at least one positive match before we offer the node.
+    """
+    if not probes:
+        return [], ""
+    present = [p for p in probes if p.get("present") is True]
+    usable = [p for p in present if p.get("cards") is None or p["cards"] >= cards]
+    if usable:
+        if node.driver != "k8s" or len(usable) == len(probes):
+            return [], ""
+        names = [str(p["node"]) for p in usable if p.get("node")]
+        if not names:
+            return [], "could not identify a host with model weights"
+        # The custom resource supports one hostname selector but no affinity.
+        return (names[:1] if node.pool.cluster.workload_kind == "custom" else names), ""
+    if present:
+        return [], f"hosts with model weights have fewer than {cards} requested cards"
+    if all(p.get("present") is False for p in probes):
+        return [], "model weights not found on node"
+    return [], "could not confirm model weights presence"
+
+
 def preflight_pool(
     nodes: list[Node],
     *,
@@ -826,6 +857,10 @@ def preflight_pool(
         else:
             checks.append({"key": "availability", "status": "pass", "detail": "ready for work"})
 
+        if nodes_count > 1 and effective_driver(n) != "ssh_docker":
+            checks.append({"key": "topology", "status": "fail",
+                           "detail": "multi-node launch requires an SSH pool"})
+
         if min_cards > 0:
             problem = capacity_problem(n, min_cards)
             checks.append({"key": "capacity", "status": "fail" if problem else "pass",
@@ -837,31 +872,16 @@ def preflight_pool(
                 probe_nodes = driver.model_presence(
                     MachineInfo.of(n), image=image_probe, model_path=model_path
                 )
-                answers = [p.get("present") for p in probe_nodes]
-                if any(a is True for a in answers):
-                    checks.append({
-                        "key": "weights",
-                        "status": "pass",
-                        "detail": f"{model_path} present",
-                    })
-                elif answers and all(a is False for a in answers):
-                    checks.append({
-                        "key": "weights",
-                        "status": "fail",
-                        "detail": f"{model_path} not found on node",
-                    })
+                _, problem = weight_hosts(n, probe_nodes, min_cards)
+                if problem:
+                    status, detail = "fail", problem
+                elif not probe_nodes:
+                    status, detail = "warn", "driver does not support probing model weights"
                 else:
-                    checks.append({
-                        "key": "weights",
-                        "status": "warn",
-                        "detail": f"could not confirm {model_path} presence",
-                    })
+                    status, detail = "pass", f"{model_path} present"
             except Exception as exc:  # noqa: BLE001
-                checks.append({
-                    "key": "weights",
-                    "status": "warn",
-                    "detail": f"weights check error: {str(exc)[:200]}",
-                })
+                status, detail = "fail", f"weights check error: {str(exc)[:200]}"
+            checks.append({"key": "weights", "status": status, "detail": detail})
 
         if images:
             drv = effective_driver(n)

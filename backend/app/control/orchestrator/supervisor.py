@@ -1229,8 +1229,11 @@ class Supervisor:
             return True
         return False
 
-    def _can_place(self, node: Node, cards: int, context: dict) -> str:
-        """Recheck volatile capacity and known weight availability at dispatch."""
+    def _can_place(
+        self, node: Node, cards: int, context: dict,
+        *, hosts: dict[int, list[str]] | None = None,
+    ) -> str:
+        """Recheck capacity and retain the physical hosts where weights fit."""
         from app.control import pools as pool_book
 
         if not accepts_new_work(node) or node.needs_attention or lease_expired(node):
@@ -1260,11 +1263,11 @@ class Supervisor:
                 )
             except Exception as exc:
                 return f"weight check failed: {str(exc)[:160]}"
-            if presence and not any(
-                p.get("present") is True and (p.get("cards") is None or p["cards"] >= cards)
-                for p in presence
-            ):
-                return "model weights unavailable on a node with sufficient cards"
+            usable, problem = pool_book.weight_hosts(node, presence, cards)
+            if problem:
+                return problem
+            if hosts is not None and usable:
+                hosts[node.id] = usable
         return ""
 
     def _grant_allocation(
@@ -1293,6 +1296,7 @@ class Supervisor:
             return False
         waiting: set[int] = set()
         reasons = {}
+        hosts: dict[int, list[str]] = {}
         eligible = []
         for node in candidates:
             if node.id in blocked or (
@@ -1301,7 +1305,7 @@ class Supervisor:
                 waiting.add(node.id)
                 reasons[node.name] = "busy"
                 continue
-            problem = self._can_place(node, row.cards, context)
+            problem = self._can_place(node, row.cards, context, hosts=hosts)
             if problem:
                 reasons[node.name] = problem
                 continue
@@ -1331,6 +1335,7 @@ class Supervisor:
             row.pool_id = members[0].pool_id
             row.gang_name = name
             row.annotations = {**context, "placement_blockers": reasons,
+                               "weight_hosts": hosts.get(members[0].id, []),
                                "assigned_node_ids": [n.id for n in members]}
             alloc_book.grant(session, row, grants)
             for n in members:

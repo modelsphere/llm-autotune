@@ -1004,3 +1004,58 @@ async def test_allocation_rechecks_caps_membership_and_weights_in_candidate_orde
         ):
             with pytest.raises(core.WorkspaceRefused):
                 core._grant({"hours": 1, **invalid}, s)
+
+
+@pytest.mark.asyncio
+async def test_preflight_and_allocation_require_devices_on_a_host_with_weights(env, monkeypatch):
+    from app.control import pools
+    from app.control.orchestrator import allocations
+
+    sup = env["sup"]
+    with env["factory"].begin() as s:
+        node = s.get(Node, 1)
+        node.pool.cluster = s.get(Cluster, 1)
+        node.gpu_free = 8
+        s.flush()
+        monkeypatch.setattr(pools, "get_driver", lambda *a, **kw: sup.driver)
+        monkeypatch.setattr(sup, "_driver_for", lambda *a: sup.driver)
+        sup.driver.probe_capacity = lambda info: {
+            "supported": True, "node_count": 2, "gpu_free": 8, "node_gpu_max": 8,
+        }
+        witnesses = [
+            {"node": "host1", "present": True, "cards": 2},
+            {"node": "host2", "present": False, "cards": 8},
+        ]
+        sup.driver.model_presence = lambda *a, **kw: witnesses
+        context = {"model_path": "/weights"}
+        row = allocations.request_allocation(
+            s, pool_id=node.pool_id, minutes=30, cards=4, annotations=context,
+        )
+
+        def check(expected):
+            result = pools.preflight_pool([node], min_cards=4, **context)
+            assert result["ok"] == bool(result["choices"]) == expected, result
+            assert sup._grant_allocation(s, row) == expected
+            if not expected:
+                assert row.annotations["placement_blockers"][node.name]
+                assert not row.held_cards
+
+        check(False)
+        witnesses[0]["present"] = None
+        check(False)
+        witnesses[1]["present"] = True
+        check(True)
+        assert row.annotations["weight_hosts"] == ["host2"]
+        allocations.release_allocation(s, row)
+        witnesses.clear()
+        result = pools.preflight_pool([node], min_cards=4, **context)
+        assert result["ok"]
+        assert result["nodes"][0]["checks"][-1]["status"] == "warn"
+        other = s.get(Node, 2)
+        other.pool = node.pool
+        other.gpu_free = 8
+        s.flush()
+        assert not pools.placement_groups([node, other], nodes_count=2)
+        topology = pools.preflight_pool([node, other], min_cards=1, nodes_count=2)
+        assert not topology["ok"] and not topology["choices"]
+        assert all(not item["ok"] for item in topology["nodes"])

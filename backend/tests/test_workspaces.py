@@ -112,13 +112,13 @@ def _ticks(sup, n):
         sup.tick()
 
 
-async def _workspace(http, configs, *, card_type="H100", **search):
+async def _workspace(http, configs, *, card_type="H100", images=(), **search):
     r = await http.post("/agents", json={"kind": "minimal", "version": "0.1",
                                          "contract": "1", "hosting": "external"})
     assert r.status_code == 201, r.text
     r = await http.post("/targets", json={
         "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": card_type, "benchmark": "bench",
-        "objective": METRIC, "model_path": "/models/qwen",
+        "objective": METRIC, "model_path": "/models/qwen", "images": list(images),
         "redlines": [{"metric": "perf_guidellm_sweep.ttft_p99_ms", "op": "<=", "value": 500}]})
     assert r.status_code == 201, r.text
     target = r.json()
@@ -135,10 +135,13 @@ async def _workspace(http, configs, *, card_type="H100", **search):
 
 async def test_the_main_flow_end_to_end(stack, monkeypatch):
     http, sup, factory, configs = stack
-    ws = await _workspace(http, configs)
+    ws = await _workspace(http, configs, images=["img:1"])
     assert ws["status"] == "ready" and ws["agent"]["hosting"] == "external"
     wid = ws["id"]
     assert (await http.post(f"/workspaces/{wid}/confirm")).json()["status"] == "waiting"
+    with factory() as s:
+        allocation = s.scalar(select(Allocation))
+        assert allocation.annotations["image"] == "img:1"
     _ticks(sup, 1)
     running = (await http.get(f"/workspaces/{wid}")).json()
     assert running["status"] == "running" and running["grant"]["deadline"]

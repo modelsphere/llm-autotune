@@ -564,14 +564,19 @@ def _revoke_tokens(session: Session, ws: Workspace) -> None:
 # -- its life -----------------------------------------------------------------------
 
 
+def _target_images(doc: dict[str, Any]) -> list[str]:
+    # Target revisions store tags. Old documents may still use the Track field.
+    return [tag for image in doc.get("images") or [] if isinstance(image, dict)
+            if (tag := str(image.get("tag") or image.get("image") or "").strip())]
+
+
 def _placement_context(session: Session, ws: Workspace) -> dict[str, Any]:
     doc = target_document(session, ws)
     return {
         "candidate_pool_ids": list(ws.grant.get("candidate_pool_ids") or []),
         "gpu_type": ws.grant.get("gpu_type") or "",
         "model_path": doc.get("model_path") or "",
-        "image": next((i.get("image") for i in doc.get("images") or []
-                       if isinstance(i, dict) and i.get("image")), ""),
+        "image": next(iter(_target_images(doc)), ""),
     }
 
 
@@ -877,8 +882,8 @@ def engine_images(session: Session, ws: Workspace) -> list[tuple[str, str]]:
              for key in [ws.search["start"], *ws.search.get("bases", [])]]
     pairs = [(row.engine, insights.image_of(row)) for row in bases]
     tags = {tag for _, tag in pairs}
-    pairs.extend((bases[0].engine, i["tag"]) for i in target_document(session, ws).get("images", [])
-                 if i["tag"] not in tags)
+    pairs.extend((bases[0].engine, tag) for tag in _target_images(target_document(session, ws))
+                 if tag not in tags)
     return list(dict.fromkeys(pair for pair in pairs if pair[1]))
 
 
@@ -1000,7 +1005,7 @@ def check_levers(session: Session, ws: Workspace, config: ConfigRecord) -> None:
     if config.id == start.id:
         return
     doc = target_document(session, ws)
-    images = {insights.image_of(start), *[i.get("tag") for i in doc.get("images") or []]}
+    images = {insights.image_of(start), *_target_images(doc)}
     for base in (ws.search or {}).get("bases") or []:
         row = session.get(ConfigRecord, int(base)) if str(base).isdigit() else None
         if row is not None:
@@ -1058,6 +1063,7 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
         benchmark_pin=workspace_pin(ws, doc, bench, label),
         pool_id=allocation.pool_id,
         node_ids=held_node_ids or list(allocation.node_ids or []),
+        node_names=(allocation.annotations or {}).get("weight_hosts") or [],
         nodes_count=max(1, int(allocation.nodes_count or 1)),
         gang_name=allocation.gang_name or "",
         model_path=doc.get("model_path") or "",
@@ -1111,6 +1117,7 @@ def add_deployment(session: Session, ws: Workspace, config: ConfigRecord, *, act
             session, config=config, benchmark_slug=doc["benchmark"]["id"],
             pool_id=allocation.pool_id,
             node_ids=held_node_ids or list(allocation.node_ids or []),
+            node_names=(allocation.annotations or {}).get("weight_hosts") or [],
             nodes_count=max(1, int(allocation.nodes_count or 1)),
             gang_name=allocation.gang_name or "",
             model_path=doc.get("model_path") or "",
