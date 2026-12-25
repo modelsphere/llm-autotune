@@ -591,6 +591,9 @@ async def get_board(
                 "unranked_reason": row["unranked_reason"] or None,
                 "agent": f"{agent['kind']}@{agent['version']}" if agent else None,
                 "measurement": str(m.id),
+                "measurement_revision": (m.source or {}).get("track_revision"),
+                "scoring_revision": None if row["stale_benchmark"] else track.current_revision_id,
+                "workspace": (m.source or {}).get("workspace"),
                 "job": str(m.job_id) if m.job_id else None,
                 "run": str(m.run_id) if m.run_id else None,
             }
@@ -1040,6 +1043,15 @@ async def handoff_to_track(session: AsyncSession, principal, config, evidence: d
 
         row = await session.get(Workspace, int(workspace["id"]))
         if row is not None:
+            # The receiving Track may already have moved on. The tuning pin and
+            # its start config come from the Workspace, never from today's Track.
+            source["workspace"] = {
+                **workspace,
+                "track_revision": row.track_revision_id,
+                "target_id": row.target_id,
+                "target_revision": row.target_revision,
+                "start_config_id": (row.search or {}).get("start"),
+            }
             source["agent"] = {k: (row.agent or {}).get(k) for k in ("kind", "version")}
     entry = TrackEntryCreate(
         name=str(settings.get("name") or f"config {config.id}")[:128],

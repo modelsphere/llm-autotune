@@ -128,7 +128,7 @@ async def test_the_board_ranks_as_the_hub_page_does(stack):  # noqa: F811
 
 
 async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
-    from app.plugin_api import ConfigRecord, Principal, User
+    from app.plugin_api import ConfigRecord, Principal, User, Workspace
 
     from autotune_hub.api.v1_hub import handoff_to_track, track_target
 
@@ -153,6 +153,18 @@ async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
         sub = await session.get(BaselineSubmission, int(out["entry"]))
         assert sub.config_id == config.id and sub.source["kind"] == "handoff"
         assert sub.source["job"] == "5" and sub.status == "queued"
+        ws = Workspace(owner_id=1, track_revision_id="previous", target_revision=3,
+                       search={"start": 54}, agent={"kind": "agent", "version": "2"})
+        session.add(ws)
+        await session.flush()
+        evidence = {"workspace": {"id": str(ws.id), "result": "52"}}
+        posted = await handoff_to_track(session, principal, config, evidence, {"slug": "qwen-a100"})
+        received = await session.get(BaselineSubmission, int(posted["entry"]))
+        assert received.source["workspace"] == {
+            **evidence["workspace"], "track_revision": "previous",
+            "target_id": None, "target_revision": 3, "start_config_id": 54,
+        }
+        assert received.benchmark_pin["track_revision"] == doc["track_revision"] != "previous"
         try:
             await handoff_to_track(session, principal, config, {}, {"slug": "nope"})
         except ValueError as exc:
