@@ -204,7 +204,7 @@ const budgetMinutes = computed(() => limitedMinutes(totalCards.value, form.wall_
 const trackOverrides = computed(() => {
   const rows = []
   for (const slot of props.tournament?.tracks ?? []) {
-    if (slot.status === 'removed') continue
+    if (slot.status === 'removed' || slot.status === 'retired') continue
     const overrides = slot.budget_override
     const values: string[] = []
     const unlimited = t('arena.tournament.llmUnlimited')

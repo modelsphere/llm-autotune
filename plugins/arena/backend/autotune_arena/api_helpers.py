@@ -18,6 +18,8 @@ from app.plugin_api import (
     agent_hosting_settings,
     arena_settings,
     export_agent,
+    metric_choices,
+    metric_displays,
     normalize_gpu_type,
     now,
     placement_shape,
@@ -265,6 +267,21 @@ def tournament_out(
     return out
 
 
+def _pinned_metric_displays(snapshot):
+    """A tournament may still use an older catalog, even after a Hub rebind."""
+    spec = snapshot.get("evaluation") or {}
+    raw = (spec.get("metric_catalog") or {}).get("metric_catalog")
+    document = spec.get("benchmark") or {}
+    if not raw or not document.get("modules"):
+        return {}
+    keys = [snapshot.get("ranking_metric"), *(spec.get("metrics") or {})]
+    try:
+        return metric_displays(metric_choices(raw, document), keys)
+    except ValueError:
+        # Keep raw identifiers visible for unsupported historical catalogs.
+        return {}
+
+
 def slot_out(session: Session, s: ArenaTrackSlot) -> dict[str, Any]:
     track = sync.slot_track(session, s)
     live_revision = sync.live_track_snapshot(session, track)[1] if track else None
@@ -280,6 +297,7 @@ def slot_out(session: Session, s: ArenaTrackSlot) -> dict[str, Any]:
         "track_name": track.name if track else s.track_slug,
         "ranking_metric": (s.pinned_snapshot or {}).get("ranking_metric", ""),
         "objective": (s.pinned_snapshot or {}).get("objective"),
+        "metric_displays": _pinned_metric_displays(s.pinned_snapshot or {}),
         "metric_categories": (s.pinned_snapshot or {}).get("metric_categories", {}),
         "metric_rules": ((s.pinned_snapshot or {}).get("evaluation") or {}).get("metrics", {}),
         "weight": s.weight,

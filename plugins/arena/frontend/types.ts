@@ -1,7 +1,7 @@
 /** TypeScript models for the TuningAgent Arena frontend plugin. */
 
 export type TournamentStatus = 'draft' | 'open' | 'paused' | 'closed' | 'archived'
-export type TrackSlotStatus = 'initializing' | 'active' | 'removed'
+export type TrackSlotStatus = 'initializing' | 'active' | 'paused' | 'retired' | 'removed'
 export type EnrollmentStatus = 'active' | 'superseded' | 'archived' | 'withdrawn'
 export type ArenaRunStatus =
   | 'scheduled'
@@ -74,6 +74,11 @@ export interface ArenaTrackSlot {
   binding_history: { revision_id: string; reference_value: number; archived_at: string }[]
   ranking_metric: string
   objective?: { name?: string; unit?: string; direction?: string } | null
+  metric_displays?: Record<string, {
+    name: string
+    unit: string
+    ref: { id: string; stat?: string | null; dimensions?: Record<string, string | number | boolean> }
+  }>
   metric_categories: Record<string, 'performance' | 'quality'>
   metric_rules: Record<string, { category: 'performance' | 'quality'; min?: number; max?: number }>
   sync_required: boolean
@@ -292,6 +297,9 @@ export interface ScoringPreview {
 }
 
 export interface SyncPreview {
+  applied?: boolean
+  start_config_id?: number | null
+  reference?: { measurement_id: number; objective_value: number } | null
   preview_id: string
   rejudge_ids: number[]
   remeasure_config_ids: number[]

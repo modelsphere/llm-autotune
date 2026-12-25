@@ -1591,3 +1591,41 @@ def test_arena_pool_migration_preserves_restrictions_and_legacy_scoring(tmp_path
     with pytest.raises(ValueError, match="unresolved node pins"):
         command.upgrade(cfg, "head")
     eng.dispose()
+
+
+def test_track_labels_use_pinned_capabilities_and_allow_historical_snapshots():
+    from llm_metric_schema import MetricCatalog, registry
+
+    from autotune_arena.api_helpers import _pinned_metric_displays
+
+    key = "perf_guidellm_sweep"
+    catalog = MetricCatalog(
+        definitions=[registry()[k] for k in ("output_token_rate_per_slot", "ttft")],
+        instances=[{
+            "instance": key,
+            "module_name": key,
+            "benchmark_module_id": 1,
+            "axes": {"concurrency": "integer"},
+            "capabilities": [
+                {"id": "output_token_rate_per_slot"},
+                {"id": "ttft", "statistics": ["p50"]},
+            ],
+        }],
+    ).model_dump(mode="json")
+    catalog["definitions"][0]["name"] = "Historical slot measurement"
+    snap = {
+        "ranking_metric": key + ".request_output_tps",
+        "evaluation": {
+            "benchmark": {"modules": [{"module_name": key}]},
+            "metrics": {key + ".ttft_p50_ms": {"max": 6000}, key + ".unknown": {"min": 1}},
+            "metric_catalog": {"metric_catalog": catalog},
+        },
+    }
+    labels = _pinned_metric_displays(snap)
+    assert set(labels) == {key + ".request_output_tps", key + ".ttft_p50_ms"}
+    assert labels[key + ".request_output_tps"]["name"] == "Historical slot measurement"
+    assert labels[key + ".request_output_tps"]["ref"]["id"] == "output_token_rate_per_slot"
+    assert labels[key + ".ttft_p50_ms"]["ref"]["stat"] == "p50"
+    catalog["version"] = 999
+    assert _pinned_metric_displays(snap) == {}
+    assert _pinned_metric_displays({}) == {}

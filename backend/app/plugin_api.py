@@ -138,7 +138,12 @@ from app.evaluation.gate import Gate
 from app.evaluation.history_v1 import backfill as backfill_history_v1
 from app.evaluation.llmbench import LLMBenchClient, instance_keys, module_reports
 from app.evaluation.track_metrics import comparison, evaluate_track
-from app.evaluation.track_rules import compile_limits, compile_measurement, metric_choices
+from app.evaluation.track_rules import (
+    compile_limits,
+    compile_measurement,
+    metric_choices,
+    metric_displays,
+)
 from app.hardware import GPU_TYPES, coerce_gpu_type, normalize_gpu_type
 from app.ledger.configs import Found as ConfigFound
 from app.ledger.configs import of_run as config_of_run
@@ -446,6 +451,7 @@ __all__ = [
     "compile_limits",
     "compile_measurement",
     "metric_choices",
+    "metric_displays",
     "select_bfcl_level",
     "sort_key",
     "summary_of",

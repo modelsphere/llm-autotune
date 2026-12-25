@@ -73,11 +73,10 @@ def track_group(track: BaselineTrack) -> RunGroup:
 def track_platform(track: BaselineTrack) -> BenchmarkPlatformOut:
     """What the Hub keeps about a track's benchmark: its ranking metric, SLO,
     quality floors, and the board's own settings."""
-    gate = Gate.from_dict(track.slo or {})
     return BenchmarkPlatformOut(
         ranking_metric=track.ranking_metric or "",
         slo=dict(track.slo or {}),
-        gate_text=gate.describe() if track.slo else "",
+        gate_text=track.gate_description() if track.slo else "",
         max_run_minutes=track.max_run_minutes,
         quality_floors={k: float(v) for k, v in (track.quality_floors or {}).items()},
         extensions={

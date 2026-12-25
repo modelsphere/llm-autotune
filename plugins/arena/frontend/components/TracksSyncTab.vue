@@ -27,6 +27,43 @@ const emit = defineEmits<{
 const { t, locale } = useI18n()
 const zh = computed(() => locale.value === 'zh')
 
+function pinnedLabel(row: ArenaTrackSlot, key: string) {
+  const item = row.metric_displays?.[key]
+  // Without a pinned definition even a familiar suffix can have a different unit.
+  if (!item) return key
+  const labels: Record<string, string> = {
+    ttft: '首 token 延迟', accuracy: '准确率', 'guidellm.uptime': 'GuideLLM 可用率',
+    output_token_rate: '输出吞吐量', input_token_rate: '输入吞吐量', total_token_rate: '总吞吐量',
+    output_token_rate_per_slot: '每并发槽位输出速度', request_output_token_rate: '单请求输出速度',
+  }
+  const dims = Object.entries(item.ref.dimensions ?? {}).map(([k, v]) => `${k}=${v}`)
+  const title = [(zh.value && labels[item.ref.id]) || item.name, item.ref.stat, ...dims].filter(Boolean).join(' ')
+  return [title, item.unit].filter(Boolean).join(' · ')
+}
+
+function statusLabel(key: string) {
+  const names: Record<string, string> = {
+    active: '可用', initializing: '初始化中', paused: '已暂停', retired: '已退役', removed: '已移除',
+  }
+  return zh.value ? names[key] ?? key : key
+}
+
+function fieldLabel(key: string) {
+  const labels: Record<string, string> = {
+    measurement_batch: '测量批次', slo: 'SLO', benchmark: '评测参数', reference: '参考测量',
+    metrics: '指标规则', model_path: '权重路径', model_name: '模型', precision: '精度',
+    gpu_type: '卡型', ranking_metric: '排名指标', quality_floors: '质量底线',
+    benchmark_slug: '评测绑定', benchmark_id: '评测 ID', benchmark_digest: '封存摘要',
+    benchmark_config_hash: '评测配置摘要',
+  }
+  return zh.value ? labels[key] ?? key : key.replace(/_/g, ' ')
+}
+
+function impactLabel(key: string) {
+  const names: Record<string, string> = { breaking: '需单独确认', rejudge: '重判', metadata: '仅更新信息' }
+  return zh.value ? names[key] ?? key : key.toUpperCase()
+}
+
 // -- Adopt Track dialog ------------------------------------------------------
 const showAdopt = ref(false)
 const adoptBusy = ref(false)
@@ -94,7 +131,7 @@ async function applySync() {
     await ElMessageBox.confirm(
       t('arena.tracks.applySyncConfirm', {
         track: syncSlot.value.track_slug,
-        impact: syncPreview.value.impact.toUpperCase(),
+        impact: impactLabel(syncPreview.value.impact),
         affected: syncPreview.value.affected_runs,
         reruns: syncPreview.value.scheduled_reruns,
       }),
@@ -199,7 +236,9 @@ async function runEditPreview(dryRun: boolean) {
       editOpen.value = false
       emit('changed')
       if (res.reference_required) ElMessage.warning(t('arena.tracks.referenceRequired'))
-      else ElMessage.success(t('arena.tracks.edited'))
+      else if (!res.applied && !res.in_sync) {
+        ElMessage.success(zh.value ? '已发布共享赛道，本场仍使用原版本。' : 'Track published. This tournament kept its previous revision.')
+      } else ElMessage.success(t('arena.tracks.edited'))
     }
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.tracks.editFailed')))
@@ -252,16 +291,15 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         <template #default="{ row }">
           <div class="mono"><b>{{ row.track_slug }}</b></div>
           <div class="muted small">{{ row.track_name }}</div>
-          <div v-if="row.ranking_metric" class="mono small">
-            <span v-if="row.objective?.name">{{ row.objective.name }} · {{ row.objective.unit }}</span>
-            <div>{{ row.ranking_metric }}</div>
+          <div v-if="row.ranking_metric" class="small" :title="row.ranking_metric">
+            <b>{{ pinnedLabel(row, row.ranking_metric) }}</b>
             <el-tag v-if="row.metric_categories?.[row.ranking_metric]" size="small">
               {{ t(`arena.tracks.${row.metric_categories[row.ranking_metric]}`) }}
             </el-tag>
           </div>
           <div v-for="(rule, key) in row.metric_rules" :key="key" class="muted small">
             <template v-if="rule.min != null || rule.max != null">
-              {{ t(`arena.tracks.${rule.category}`) }} · {{ key }}
+              <span :title="String(key)">{{ pinnedLabel(row, String(key)) }}</span>
               <span v-if="rule.min != null"> ≥ {{ rule.min }}</span>
               <span v-if="rule.max != null"> ≤ {{ rule.max }}</span>
             </template>
@@ -275,7 +313,7 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
             size="small"
             :type="row.status === 'active' ? 'success' : row.status === 'initializing' ? 'warning' : 'info'"
           >
-            {{ row.status }}
+            {{ statusLabel(row.status) }}
           </el-tag>
           <div v-if="row.init_error" class="bad small">{{ row.init_error }}</div>
         </template>
@@ -290,6 +328,10 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           <span class="mono">
             {{ row.pinned_reference_value != null ? row.pinned_reference_value.toFixed(2) : '—' }}
           </span>
+          <div v-if="row.pinned_reference_measurement_id" class="small muted">
+            {{ zh ? '测量' : 'Measurement' }} #{{ row.pinned_reference_measurement_id }}
+          </div>
+          <div v-if="row.pinned_start_config_id" class="small muted">Config #{{ row.pinned_start_config_id }}</div>
         </template>
       </el-table-column>
 
@@ -299,7 +341,8 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           <el-tag v-else-if="row.live_revision_id !== row.pinned_revision_id" type="info">
             {{ t('arena.tracks.updateAvailable') }}
           </el-tag>
-          <span class="mono small">{{ row.pinned_revision_id || '—' }}</span>
+          <div class="mono small">{{ row.pinned_revision_id || '—' }}</div>
+          <div v-if="row.target_id" class="muted small">Target #{{ row.target_id }} · r{{ row.target_revision }}</div>
         </template>
       </el-table-column>
 
@@ -383,13 +426,17 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
       <template v-else-if="syncPreview">
         <div class="sync-summary">
           <el-tag :type="impactTag(syncPreview.impact)" size="large">
-            {{ syncPreview.impact.toUpperCase() }}
+            {{ impactLabel(syncPreview.impact) }}
           </el-tag>
           <span v-if="syncPreview.in_sync" class="muted small">{{ t('arena.tracks.inSync') }}</span>
           <span v-else class="mono small">
             {{ syncPreview.from_revision }} → {{ syncPreview.to_revision }}
           </span>
         </div>
+        <p v-if="syncPreview.reference?.measurement_id" class="small">
+          {{ zh ? '切换后参考测量' : 'Destination reference' }} #{{ syncPreview.reference.measurement_id }}
+          <span v-if="syncPreview.start_config_id"> · {{ zh ? '起点' : 'Start' }} Config #{{ syncPreview.start_config_id }}</span>
+        </p>
         <p class="small">
           {{ t('arena.tracks.affectedRuns', { n: syncPreview.affected_runs }) }} ·
           {{ t('arena.tracks.scheduledReruns', { n: syncPreview.scheduled_reruns }) }}
@@ -406,9 +453,15 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         </div>
         <el-alert v-if="syncPreview.reference_required" type="warning" :closable="false"
           :title="t('arena.tracks.referenceRequired')" />
-        <ul v-if="syncPreview.reasons.length" class="reasons">
-          <li v-for="(r, idx) in syncPreview.reasons" :key="idx" class="small">{{ r }}</li>
-        </ul>
+        <p v-if="syncPreview.changed_fields.length" class="small">
+          {{ zh ? '变更项' : 'Changed fields' }} · {{ syncPreview.changed_fields.map(fieldLabel).join(' · ') }}
+        </p>
+        <details v-if="syncPreview.reasons.length">
+          <summary class="small">{{ zh ? '查看具体原因' : 'Detailed reasons' }}</summary>
+          <ul class="reasons">
+            <li v-for="(r, idx) in syncPreview.reasons" :key="idx" class="small">{{ r }}</li>
+          </ul>
+        </details>
       </template>
       <template #footer>
         <el-button @click="syncOpen = false">{{ t('common.cancel') }}</el-button>
@@ -447,7 +500,7 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           <el-form-item label="TTFT Gate (ms)">
             <el-input-number v-model="editForm.ttft_ms" :min="0" style="width: 100%" />
           </el-form-item>
-          <el-form-item label="Min Output TPS">
+          <el-form-item :label="zh ? '最低输出速度（tok/s，按模块口径）' : 'Minimum output (tok/s, per module definition)'">
             <el-input-number v-model="editForm.min_request_output_tps" :min="0" style="width: 100%" />
           </el-form-item>
         </div>
@@ -464,13 +517,13 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         :type="impactTag(editPreview.impact)"
         :closable="false"
         class="mb"
-        :title="(zh ? '本场' : 'This tournament') + ' · ' + editPreview.impact.toUpperCase()"
+        :title="(zh ? '本场' : 'This tournament') + ' · ' + impactLabel(editPreview.impact)"
       >
-        <p>Hub {{ editPreview.hub?.from_revision }} · {{ editPreview.hub?.impact }}</p>
+        <p>Hub {{ editPreview.hub?.from_revision }} · {{ editPreview.hub && impactLabel(editPreview.hub.impact) }}</p>
         <div v-for="item in editPreview.hub?.tournaments" :key="item.tournament">
-          {{ item.tournament }} · {{ item.from_revision }} · {{ item.impact }}
+          {{ item.tournament }} · {{ item.from_revision }} · {{ impactLabel(item.impact) }}
         </div>
-        <p>{{ editPreview.changed_fields.join(', ') }}</p>
+        <p>{{ editPreview.changed_fields.map(fieldLabel).join(' · ') }}</p>
         <p>{{ zh ? '影响任务' : 'Affected runs' }} {{ editPreview.affected_runs }} ·
           {{ zh ? '重新调优' : 'Retune' }} {{ editPreview.scheduled_reruns }}</p>
         <span v-if="editPreview.impact === 'breaking'">{{ zh ? '发布后需单独确认本场切换。' : 'Confirm the switch separately after publication.' }}</span>

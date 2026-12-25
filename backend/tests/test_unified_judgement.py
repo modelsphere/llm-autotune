@@ -174,3 +174,42 @@ def test_managed_measurement_must_include_all_sealed_instances():
     result = evaluate_track(raw, [], 8, "bfcl_v4.total_tpm", {}, required_instances=["bfcl_v4"])
     assert result["value"] is None and result["status"] == "insufficient_evidence"
     assert "bfcl_v4.measurement" in result["missing"]
+
+
+def test_metric_display_uses_the_requested_units_and_preserves_ref():
+    from app.evaluation.track_rules import metric_displays
+
+    choice = {
+        "name": "Output throughput",
+        "unit": "token/s",
+        "ref": {"id": "output_token_rate", "instance": "a", "dimensions": {"window": "full_run"}},
+        "key": "a/output_token_rate",
+        "aliases": {
+            "a.output_tps": 1,
+            "a.output_tpm": 60,
+            "a.output_tpm_card_norm": None,
+            "a/output_tpm_per_gpu": None,
+            "a.unknown": None,
+            "a.ambiguous": 1,
+        },
+    }
+    other = {
+        "name": "Schedule lag",
+        "unit": "ms",
+        "ref": {"id": "schedule_lag", "instance": "a", "stat": "p99"},
+        "key": "a/schedule_lag@p99",
+        "aliases": {"a.schedule_lag_p99_s": 0.001, "a.ambiguous": 1},
+    }
+    wanted = [choice["key"], *choice["aliases"], *other["aliases"], "a.old"]
+    info = metric_displays([choice, other], wanted)
+    assert {k: v["unit"] for k, v in info.items()} == {
+        "a/output_token_rate": "token/s",
+        "a.output_tps": "token/s",
+        "a.output_tpm": "token/min",
+        "a.output_tpm_card_norm": "TPM@8",
+        "a/output_tpm_per_gpu": "token/min/GPU",
+        "a.schedule_lag_p99_s": "s",
+    }
+    assert info["a.schedule_lag_p99_s"]["ref"]["stat"] == "p99"
+    assert info["a.output_tpm"]["ref"]["dimensions"] == {"window": "full_run"}
+    assert choice["unit"] == "token/s"

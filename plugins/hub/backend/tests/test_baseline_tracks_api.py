@@ -2655,6 +2655,11 @@ async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, managed_
     assert response.status_code == 201, response.text
     track = response.json()
     assert track["measurement_only"] and track["metric_choices"]
+    labels = track["metric_displays"]
+    assert labels["bfcl_v4.total_tpm"]["unit"] == "token/min"
+    assert labels["bfcl_v4.total_tpm"]["ref"]["id"] == "total_token_rate"
+    assert labels["bfcl_v4.accuracy"]["unit"] == "ratio"
+    assert (await http.get("/api/v1/hub/tracks/qwen-a100")).json()["metric_displays"] == labels
     url += "/qwen-a100"
     mids = []
     for i, values in enumerate([(1500, 2000), (1000, 4000)]):
@@ -2809,3 +2814,15 @@ async def test_existing_benchmark_binding_rechecks_identity_without_import(stack
     assert saved["benchmark_slug"] == "other" and not saved["benchmark_managed"]
     assert saved["benchmark_config_hash"] == "h2"
     assert len(FakeBinder.created) == 1
+
+
+def test_track_summary_reports_sweep_speed_per_slot(monkeypatch):
+    key = "perf_guidellm_sweep.request_output_tps"
+    display = {key: {"ref": {"id": "output_token_rate_per_slot"}}}
+    monkeypatch.setattr(BaselineTrack, "metric_displays", property(lambda self: display))
+    track = BaselineTrack(slo={"min_request_output_tps": 1})
+    assert "1 tok/s per concurrency slot" in track.gate_description()
+    display["bfcl_v4.request_output_tps"] = {"ref": {"id": "request_output_token_rate"}}
+    assert "per module definition" in track.gate_description()
+    del display[key]
+    assert "per request" in track.gate_description()

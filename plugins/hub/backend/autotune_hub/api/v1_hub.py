@@ -104,6 +104,7 @@ def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
         "pinned_node_ids": list(track.pinned_node_ids or []),
         "metric_categories": track.metric_categories,
         "metric_choices": track.metric_choices,
+        "metric_displays": track.metric_displays,
         "quality_sources": track.quality_sources,
         "measurement_only": track.measurement_only,
         "status": track.status,

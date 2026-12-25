@@ -113,6 +113,31 @@ def metric_choices(raw, document):
     return result
 
 
+def metric_displays(choices, keys):
+    """Describe the selected spellings in their own units without changing stored rules."""
+    wanted, result, ambiguous = set(keys), {}, set()
+    for choice in choices:
+        for key, factor in {**choice["aliases"], choice["key"]: 1}.items():
+            if key not in wanted:
+                continue
+            unit = choice["unit"]
+            if factor is None and key.endswith("_tpm_card_norm"):
+                unit = "TPM@8"
+            elif factor is None and key.endswith("_tpm_per_gpu"):
+                unit = "token/min/GPU"
+            elif factor == 60 and unit == "token/s":
+                unit = "token/min"
+            elif factor == 0.001 and unit == "ms":
+                unit = "s"
+            elif factor != 1:
+                continue
+            descriptor = {"ref": choice["ref"], "name": choice["name"], "unit": unit}
+            if key in result and descriptor != result[key]:
+                ambiguous.add(key)
+            result[key] = descriptor
+    return {k: v for k, v in result.items() if k not in ambiguous}
+
+
 def compile_limits(floors, rules, redlines=()):
     limits = {}
 

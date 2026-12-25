@@ -583,7 +583,9 @@ async def _track_out(
             "pinned_node_ids": node_ids,
             "pinned_node_names": node_names,
             "hf_model_id": track.model_name if is_hf_model_id(track.model_name) else "",
-            "gate_text": gate_of(track).describe() or "Benchmark redlines",
+            "gate_text": track.gate_description() or (
+                "Track rules" if track.measurement_only else "Benchmark redlines"
+            ),
             "entry_count": stats.get("entry_count", 0),
             "measured_count": stats.get("measured_count", 0),
             "leader": stats.get("leader"),

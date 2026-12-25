@@ -498,6 +498,27 @@ class BaselineTrack(HubBase):
         return metric_choices(raw, self.benchmark_snapshot)
 
     @property
+    def metric_displays(self):
+        from app.plugin_api import metric_displays
+
+        return metric_displays(
+            self.metric_choices, [self.ranking_metric, *self.metric_rules, *self.quality_floors]
+        )
+
+    def gate_description(self):
+        """The legacy SLO key has a different denominator in GuideLLM Sweep."""
+        from app.plugin_api import Gate
+
+        speed_ids = {
+            d["ref"]["id"] for key, d in self.metric_displays.items()
+            if key.endswith(".request_output_tps")
+        }
+        scope = "per request"
+        if "output_token_rate_per_slot" in speed_ids:
+            scope = "per concurrency slot" if len(speed_ids) == 1 else "per module definition"
+        return Gate.from_dict(self.slo or {}).describe(speed_scope=scope)
+
+    @property
     def required_instances(self):
         if not self.measurement_only:
             return ()
