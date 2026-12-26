@@ -32,7 +32,7 @@ from app.core.config import get_settings
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
-    from sqlalchemy import Engine, MetaData
+    from sqlalchemy import Connection, Engine, MetaData
     from sqlalchemy.orm import Session
 
     from app.agent.overlay import RunOverlay
@@ -116,6 +116,10 @@ class Plugin:
     migrations: the path of the plugin's own Alembic directory. It is upgraded
         to head after the platform's schema on every deploy, and keeps its
         place in its own version table (see `migration_env`).
+    check_upgrade: (connection, rolling) inspects the existing schema and
+        migration inputs before any schema changes. Use reads only. Raise
+        to abort, including when older pods could see an incompatible schema
+        during a rolling upgrade.
     on_bootstrap: called after the platform's own seeding on every deploy,
         with a sync engine. Like the platform's seeding it should only ever
         add what is missing.
@@ -189,6 +193,7 @@ class Plugin:
     # Consumers can report the impact on their own live bindings without a reverse dependency.
     track_impact: Callable[[Session, int, dict[str, Any]], list[dict]] | None = None
     handoff_destinations: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
+    check_upgrade: Callable[[Connection, bool], None] | None = None
 
     @property
     def version_table(self) -> str:

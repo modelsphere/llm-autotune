@@ -20,6 +20,7 @@ from autotune_hub.api import (
     recipe_rules as recipe_rules_api,
 )
 from autotune_hub.contest import submission_extras
+from autotune_hub.migrations.track_archive import check_upgrade
 from autotune_hub.orchestrator import queue
 from autotune_hub.orchestrator.controller import advance_hub
 from autotune_hub.publications import track_binding
@@ -53,5 +54,6 @@ plugin = Plugin(
     track_targets=v1_hub.track_target,
     track_binding=track_binding,
     handoff_destinations={"track": v1_hub.handoff_to_track},
+    check_upgrade=check_upgrade,
     on_bootstrap=configs.bootstrap,
 )

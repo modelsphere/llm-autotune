@@ -10,6 +10,7 @@ from alembic.config import Config
 from sqlalchemy.orm import Session
 
 from autotune_hub.api.tracks import _rank_rules
+from autotune_hub.benchmark_binding import BenchmarkBinder
 from autotune_hub.board import rank
 from autotune_hub.migrations.track_conversion import FIELDS, prepare, report
 from autotune_hub.models import BaselineMeasurement, BaselineTrack, TrackRevision
@@ -43,6 +44,22 @@ def _old_table(engine):
     table.create(engine)
     BaselineMeasurement.__table__.create(engine)
     return table
+
+
+def test_preflight_allows_empty_and_retired_tracks_without_an_archive(monkeypatch):
+    engine = sa.create_engine("sqlite://")
+    monkeypatch.delenv("AUTOTUNE_TRACK_ARCHIVE", raising=False)
+    with engine.begin() as conn:
+        plugin.check_upgrade(conn, True)
+        conn.exec_driver_sql(
+            "CREATE TABLE baseline_tracks (slug TEXT, status TEXT, benchmark_slug TEXT, "
+            "benchmark_id INTEGER, benchmark_config_hash TEXT)"
+        )
+        conn.exec_driver_sql("INSERT INTO baseline_tracks VALUES ('old','retired','b',1,'abc')")
+        plugin.check_upgrade(conn, False)
+        conn.exec_driver_sql("UPDATE baseline_tracks SET status = 'open'")
+        with pytest.raises(ValueError, match="AUTOTUNE_TRACK_ARCHIVE.*old"):
+            plugin.check_upgrade(conn, False)
 
 
 def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
@@ -129,17 +146,32 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
         assert len(partial["unarchived_benchmarks"]) == len(archive) > 0
         assert not sa.inspect(conn).has_table(TrackRevision.__tablename__)
         assert report(prepare(conn, table, archive))["unarchived_benchmarks"] == []
+        exports = {tuple(v["identity"]): v["document"] for v in archive.values()}
+        captured = {}
+        with monkeypatch.context() as capture:
+            capture.setattr(BenchmarkBinder, "verified_export", lambda _, *key: exports[key])
+            prepare(conn, table, captured, capture=True)
+        assert captured == archive
     monkeypatch.delenv("AUTOTUNE_TRACK_ARCHIVE", raising=False)
+    with engine.connect() as conn, pytest.raises(ValueError, match="AUTOTUNE_TRACK_ARCHIVE"):
+        plugin.check_upgrade(conn, False)
     with pytest.raises(ValueError, match="AUTOTUNE_TRACK_ARCHIVE"):
         command.upgrade(cfg, "head")
     assert not sa.inspect(engine).has_table(TrackRevision.__tablename__)
     archive_path = tmp_path / "archive.json"
     monkeypatch.setenv("AUTOTUNE_TRACK_ARCHIVE", str(archive_path))
     archive_path.write_text(json.dumps(archive).replace('"abc"', '"mismatch"'))
+    with engine.connect() as conn, pytest.raises(ValueError, match="does not match"):
+        plugin.check_upgrade(conn, False)
     with pytest.raises(ValueError, match="does not match"):
         command.upgrade(cfg, "head")
     assert set(FIELDS) <= {c["name"] for c in sa.inspect(engine).get_columns(table.name)}
     archive_path.write_text(json.dumps(archive))
+    with engine.connect() as conn:
+        with pytest.raises(RuntimeError, match="offline"):
+            plugin.check_upgrade(conn, True)
+        plugin.check_upgrade(conn, False)
+        assert conn.execute(sa.select(table)).mappings().all() == before
     command.upgrade(cfg, "head")
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
@@ -163,6 +195,9 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
         assert conn.execute(sa.select(table)).mappings().all() == before
     command.upgrade(cfg, "head")
     assert not set(FIELDS) & {c["name"] for c in sa.inspect(engine).get_columns(table.name)}
+    monkeypatch.delenv("AUTOTUNE_TRACK_ARCHIVE")
+    with engine.connect() as conn:
+        plugin.check_upgrade(conn, True)
     with Session(engine) as s:
         assert s.connection().execute(sa.select(BaselineMeasurement)).all() == measurements
         assert s.scalar(sa.select(sa.func.count()).select_from(TrackRevision)) == len(before)

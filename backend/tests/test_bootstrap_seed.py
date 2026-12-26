@@ -97,6 +97,7 @@ def test_schema_only_migrates_and_seeds_nothing(monkeypatch):
     # The chart's pre-upgrade Job: the schema before any new pod starts, and
     # nothing that needs the new release's settings (the seed follows later).
     steps: list[str] = []
+    monkeypatch.setattr(bootstrap.plugins, "enabled", lambda: ())
     monkeypatch.setattr(bootstrap, "create_engine", lambda url: object())
     monkeypatch.setattr(bootstrap, "_wait_for_database", lambda e: steps.append("wait"))
     monkeypatch.setattr(bootstrap, "_platform_schema", lambda e, c: steps.append("schema"))

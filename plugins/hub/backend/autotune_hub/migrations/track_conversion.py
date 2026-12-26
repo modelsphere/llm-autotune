@@ -1,4 +1,4 @@
-"""One-time hub_013 conversion and read-only preflight. No application read path."""
+"""One-time Track revision conversion and read-only preflight for legacy Hub databases."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
+from autotune_hub.migrations.track_archive import archived_document, read_archive
 from autotune_hub.models import BaselineTrack
 from autotune_hub.revisions import track_reference_summary, track_snapshot
 
@@ -23,40 +24,20 @@ FIELDS = {
 }
 
 
-def read_archive():
-    path = os.getenv("AUTOTUNE_TRACK_ARCHIVE")
-    return json.loads(Path(path).read_text()) if path else {}
-
-
 def prepare(conn, table, archive, *, capture=False):
     """Read all rows and reject ambiguous sources before making any schema change."""
     prepared = []
     if not set(FIELDS) <= set(table.c.keys()):
         raise ValueError("incomplete legacy Track schema")
+    binder = None
     if capture:
         from autotune_hub.benchmark_binding import BenchmarkBinder
 
         binder = BenchmarkBinder()
     with Session(bind=conn, autoflush=False) as session:
         for row in conn.execute(sa.select(table).order_by(table.c.id)).mappings():
-            slug = row["benchmark_slug"]
             key = row["slug"]
-            identity = [slug, row["benchmark_id"], row["benchmark_config_hash"]]
-            if capture and all(identity):
-                doc = binder.verified_export(*identity)
-                if doc:
-                    archive[key] = {"identity": identity, "document": doc}
-            saved = archive.get(key)
-            document = {}
-            if saved is not None:
-                document = saved["document"]
-                if (
-                    not all(identity)
-                    or saved["identity"] != identity
-                    or document.get("slug") != slug
-                    or not document.get("modules")
-                ):
-                    raise ValueError(f"{key}: archive does not match the bound benchmark")
+            document = archived_document(row, archive, binder=binder)
             spec = {name: row[col] for col, name in FIELDS.items()}
             if any(v is None for v in spec.values()):
                 raise ValueError(f"{key}: unexpected null in evaluation fields")

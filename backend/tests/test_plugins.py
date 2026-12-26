@@ -198,6 +198,50 @@ def test_the_worker_waits_for_a_version_table_with_a_row():
 # ------------------------------------------------------------------ bootstrap
 
 
+def test_rolling_upgrade_stops_before_renaming_the_live_inventory(monkeypatch):
+    from app.db import bootstrap
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE machines (id INTEGER PRIMARY KEY)"))
+    steps = []
+    monkeypatch.setattr(bootstrap, "create_engine", lambda url: engine)
+    monkeypatch.setattr(bootstrap, "_platform_schema", lambda e, c: steps.append("core"))
+    monkeypatch.setattr(plugins, "enabled", lambda: ())
+    with pytest.raises(RuntimeError, match="049.*--schema-only"):
+        bootstrap.main(["--schema-only", "--rolling-upgrade"])
+    assert steps == []
+    bootstrap.main(["--schema-only"])
+    assert steps == ["core"]
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE machines RENAME TO nodes"))
+    bootstrap.main(["--schema-only", "--rolling-upgrade"])
+    assert steps == ["core", "core"]
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+def test_a_plugin_can_reject_missing_inputs_before_any_migration(monkeypatch, rolling):
+    from app.db import bootstrap
+
+    engine = create_engine("sqlite://")
+    calls = []
+
+    def check(conn, live):
+        assert conn.scalar(text("SELECT 1")) == 1
+        calls.append(("check", live))
+        raise ValueError("missing migration input")
+
+    first = Plugin(name="first", api_version=PLUGIN_API_VERSION, migrations="/first")
+    last = Plugin(name="last", api_version=PLUGIN_API_VERSION, check_upgrade=check)
+    monkeypatch.setattr(bootstrap, "create_engine", lambda url: engine)
+    monkeypatch.setattr(bootstrap, "_platform_schema", lambda e, c: calls.append("core"))
+    monkeypatch.setattr(plugins, "enabled", lambda: (first, last))
+    monkeypatch.setattr(plugins, "upgrade", lambda p, url: calls.append(p.name))
+    with pytest.raises(ValueError, match="missing migration input"):
+        bootstrap.main(["--schema-only", "--rolling-upgrade"] if rolling else [])
+    assert calls == [("check", rolling)]
+
+
 def test_bootstrap_builds_plugin_schemas_after_the_platforms_and_seeds_them_last(
     monkeypatch, caplog
 ):

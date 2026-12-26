@@ -78,15 +78,16 @@ Hub 管理公共 Track。每个 Tournament 独立持有赛道快照、版本、T
 
 ## 迁移与后续事项
 
-从旧 Hub 升级时，先暂停写入、备份数据库，并在已配置 LLMBench 访问权限的后端环境中执行以下步骤。空库无需导出。已转换为 Track Revision 的库可以直接执行最后一步。
+旧资源表或尚未转换为 Revision 的赛道需要[离线升级](../../docs/upgrading.md)。先停止接收新任务，排空任务并核对资源释放，停掉旧版 AutoTune API 和 worker。在同一停写窗口备份两库与相关存储。保留 LLMBench 只读导出能力，使用新版后端及目标插件组合执行以下步骤。空库和已转换为 Track Revision 的库跳过归档。Helm 的滚动升级检查会在改表前拒绝不兼容的旧结构。
 
 ```bash
 # TRACK_DATABASE_URL 指向升级前的数据库，使用同步 SQLAlchemy URL。
-# 导出文件须使用新路径，迁移进程需要能读取此文件。
+# 在受限目录用新文件名导出。迁移进程需要能读取此文件。
+unset AUTOTUNE_TRACK_ARCHIVE
 python -m autotune_hub.migrations.track_conversion --capture "$PWD/track-archive.json"
 export AUTOTUNE_TRACK_ARCHIVE="$PWD/track-archive.json"
 python -m autotune_hub.migrations.track_conversion
-# 核对报告无误后再升级。启用 hub 和 arena 插件。
+# 核对报告无误后，确认 AUTOTUNE_SYNC_DATABASE_URL 指向目标库，启用 hub 和 arena 插件。
 python -m app.db.bootstrap --schema-only
 ```
 

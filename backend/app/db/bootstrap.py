@@ -153,10 +153,11 @@ BUILTIN_OBJECTIVES = [
 
 
 def main(argv: list[str] | None = None) -> None:
-    """`--schema-only`: migrate and stop. The chart runs that before an
-    upgrade replaces any pod, so the new code never meets the old schema (it
-    answered 500 until the migration caught up). The full run, seeding
-    included, follows once the new release's settings are in place."""
+    """Run schema checks and migrations before seeding.
+
+    Helm passes --rolling-upgrade because the previous pods are still live
+    during its pre-upgrade hook. An offline migration uses --schema-only.
+    """
     args = sys.argv[1:] if argv is None else argv
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = get_settings()
@@ -164,11 +165,25 @@ def main(argv: list[str] | None = None) -> None:
     config = Config("alembic.ini")
     _wait_for_database(engine)
 
+    # Each Alembic history commits separately. Check the old layout and all
+    # required plugin inputs before the first one can change the database.
+    rolling = "--rolling-upgrade" in args
+    if rolling and inspect(engine).has_table("machines"):
+        raise RuntimeError(
+            "Core 049 replaces machines with nodes. Drain and stop old API and worker "
+            "pods, back up the database, then run python -m app.db.bootstrap --schema-only "
+            "offline before retrying Helm. See docs/upgrading.md."
+        )
+    enabled = plugins.enabled()
+    for plugin in enabled:
+        if plugin.check_upgrade is not None:
+            with engine.connect() as conn:
+                plugin.check_upgrade(conn, rolling)
+
     _platform_schema(engine, config)
     # A plugin's schema comes after the platform's (its tables may point at
     # the platform's) and before seeding; a plugin migration that fails stops
     # the job like the platform's own would.
-    enabled = plugins.enabled()
     for plugin in enabled:
         plugins.upgrade(plugin, settings.sync_database_url)
     if "--schema-only" in args:
