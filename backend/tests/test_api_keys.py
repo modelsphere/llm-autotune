@@ -139,18 +139,18 @@ async def test_api_key_authenticates_user_and_admin_endpoints(env):
         {"X-API-Key": admin_key["secret"]},
         {"Authorization": f"Bearer {admin_key['secret']}"},
     ):
-        assert (await http.get("/machines", headers=hdr)).status_code == 200
+        assert (await http.get("/v1/nodes", headers=hdr)).status_code == 200
         assert (await http.get("/auth/users", headers=hdr)).status_code == 200
 
     # A non-admin key passes get_current_user but is refused by require_admin.
     alice_hdr = {"X-API-Key": alice_key["secret"]}
-    assert (await http.get("/machines", headers=alice_hdr)).status_code == 200
+    assert (await http.get("/v1/nodes", headers=alice_hdr)).status_code == 200
     assert (await http.get("/auth/users", headers=alice_hdr)).status_code == 403
 
     # Once revoked, the key is rejected with 401 everywhere.
     await http.delete(f"/api-keys/{admin_key['id']}", headers=admin)
     assert (
-        await http.get("/machines", headers={"X-API-Key": admin_key["secret"]})
+        await http.get("/v1/nodes", headers={"X-API-Key": admin_key["secret"]})
     ).status_code == 401
     assert (
         await http.get("/auth/users", headers={"X-API-Key": admin_key["secret"]})

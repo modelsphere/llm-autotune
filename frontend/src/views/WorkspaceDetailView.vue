@@ -178,13 +178,21 @@ async function loadEvents() {
 }
 
 async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
-  if (action === 'confirm' || action === 'stop') {
+  if (action === 'confirm' || action === 'pause' || action === 'stop') {
+    const promptKey =
+      action === 'confirm'
+        ? t('workspaces.confirmPrompt')
+        : action === 'stop'
+          ? t('workspaces.stopPrompt')
+          : `${t('workspaces.pause')}?`
+    const titleKey =
+      action === 'confirm'
+        ? t('workspaces.confirm')
+        : action === 'stop'
+          ? t('workspaces.stop')
+          : t('workspaces.pause')
     try {
-      await ElMessageBox.confirm(
-        action === 'confirm' ? t('workspaces.confirmPrompt') : t('workspaces.stopPrompt'),
-        action === 'confirm' ? t('workspaces.confirm') : t('workspaces.stop'),
-        { type: 'warning' },
-      )
+      await ElMessageBox.confirm(promptKey, titleKey, { type: 'warning' })
     } catch {
       return
     }
@@ -267,8 +275,30 @@ onBeforeUnmount(() => {
           #{{ workspaceId }} {{ workspace?.name || '' }}
         </h2>
         <el-tag v-if="workspace?.status" size="small">{{ workspace.status }}</el-tag>
+        <span v-if="workspace?.target?.objective" class="muted">
+          {{ workspace.target.track }} {{ workspace.target.track_revision }}
+          · {{ workspace.target.objective.name || workspace.target.objective.metric }}
+          {{ workspace.target.objective.unit }}
+          <code v-if="workspace.target.objective.ref">{{ workspace.target.objective.metric }}</code>
+          · Config #{{ workspace.search?.start }}
+        </span>
         <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
           {{ workspace.agent.kind }} · {{ workspace.agent.hosting }}
+        </el-tag>
+        <el-tag v-if="workspace?.isolated" size="small" type="warning">
+          {{ t('workspaces.isolated') }}
+        </el-tag>
+        <el-tag v-if="workspace?.hands_off" size="small" type="danger" effect="plain">
+          {{ t('workspaces.handsOff') }}
+        </el-tag>
+        <el-tag v-if="workspace?.grant?.pool" size="small" type="success" effect="plain">
+          pool: {{ workspace.grant.pool }}
+        </el-tag>
+        <el-tag v-if="workspace?.grant?.used?.gpu_hours" size="small" effect="plain">
+          {{ Number(workspace.grant.used.gpu_hours).toFixed(2) }} GPU-h
+        </el-tag>
+        <el-tag v-if="workspace?.grant?.used?.llm_cost_usd" size="small" effect="plain">
+          ${{ Number(workspace.grant.used.llm_cost_usd).toFixed(4) }}
         </el-tag>
       </div>
       <div class="right">
@@ -360,7 +390,15 @@ onBeforeUnmount(() => {
       </el-tab-pane>
 
       <el-tab-pane :label="t('workspaces.messages')" name="messages">
-        <div class="msg-form">
+        <el-alert
+          v-if="workspace?.hands_off"
+          type="info"
+          :closable="false"
+          show-icon
+          class="mb"
+          :title="t('workspaces.handsOffNotice')"
+        />
+        <div v-else class="msg-form">
           <el-select v-model="msgKind" style="width: 120px">
             <el-option value="steer" label="steer" />
             <el-option value="query" label="query" />

@@ -63,6 +63,7 @@ known-third-party = ["app", "autotune_plugin_testing"]
 "autotune_pricing".msg = "the Hub does not build on pricing"
 "autotune_competitions".msg = "the Hub does not build on competitions"
 "autotune_autoreport".msg = "the Hub does not build on autoreport"
+"autotune_arena".msg = "the Hub does not build on arena"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

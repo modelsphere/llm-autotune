@@ -92,6 +92,8 @@ def ensure_document(client: LLMBenchClient, doc: dict, slug: str) -> Ensured:
         except Exception:
             pass
 
+    if existing.get("measurement_only", False) is not doc.get("measurement_only", False):
+        raise BenchmarkRefused("LLMBench returned another measurement mode")
     if not existing.get("is_locked"):
         existing = client.lock_benchmark(existing["id"])
     return Ensured(slug=slug, benchmark_id=existing["id"], created=created,

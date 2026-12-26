@@ -49,6 +49,8 @@ async def _start_config(
     """The config the reference entry ran: the one its measurement points at,
     else the one its entry was submitted as. A measurement from before configs
     were records has neither, and the draft says so."""
+    if (measurement.source or {}).get("config_status") in ("conflict", "unverified"):
+        return None
     if measurement.config_id:
         return measurement.config_id
     sub = (await session.get(BaselineSubmission, measurement.submission_id)
@@ -68,9 +70,11 @@ async def track_workspace(
     track = await _track_or_404(session, slug)
     warnings: list[str] = []
     body: dict[str, Any] = {"target": {"track": track.slug}}
+    if track.current_revision_id:
+        body["target"]["track_revision"] = track.current_revision_id
     ref_id = (track.reference or {}).get("measurement_id")
     reference = await session.get(BaselineMeasurement, ref_id) if ref_id else None
-    if reference is None:
+    if reference is None or reference.track_id != track.id:
         warnings.append("the track has no confirmed reference entry: name the config to "
                         "start from in search.start")
     else:
@@ -94,7 +98,12 @@ async def track_workspace(
     if track.status != "open":
         warnings.append(f"the track is {track.status}: a result can still be measured, but "
                         "entering it may be refused")
-    return {"workspace": body, "warnings": warnings}
+    return {
+        "workspace": body,
+        "placement": {"pool_id": track.pool_id, "node_ids": list(track.pinned_node_ids or []),
+                      "gpu_type": track.gpu_type},
+        "warnings": warnings,
+    }
 
 
 @router.get("/tuning-agent", summary="The TuningAgent console this install points at")

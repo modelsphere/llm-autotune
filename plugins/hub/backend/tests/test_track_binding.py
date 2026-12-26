@@ -6,13 +6,14 @@ created by the account the platform runs as, for this very track (the marker
 in the description). Binding an existing benchmark never mutates it.
 """
 
+import hashlib
 import json
 import re
 
 import httpx
 import pytest
 import yaml
-from app.evaluation import LLMBenchClient
+from app.plugin_api import LLMBenchClient
 
 from autotune_hub.benchmark_binding import (
     BenchmarkBinder,
@@ -54,16 +55,25 @@ class FakeLLMBench:
         if path == "/auth/me":
             return httpx.Response(200, json=ME)
         if path == "/benchmarks/admin/benchmarks/import" and method == "POST":
-            slug = _field(request.content, "slug")
+            doc = yaml.safe_load(request.content.split(b"\r\n\r\n", 1)[1].split(b"\r\n--")[0])
+            slug = doc["slug"]
             description = _field(request.content, "description").strip("'\"")
             if slug in self.benchmarks:
                 return httpx.Response(409, json={"detail": f"Slug '{slug}' already exists"})
             bench = {"id": self.next_id, "slug": slug, "config_hash": "abc12345",
                      "is_locked": False, "status": "active", "created_by_user_id": ME["id"],
                      "description": description, "modules": []}
+            bench.update(description=doc["description"], export_modules=doc["modules"],
+                         version=doc["version"], group_tags=doc["group_tags"])
             self.next_id += 1
             self.benchmarks[slug] = bench
             return httpx.Response(201, json=bench)
+        if path.endswith("/seal") and method == "PUT":
+            pk = int(path.split("/")[-2])
+            bench = next(b for b in self.benchmarks.values() if b["id"] == pk)
+            assert request.url.params["expected_config_hash"] == bench["config_hash"]
+            bench.update(sealed_digest="b" * 64, is_locked=True)
+            return httpx.Response(200, json=bench)
         m = re.match(r"^/benchmarks/admin/benchmarks/(\d+)/lock$", path)
         if m and method == "PUT":
             bench = next(b for b in self.benchmarks.values() if b["id"] == int(m.group(1)))
@@ -73,7 +83,10 @@ class FakeLLMBench:
         if m and method == "GET":
             bench = next(b for b in self.benchmarks.values() if b["id"] == int(m.group(1)))
             return httpx.Response(200, text=yaml.safe_dump(
-                {"slug": bench["slug"], "modules": bench.get("export_modules") or []}))
+                {"slug": bench["slug"], "modules": bench.get("export_modules") or [],
+                 "name": "N", "description": bench["description"],
+                 "version": bench.get("version", "v0"),
+                 "group_tags": bench.get("group_tags", []), "status": bench["status"]}))
         m = re.match(r"^/benchmarks/admin/benchmarks/(\d+)$", path)
         if m and method == "PUT":
             bench = next(b for b in self.benchmarks.values() if b["id"] == int(m.group(1)))
@@ -124,6 +137,65 @@ def binder_over(handler, attempts=1) -> BenchmarkBinder:
 YAML = "name: N\nslug: bh-t\ndescription: 'x [{marker}]'\nstatus: active\nmodules: []\n"
 
 
+def _catalog_bench():
+    catalog = {
+        "version": 1, "definitions": [],
+        "instances": [{"module_name": "legacy", "instance": "legacy", "axes": {},
+                       "capabilities": None, "benchmark_module_id": 11}],
+    }
+    payload = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
+    return dict(id=100, slug="example", config_hash="foo", sealed_digest="a" * 64, is_locked=True,
+                modules=[dict(id=11, order_index=0, module_name="legacy")],
+                metric_catalog=catalog, metric_catalog_digest=hashlib.sha256(payload).hexdigest())
+
+
+async def test_catalog_follows_exact_revision_even_after_replacement():
+    from unittest.mock import AsyncMock
+
+    from autotune_hub.api.tracks import _apply_binding, _record_replacement, revision_metric_catalog
+    from autotune_hub.models import BaselineTrack, TrackRevision
+    from autotune_hub.revisions import track_revision_id, track_snapshot
+
+    bench = _catalog_bench()
+    fake = FakeLLMBench({"example": bench})
+    binding = binder_over(fake).bind_existing("example")
+    track = BaselineTrack(slug="t", ranking_metric="legacy.score")
+    _apply_binding(track, {"ok": True, "binding": binding})
+    snap = track_snapshot(track)
+    rev = TrackRevision(id=track_revision_id(snap), document=snap)
+    assert track.metric_catalog["metric_catalog_digest"] == bench["metric_catalog_digest"]
+    assert "metric_catalog" not in track.benchmark_ref()
+    old = _create(FakeLLMBench())
+    _record_replacement(track, {"binding": old})
+    assert not track.metric_catalog
+    session = AsyncMock()
+    session.get.return_value = rev
+    answer = await revision_metric_catalog(rev.id, session=session)
+    assert answer["catalog_receipt"] == binding.metric_catalog
+    assert answer["catalog_receipt"]["benchmark_digest"] == bench["sealed_digest"]
+    bench["metric_catalog_digest"] = "bad"
+    with pytest.raises(BindingRefused, match="catalog"):
+        binder_over(fake).bind_existing("example")
+
+
+def test_created_track_records_catalog_from_seal_response():
+    fake = FakeLLMBench()
+
+    def handler(request):
+        response = fake(request)
+        if request.url.path.endswith("/seal"):
+            sealed = response.json()
+            fixture = _catalog_bench()
+            for key in ("modules", "metric_catalog", "metric_catalog_digest"):
+                sealed[key] = fixture[key]
+            return httpx.Response(200, json=sealed)
+        return response
+
+    binding = _create(handler)
+    assert binding.metric_catalog["benchmark_digest"] == binding.digest
+    assert binding.metric_catalog["metric_catalog"] == _catalog_bench()["metric_catalog"]
+
+
 def test_create_imports_the_yaml_then_locks_what_it_made():
     fake = FakeLLMBench()
     binding = _create(fake)
@@ -131,7 +203,7 @@ def test_create_imports_the_yaml_then_locks_what_it_made():
     assert binding.managed and binding.locked and not binding.adopted
     assert fake.benchmarks["bh-t"]["is_locked"] is True
     assert ("POST", "/benchmarks/admin/benchmarks/import") in fake.calls
-    assert ("PUT", "/benchmarks/admin/benchmarks/100/lock") in fake.calls
+    assert ("PUT", "/benchmarks/admin/benchmarks/100/seal") in fake.calls
 
 
 def test_a_slug_clash_with_someone_elses_benchmark_is_refused_untouched():
@@ -147,7 +219,7 @@ def test_a_slug_clash_with_someone_elses_benchmark_is_refused_untouched():
 def test_our_own_marker_is_required_even_when_the_creator_matches():
     fake = FakeLLMBench({"bh-t": {"id": 5, "slug": "bh-t", "config_hash": "zzz", "is_locked": False,
                                   "status": "active", "created_by_user_id": ME["id"],
-                                  "description": f"made for another track [{marker_for(8)}]"}})
+                                  "description": f"made for another track [{marker_for(71)}]"}})
     with pytest.raises(BindingRefused):
         _create(fake)
     assert not any(m == "PUT" for m, _ in fake.calls)
@@ -159,6 +231,7 @@ def test_a_retry_adopts_the_benchmark_made_earlier_for_this_track_and_finishes_l
                                   "description": f"ours [{marker_for(7)}]"}})
     binding = _create(fake)
     assert binding.adopted and binding.locked and binding.benchmark_id == 5
+    assert binding.document["description"] == fake.benchmarks["bh-t"]["description"]
     assert fake.benchmarks["bh-t"]["is_locked"] is True
 
 
@@ -166,6 +239,7 @@ def test_an_already_locked_benchmark_is_not_toggled_back_open():
     fake = FakeLLMBench({"bh-t": {"id": 5, "slug": "bh-t", "config_hash": "h5", "is_locked": True,
                                   "status": "active", "created_by_user_id": ME["id"],
                                   "description": f"ours [{marker_for(7)}]"}})
+    fake.benchmarks["bh-t"]["sealed_digest"] = "c" * 64
     binding = _create(fake)
     assert binding.locked
     assert not any(m == "PUT" for m, _ in fake.calls)
@@ -295,16 +369,42 @@ def _quality_bench(locked=True):
     }
 
 
-def test_set_floors_rewrites_the_export_under_a_lifted_lock_and_relocks():
+def test_replacing_the_gate_does_not_copy_an_old_slo_into_the_new_description():
+    from autotune_hub.templates import Gate
+
+    original = _quality_bench()
+    old_text = f"Gate: TTFT p50 ≤ 60000 ms, ≥ 1 tok/s per request. [{marker_for(7)}]"
+    original["description"] = old_text
+    fake = FakeLLMBench(existing={"bh-t": original})
+    binder = binder_over(fake)
+    binder.reapply_gate(
+        slug="bh-t", track_id=7,
+        gate=Gate(ttft_ms=5500, ttft_percentile="p50", min_request_output_tps=1),
+    )
+    created = fake.benchmarks[binder.written_binding.slug]
+    assert created["export_modules"][0]["params"]["slo_max_ttft_ms"] == 5500
+    assert "TTFT" not in created["description"] and "per request" not in created["description"]
+    assert f"[{marker_for(7)}]" in created["description"]
+    assert binder.written_binding.document["description"] == created["description"]
+    assert fake.benchmarks["bh-t"]["description"] == old_text
+    assert fake.benchmarks["bh-t"]["export_modules"][0]["params"]["slo_max_ttft_ms"] == 60000
+    assert fake.benchmarks["bh-t"]["is_locked"]
+
+
+def test_set_floors_publishes_a_sibling_without_unlocking_the_original():
     fake = FakeLLMBench(existing={"bh-t": _quality_bench()})
     binder = binder_over(fake)
     config_hash, notes = binder.set_floors(
         slug="bh-t", floors={"opencompass.gpqa_diamond": 0.874}, track_id=7
     )
-    assert config_hash == "f100f100"
+    assert config_hash == "abc12345"
     assert notes == ["opencompass: redline gpqa_diamond >= 0.874"]
-    bench = fake.benchmarks["bh-t"]
-    assert bench["is_locked"] is True  # lifted for the write, put back after
+    bench = next(v for k, v in fake.benchmarks.items() if k != "bh-t")
+    assert fake.benchmarks["bh-t"] == _quality_bench()
+    assert bench["id"] != 64 and bench["sealed_digest"]
+    assert bench["group_tags"] == ["llm-autotune/track-7"]
+    assert bench["version"] == "v1"
+    assert bench["is_locked"] is True
     quality = bench["export_modules"][1]
     assert quality["metric_configs"][0]["min_val"] == 0.874
     # The other module went back exactly as exported: params and redline kept.
@@ -312,7 +412,7 @@ def test_set_floors_rewrites_the_export_under_a_lifted_lock_and_relocks():
     assert sweep["params"]["slo_max_ttft_ms"] == 60000
     assert sweep["metric_configs"][0]["min_val"] == 0.9
     lock_calls = [c for c in fake.calls if c[1].endswith("/lock")]
-    assert len(lock_calls) == 2
+    assert not lock_calls
 
 
 def test_set_floors_refuses_to_rewrite_an_unexpected_benchmark_version():
@@ -333,12 +433,16 @@ def test_set_params_rewrites_only_the_named_module_and_adds_a_brand_new_knob():
                 "perf_guidellm_sweep.warmup_fraction": 0.1},
         track_id=7,
     )
-    assert config_hash == "f100f100"
+    assert config_hash == "abc12345"
     assert notes == [
         "perf_guidellm_sweep: requests_per_concurrency = 20 (was '<unset>')",
         "perf_guidellm_sweep: warmup_fraction = 0.1 (was '<unset>')",
     ]
-    bench = fake.benchmarks["bh-t"]
+    bench = next(v for k, v in fake.benchmarks.items() if k != "bh-t")
+    assert fake.benchmarks["bh-t"] == _quality_bench()
+    assert bench["id"] != 64 and bench["sealed_digest"]
+    assert bench["group_tags"] == ["llm-autotune/track-7"]
+    assert bench["version"] == "v1"
     assert bench["is_locked"] is True
     sweep = bench["export_modules"][0]
     assert sweep["params"]["warmup_fraction"] == 0.1
@@ -363,7 +467,7 @@ def test_a_param_this_llmbench_has_never_heard_of_is_refused_not_dropped():
     config_hash, _ = binder_over(quiet).set_params(
         slug="bh-t", params={"perf_guidellm_sweep.warmup_fraction": 0.1}, track_id=7
     )
-    assert config_hash == "f100f100"
+    assert config_hash == "abc12345"
 
 
 def test_set_params_is_never_written_onto_someone_elses_benchmark():
@@ -385,3 +489,123 @@ def test_set_floors_is_never_written_onto_someone_elses_benchmark():
         binder_over(fake).set_floors(slug="bh-t", floors={"opencompass.gpqa_diamond": 0.8},
                                      track_id=7)
     assert not any(m == "PUT" for m, _ in fake.calls)
+
+
+def test_repeated_edit_reuses_only_the_exact_sibling():
+    fake = FakeLLMBench(existing={"bh-t": _quality_bench()})
+    binder = binder_over(fake)
+    change = {"perf_guidellm_sweep.requests_per_concurrency": 20}
+    for _ in range(2):
+        binder.set_params(slug="bh-t", params=change, track_id=7)
+    assert len(fake.benchmarks) == 2 and binder.written_binding.adopted
+    fake.benchmarks[binder.written_binding.slug]["export_modules"][0]["params"]["input_tokens"] = 1
+    with pytest.raises(BindingRefused, match="different definition"):
+        binder.set_params(slug="bh-t", params=change, track_id=7)
+
+
+def test_measurement_only_needs_preview_and_seal_confirmation():
+    fake = FakeLLMBench()
+    doc = yaml.safe_load(YAML.format(marker=marker_for(7)))
+    doc.update(measurement_only=True, modules=[dict(module_name="bfcl_v4", params={})])
+    capabilities = {"preview_digest": "c" * 64}
+
+    def handler(request):
+        if request.url.path.endswith("/metric-preview"):
+            assert json.loads(request.content)["measurement_only"]
+            return httpx.Response(200, json=capabilities)
+        if request.url.path.endswith("/seal"):
+            assert request.url.params["expected_preview_digest"] == capabilities["preview_digest"]
+        return fake(request)
+
+    binder = binder_over(handler)
+    args = dict(slug="bh-t", yaml_text=yaml.safe_dump(doc), track_id=7)
+    with pytest.raises(BindingRefused, match="support"):
+        binder.create(**args)
+    assert not fake.benchmarks
+    capabilities["measurement_only"] = True
+    with pytest.raises(BindingRefused, match="measurement mode"):
+        binder.create(**args)
+    assert not fake.benchmarks["bh-t"]["is_locked"]
+    fake.benchmarks.clear()
+
+    def supporting(request):
+        response = handler(request)
+        if request.url.path.endswith("/import"):
+            bench = fake.benchmarks["bh-t"]
+            bench["measurement_only"] = True
+            return httpx.Response(201, json=bench)
+        return response
+
+    binder = binder_over(supporting)
+    assert binder.create(**args).locked
+    with pytest.raises(BindingRefused, match="cannot forward"):
+        binder.set_contest(slug="bh-t", contest_benchmark_id=4913, track_id=7)
+
+
+@pytest.mark.parametrize(
+    "template,gated",
+    [
+        ("bfcl-v4-tool-use-v1", False),
+        ("bfcl-v4-multi-turn-long-context-v1", True),
+    ],
+)
+def test_managed_gate_replacement_uses_track_contract(monkeypatch, template, gated):
+    from app.plugin_api import compile_measurement
+
+    from autotune_hub.benchmark_binding import Binding
+    from autotune_hub.templates import Gate, TemplateError, fill, seed_template
+
+    before = Gate(ttft_ms=2000, ttft_percentile="p90", min_request_output_tps=12)
+    after = Gate(ttft_ms=3300, ttft_percentile="p99", min_request_output_tps=8)
+    filled, _ = fill(
+        seed_template(template),
+        slug="t",
+        name="t",
+        description="",
+        gate=before if gated else Gate(),
+    )
+    export, rules = compile_measurement(filled)
+    binder = BenchmarkBinder()
+    bench = {"id": 3, "config_hash": "abc", "is_locked": True}
+    monkeypatch.setattr(binder, "_open", lambda **kw: (bench, export))
+    monkeypatch.setattr(binder, "live", lambda slug: bench)
+
+    def create(slug, yaml_text, track_id):
+        return Binding(4, slug, "def", True, "active", True, document=yaml.safe_load(yaml_text))
+
+    monkeypatch.setattr(binder, "create", create)
+    if not gated:
+        with pytest.raises(TemplateError, match="no module"):
+            binder.reapply_gate(slug="t", track_id=9, gate=after, rules=rules)
+        assert binder.written_binding is None
+        return
+    binder.reapply_gate(slug="t", track_id=9, gate=after, rules=rules)
+    binding = binder.written_binding
+    assert binding.generated_rules["bfcl_v4.request_output_tps"]["min"] == 8
+    assert binding.generated_rules["bfcl_v4.ttft_p99_ms"]["max"] == 3300
+    assert "bfcl_v4.ttft_p90_ms" not in binding.generated_rules
+    module = binding.document["modules"][0]
+    assert not module.get("metric_configs")
+    assert "ttft_p99_ms" in module["params"]["required_metrics"]
+
+
+def test_binding_measurement_only_cannot_silently_fall_back_to_native():
+    bench = {**_catalog_bench(), "measurement_only": True, "description": "", "status": "active"}
+    fake = FakeLLMBench({"example": bench})
+    binder = binder_over(fake)
+    with pytest.raises(BindingRefused, match="export"):
+        binder.bind_existing("example")
+    del bench["metric_catalog"], bench["metric_catalog_digest"]
+    with pytest.raises(BindingRefused, match="catalog"):
+        binder.bind_existing("example")
+    assert all(method == "GET" for method, _ in fake.calls)
+
+
+def test_reused_slug_and_short_hash_do_not_keep_evidence_across_identities():
+    from autotune_hub.publications import needs_fresh_evidence
+
+    before = {"benchmark_slug": "example", "benchmark_config_hash": "feedface",
+              "benchmark_id": 11, "evaluation": {"benchmark_digest": "a" * 64}}
+    assert not needs_fresh_evidence(before, dict(before))
+    assert needs_fresh_evidence(before, {**before, "benchmark_id": 12})
+    assert needs_fresh_evidence(before, {**before, "evaluation": {"benchmark_digest": "b" * 64}})

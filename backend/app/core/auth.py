@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -11,9 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import apikeys
 from app.core.config import get_settings
 from app.db.base import get_async_session
-from app.db.models import ApiKey, User, UserRole
+from app.db.models import ApiKey, User, UserRole, Workspace
 from app.db.models import PolicySession as PolicySessionModel
 
+_audit = logging.getLogger("autotune.managed_access")
 _bearer = HTTPBearer(auto_error=False)
 # auto_error=False so a request carrying only a JWT is not rejected here before
 # the bearer path gets a chance to run.
@@ -91,6 +93,7 @@ class Principal:
     # Set for a workspace token: the agent of this workspace, and nothing
     # else (`for_workspace`, `not_an_agent`).
     workspace_id: int | None = None
+    managed: bool = False
 
     def for_workspace(self, workspace_id: int) -> bool:
         """May this caller act on that workspace's agent routes?"""
@@ -123,10 +126,17 @@ async def _principal_from_key(
     if owner is None:
         return None
     if key.workspace_id is not None:
+        ws = await session.get(Workspace, key.workspace_id)
+        if ws is None or ws.owner_id != key.owner_id:
+            return None
+        managed = managed_evaluation(ws)
+        if managed and (ws.status != "running" or not ws.deadline or _expired(ws.deadline)
+                        or ws.stop_requested_at is not None):
+            return None
         key.last_used_at = datetime.now(UTC)
         await session.commit()
         return Principal(user=owner, actor=f"agent:workspace-{key.workspace_id}",
-                         via_key=True, workspace_id=key.workspace_id)
+                         via_key=True, workspace_id=key.workspace_id, managed=managed)
     # Cheap liveness signal, and the only way to tell a key that is still in
     # use from one that was minted and forgotten — which is what you need to
     # know before revoking anything.
@@ -144,6 +154,8 @@ def agent_may(workspace_id: int, method: str, path: str) -> bool:
     own = f"/api/v1/workspaces/{workspace_id}"
     if path == own or path.startswith(own + "/"):
         return True
+    if path.startswith("/api/v1/llm-proxy/"):
+        return True
     if method == "GET" and path.startswith(("/api/v1/configs", "/api/v1/benchmarks/",
                                             "/api/v1/jobs/", "/api/v1/engine/",
                                             "/api/v1/targets/")):
@@ -152,6 +164,54 @@ def agent_may(workspace_id: int, method: str, path: str) -> bool:
     if method == "GET" and path.startswith("/api/v1/datasets/") and not path.endswith("/content"):
         return True
     return method == "POST" and path in ("/api/v1/configs/import", "/api/v1/configs/check")
+
+
+def contestant_access(endpoint):
+    """Opt a route into the limited account role. Ownership checks still apply."""
+    endpoint.contestant_access = True
+    return endpoint
+
+
+def managed_evaluation(ws: Workspace) -> bool:
+    return bool(ws.isolated and ws.hands_off and (ws.agent or {}).get("hosting") == "hosted")
+
+
+_W = "/api/v1/workspaces/{workspace_id}"
+_MANAGED_ROUTES = {
+    "GET": {
+        _W, _W + "/summary", _W + "/events", _W + "/agent/inbox",
+        _W + "/jobs", _W + "/deployments", _W + "/deployments/{deployment_id}",
+        _W + "/results", _W + "/results/{result_id}",
+        "/api/v1/jobs/{job_id}", "/api/v1/targets/{target_id}",
+        "/api/v1/benchmarks/{slug}", "/api/v1/configs/{config_id}",
+        "/api/v1/engine/vocabulary",
+    },
+    "POST": {
+        _W + "/agent/heartbeat", _W + "/agent/events", _W + "/agent/usage",
+        _W + "/jobs", _W + "/configs/check", "/api/v1/configs/check",
+        _W + "/deployments", _W + "/deployments/{deployment_id}/benchmarks",
+        _W + "/results/{result_id}/declare", _W + "/stop",
+        "/api/v1/llm-proxy/{path:path}",
+    },
+    "DELETE": {_W + "/deployments/{deployment_id}"},
+}
+
+
+def _managed_may(principal: Principal, request: Request) -> bool:
+    route = getattr(request.scope.get("route"), "path", None)
+    if not route:
+        return False
+    # Some FastAPI versions keep the include_router prefix off APIRoute.path.
+    if not route.startswith("/api/v1/"):
+        route = "/api/v1" + route
+    if route not in _MANAGED_ROUTES.get(request.method, ()):
+        return False
+    concrete = route.replace("{path:path}", "{path}").format_map(request.path_params)
+    if concrete != request.scope["path"]:
+        return False
+    return not route.startswith(_W) or str(request.path_params.get("workspace_id")) == str(
+        principal.workspace_id
+    )
 
 
 async def get_principal(
@@ -174,14 +234,39 @@ async def get_principal(
         principal = await _principal_from_key(api_key, session)
         if principal is None:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or revoked API key")
+        if principal.managed:
+            allowed = _managed_may(principal, request)
+            _audit.info("workspace=%s method=%s route=%s allowed=%s", principal.workspace_id,
+                        request.method, getattr(request.scope.get("route"), "path", ""), allowed)
+            if not allowed:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "operation unavailable to this task")
+            return principal
         if principal.is_agent and not agent_may(
             principal.workspace_id, request.method, request.url.path
         ):
             raise HTTPException(status.HTTP_403_FORBIDDEN,
                                 "a workspace token reaches its own workspace only")
-        return principal
-    user = await _user_from_jwt(credentials, session)
-    return Principal(user=user, actor=user.username)
+        if principal.is_agent:
+            return principal
+    else:
+        user = await _user_from_jwt(credentials, session)
+        principal = Principal(user=user, actor=user.username)
+    if (principal.user.role == UserRole.CONTESTANT.value
+            and not getattr(request.scope.get("endpoint"), "contestant_access", False)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "not available to contestants")
+    wid = request.path_params.get("workspace_id")
+    if wid is not None and request.method not in ("GET", "HEAD"):
+        # Authorize the same integer the handler will receive, including signed spellings.
+        try:
+            workspace_id = int(wid)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "invalid workspace identifier") from exc
+        if not 0 < workspace_id < 2**63:
+            raise HTTPException(422, "invalid workspace identifier")
+        ws = await session.get(Workspace, workspace_id)
+        if ws is not None and managed_evaluation(ws):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "managed evaluation is hands-off")
+    return principal
 
 
 async def get_current_user(

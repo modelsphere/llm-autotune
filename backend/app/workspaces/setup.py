@@ -28,11 +28,11 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     ConfigRecord,
     DatasetRecord,
-    Machine,
-    MachineState,
+    Pool,
     Workspace,
     WorkspaceStatus,
 )
+from app.evaluation.benchmark_pin import reference, selected
 from app.ledger import configs as ledger
 from app.workspaces import datasets as dataset_book
 from app.workspaces import measurement as measure
@@ -95,7 +95,7 @@ def create_draft(session: Session, body: dict[str, Any], *, owner, actor: str,
     """A draft workspace; Setup builds the rest. `target_id` is set when the
     target already exists and only the start config needs importing."""
     given = _check_input(body)
-    grant = _grant(body.get("grant"))
+    grant = _grant(body.get("grant"), session)
     steps = {name: {"status": PENDING} for name in STEPS}
     if target_id is not None:
         for name in ("workload", "measurement", "lock"):
@@ -233,10 +233,11 @@ def _measurement(session: Session, ws: Workspace, step: dict[str, Any],
 
 
 def _card_type(session: Session, ws: Workspace) -> str:
-    for card in ws.grant.get("cards") or []:
-        machine = session.scalars(select(Machine).where(Machine.name == card["machine"])).first()
-        if machine is not None and machine.gpu_type:
-            return machine.gpu_type
+    pool_id = (ws.grant or {}).get("pool_id")
+    if pool_id:
+        pool = session.get(Pool, pool_id)
+        if pool is not None and pool.gpu_type:
+            return pool.gpu_type
     return ""
 
 
@@ -261,8 +262,11 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
                 _fail(step, f"the search benchmark can never report the objective: {problem}",
                       [{"path": "/measurement/objective", "message": problem}])
                 return
-            search = lock({"spec": search_spec})
-            final = lock({"spec": final_spec}) if final_spec else None
+            search = lock({"spec": search_spec}, workspace_measurement=True)
+            dataset_book.remember_definition(dataset, search)
+            final = lock({"spec": final_spec}, workspace_measurement=True) if final_spec else None
+            if final:
+                dataset_book.remember_definition(dataset, final)
             searched = _lock_search_on(session, ws, dataset, raw, lock)
     except measure.MeasurementRefused as exc:
         _fail(step, str(exc), exc.problems)
@@ -287,8 +291,9 @@ def _lock(session: Session, ws: Workspace, step: dict[str, Any],
     except target_book.TargetRefused as exc:
         _fail(step, str(exc), exc.problems)
         return
+    document["benchmark"] = selected(search, dataset)
     if final is not None:
-        document["final_benchmark"] = {"id": final["id"], "benchmark_hash": final["benchmark_hash"]}
+        document["final_benchmark"] = selected(final, dataset)
     if dataset is not None:
         document["validation_dataset"] = str(dataset.id)
     target = target_book.create(session, document, actor=f"setup:workspace {ws.id}")
@@ -322,8 +327,9 @@ def _lock_search_on(session: Session, ws: Workspace, validation: DatasetRecord |
                                                 "message": "the validation dataset"}])
         row = session.get(DatasetRecord, int(ref))
         spec, _ = measure.specs(row, raw)
-        locked = lock({"spec": spec})
-        out[ref] = {"id": locked["id"], "benchmark_hash": locked["benchmark_hash"]}
+        locked = lock({"spec": spec}, workspace_measurement=True)
+        dataset_book.remember_definition(row, locked)
+        out[ref] = selected(locked, row)
     return out
 
 
@@ -333,6 +339,8 @@ def _objective_problem(chosen: dict[str, Any], spec: dict[str, Any]) -> str | No
     from app.evaluation.benchmark_spec import BenchmarkSpec, metric_problem
 
     metric = (chosen.get("objective") or {}).get("metric")
+    if metric == "score_total":
+        return "a measurement-only benchmark has no LLMBench score"
     return metric_problem(metric, BenchmarkSpec.model_validate(spec)) if metric else None
 
 
@@ -345,24 +353,30 @@ def _locked(benchmark_id: str) -> dict[str, Any]:
         raise ApiError(404, "not_found", f"no benchmark {benchmark_id}")
     if not held.get("is_locked"):
         raise ApiError(409, "conflict", f"benchmark {benchmark_id} is not locked")
-    return {"id": held.get("slug"), "benchmark_hash": held.get("config_hash") or ""}
+    return reference({**held, "slug": benchmark_id})
 
 
 def _preflight(session: Session, ws: Workspace, step: dict[str, Any]) -> None:
+    from app.control import pools as pool_book
+
+    grant = ws.grant or {}
+    cards_needed = int(grant.get("cards_per_node") or 0)
+    nodes_count = max(1, int(grant.get("nodes_count") or 1))
+    candidates = pool_book.grant_nodes(session, grant)
+    check = pool_book.preflight_pool(
+        candidates, min_cards=cards_needed, nodes_count=nodes_count,
+        gang_name=grant.get("gang_name", ""), max_gpus=grant.get("max_gpus"),
+    )
     problems = []
-    for i, card in enumerate(ws.grant.get("cards") or []):
-        machine = session.scalars(select(Machine).where(Machine.name == card["machine"])).first()
-        path = f"/grant/cards/{i}"
-        if machine is None:
-            problems.append({"path": path, "message": f"no machine {card['machine']}"})
-        elif card["count"] > (machine.gpu_count or 0):
-            problems.append({"path": path, "message": f"{card['machine']} has "
-                             f"{machine.gpu_count} cards, not {card['count']}"})
-        elif machine.state == MachineState.AWAY.value:
-            problems.append({"path": path, "message": f"{card['machine']} is away (in "
-                             "production): lease it to the platform first"})
+    if not check["ok"]:
+        count = sum(1 for result in check["nodes"] if result["ok"])
+        problems.append({
+            "path": "/grant",
+            "message": (f"only {count} ready node(s) with >= {cards_needed} cards "
+                        f"(needs {nodes_count} in one eligible topology)"),
+        })
     if problems:
-        _fail(step, "the grant's machines are not ready", problems)
+        _fail(step, "the grant's pool/nodes are not ready", problems)
     else:
         step.update(status=DONE, notes=["weights and image presence are checked at launch"])
 

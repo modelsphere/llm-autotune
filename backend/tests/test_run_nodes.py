@@ -14,20 +14,21 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.control.orchestrator.supervisor import Supervisor
-from app.control.run_nodes import machine_hosts_live_gang, nodes_of
+from app.control.run_nodes import node_hosts_live_gang, nodes_of
 from app.db.base import Base
 from app.db.models import (
     Campaign,
     CampaignStatus,
     Candidate,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunNode,
     RunStatus,
     User,
 )
 from tests.fakes import NullDriver, StubEvaluator
+from tests.resources import resource_pool
 
 
 def _db():
@@ -39,11 +40,12 @@ def _db():
 def _seed(factory, *, pinned: list[str]) -> None:
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
-        for machine_id, name in ((1, "gpu-01"), (2, "gpu-02")):
+        pool = resource_pool()
+        for node_id, name in ((1, "gpu-01"), (2, "gpu-02")):
             session.add(
-                Machine(
-                    id=machine_id, name=name, host=f"10.0.0.{machine_id}",
-                    state=MachineState.AVAILABLE.value, gpu_count=8,
+                Node(pool=pool,
+                    id=node_id, name=name, host=f"10.0.0.{node_id}",
+                    state=NodeState.AVAILABLE.value, gpu_count=8,
                 )
             )
         session.flush()
@@ -56,7 +58,7 @@ def _seed(factory, *, pinned: list[str]) -> None:
         config = ledger_configs.record(session, recipe, {}, model="m", origin_kind="recipe")
         job_book.create_job(
             session, config=config, benchmark_slug="bench",
-            machine_names=pinned or ["gpu-01", "gpu-02"],
+            pool_id=pool.id, node_ids=[int(name[-1]) for name in pinned],
             model_path="/models/m", actor="u", origin_kind="api", share_machine=True,
         )
         # An old campaign carries the gang run: its run is what occupies the
@@ -85,16 +87,16 @@ def _gang(factory, *, status: str = RunStatus.BENCHING.value) -> int:
         session.add(candidate)
         session.flush()
         run = Run(
-            campaign_id=2, candidate_id=candidate.id, machine_id=1,
+            campaign_id=2, candidate_id=candidate.id, node_id=1,
             gpu_indices=[0, 1, 2, 3], service_port=28200, status=status,
-            node_group="pair",
+            gang_name="pair",
         )
         session.add(run)
         session.flush()
         # The mapper event wrote rank 0; a gang's worker is rank 1 on machine 2.
         session.add(
             RunNode(
-                run_id=run.id, machine_id=2, rank=1, is_master=False,
+                run_id=run.id, node_id=2, rank=1, is_master=False,
                 gpu_indices=[0, 1, 2, 3], container_name=f"autotune-run-{run.id}-r1",
                 status=status,
             )
@@ -123,7 +125,7 @@ def test_every_run_gets_a_rank0_master_node():
         session.add(candidate)
         session.flush()
         run = Run(
-            campaign_id=1, candidate_id=candidate.id, machine_id=1,
+            campaign_id=1, candidate_id=candidate.id, node_id=1,
             gpu_indices=[4, 5], service_port=28300, status=RunStatus.PENDING.value,
         )
         session.add(run)
@@ -135,7 +137,7 @@ def test_every_run_gets_a_rank0_master_node():
         assert len(nodes) == 1
         node = nodes[0]
         assert (node.rank, node.is_master) == (0, True)
-        assert node.machine_id == 1
+        assert node.node_id == 1
         assert node.gpu_indices == [4, 5]
         assert node.service_port == 28300
         assert node.status == RunStatus.PENDING.value
@@ -151,7 +153,7 @@ def test_the_master_node_follows_the_run_after_launch():
         candidate = Candidate(campaign_id=1, config={"tp_size": 2}, config_hash="b", status="valid")
         session.add(candidate)
         session.flush()
-        run = Run(campaign_id=1, candidate_id=candidate.id, machine_id=1, gpu_indices=[0, 1])
+        run = Run(campaign_id=1, candidate_id=candidate.id, node_id=1, gpu_indices=[0, 1])
         session.add(run)
         session.flush()
         run.container_name = f"autotune-run-{run.id}"
@@ -180,11 +182,11 @@ def test_a_single_node_run_is_not_a_gang():
         session.add(candidate)
         session.flush()
         session.add(
-            Run(campaign_id=1, candidate_id=candidate.id, machine_id=1, gpu_indices=[0, 1])
+            Run(campaign_id=1, candidate_id=candidate.id, node_id=1, gpu_indices=[0, 1])
         )
         session.commit()
     with factory() as session:
-        assert machine_hosts_live_gang(session, 1) is False
+        assert node_hosts_live_gang(session, 1) is False
 
 
 def test_a_live_gang_occupies_every_member_and_a_finished_one_does_not():
@@ -194,8 +196,8 @@ def test_a_live_gang_occupies_every_member_and_a_finished_one_does_not():
 
     with factory() as session:
         # Both the master's machine and the worker's are occupied by the gang.
-        assert machine_hosts_live_gang(session, 1) is True
-        assert machine_hosts_live_gang(session, 2) is True
+        assert node_hosts_live_gang(session, 1) is True
+        assert node_hosts_live_gang(session, 2) is True
 
     with factory() as session:
         run = session.get(Run, 1)
@@ -204,8 +206,8 @@ def test_a_live_gang_occupies_every_member_and_a_finished_one_does_not():
 
     with factory() as session:
         # Different time window, same machines: grouping does not reserve them.
-        assert machine_hosts_live_gang(session, 1) is False
-        assert machine_hosts_live_gang(session, 2) is False
+        assert node_hosts_live_gang(session, 1) is False
+        assert node_hosts_live_gang(session, 2) is False
 
 
 def test_a_member_of_a_live_gang_takes_no_single_node_work():
@@ -234,7 +236,7 @@ def test_a_member_is_an_ordinary_machine_when_no_gang_is_live():
             select(Run).where(Run.job_id == 1, Run.id != run_id)
         ).all()
         assert len(placed) == 1
-        assert placed[0].machine_id == 2  # the member the job named
+        assert placed[0].node_id == 2  # the member the job named
 
 
 def test_benching_a_gang_is_still_live():
@@ -243,4 +245,4 @@ def test_benching_a_gang_is_still_live():
     _seed(factory, pinned=[])
     _gang(factory, status=RunStatus.BENCHING.value)
     with factory() as session:
-        assert machine_hosts_live_gang(session, 2) is True
+        assert node_hosts_live_gang(session, 2) is True

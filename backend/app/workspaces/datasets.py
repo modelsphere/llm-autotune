@@ -20,17 +20,28 @@ Deleting the content keeps the row and every measurement made on it.
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.control.orchestrator.lifecycle import as_utc
 from app.core import platform_settings
 from app.datasets import editor
-from app.db.models import DatasetRecord
+from app.db.models import (
+    JOB_TERMINAL,
+    DatasetRecord,
+    Job,
+    TargetRevision,
+    Workspace,
+    WorkspaceStatus,
+)
 from app.workspaces import discovery
 from app.workspaces.core import now
+
+logger = logging.getLogger(__name__)
 
 ORIGINS = ("online", "frozen", "synthetic")
 BUILDING, FROZEN, FAILED, CONTENT_DELETED = "building", "frozen", "failed", "content_deleted"
@@ -225,51 +236,137 @@ def _summary(stats: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def advance(session: Session) -> None:
-    """Freeze finished samples; drop content past its retention."""
+def remember_definition(row: DatasetRecord | None, benchmark: dict[str, Any]) -> None:
+    """Only release definitions compiled by Setup for our own sampled dataset."""
+    if row is None or "online" not in row.origin or not row.frozen_build_id:
+        return
+    if benchmark.get("benchmark_digest") and benchmark.get("benchmark_id"):
+        item = {"id": benchmark["benchmark_id"], "digest": benchmark["benchmark_digest"]}
+        if item not in (row.managed_benchmarks or []):
+            row.managed_benchmarks = [*(row.managed_benchmarks or []), item]
+
+
+def _freeze(row: DatasetRecord) -> None:
     from app.datasets.profiles import DatasetProfileError
 
-    for row in session.scalars(select(DatasetRecord).where(DatasetRecord.status == BUILDING)):
-        if not row.profile_id:
-            continue
-        client = _client()
-        try:
-            if not row.build_row_id:
-                row.build_row_id = client.latest_build_row(row.profile_id) or None
-                if not row.build_row_id:
-                    continue
-            build = client.build(row.build_row_id)
-        except DatasetProfileError:
-            continue  # LLMBench away: try again next tick
-        status = str(build.get("status") or "")
-        if status in ("failed", "error"):
-            row.status, row.error = FAILED, str(build.get("error") or "the sample failed")[:2000]
-            continue
-        if status != "ready":
-            continue
-        name = row.profile_name
-        try:
-            frozen = client.freeze(row.profile_id, row.build_row_id, name)
-        except DatasetProfileError as exc:
-            if "exists" not in str(exc).lower():
-                row.status, row.error = FAILED, f"could not freeze the sample: {exc}"[:2000]
+    if not row.profile_id:
+        return
+    client = _client()
+    if not row.build_row_id:
+        row.build_row_id = client.latest_build_row(row.profile_id) or None
+        if not row.build_row_id:
+            return
+    build = client.build(row.build_row_id)
+    if build.get("status") in ("failed", "error"):
+        row.status, row.error = FAILED, str(build.get("error") or "the sample failed")[:2000]
+        return
+    if build.get("status") != "ready":
+        return
+    name = row.profile_name
+    try:
+        # The server handles duplicate names idempotently only for the original
+        # account, profile, build and digest. Never infer success from error text.
+        frozen = client.freeze(row.profile_id, row.build_row_id, name)
+    except DatasetProfileError as exc:
+        if exc.status is None or exc.status >= 500 or exc.status == 429:
+            raise
+        row.status, row.error = FAILED, f"could not freeze the sample: {exc}"[:2000]
+        return
+    if (not name or not build.get("build_id") or not build.get("sha256")
+            or frozen.get("name") != name or frozen.get("source_profile") != name
+            or frozen.get("source_build_id") != build["build_id"]
+            or frozen.get("sha256") != build["sha256"]):
+        row.status, row.error = FAILED, "frozen dataset identity did not match the sample"
+        return
+    stats = build.get("stats_json") or {}
+    row.status, row.frozen_name, row.frozen_at = FROZEN, name, now()
+    row.frozen_build_id, row.sha256 = build["build_id"], build["sha256"]
+    row.requests = int(frozen.get("records") or build.get("records") or row.requests)
+    row.load, row.summary, row.error = _load(stats), _summary(stats), ""
+    row.timing = row.layout == "timed" and bool(stats.get("timed"))
+    if row.layout == "timed" and not row.timing:
+        row.layout = "closed"
+        row.error = "LLMBench sampled without timing: timed replay is not offered"
+
+
+def _live_reference(session: Session, row: DatasetRecord) -> str | None:
+    """Keep a sample through Setup, resource waits, retries and the final check."""
+    key = str(row.id)
+    jobs = select(Job.id, Job.dataset, Job.benchmark_pin).where(Job.status.not_in(JOB_TERMINAL))
+    for job_id, dataset, pin in session.execute(jobs):
+        if dataset == key or (row.sha256 and (pin or {}).get("dataset_sha256") == row.sha256):
+            return f"job {job_id}"
+    active = (
+        select(Workspace.id, Workspace.setup, Workspace.search, TargetRevision.document)
+        .outerjoin(TargetRevision, (TargetRevision.target_id == Workspace.target_id)
+                   & (TargetRevision.revision == Workspace.target_revision))
+        .where(Workspace.status != WorkspaceStatus.STOPPED)
+    )
+    for ws_id, setup, search, target in session.execute(active):
+        spec = (setup or {}).get("input") or {}
+        workload = (spec.get("target") or {}).get("workload") or {}
+        step = ((setup or {}).get("steps") or {}).get("workload") or {}
+        refs = [workload.get("dataset"), step.get("dataset"),
+                (target or {}).get("validation_dataset")]
+        definitions = [(target or {}).get(k) or {} for k in ("benchmark", "final_benchmark")]
+        for source in (search, (search or {}).get("pending"), spec.get("search")):
+            if not isinstance(source, dict):
                 continue
-            frozen = {}
-        stats = build.get("stats_json") or {}
-        row.status, row.frozen_name, row.frozen_at = FROZEN, name, now()
-        row.requests = int(frozen.get("records") or build.get("records") or row.requests)
-        row.sha256 = str(frozen.get("sha256") or build.get("sha256") or "")
-        row.load = _load(stats)
-        row.summary = _summary(stats)
-        row.timing = row.layout == "timed" and bool(stats.get("timed"))
-        if row.layout == "timed" and not row.timing:
-            row.layout = "closed"
-            row.error = "LLMBench sampled without timing: timed replay is not offered"
-    for row in session.scalars(select(DatasetRecord).where(
+            refs.extend(source.get("search_datasets") or [])
+            # Setup has not normalized held-out search datasets yet. Iterating
+            # its dictionary would only give us the key "held_out".
+            datasets = source.get("datasets")
+            if isinstance(datasets, dict):
+                held_out = datasets.get("held_out")
+                if isinstance(held_out, dict) and isinstance(held_out.get("search_on"), list):
+                    refs.extend(held_out["search_on"])
+            elif isinstance(datasets, list):
+                refs.extend(datasets)
+            if isinstance(source.get("benchmarks"), dict):
+                definitions.extend(source["benchmarks"].values())
+        if key in map(str, refs) or (row.sha256 and any(
+            b.get("dataset_sha256") == row.sha256 for b in definitions if isinstance(b, dict)
+        )):
+            return f"workspace {ws_id}"
+    return None
+
+
+def advance(session: Session) -> None:
+    """One savepoint per dataset. A refused deletion cannot roll back a scheduling tick."""
+    for row in session.scalars(select(DatasetRecord).where(DatasetRecord.status == BUILDING)):
+        try:
+            with session.begin_nested():
+                _freeze(row)
+        except Exception as exc:
+            row.error = f"sample temporarily unavailable: {exc}"[:2000]
+            logger.warning("sample %s will retry: %s", row.id, row.error)
+
+
+def cleanup(session: Session) -> None:
+    """Run after the scheduler commits, keeping failed transactions out of its unit of work."""
+    current = as_utc(now())
+    due = select(DatasetRecord).where(
         DatasetRecord.status == FROZEN, DatasetRecord.retention_days.is_not(None),
-    )):
-        if row.frozen_at and now() - row.frozen_at > timedelta(days=row.retention_days or 0):
-            delete_content(session, row, actor="retention")
+        DatasetRecord.frozen_at.is_not(None),
+        (DatasetRecord.cleanup_retry_at.is_(None)) | (DatasetRecord.cleanup_retry_at <= current),
+    ).order_by(DatasetRecord.cleanup_retry_at.asc().nullsfirst(), DatasetRecord.id)
+    for row in session.scalars(due):
+        if as_utc(row.frozen_at) + timedelta(days=row.retention_days) > current:
+            continue
+        try:
+            with session.begin_nested():
+                delete_content(session, row, actor="retention")
+        except Exception as exc:
+            # A SQL error within a savepoint expires the row. Reload it before
+            # recording the failure in the surrounding transaction.
+            row.cleanup_attempts += 1
+            status = getattr(exc, "status", None)
+            row.cleanup_status = {409: "in_use", 403: "permission_denied"}.get(status, "retry")
+            row.cleanup_error = str(exc)[:2000]
+            delay = 3600 if status == 403 else min(3600, 30 * 2 ** min(row.cleanup_attempts - 1, 7))
+            row.cleanup_retry_at = current + timedelta(seconds=delay)
+            logger.warning("dataset %s retention deferred (%s): %s",
+                           row.id, row.cleanup_status, row.cleanup_error)
 
 
 def delete_content(session: Session, row: DatasetRecord, *, actor: str) -> None:
@@ -278,19 +375,42 @@ def delete_content(session: Session, row: DatasetRecord, *, actor: str) -> None:
 
     if row.status == CONTENT_DELETED:
         return
-    if row.frozen_name and "synthetic" not in row.origin and "frozen" not in row.origin:
-        # Only what the platform froze itself: an LLMBench dataset taken as it
-        # is belongs to whoever put it there.
+    if row.status == BUILDING:
+        raise DatasetRefused("a sample is still building", code="in_use", status=409)
+    ref = _live_reference(session, row)
+    if ref:
+        raise DatasetRefused(f"dataset still required by {ref}", code="in_use", status=409)
+    if row.frozen_name and "online" in row.origin:
+        client = _client()
         try:
-            client = _client()
-            client.delete_frozen(row.frozen_name)
+            if row.frozen_build_id:
+                client.release_frozen(
+                    row.frozen_name, profile=row.profile_name, build=row.frozen_build_id,
+                    sha256=row.sha256, benchmarks=row.managed_benchmarks or [],
+                )
+            else:
+                # A legacy name alone cannot prove that a reused name still
+                # denotes this sample. Reconstruct the identity from its build.
+                if row.build_row_id and row.profile_name and row.sha256:
+                    build = client.build(row.build_row_id)
+                    if not build.get("build_id") or build.get("sha256") != row.sha256:
+                        raise DatasetRefused("sample build changed", code="in_use", status=409)
+                    client.release_frozen(
+                        row.frozen_name, profile=row.profile_name, build=build["build_id"],
+                        sha256=row.sha256, benchmarks=[],
+                    )
+                else:
+                    raise DatasetRefused("unverified legacy sample", code="in_use", status=409)
             if row.profile_id:
                 client.delete(row.profile_id)
         except DatasetProfileError as exc:
-            raise DatasetRefused(f"LLMBench did not delete it: {exc}",
-                                 code="llmbench_unavailable", status=502) from exc
+            code = {409: "in_use", 403: "permission_denied"}.get(exc.status, "llmbench_unavailable")
+            raise DatasetRefused(f"LLMBench did not delete it: {exc}", code=code,
+                                 status=exc.status if exc.status in (409, 403) else 502) from exc
     row.status, row.content_deleted_at = CONTENT_DELETED, now()
+    row.cleanup_status, row.cleanup_error, row.cleanup_retry_at = "deleted", "", None
     row.error = f"content deleted by {actor}"[:2000]
+
 
 
 def out(row: DatasetRecord) -> dict[str, Any]:
@@ -309,6 +429,12 @@ def out(row: DatasetRecord) -> dict[str, Any]:
         "frozen_name": row.frozen_name or None,
         "retention_days": row.retention_days,
         "error": row.error or None,
+        "frozen_build_id": row.frozen_build_id or None,
+        "cleanup": {
+            "status": row.cleanup_status or None, "attempts": row.cleanup_attempts,
+            "error": row.cleanup_error or None,
+            "retry_at": row.cleanup_retry_at.isoformat() if row.cleanup_retry_at else None,
+        },
         "actor": row.actor,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "frozen_at": row.frozen_at.isoformat() if row.frozen_at else None,

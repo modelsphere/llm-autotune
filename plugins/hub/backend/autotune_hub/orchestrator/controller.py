@@ -24,9 +24,9 @@ from app.plugin_api import (
     Job,
     JobRefused,
     JobStatus,
-    Machine,
-    MachineGroup,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Result,
     Run,
     RunStatus,
@@ -35,18 +35,19 @@ from app.plugin_api import (
     cancel_job,
     cards_used,
     create_job,
+    gang_blockers,
     get_settings,
-    group_blockers,
     job_measurement_of,
     job_runs,
     lease_expired,
-    machine_has_live_session,
-    members_by_rank,
     module_reports,
+    node_has_live_session,
     now,
     pinning,
     record_event,
     reservations_on,
+    resolve_gang_candidates,
+    resolve_placement_nodes,
     summary_of,
     target_metric,
 )
@@ -94,82 +95,65 @@ PLUGIN = "hub"
 
 
 def machine_unusable(
-    db: Session, sub: BaselineSubmission, machine: Machine, cards: int | None = None,
+    db: Session, sub: BaselineSubmission, node: Node, cards: int | None = None,
     *, weights_too: bool = True,
 ) -> str | None:
-    """Why this machine cannot take this submission no matter how long it
-    waits — the wrong hardware, or not ours to use right now. None when the
-    only possible obstacle left is that something is running on it. `cards`
-    is what this one machine must hold: the whole ask, or a gang's slice.
-    `weights_too=False` leaves out where the weights are, for a caller that
-    reads that answer itself."""
     cards = cards_on_machine(sub) if cards is None else cards
-    if sub.gpu_type and machine.gpu_type != sub.gpu_type:
-        return f"wrong GPU type ({machine.gpu_type or 'unset'}, needs {sub.gpu_type})"
-    if sub.recipe and not runs_recipes(db, machine):
+    if sub.gpu_type and node.gpu_type != sub.gpu_type:
+        return f"wrong GPU type ({node.gpu_type or 'unset'}, needs {sub.gpu_type})"
+    if sub.recipe and not runs_recipes(db, node, sub.recipe, sub.files):
         return "not on an LLMService cluster, where a recipe entry runs as written"
-    if machine.gpu_count < cards:
-        return f"holds {machine.gpu_count} card(s), needs {cards}"
-    if machine.state == MachineState.AWAY.value:
-        return "not owned by the platform yet (machine is away)"
-    if machine.needs_attention:
+    if node.gpu_count < cards:
+        if node.capacity_issue == "cordon":
+            return ("node cordoned and the cluster lacks the "
+                    "node.kubernetes.io/unschedulable:NoSchedule toleration")
+        if node.capacity_issue == "tls":
+            return "cannot verify the Kubernetes API certificate to read card capacity"
+        if node.capacity_issue in {"unreachable", "no_match"}:
+            return "could not read card capacity for the selected nodes"
+        return f"holds {node.gpu_count} card(s), needs {cards}"
+    if node.state == NodeState.AWAY.value:
+        return "not owned by the platform yet (node is away)"
+    if node.needs_attention:
         return "quarantined for attention"
-    if not accepts_new_work(machine):
+    if not accepts_new_work(node):
         return "draining for hand-back"
-    # A lease already past due is a machine the very next tick phase will drain
-    # — starting on it hands the campaign a box that is gone before its first
-    # run places (the lease-drain-at-start wedge competitions preflight against).
-    if lease_expired(machine):
+    if lease_expired(node):
         return "leased but the hand-over is past due"
-    if machine_has_live_session(db, machine):
+    if node_has_live_session(db, node):
         return "a policy session holds it"
     if sub.track_id and weights_too:
-        return weights.blocker(db, db.get(BaselineTrack, sub.track_id), machine)
+        return weights.blocker(db, db.get(BaselineTrack, sub.track_id), node)
     return None
 
 
 def machine_blocker(
-    db: Session, sub: BaselineSubmission, machine: Machine
+    db: Session, sub: BaselineSubmission, node: Node
 ) -> str | None:
-    """Why this machine cannot take this submission, or None if it can.
-
-    The single source of truth for the placement loop and for the reason shown
-    to the submitter. Computing it twice would drift, and drift here is what
-    leaves a submission queued with nothing to read.
-    """
-    unusable = machine_unusable(db, sub, machine)
+    unusable = machine_unusable(db, sub, node)
     if unusable is not None:
         return unusable
-    return busy_reason(db, machine, cards=cards_on_machine(sub), share=bool(sub.share_machine))
+    return busy_reason(db, node, cards=cards_on_machine(sub), share=bool(sub.share_machine))
 
 
 def _group_shape(sub: BaselineSubmission) -> tuple[int, int] | str:
-    """`(machines, cards each)` for a gang ask, or a reason it cannot be split."""
     wanted = max(1, sub.machine_count or 1)
     world = cards_used(sub.engine_args or {})
     if world % wanted:
-        return f"{world} card(s) do not divide evenly across {wanted} machine(s)"
+        return f"{world} card(s) do not divide evenly across {wanted} node(s)"
     per_node = world // wanted
     if per_node < 1:
         return "no cards requested — set the card count"
     return wanted, per_node
 
 
-def _group_members(db: Session, group: MachineGroup) -> list[Machine]:
-    return [machine for _, machine in members_by_rank(db, group)]
-
-
-def group_reject_reason(
-    db: Session, sub: BaselineSubmission, group: MachineGroup, wanted: int, per_node: int
+def gang_reject_reason(
+    db: Session, sub: BaselineSubmission, members: list[Node], wanted: int, per_node: int
 ) -> str | None:
-    """Why this node group cannot host this gang, or None if it can."""
-    members = _group_members(db, group)
     if len(members) != wanted:
         return f"has {len(members)} member(s), needs {wanted}"
     if sub.gpu_type and any(m.gpu_type != sub.gpu_type for m in members):
         return "a member is the wrong GPU type"
-    # Every rank must hold the same slice; a member with fewer cards is an
-    # uneven split the engine cannot express.
     if any(m.gpu_count < per_node for m in members):
         return f"a member holds fewer than {per_node} card(s)"
     track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
@@ -177,85 +161,99 @@ def group_reject_reason(
         missing = weights.blocker(db, track, member)
         if missing:
             return f"{member.name}: {missing}"
-    # A gang is exclusive. An expired lease is a member the next tick phase
-    # drains; the rest (busy, quarantined, leased away, policy
-    # session, live gang) are the blockers the group helpers own.
     if any(lease_expired(m) for m in members):
         return "a member's hand-over is past due"
     for member in members:
         held = reservations_on(db, member)
         if held:
             return f"{member.name}: held for {held[0].label}"
-    found = group_blockers(db, group)
+    found = gang_blockers(db, members)
     return "; ".join(found) if found else None
 
 
-def _plausible_groups(db: Session, sub: BaselineSubmission, wanted: int):
-    for group in db.scalars(select(MachineGroup).order_by(MachineGroup.id)).all():
-        members = _group_members(db, group)
-        if len(members) != wanted:
-            continue
-        if sub.gpu_type and any(m.gpu_type != sub.gpu_type for m in members):
-            continue
-        yield group
-
-
-def _pinned_machine_id(db: Session, sub: BaselineSubmission) -> int | None:
+def _plausible_gangs(
+    db: Session, sub: BaselineSubmission, wanted: int, *,
+    blocked: set[int] | frozenset[int] = frozenset(), eligible=None,
+) -> list[tuple[Pool, str, list[Node]]]:
     track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
-    return track.pinned_machine_id if track is not None and track.pinned_machine_id else None
+    if track is not None and track.pool_id:
+        pool = db.get(Pool, track.pool_id)
+        pools = [pool] if pool is not None else []
+        pinned = [int(i) for i in (track.pinned_node_ids or [])] or None
+    else:
+        q = select(Pool).order_by(Pool.id)
+        if sub.gpu_type:
+            q = q.where(Pool.gpu_type == sub.gpu_type)
+        pools = list(db.scalars(q).all())
+        pinned = None
+    out: list[tuple[Pool, str, list[Node]]] = []
+    for pool in pools:
+        if sub.gpu_type and pool.gpu_type != sub.gpu_type:
+            continue
+        for gname, members in resolve_gang_candidates(
+            db, pool, nodes_count=wanted, pinned_node_ids=pinned, blocked=blocked, eligible=eligible
+        ):
+            if len(members) == wanted:
+                out.append((pool, gname, members))
+    return out
+
+
+def _track_candidate_nodes(
+    db: Session, sub: BaselineSubmission, *, include_away: bool = False
+) -> tuple[list[Node], bool]:
+    track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
+    if track is not None and (track.pool_id or (track.pinned_node_ids or [])):
+        from autotune_hub.revisions import track_nodes
+
+        return track_nodes(db, track, include_away=include_away), True
+    return (
+        resolve_placement_nodes(db, gpu_type=sub.gpu_type or "", include_away=include_away),
+        False,
+    )
 
 
 def placement_blockers(db: Session, sub: BaselineSubmission) -> list[str]:
-    """Every reason a single-machine ask has not been placed, in plain words.
-
-    Only machines of the right card type are worth reporting: the ask is for
-    B300, so an H100 being busy is not a reason. When nothing is even a
-    candidate the answer is the ask itself.
-    """
-    query = select(Machine).order_by(Machine.id)
-    # A pinned track waits for its pin and nothing else, so the other boxes of
-    # the card type are not why it is waiting (placement does not look at them).
-    pin = _pinned_machine_id(db, sub)
-    if pin is not None:
-        query = query.where(Machine.id == pin)
+    all_nodes, is_pinned = _track_candidate_nodes(db, sub, include_away=True)
     candidates = [
-        machine
-        for machine in db.scalars(query).all()
-        if (not sub.gpu_type or machine.gpu_type == sub.gpu_type)
-        and machine.gpu_count >= cards_on_machine(sub)
+        node
+        for node in all_nodes
+        if (not sub.gpu_type or node.gpu_type == sub.gpu_type)
+        and node.gpu_count >= cards_on_machine(sub)
     ]
     if not candidates:
-        if pin is not None:
-            return [f"the track is pinned to machine #{pin}, which cannot hold "
-                    f"{cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"]
+        if is_pinned:
+            return [
+                f"the track's pinned pool cannot hold "
+                f"{cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"
+            ]
         return [
-            f"no registered machine offers {cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"
+            f"no registered node offers {cards_on_machine(sub)}x{sub.gpu_type or 'any GPU'}"
         ]
     reasons = []
-    for machine in candidates:
-        reason = machine_blocker(db, sub, machine)
+    for node in candidates:
+        reason = machine_blocker(db, sub, node)
         if reason is not None:
-            reasons.append(f"{machine.name}: {reason}")
+            reasons.append(f"{node.name}: {reason}")
     return reasons
 
 
 def group_placement_blockers(db: Session, sub: BaselineSubmission) -> list[str]:
-    """The same, for a gang ask placed as a whole node group."""
     shape = _group_shape(sub)
     if isinstance(shape, str):
         return [shape]
     wanted, per_node = shape
-    groups = list(_plausible_groups(db, sub, wanted))
-    if not groups:
+    gangs = _plausible_gangs(db, sub, wanted)
+    if not gangs:
         return [
-            f"no node group has exactly {wanted} members of type {sub.gpu_type or 'any'}"
-            " — create one on the Resources page"
+            f"no pool can form a {wanted}-node gang of type {sub.gpu_type or 'any'}"
+            " — configure a pool on the Resources page"
         ]
     reasons = []
-    for group in groups:
-        reason = group_reject_reason(db, sub, group, wanted, per_node)
+    for pool, gname, members in gangs:
+        label = f"{pool.name}/{gname}" if gname else pool.name
+        reason = gang_reject_reason(db, sub, members, wanted, per_node)
         if reason is not None:
-            reasons.append(f"{group.name}: {reason}")
+            reasons.append(f"{label}: {reason}")
     return reasons
 
 
@@ -340,135 +338,118 @@ class BaselineHubController:
         now and that no older waiter holds, or report — through `busy` — the
         machines it could use once they free up, so nothing behind it in the
         queue takes them first."""
+        # Legacy waiters have only a slug. Resolving it now could run a different
+        # benchmark. Retire them before they can claim a node or start a job.
+        pin = sub.benchmark_pin or {}
+        if not pin.get("benchmark_hash") or pin.get("id") != sub.benchmark_slug:
+            sub.failure_class = "benchmark_pin_missing"
+            sub.error = (
+                "Cannot verify the benchmark version at the time of submission. "
+                "Please submit a new entry."
+            )
+            self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
+            return False
         if is_gang(sub):
-            plan = self._find_group(db, sub, blocked, busy)
+            plan = self._find_gang(db, sub, blocked, busy)
             if plan is None:
                 return False
-            group, members = plan
-            return self._start(db, sub, members[0], group=group, members=members,
-                               blocked=blocked, busy=busy)
-        machine = self._find_machine(db, sub, blocked, busy)
-        if machine is None:
+            pool, gang_name, members = plan
+            return self._start(
+                db, sub, members[0], pool=pool, gang_name=gang_name, members=members,
+                blocked=blocked, busy=busy,
+            )
+        node = self._find_node(db, sub, blocked, busy)
+        if node is None:
             return False
-        return self._start(db, sub, machine, blocked=blocked, busy=busy)
+        return self._start(db, sub, node, blocked=blocked, busy=busy)
 
-    # -- machine matching -----------------------------------------------------
-
-    def _find_machine(
+    def _find_node(
         self,
         db: Session,
         sub: BaselineSubmission,
         blocked: set[int] = frozenset(),
         busy: set[int] | None = None,
-    ) -> Machine | None:
-        """A machine the ask fits on, or None. A machine it could use but that
-        is occupied, or held for an older waiter, goes into `busy`."""
-        query = (
-            select(Machine)
-            .where(
-                Machine.state != MachineState.AWAY.value,
-                Machine.needs_attention.is_(False),
-            )
-            .order_by(Machine.id)
-        )
-        # A track pinned to one machine waits for THAT machine. Unpinned, the
-        # machines without the weights are ruled out by machine_unusable.
-        pin = _pinned_machine_id(db, sub)
-        if pin is not None:
-            query = query.where(Machine.id == pin)
+    ) -> Node | None:
+        candidates, _ = _track_candidate_nodes(db, sub, include_away=False)
+        candidates = [n for n in candidates if not n.needs_attention]
         track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
-        for machine in db.scalars(query).all():
-            if machine_unusable(db, sub, machine, weights_too=False) is not None:
+        for node in candidates:
+            if machine_unusable(db, sub, node, weights_too=False) is not None:
                 continue
-            missing = weights.blocker(db, track, machine)
+            missing = weights.blocker(db, track, node)
             checking = missing == weights.CHECKING
             if missing is not None and not checking:
-                # Not here, as far as is known. Asked again once the machine
-                # is free and the answer has aged (below), not before: a busy
-                # machine decides nothing yet.
-                free = machine.id not in blocked and busy_reason(
-                    db, machine, cards=cards_on_machine(sub), share=bool(sub.share_machine)
+                free = node.id not in blocked and busy_reason(
+                    db, node, cards=cards_on_machine(sub), share=bool(sub.share_machine)
                 ) is None
                 if free:
-                    weights.refresh_if_stale(db, track, machine)
+                    weights.refresh_if_stale(db, track, node)
                 continue
-            if checking or machine.id in blocked or busy_reason(
-                db, machine, cards=cards_on_machine(sub), share=bool(sub.share_machine)
+            if checking or node.id in blocked or busy_reason(
+                db, node, cards=cards_on_machine(sub), share=bool(sub.share_machine)
             ) is not None:
                 if busy is not None:
-                    busy.add(machine.id)
+                    busy.add(node.id)
                 continue
-            # Free, and the entry is about to start here: on an answer that is
-            # fresh. An older one is asked again first, and the machine waits
-            # for this entry while it is.
-            if weights.refresh_if_stale(db, track, machine):
+            if weights.refresh_if_stale(db, track, node):
                 if busy is not None:
-                    busy.add(machine.id)
+                    busy.add(node.id)
                 continue
-            return machine
+            return node
         return None
 
-    def _find_group(
+    def _find_gang(
         self,
         db: Session,
         sub: BaselineSubmission,
         blocked: set[int] = frozenset(),
         busy: set[int] | None = None,
-    ) -> tuple[MachineGroup, list[Machine]] | None:
-        """A whole node group a multi-machine ask fits on, or None.
-
-        The group IS the pin — its member count is the deployment width and its
-        rank 0 is the master — so the ask is "a group of exactly this many
-        matching, idle, handed-over members", never "N machines somewhere". The
-        same gates the scheduler applies when it places the gang are checked
-        here, so a submission is only started when its gang can deploy this tick.
-        """
+    ) -> tuple[Pool, str, list[Node]] | None:
         shape = _group_shape(sub)
         if isinstance(shape, str):
             return None
         wanted, per_node = shape
-        for group in _plausible_groups(db, sub, wanted):
-            members = _group_members(db, group)
-            if any(m.id in blocked for m in members) or group_reject_reason(
-                db, sub, group, wanted, per_node
+        track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
+
+        def eligible(node: Node) -> bool:
+            if machine_unusable(db, sub, node, per_node, weights_too=False) is not None:
+                return False
+            if weights.refresh_if_stale(db, track, node):
+                if busy is not None:
+                    busy.add(node.id)
+                return False
+            return weights.blocker(db, track, node) is None
+
+        for pool, gname, members in _plausible_gangs(
+            db, sub, wanted, blocked=blocked, eligible=eligible
+        ):
+            if any(m.id in blocked for m in members) or gang_reject_reason(
+                db, sub, members, wanted, per_node
             ) is not None:
-                # Every member of a group it could use waits for it: a gang
-                # takes the whole group, so a single-node run slipping onto a
-                # member as it frees would push the gang back forever.
                 if busy is not None and not any(
                     machine_unusable(db, sub, m, per_node) for m in members
                 ):
                     busy.update(m.id for m in members)
                 continue
-            track = db.get(BaselineTrack, sub.track_id) if sub.track_id else None
-            if [m for m in members if weights.refresh_if_stale(db, track, m)]:
-                # About to start on answers that have aged: asked again first.
-                if busy is not None:
-                    busy.update(m.id for m in members)
-                continue
-            return group, members
+            return pool, gname, members
         return None
-
-    # -- start ----------------------------------------------------------------
 
     def _start(
         self,
         db: Session,
         sub: BaselineSubmission,
-        machine: Machine,
+        node: Node,
         *,
-        group: MachineGroup | None = None,
-        members: list[Machine] | None = None,
+        pool: Pool | None = None,
+        gang_name: str = "",
+        members: list[Node] | None = None,
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Measure the submission's one config with a job on this machine —
-        or, for a multi-machine ask, across the whole node group — placed in
-        this same turn of the queue. True when it was placed; an entry whose
-        config cannot be run fails here, and one the platform would not
-        place after all stays queued."""
-        pin_names = [member.name for member in members] if members else [machine.name]
-        node_group = group.name if group is not None else ""
+        pin_nodes = members if members else [node]
+        pin_names = [m.name for m in pin_nodes]
+        pin_ids = [m.id for m in pin_nodes]
+        target_pool_id = pool.id if pool is not None else node.pool_id
         config = link_entry(db, sub)
         if config is None:
             sub.failure_class = "invalid_config"
@@ -482,12 +463,13 @@ class BaselineHubController:
                 db,
                 config=config,
                 benchmark_slug=sub.benchmark_slug or get_settings().llmbench_benchmark_slug,
-                machine_names=[] if node_group else pin_names,
-                node_group=node_group,
+                benchmark_pin=sub.benchmark_pin,
+                pool_id=target_pool_id,
+                node_ids=pin_ids,
+                nodes_count=len(pin_ids),
+                gang_name=gang_name,
                 model_path=sub.model_path,
-                # On a k8s machine whose nodes do not all hold the weights:
-                # only the ones that do.
-                node_names=[] if members else weights.node_names(db, track, machine),
+                node_names=[] if members else weights.node_names(db, track, node),
                 share_machine=bool(sub.share_machine),
                 max_minutes=sub.max_run_minutes + SETUP_MARGIN_MINUTES,
                 origin_kind="hub_entry",
@@ -501,15 +483,13 @@ class BaselineHubController:
             self._conclude(db, sub, BaselineSubmissionStatus.FAILED)
             return False
         if not self.sup.place_job(db, job, blocked=blocked, busy=busy):
-            # The machine looked free to the Hub and not to the platform: the
-            # entry stays in line and tries again on the next pass.
             nested.rollback()
             return False
         nested.commit()
         moment = now()
         sub.job_id = job.id
         sub.campaign_id = None
-        sub.machine_name = node_group or machine.name
+        sub.machine_name = gang_name or (",".join(pin_names) if len(pin_names) > 1 else node.name)
         sub.status = BaselineSubmissionStatus.RUNNING.value
         sub.started_at = moment
         record_event(
@@ -521,7 +501,7 @@ class BaselineHubController:
                      if job.deadline else None},
         )
         logger.info("baseline submission %d started on %s (job %d)",
-                    sub.id, node_group or machine.name, job.id)
+                    sub.id, sub.machine_name, job.id)
         return True
 
     # -- following its job ----------------------------------------------------
@@ -574,24 +554,19 @@ class BaselineHubController:
             sub.placement_retries = (sub.placement_retries or 0) + 1
             reason = f"run {last.id} could not be placed: {(last.error or '')[:300]}"
         else:
-            names = list(job.machine_names or [])
-            if job.node_group:
-                group = db.scalars(
-                    select(MachineGroup).where(MachineGroup.name == job.node_group)).first()
-                machines = _group_members(db, group) if group is not None else []
-            else:
-                machines = list(db.scalars(select(Machine).where(Machine.name.in_(names))).all())
+            node_ids = [int(i) for i in (job.node_ids or [])]
+            nodes = resolve_placement_nodes(
+                db, pool_id=job.pool_id, node_ids=node_ids or None, include_away=True
+            )
             cards = _cards_per_node(sub) if is_gang(sub) else cards_on_machine(sub)
             reason = next(
-                (f"{m.name}: {why}" for m in machines
-                 if (why := machine_unusable(db, sub, m, cards)) is not None),
+                (f"{n.name}: {why}" for n in nodes
+                 if (why := machine_unusable(db, sub, n, cards)) is not None),
                 None,
             )
-            if reason is None and (machines or job.node_group) and (
-                job.node_group or len(machines) == len(names)
-            ):
+            if reason is None and nodes and (not node_ids or len(nodes) == len(node_ids)):
                 return False
-            reason = reason or "a pinned machine was removed"
+            reason = reason or "a pinned node was removed"
         cancel_job(db, job, actor="hub", reason="entry back in the Hub's queue")
         record_event(
             db, "baseline_submission_requeued", plugin="hub",
@@ -643,6 +618,14 @@ class BaselineHubController:
                     or (result.raw or {}).get("status") in ("canceled", "cancelled")):
                 self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
                 return
+            if (result.raw or {}).get("measurement_only") and len(reports) == 1:
+                points = reports[0]["measurement"]["points"]
+                # A partial scan is valid. Only attempted levels have observations.
+                levels = [point["axes"].get("case_concurrency") for point in points]
+                if levels and levels == expected[: len(levels)]:
+                    metrics = {"bfcl_v4.sweep_points_planned": len(expected)}
+                else:
+                    metrics = {}
             actual_hash = (result.raw or {}).get("benchmark_config_hash")
             if (len(reports) != 1 or reports[0].get("module_name") != "bfcl_v4"
                     or params.get("concurrency_grid") != expected
@@ -656,6 +639,7 @@ class BaselineHubController:
                 return
         summary = summary_of(result, sub.objective or {})
         snapshot = dict(run.env_snapshot or {})
+        managed = bool((result.raw or {}).get("measurement_only"))
         measurement = BaselineMeasurement(
             submission_id=sub.id,
             campaign_id=campaign_id,
@@ -676,7 +660,13 @@ class BaselineHubController:
             recipe_source=sub.recipe_source or "",
             files=dict(sub.files or {}),
             config_hash=ran,
-            source=dict(sub.source or {}),
+            source={
+                **(sub.source or {}),
+                "measured_result_id": result.id,
+                "entry_config_id": sub.config_id,
+                "track_revision": (sub.benchmark_pin or {}).get("track_revision"),
+                "measurement_batch": (sub.benchmark_pin or {}).get("measurement_batch", 0),
+            },
             precision=sub.precision,
             gpu_type=sub.gpu_type or snapshot.get("card_type", ""),
             gpu_count=sub.gpu_count,
@@ -692,11 +682,14 @@ class BaselineHubController:
             bfcl_sweep=dict(sub.bfcl_sweep or {}),
             metrics=dict(result.metrics or {}),
             score=result.score,
-            objective_value=summary.objective_value,
-            # The gate is the benchmark's own verdict: its redlines live in its
-            # metric_configs, not in anything the submission declared. A
-            # not-passed measurement stays a measurement — shown, never ranked.
-            feasible=bool(result.passed) and summary.feasible,
+            objective_value=(result.metrics or {}).get(
+                ((sub.benchmark_pin or {}).get("evaluation") or {})
+                .get("objective", {})
+                .get("metric")
+            )
+            if managed
+            else summary.objective_value,
+            feasible=bool(result.passed) and (managed or summary.feasible),
             passed=bool(result.passed),
             module_reports=module_reports(result.raw or {}),
             env_snapshot=snapshot,

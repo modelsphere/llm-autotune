@@ -32,13 +32,13 @@ from app.core.config import get_settings
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
-    from sqlalchemy import Engine, MetaData
+    from sqlalchemy import Connection, Engine, MetaData
     from sqlalchemy.orm import Session
 
     from app.agent.overlay import RunOverlay
     from app.control.orchestrator.occupancy import Reservation
     from app.control.orchestrator.supervisor import Supervisor
-    from app.db.models import Campaign, Machine, Run
+    from app.db.models import Campaign, Node, Run
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +116,10 @@ class Plugin:
     migrations: the path of the plugin's own Alembic directory. It is upgraded
         to head after the platform's schema on every deploy, and keeps its
         place in its own version table (see `migration_env`).
+    check_upgrade: (connection, rolling) inspects the existing schema and
+        migration inputs before any schema changes. Use reads only. Raise
+        to abort, including when older pods could see an incompatible schema
+        during a rolling upgrade.
     on_bootstrap: called after the platform's own seeding on every deploy,
         with a sync engine. Like the platform's seeding it should only ever
         add what is missing.
@@ -174,7 +178,7 @@ class Plugin:
     migrations: str | None = None
     on_bootstrap: Callable[[Engine], None] | None = None
     queue_waiters: Callable[[Supervisor, Session], Iterable[QueueWaiter]] | None = None
-    reservations: Callable[[Session, Machine], Iterable[Reservation]] | None = None
+    reservations: Callable[[Session, Node], Iterable[Reservation]] | None = None
     submission_extras: Callable[[Session, Run, dict[str, Any]], dict[str, Any]] | None = None
     run_overlay: Callable[[Session, Run, Campaign | None], RunOverlay | None] | None = None
     run_selector: Callable[[Session, str], int | None] | None = None
@@ -184,7 +188,12 @@ class Plugin:
         default_factory=dict
     )
     track_targets: Callable[[Session, str], dict[str, Any] | None] | None = None
+    # A versioned publisher resolves the actual target and resource scope.
+    track_binding: Callable[[Session, str], dict[str, Any] | None] | None = None
+    # Consumers can report the impact on their own live bindings without a reverse dependency.
+    track_impact: Callable[[Session, int, dict[str, Any]], list[dict]] | None = None
     handoff_destinations: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
+    check_upgrade: Callable[[Connection, bool], None] | None = None
 
     @property
     def version_table(self) -> str:
@@ -269,7 +278,7 @@ def _in_dependency_order(plugins: list[Plugin]) -> list[Plugin]:
 
 
 def configured_names() -> list[str]:
-    return [n.strip() for n in get_settings().plugins.split(",") if n.strip()]
+    return get_settings().plugins.replace(",", " ").split()
 
 
 @lru_cache

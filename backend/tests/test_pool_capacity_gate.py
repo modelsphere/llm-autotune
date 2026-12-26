@@ -390,7 +390,7 @@ def test_hami_pool_waits_until_its_inventory_is_readable_and_has_free_cards():
 def test_supervisor_keeps_run_pending_then_submits_after_capacity_returns():
     from sqlalchemy import select
 
-    from app.db.models import Machine, Run, RunStatus
+    from app.db.models import Node, Run, RunStatus
     from tests.test_queue_tickets import _job, _supervisor
 
     supervisor, factory = _supervisor()
@@ -400,7 +400,7 @@ def test_supervisor_keeps_run_pending_then_submits_after_capacity_returns():
     pods = [{"spec": {"nodeName": "a", "containers": [{"resources": {"limits": {GPU: 8}}}]}}]
     driver.api.list_cluster_pods = lambda: pods
     with factory() as session:
-        session.get(Machine, 1).node_selector = POOL
+        session.get(Node, 1).node_selector = POOL
         job_id = _job(session, "gpu-01")
         session.commit()
     supervisor.tick()

@@ -262,12 +262,9 @@ lease stops only the platform's own containers
 
 ## Production models
 
-With real GPUs, a campaign serves your model with a real engine image (sglang
-or vLLM) and your search space. The usual starting point is the configuration
-production runs today: record it on **Baselines**, then **Tune from this**
-drafts a campaign from it ([Baselines](guide/baselines.md)). On the campaign's
-**Benchmark** step, describe the load (synthetic prompts or a replay of
-recorded traffic) and AutoTune creates the benchmark on LLMBench.
+In **Workspaces**, select a target or a Hub track and supply a starting
+configuration if needed. When a tournament uses a track, Arena reads the
+reference measurement from the track revision.
 
 ## Ingress
 

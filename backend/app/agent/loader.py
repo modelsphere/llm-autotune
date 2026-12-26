@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import plugins
 from app.agent.overlay import RunOverlay
-from app.db.models import Campaign, Candidate, Machine, Result, Run
+from app.db.models import Campaign, Candidate, Node, Result, Run
 from app.staging import PROBE
 
 
@@ -25,7 +25,7 @@ class RunBundle:
     run: Run
     candidate: Candidate | None
     campaign: Campaign | None
-    machine: Machine | None
+    machine: Node | None
     result: Result | None  # latest llmbench result, if any
     overlay: RunOverlay | None = None  # what a plugin knows about the run
 
@@ -36,7 +36,7 @@ async def load_run(session: AsyncSession, run_id: int) -> RunBundle | None:
         return None
     candidate = await session.get(Candidate, run.candidate_id) if run.candidate_id else None
     campaign = await session.get(Campaign, run.campaign_id) if run.campaign_id else None
-    machine = await session.get(Machine, run.machine_id) if run.machine_id else None
+    machine = await session.get(Node, run.node_id) if run.node_id else None
     result = (
         await session.execute(
             select(Result)

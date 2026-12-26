@@ -325,7 +325,26 @@ def _distinct_images(images: list[TrackImage] | None):
     return images
 
 
+class TrackMetricRule(BaseModel):
+    """A pure post-measurement rule. Search SLOs stay on the benchmark."""
+
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    category: Literal["performance", "quality"]
+    direction: Literal["maximize", "minimize"] | None = None
+    min: float | None = Field(None, strict=True)
+    max: float | None = Field(None, strict=True)
+    display: bool = False
+
+    @model_validator(mode="after")
+    def valid_range(self):
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError("min must not exceed max")
+        return self
+
+
 class BaselineTrackCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
     name: str = Field(min_length=1, max_length=128)
     # The Hugging Face model id (org/name). Fixed once the track exists.
@@ -351,6 +370,7 @@ class BaselineTrackCreate(BaseModel):
     template: str = Field(default="", max_length=63)
     bind_benchmark_slug: str = Field(default="", max_length=100)
     ranking_metric: str = Field(default=DEFAULT_RANKING_METRIC, max_length=128)
+    metric_rules: dict[str, TrackMetricRule] = Field(default_factory=dict)
     # The external contest platform's leaderboard id. Set it and every entry
     # that PASSES the gate is forwarded there; leave it unset and the track
     # forwards nothing. Pushed onto the track's LLMBench benchmark, which is
@@ -366,10 +386,9 @@ class BaselineTrackCreate(BaseModel):
     max_run_minutes: int = Field(default=DEFAULT_RUN_MINUTES, ge=5, le=1440)
     cookbook_url: str = Field(default="", max_length=512)
     notes: str = ""
-    # The one machine entries may run on (its id), or None for any machine of
-    # the track's card type that holds the weights (weights.py checks). A pin
-    # is for keeping a track off boxes for another reason.
-    pinned_machine_id: int | None = Field(default=None, ge=1)
+    # Candidates within one pool. A node restriction never changes the requested count.
+    pool_id: int | None = Field(default=None, ge=1)
+    pinned_node_ids: list[int] = Field(default_factory=list)
 
     @field_validator("gpu_type")
     @classmethod
@@ -388,8 +407,9 @@ class TrackBoardColumn(BaseModel):
 
 
 class BaselineTrackUpdate(BaseModel):
-    """What may change after the benchmark exists: everything that does not
-    alter what an entry is measured against."""
+    """Changes to an existing track. Reject obsolete or unrecognised placement keys."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
     slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
@@ -397,22 +417,23 @@ class BaselineTrackUpdate(BaseModel):
     model_name: str | None = Field(default=None, min_length=3, max_length=128,
                                    pattern=HF_MODEL_ID)
     served_model_name: str | None = Field(default=None, min_length=1, max_length=128)
-    # Where the same weights live on the machines. Moving them does not change
-    # what an entry measures, so the board keeps its rows; entries still queued
-    # follow the move.
+    # Changing a weight path requires fresh evidence.
     model_path: str | None = Field(default=None, min_length=1, max_length=255)
     images: list[TrackImage] | None = None
     _unique_images = field_validator("images")(_distinct_images)
     allow_custom_image: bool | None = Field(default=None, strict=True)
     ranking_metric: str | None = Field(default=None, max_length=128)
+    metric_rules: dict[str, TrackMetricRule] | None = None
     # 0 unbinds the track from its contest board (LLMBench's own sentinel);
     # None leaves the binding alone.
     contest_benchmark_id: int | None = Field(default=None, ge=0)
     max_run_minutes: int | None = Field(default=None, ge=5, le=1440)
     cookbook_url: str | None = Field(default=None, max_length=512)
     notes: str | None = None
-    # 0 clears the pin (any machine of the card type again); None leaves it.
-    pinned_machine_id: int | None = Field(default=None, ge=0)
+    # 0 clears pool_id; None leaves it.
+    pool_id: int | None = Field(default=None, ge=0)
+    # [] clears node pin; None leaves it.
+    pinned_node_ids: list[int] | None = None
     # [] is a real value here: it means "go back to the automatic columns".
     board_columns: list[TrackBoardColumn] | None = None
 
@@ -436,13 +457,9 @@ class TrackBenchmarkSet(BaseModel):
 class TrackGateSet(BaseModel):
     """Change the SLO every entry is held to, on a track that already has one.
 
-    The gate WAS immutable: a new gate meant a new track, because rows measured
-    under the old rules cannot be compared with rows measured under the new
-    ones. That is still true — but it is handled rather than forbidden. The
-    track's existing benchmark is rewritten in place (its id is what an
-    external contest board binds to), its config hash changes, and every row
-    measured under the old gate stays on the board with its page intact and
-    stops ranking. `confirm` is the admin saying that out loud.
+    The previous benchmark stays sealed. Publishing a changed SLO creates
+    a sibling definition and starts a new measurement batch. Old results
+    remain readable in the original batch. Legacy clients confirm explicitly.
     """
 
     gate: TrackGateIn
@@ -473,8 +490,10 @@ class BaselineTrackOut(BaseModel):
     model_path: str
     precision: str
     gpu_type: str
-    pinned_machine_id: int | None = None
-    pinned_machine_name: str = ""
+    pool_id: int | None = None
+    pool_name: str = ""
+    pinned_node_ids: list[int] = Field(default_factory=list)
+    pinned_node_names: list[str] = Field(default_factory=list)
     images: list[dict[str, Any]]
     allow_custom_image: bool = False
     slo: dict[str, Any]
@@ -492,6 +511,20 @@ class BaselineTrackOut(BaseModel):
     # {"<module>.<metric>": min} confirmed from the reference baseline, and
     # the confirmation itself (empty until an admin confirms one).
     quality_floors: dict[str, float] = Field(default_factory=dict)
+    current_revision_id: str | None = None
+    publication_no: int = 0
+    write_sequence: int = 1
+    measurement_batch: int = 0
+    target_id: int | None = None
+    target_revision: int | None = None
+    benchmark_captured: bool = False
+    measurement_only: bool = False
+    metric_choices: list[dict[str, Any]] = Field(default_factory=list)
+    metric_displays: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    quality_sources: dict[str,Any] = Field(default_factory=dict)
+    metric_keys: list[str] = Field(default_factory=list)
+    metric_categories: dict[str, str] = Field(default_factory=dict)
+    metric_rules: dict[str, TrackMetricRule] = Field(default_factory=dict)
     reference: dict[str, Any] = Field(default_factory=dict)
     ranking_metric: str
     board_columns: list[TrackBoardColumn] = Field(default_factory=list)
@@ -560,6 +593,8 @@ class TrackScenario(BaseModel):
 
 
 class TrackBoardRow(BaseModel):
+    judgement: dict[str, Any] = Field(default_factory=dict)
+    comparison: dict[str, Any] = Field(default_factory=dict)
     """One measurement on its track's board. `rank` is None when the row
     cannot rank; `unranked_reason` says why in the words of the number."""
 
@@ -623,14 +658,14 @@ class WeightsNode(BaseModel):
     cards: int | None = None
 
 
-class MachineWeights(BaseModel):
+class NodeWeights(BaseModel):
     """Whether a machine holds the track's weights. `state`: present, absent,
     unknown (could not be told; entries may still go there), checking, or
     nocards (the weights are only on nodes that offer none of the cards a run
     asks for)."""
 
-    machine_id: int
-    machine: str
+    node_id: int
+    node: str
     state: str
     nodes: list[WeightsNode] = Field(default_factory=list)
     checked_at: datetime | None = None
@@ -650,10 +685,11 @@ class TrackEntryPreflight(BaseModel):
 
 
 class BaselineTrackDetailOut(BaselineTrackOut):
+    has_registered_machine: bool
     board: list[TrackBoardRow] = Field(default_factory=list)
     entries: list[BaselineSubmissionOut] = Field(default_factory=list)
     pair: TrackPair = Field(default_factory=TrackPair)
-    weights: list[MachineWeights] = Field(default_factory=list)
+    weights: list[NodeWeights] = Field(default_factory=list)
 
 
 class BenchmarkMetric(BaseModel):
@@ -882,26 +918,17 @@ class TrackAdoptResult(BaseModel):
 
 
 class TrackReferenceSet(BaseModel):
-    """Confirm a measured entry as the track's baseline.
+    """Confirm a measured entry and the exact evidence for its configuration.
 
-    The quality floors are derived from the entry's own scores: every quality
-    metric the benchmark already holds a floor on (and any `floors` given by
-    hand) is set to the score less `margin_points` percentage POINTS (5 under
-    a GPQA of 0.85 is 0.80 — one question in twenty, the unit such a score
-    moves in), less a tiny epsilon so a later run landing exactly on that
-    floor passes rather than failing on a float's last bit. So a later entry
-    that serves faster by degrading the model fails the gate. The benchmark
-    is rewritten in place and the hash it had joins the track's lineage —
-    nothing measured so far stops comparing. Rows whose scores fall under the
-    new floors DO stop ranking, with the floor on the row; `dry_run` returns
-    the plan (floors, who drops) without writing anything.
-
-    `floors` overrides the derivation per metric (`{"opencompass.gpqa_diamond":
-    0.8}`) and may add metrics the benchmark only displays today; a metric the
-    entry never reported is refused.
+    Select quality metrics to derive floors from the measured scores minus
+    the percentage-point margin. Explicit floors override the derivation.
+    Managed quality limits live on the Track. Preview reports which existing
+    entries need a new judgement and records that cannot be compared.
     """
 
     measurement_id: int
+    quality_metrics: list[str] | None = None
+    preview_id: str | None = None
     margin_points: float = Field(5.0, ge=0, le=100)
     floors: dict[str, float] = Field(default_factory=dict)
     dry_run: bool = False
@@ -927,6 +954,8 @@ class TrackReferencePlan(BaseModel):
     track after a real one."""
 
     measurement_id: int
+    preview_id: str | None = None
+    impact: dict[str, Any] | None = None
     floors: list[TrackReferenceFloor]
     # Rows on the board today whose scores fall under the planned floors.
     drops: list[TrackReferenceDrop] = Field(default_factory=list)
@@ -935,18 +964,10 @@ class TrackReferencePlan(BaseModel):
 
 
 class TrackParamsSet(BaseModel):
-    """Change what a track's benchmark MEASURES — `{"perf_guidellm_sweep.
-    requests_per_concurrency": 20}`. Written in place, on the module the key
-    names; the gate's own params are refused, they have their own endpoint.
+    """Publish a sibling definition for changes to the module parameters.
 
-    A param change is not a floor: a level sampled twice as long is a
-    different measurement, and by default the rows taken under the old params
-    stop ranking, exactly as they do for a new gate. `comparable=true` is the
-    admin saying this particular change only sharpens the same measurement (a
-    longer sample, a warmup discarded) — the old hash then joins the lineage
-    and nothing drops off the board. `note` says why, on the record.
-
-    `confirm` is needed only for the un-ranking kind, once rows exist.
+    Managed measurement changes require a fresh batch. Only legacy definitions
+    permit a documented comparable lineage. Edit SLO settings through the gate.
     """
 
     params: dict[str, Any]
@@ -966,6 +987,7 @@ class BenchmarkYamlOut(BaseModel):
 
 
 class ParamsRolloutTrackOut(BaseModel):
+    impact: dict[str, Any] | None = None
     slug: str
     ok: bool
     # What changed (or would change) on THIS track, against its own current
@@ -1024,6 +1046,7 @@ class ParamsRollout(BaseModel):
 
     base_yaml: str
     yaml: str
+    preview_ids: dict[str, str] | None = None
     # Slugs, applied in this order; a failure stops the roll where it stands.
     tracks: list[str] = Field(min_length=1)
     comparable: bool = False
@@ -1033,14 +1056,10 @@ class ParamsRollout(BaseModel):
 
 
 class TrackRedlinesSet(BaseModel):
-    """Move minimum redlines on the track's benchmark without touching what it
-    measures — `{"perf_guidellm_sweep.uptime": 1.0}`. In place, hash kept in
-    the lineage, so no row stops comparing; unlike a confirmed quality floor,
-    nothing is re-judged (the row's own frozen verdict stands). For a rule
-    that is everyone's business rather than this model's.
+    """Set quality floors on a managed Track and rejudge applicable evidence.
 
-    A key the track already holds in `quality_floors` moves there too, so the
-    board never re-judges against a number the benchmark no longer has."""
+    Legacy native redlines are published on a separate benchmark definition.
+    """
 
     floors: dict[str, float]
 

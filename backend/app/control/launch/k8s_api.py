@@ -288,7 +288,8 @@ class KubectlApi(K8sApi):
                 or "Error from server (NotFound)" in result.stderr
             ):
                 raise HamiInventoryMissing(result.stderr.strip())
-            raise K8sError(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
+            error = K8sForbidden if "Error from server (Forbidden)" in result.stderr else K8sError
+            raise error(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
         try:
             return json.loads(result.stdout).get("items", [])
         except (json.JSONDecodeError, AttributeError):
@@ -673,6 +674,10 @@ class ClientApi(K8sApi):
                 resp = self._core.list_namespaced_service(self._ns, **kwargs)
             elif resource == "nodes":
                 resp = self._core.list_node(**kwargs)
+            elif resource == "networkpolicies":
+                return self._custom.list_namespaced_custom_object(
+                    "networking.k8s.io", "v1", self._ns, resource, **kwargs
+                )["items"]
             elif resource == "resourcequotas":
                 resp = self._core.list_namespaced_resource_quota(self._ns, **kwargs)
             elif resource == LLMSVC_RESOURCE:
@@ -702,7 +707,8 @@ class ClientApi(K8sApi):
         except self._ApiException as exc:
             if resource == HAMI_DEVICES and exc.status == 404:
                 raise HamiInventoryMissing(exc.reason) from exc
-            raise K8sError(f"client list {resource} failed: {exc.reason}") from exc
+            error = K8sForbidden if exc.status == 403 else K8sError
+            raise error(f"client list {resource} failed: {exc.reason}") from exc
         return [self._sanitize(item) for item in resp.items]
 
     def list_cluster_pods(self) -> list[dict]:
@@ -874,7 +880,7 @@ def get_k8s_api(cluster: K8sClusterSettings | Any | None = None) -> K8sApi:
         )
     if cfg.is_default:
         return ClientApi(cfg) if mode == "client" else KubectlApi(cfg)
-    key = f"{mode}:{cfg.cache_key}"
+    key = f"{mode}:{cfg.cache_key}:{cfg.k8s_namespace}"
     hit = _transports.get(key)
     if hit is None:
         hit = ClientApi(cfg) if mode == "client" else KubectlApi(cfg)

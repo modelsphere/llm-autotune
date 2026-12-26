@@ -16,12 +16,13 @@ import pytest
 import pytest_asyncio
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Campaign, Candidate, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, Cluster, Node, Pool, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from autotune_hub.benchmark_binding import Binding
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineTrack
 from tests.db import create_all
 
@@ -152,7 +153,13 @@ async def stack():
     app.dependency_overrides[get_async_session] = _session
     async with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="gpu-5", host="10.0.0.5", gpu_type="H100", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        s.add(cl)
+        await s.flush()
+        pool = Pool(id=1, name="h100-pool", cluster_id=cl.id, gpu_type="H100")
+        s.add(pool)
+        await s.flush()
+        s.add(Node(id=1, name="gpu-5", pool_id=pool.id, host="10.0.0.5", gpu_count=8))
         s.add(BaselineTrack(
             id=1, slug="glm-h100", name="GLM · H100", status="open", model_name="GLM-5.2",
             served_model_name="glm-5.2", model_path="/mnt/models/GLM-5.2", precision="fp8",
@@ -192,7 +199,7 @@ async def _seed_submission(
         s.add(Candidate(id=run_id, campaign_id=sid, config=engine_args, config_hash=f"h{sid}"))
         status = "launching" if running else ("failed" if failed else "succeeded")
         s.add(Run(
-            id=run_id, campaign_id=sid, candidate_id=run_id, machine_id=1, status=status,
+            id=run_id, campaign_id=sid, candidate_id=run_id, node_id=1, pool_id=1, status=status,
             gpu_indices=[0, 1], service_port=28200,
             launch_command=(
                 "" if running else f"docker run -d --name autotune-run-{run_id} {IMAGE} …"
@@ -959,6 +966,8 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
         )).scalar_one()
         track = await session.get(BaselineTrack, m.track_id)
         track.benchmark_managed = True
+        # This fixture replaces the OpenCompass suite with a BFCL-only benchmark.
+        track.quality_floors = {}
         m.gpu_count = 2
         m.machine_count = 2
         m.metrics = {"bfcl_v4.total_tpm": 12000, "bfcl_v4.accuracy": 0.8,
@@ -993,6 +1002,7 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
 
     monkeypatch.setattr(tracks, "_regate", lambda _: {
         "ok": True, "config_hash": "rewritten-gate", "notes": [],
+        "binding": Binding(64, SLUG, "rewritten-gate", True, "active", True),
     })
     regated = await http.post(f"{track_url}/gate", json={
         "gate": {"ttft_ms": 1500, "ttft_percentile": "p99", "min_request_output_tps": 30},
@@ -1067,7 +1077,8 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
 
     def calibrate(snapshot):
         assert snapshot["expected_config_hash"] == "abc12345"
-        return {"ok": True, "config_hash": "calibrated", "notes": []}
+        return {"ok": True, "config_hash": "calibrated", "notes": [],
+                "binding": Binding(64, SLUG, "calibrated", True, "active", True)}
 
     monkeypatch.setattr(tracks, "_set_floors", calibrate)
     confirmed = await http.post("/api/baseline-hub/tracks/glm-h100/reference", json={

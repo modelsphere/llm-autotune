@@ -261,7 +261,8 @@ def render_docker_command(spec: LaunchSpec) -> list[str]:
         {spec.model_path: MODEL_MOUNT, cache_dir: "/root/.cache"}, spec.volumes
     )
     cmd = _docker_base(
-        spec.container_name, spec.machine, spec.gpu_indices, spec.env, volumes
+        spec.container_name, spec.machine, None if spec.machine.cpu_only else spec.gpu_indices,
+        spec.env, {} if spec.machine.cpu_only else volumes,
     )
     cmd += ["--entrypoint", engine_cmd[0], spec.image]
     cmd += engine_cmd[1:]
@@ -447,7 +448,7 @@ class SshDockerDriver(DeploymentDriver):
         # busy card. Skipped when THIS run already has a container here (an
         # idempotent relaunch reuses its own cards; its residual memory is not a
         # collision).
-        if self.attach(spec) is None:
+        if not spec.machine.cpu_only and self.attach(spec) is None:
             busy = self.gpus_in_use(spec.machine, spec.gpu_indices)
             if busy:
                 raise RuntimeError(

@@ -124,7 +124,12 @@ async def client():
     app.dependency_overrides[get_async_session] = _session
     async with factory() as session:
         user = User(id=1, username="admin", password_hash="x", role="admin")
+        from app.db.models import Cluster, Node, Pool
+
         session.add(user)
+        session.add(Cluster(id=1, name="example", driver="ssh_docker"))
+        session.add(Pool(id=1, name="example", gpu_type="A100", cluster_id=1))
+        session.add(Node(id=1, pool_id=1, name="node-1", host="node-1", gpu_count=8))
         config = await session.run_sync(lambda s: configs.record(s, RECIPE))
         config_id = config.id
         session.add(Setting(key="greeting", value="hello"))
@@ -161,7 +166,7 @@ async def test_the_platforms_routes_are_untouched(client):
 
 
 async def test_it_submits_and_cancels_a_job_visible_through_the_product_api(client):
-    body = {"config_id": client.config_id, "benchmark": "smoke", "machines": ["node-1"]}
+    body = {"config_id": client.config_id, "benchmark": "smoke", "node_ids": [1]}
     made = await client.post("/api/example/measurements", json=body)
     assert made.status_code == 200, made.text
     job = made.json()
@@ -175,15 +180,15 @@ async def test_it_submits_and_cancels_a_job_visible_through_the_product_api(clie
 
 
 async def test_a_refused_measurement_leaves_no_job(client):
-    body = {"config_id": client.config_id, "benchmark": "smoke", "machines": []}
+    body = {"config_id": client.config_id, "benchmark": "smoke", "node_ids": []}
     response = await client.post("/api/example/measurements", json=body)
-    assert response.status_code == 422 and "machine" in response.text
+    assert response.status_code == 422 and "node_ids" in response.text
     async with client.db() as session:
         assert await session.scalar(select(Job.id)) is None
 
 
 async def test_only_the_submitter_can_cancel_the_plugins_measurement(client):
-    body = {"config_id": client.config_id, "benchmark": "smoke", "machines": ["node-1"]}
+    body = {"config_id": client.config_id, "benchmark": "smoke", "node_ids": [1]}
     job = (await client.post("/api/example/measurements", json=body)).json()
     async with client.db() as session:
         user = User(id=2, username="other", password_hash="x", role="user")

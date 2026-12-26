@@ -2,6 +2,10 @@
 
 # Baselines
 
+> This page describes the retired Campaign UI. In the current UI, use
+> **Workspaces** to select a starting configuration. For Arena, confirm a
+> reference on the track in Baseline Hub.
+
 A **baseline** is the config production runs today for one model, on one
 engine and one GPU type: the image, the weights path, the port, the engine
 settings, the environment and the mounts. Baselines are under

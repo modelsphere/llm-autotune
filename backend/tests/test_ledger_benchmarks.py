@@ -130,6 +130,12 @@ class FakeLLMBench:
         self.held[doc["slug"]] = held
         return held
 
+    def seal_benchmark(self, benchmark_id, config_hash):
+        held = next(b for b in self.held.values() if b["id"] == benchmark_id)
+        assert held["config_hash"] == config_hash
+        held["sealed_digest"] = "f" * 64
+        return held
+
     def lock_benchmark(self, benchmark_id):
         held = next(b for b in self.held.values() if b["id"] == benchmark_id)
         held["is_locked"] = True
@@ -174,3 +180,35 @@ async def test_a_bad_param_or_another_benchmark_under_the_slug_is_refused(http):
     assert clash.status_code == 409 and clash.json()["error"]["problems"]
     missing = await http.get("/api/v1/benchmarks/none-such")
     assert missing.status_code == 404
+
+
+def test_measurement_only_yaml_does_not_turn_into_a_native_spec():
+    doc = compile_benchmark({"spec": SPEC}).doc
+    doc["measurement_only"] = True
+    for module in doc["modules"]:
+        module.update(metric_configs=[], weight=0, skip_if_prev_failed=False)
+    held = {**_held(doc), "id": 123, "config_hash": "abc", "is_locked": True}
+    assert not differences(doc, held)
+    assert differences(doc, {**held, "measurement_only": False}) == ["measurement_only differs"]
+    info = route._out(held, FakeClient())
+    assert info["measurement_only"] is True and info["spec"] is None
+    assert yaml.safe_load(info["llmbench_yaml"])["measurement_only"] is True
+    doc["measurement_only"] = "false"
+    assert compile_benchmark({"llmbench_yaml": yaml.safe_dump(doc)}).problems
+
+
+@pytest.mark.parametrize("kind", ["replay", "sweep"])
+def test_workspace_spec_collects_without_importing_native_defaults(kind):
+    class MeasurementClient:
+        def module_defaults(self, name):
+            pytest.fail("the Workspace must not inherit LLMBench score or redlines")
+
+    body = {"spec": {"kind": kind, "quality": {"tasks": ["gpqa_diamond"]}}}
+    native = compile_benchmark(body).doc
+    compiled = compile_benchmark(body, MeasurementClient(), workspace_measurement=True)
+    doc = compiled.doc
+    assert doc["measurement_only"] and doc["slug"] != native["slug"]
+    assert compiled.spec is None and not compiled.problems
+    assert all(not m.get("metric_configs") and not m["weight"] for m in doc["modules"])
+    assert doc["modules"][1]["params"]["selected_benchmarks"] == ["gpqa_diamond"]
+    assert not native.get("measurement_only") and native["modules"][0]["metric_configs"]

@@ -19,9 +19,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api import agent as agent_api
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, Node, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
+from tests.resources import resource_pool
 
 _counter = count()
 
@@ -159,7 +160,7 @@ async def stack():
     app.dependency_overrides[agent_api._enabled] = lambda: None
     async with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="node-5", host="10.0.0.5", gpu_type="H100", gpu_count=8))
+        s.add(Node(pool=resource_pool(), id=1, name="node-5", host="10.0.0.5",  gpu_count=8))
         s.add(Campaign(
             id=1, owner_id=1, name="GLM · H100", engine="sglang", image=IMAGE,
             model_path="/mnt/models/GLM-5.2", served_model_name="glm-5.2",
@@ -193,7 +194,7 @@ async def _seed_run(
         ))
         status = "launching" if running else ("failed" if failed else "succeeded")
         s.add(Run(
-            id=run_id, campaign_id=1, candidate_id=run_id, machine_id=1, status=status,
+            id=run_id, campaign_id=1, candidate_id=run_id, node_id=1, status=status,
             gpu_indices=[0, 1], service_port=28200,
             launch_command=(
                 "" if running else f"docker run -d --name autotune-run-{run_id} {IMAGE} …"
@@ -647,7 +648,7 @@ async def test_report_survives_machine_capacity_refresh(stack):
     path = "/api/agent/v1/comparison"
     original = (await http.get(path, params=query)).json()
     async with factory() as session:
-        machine = await session.get(Machine, 1)
+        machine = await session.get(Node, 1)
         machine.gpu_count = 15
         await session.commit()
 
@@ -684,15 +685,15 @@ async def test_comparison_digest_ignores_volatile_live_and_presentation_fields(s
     original = (await http.get("/api/agent/v1/comparison", params=query)).json()
     digest = original["snapshot_digest"]
 
-    # Live settings (LLMBench URL), Machine row, and Campaign title can change
+    # Live settings (LLMBench URL), Node row, and Campaign title can change
     # after measurement without invalidating an existing report.
     settings = get_settings()
     monkeypatch.setattr(settings, "llmbench_web_url", "https://renamed-bench.example.com")
     async with factory() as session:
-        machine = await session.get(Machine, 1)
+        machine = await session.get(Node, 1)
         machine.name = "renamed-host"
         machine.gpu_count = 15
-        machine.driver = "k8s"
+        machine.pool.cluster.driver = "k8s"
         campaign = await session.get(Campaign, 1)
         campaign.name = "Renamed Campaign"
         await session.commit()

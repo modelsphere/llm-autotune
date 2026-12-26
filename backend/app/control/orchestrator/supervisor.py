@@ -14,6 +14,7 @@ import os
 import time
 import traceback
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
@@ -24,6 +25,7 @@ from app.control.engines.env_keys import split_env
 from app.control.launch import (
     DeploymentDriver,
     DeploymentState,
+    K8sDriver,
     LaunchDeferred,
     LaunchSpec,
     MachineInfo,
@@ -54,7 +56,6 @@ from app.control.orchestrator.container_logs import (
     tail_by_section,
     with_head,
 )
-from app.control.orchestrator.groups import members_by_rank
 from app.control.orchestrator.jobs import config_of, plan_of
 from app.control.orchestrator.lifecycle import (
     USER_STOP_ERROR,
@@ -63,7 +64,7 @@ from app.control.orchestrator.lifecycle import (
     frozen_by_pause,
     lease_expired,
     live_runs_on,
-    machine_has_live_session,
+    node_has_live_session,
     teardown_pending_on,
 )
 from app.control.orchestrator.lifecycle import (
@@ -83,8 +84,7 @@ from app.control.orchestrator.packing import free_indices
 from app.control.orchestrator.queue_tickets import Entry, TicketBook, place_in_line
 from app.control.orchestrator.states import can_transition
 from app.control.recipe.campaign import base_recipe, config_cards, run_recipe, split_flat
-from app.control.recipe.check import CONTEXT_FLAGS
-from app.control.run_nodes import machine_hosts_live_gang, nodes_of, run_ids_on_machine
+from app.control.run_nodes import node_hosts_live_gang, nodes_of, run_ids_on_node
 from app.core.config import get_settings
 from app.datasets import pinning, refresh
 from app.datasets.profiles import (
@@ -101,15 +101,16 @@ from app.db.models import (
     Campaign,
     Candidate,
     CandidateStatus,
+    Cluster,
     Event,
     Job,
     JobMode,
     JobStatus,
     LeaseEndMode,
     LeaseState,
-    Machine,
-    MachineGroup,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     ReplayDataset,
     Result,
     Run,
@@ -127,6 +128,7 @@ from app.evaluation import (
     HealthEvaluator,
     LLMBenchEvaluator,
 )
+from app.evaluation.benchmark_pin import apply_pin, checked_outcome
 from app.hardware import is_node_pool, record_capacity
 from app.ledger import configs as ledger_configs
 from app.staging import (
@@ -203,7 +205,7 @@ def _bench_failure_class(outcome) -> str:
     """Separate "the benchmark could not run" from "the service ran and failed
     it". The second is a verdict on the config — a redline breach or a metric
     threshold — and the search should treat it as such, not as flaky infra."""
-    if (outcome.raw or {}).get("passed") is False:
+    if (outcome.raw or {}).get("passed") is False or outcome.unqualified:
         return "benchmark_not_passed"
     return "benchmark"
 
@@ -332,6 +334,15 @@ class Supervisor:
             self._release_allocated_machines(session)
             session.commit()
 
+        # Retention never participates in the lifecycle transaction. Even a
+        # failed connection or a rollback of this batch leaves the tick intact.
+        try:
+            with self.session_factory() as session:
+                workspace_datasets.cleanup(session)
+                session.commit()
+        except Exception:
+            logger.exception("dataset retention failed; retrying on the next tick")
+
     def _read_for_workspace(self, session: Session, ws) -> None:
         """Read, in the background, what a workspace's agent will ask about
         and the platform does not know yet: its images' flags and env vars,
@@ -344,12 +355,14 @@ class Supervisor:
 
         try:
             allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
-            names = list((allocation.held_cards or {}) if allocation else [])
-            machine = session.scalars(
-                select(Machine).where(Machine.name == names[0])).first() if names else None
-            if machine is None:
+            if allocation and (allocation.annotations or {}).get("cpu_only"):
                 return
-            info = self._machine_info(machine)
+            names = list((allocation.held_cards or {}) if allocation else [])
+            node = session.scalars(
+                select(Node).where(Node.name == names[0])).first() if names else None
+            if node is None:
+                return
+            info = self._machine_info(node)
             driver = self._driver_for(info)
             if getattr(type(driver), "run_in_image", None) in (
                 None, DeploymentDriver.run_in_image
@@ -406,17 +419,19 @@ class Supervisor:
         if time.monotonic() - self._capacity_checked_at < CAPACITY_REFRESH_SECONDS:
             return
         self._capacity_checked_at = time.monotonic()
-        machines = session.scalars(
-            select(Machine).where(
-                Machine.driver == "k8s", Machine.state != MachineState.AWAY.value
-            )
+        nodes = session.scalars(
+            select(Node)
+            .join(Pool, Pool.id == Node.pool_id)
+            .join(Cluster, Cluster.id == Pool.cluster_id)
+            .where(Cluster.driver == "k8s", Node.state != NodeState.AWAY.value)
         ).all()
-        for machine in machines:
+        for node in nodes:
             try:
-                info = self._machine_info(machine)
-                record_capacity(machine, self._driver_for(info).probe_capacity(info))
+                info = self._machine_info(node)
+                record_capacity(node, self._driver_for(info).probe_capacity(info))
             except Exception:
-                logger.exception("reading the nodes of %s failed", machine.name)
+                record_capacity(node, {"supported": False})
+                logger.exception("reading the nodes of %s failed", node.name)
 
     def _refresh_datasets(self, session: Session) -> None:
         """Ask LLMBench for a new sample of each dataset set up here that is due
@@ -460,105 +475,75 @@ class Supervisor:
     # -------------------------------------------------------- machine leases
 
     def _advance_leases(self, session: Session) -> None:
-        """Carry a hand-back request through to production being back up.
-
-        Ending a lease is not an instant: runs have to stop, and production has
-        to be restored before the machine is any use to whoever asked for it.
-        The steps are the same for both modes; only whether live runs are
-        waited for or killed differs.
-        """
-        for machine in session.scalars(select(Machine)).all():
+        for node in session.scalars(select(Node)).all():
             try:
-                if lease_expired(machine) and not frozen_by_pause(session, machine):
-                    # Nobody asked, but we said we would hand it back by now.
-                    # Unless a human paused the campaign holding it: pause means
-                    # frozen, so the lease clock stops and the machine is left
-                    # untouched until they resume or end the lease themselves.
-                    self._begin_drain(session, machine, LeaseEndMode.POLITE.value,
+                if lease_expired(node) and not frozen_by_pause(session, node):
+                    self._begin_drain(session, node, LeaseEndMode.POLITE.value,
                                       actor="worker", reason="lease_due")
-                if machine.lease_state != LeaseState.DRAINING.value:
+                if node.lease_state != LeaseState.DRAINING.value:
                     continue
-                self._advance_drain(session, machine)
+                self._advance_drain(session, node)
             except Exception:
-                logger.exception("lease handling for %s failed", machine.name)
+                logger.exception("lease handling for %s failed", node.name)
 
     def _begin_drain(
-        self, session: Session, machine: Machine, mode: str, actor: str, reason: str = ""
+        self, session: Session, node: Node, mode: str, actor: str, reason: str = ""
     ) -> None:
-        machine.lease_state = LeaseState.DRAINING.value
-        machine.lease_end_mode = mode
+        node.lease_state = LeaseState.DRAINING.value
+        node.lease_end_mode = mode
         self._event(
             session, "lease_end_requested",
-            payload={"machine": machine.name, "mode": mode, "reason": reason, "by": actor},
+            payload={"node": node.name, "mode": mode, "reason": reason, "by": actor},
         )
-        logger.info("lease on %s is ending (%s, %s)", machine.name, mode, reason or actor)
+        logger.info("lease on %s is ending (%s, %s)", node.name, mode, reason or actor)
 
-    def _advance_drain(self, session: Session, machine: Machine) -> None:
+    def _advance_drain(self, session: Session, node: Node) -> None:
         live = session.scalars(
             select(Run).where(
-                # Any node of a run, not just the master: draining a machine
-                # that is a gang's worker must still stop the gang.
-                Run.id.in_(run_ids_on_machine(machine.id)),
+                Run.id.in_(run_ids_on_node(node.id)),
                 Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
             )
         ).all()
 
         if live:
-            if not drain_kills_running(machine):
-                return  # polite: let them finish, start nothing new
+            if not drain_kills_running(node):
+                return
             for run in live:
                 if run.llmbench_submission_id:
                     self.bench.cancel(run.llmbench_submission_id)
                 self._finish(session, run, RunStatus.KILLED, error="lease ended")
-            return  # release on the next tick, once teardown has settled
+            return
 
-        # Nothing of ours is running: the machine goes back as it is.
-        machine.lease_state = LeaseState.RELEASED.value
-        machine.lease_released_at = _now()
-        machine.state = MachineState.AWAY.value
+        node.lease_state = LeaseState.RELEASED.value
+        node.lease_released_at = _now()
+        node.state = NodeState.AWAY.value
         self._event(
             session, "lease_released",
-            payload={"machine": machine.name, "mode": machine.lease_end_mode},
+            payload={"node": node.name, "mode": node.lease_end_mode},
         )
-        logger.info("lease on %s released; machine handed back", machine.name)
+        logger.info("lease on %s released; node handed back", node.name)
 
     # ------------------------------------------------------- policy sessions
 
-    def _release_machine_if_idle(self, session: Session, machine: Machine) -> None:
-        """RESERVED → AVAILABLE, but only when nothing is left holding the box:
-        no live run, no container still tearing down, and no live policy
-        session. Runs, the teardown janitor and sessions each call this on their
-        own terminal path; whichever ends last actually frees it."""
-        if machine.state != MachineState.RESERVED.value:
+    def _release_machine_if_idle(self, session: Session, node: Node) -> None:
+        if node.state != NodeState.RESERVED.value:
             return
-        if self._live_runs_on(session, machine):
+        if self._live_runs_on(session, node):
             return
-        if self._teardown_pending_on(session, machine):
+        if self._teardown_pending_on(session, node):
             return
-        if machine_has_live_session(session, machine):
+        if node_has_live_session(session, node):
             return
-        if alloc_book.held_on(session, machine):
+        if alloc_book.held_on(session, node):
             return
-        machine.state = MachineState.AVAILABLE.value
+        node.state = NodeState.AVAILABLE.value
 
     def _release_allocated_machines(self, session: Session) -> None:
-        """RESERVED → AVAILABLE for a machine an allocation reserved, once no
-        allocation holds it. A workspace's last run tears down before its
-        allocation is released (it is released when every job has ended), so
-        the run's own release found the machine still held."""
         reserved = session.scalars(
-            select(Machine).where(Machine.state == MachineState.RESERVED.value)
+            select(Node).where(Node.state == NodeState.RESERVED.value)
         ).all()
-        if not reserved:
-            return
-        named = {
-            name
-            for names in session.scalars(select(Allocation.machine_names)).all()
-            for name in names or []
-        }
-        for machine in reserved:
-            if machine.name in named:
-                self._release_machine_if_idle(session, machine)
+        for node in reserved:
+            self._release_machine_if_idle(session, node)
 
     def _reap_teardowns(self, session: Session) -> None:
         """Finish tearing down containers that did not go quietly.
@@ -608,19 +593,19 @@ class Supervisor:
                 # rotation would punish the wrong box.
                 try:
                     stuck = driver.unfinished(handle) or [handle]
-                    names = [node.machine.name for node in stuck]
+                    names = [rn.machine.name for rn in stuck]
                 except Exception:
                     logger.exception("could not tell which node of run %d is stuck", run.id)
-                    names = [run.machine.name] if run.machine is not None else []
-                machines = (
-                    session.scalars(select(Machine).where(Machine.name.in_(names))).all()
+                    names = [run.host_node.name] if run.host_node is not None else []
+                nodes = (
+                    session.scalars(select(Node).where(Node.name.in_(names))).all()
                     if names
                     else []
                 )
-                for machine in machines or ([run.machine] if run.machine else []):
+                for node in nodes or ([run.host_node] if run.host_node else []):
                     self._quarantine_machine(
-                        session, machine,
-                        f"run {run.id} on {machine.name} would not tear down after "
+                        session, node,
+                        f"run {run.id} on {node.name} would not tear down after "
                         f"{int(elapsed)}s",
                     )
                 run.teardown_pending = False
@@ -631,28 +616,18 @@ class Supervisor:
                     run.teardown_attempts += 1
                 except Exception:
                     logger.exception("forced teardown for run %d failed", run.id)
-            # else: still inside the graceful window — let the SIGTERM land.
 
     def _release_run_machines(self, session: Session, run: Run) -> None:
-        """Offer every machine this run occupied back to the fleet.
-
-        For a single-node run that is the one machine `runs.machine_id` names.
-        For a gang it is EVERY member: releasing only the master leaves the
-        workers reserved for the rest of the deployment's life, which shows up
-        as a group that can never be placed again and nothing to explain it.
-        """
         released = False
-        for node in nodes_of(session, run.id):
-            if node.machine_id is None:
+        for rn in nodes_of(session, run.id):
+            if rn.node_id is None:
                 continue
-            machine = session.get(Machine, node.machine_id)
-            if machine is not None:
-                self._release_machine_if_idle(session, machine)
+            node = session.get(Node, rn.node_id)
+            if node is not None:
+                self._release_machine_if_idle(session, node)
                 released = True
-        if not released and run.machine is not None:
-            # No node rows to read (an old run, or a test double): the master's
-            # own column is still the truth for it.
-            self._release_machine_if_idle(session, run.machine)
+        if not released and run.host_node is not None:
+            self._release_machine_if_idle(session, run.host_node)
 
     def _confirm_teardown(self, session: Session, run: Run) -> None:
         run.teardown_pending = False
@@ -664,24 +639,42 @@ class Supervisor:
         self._release_run_machines(session, run)
 
     def _quarantine_machine(
-        self, session: Session, machine: Machine | None, reason: str
+        self, session: Session, node: Node | None, reason: str
     ) -> None:
-        if machine is None or machine.needs_attention:
+        if node is None or node.needs_attention:
             return
-        machine.needs_attention = True
-        machine.attention_reason = reason
-        machine.attention_at = _now()
+        node.needs_attention = True
+        node.attention_reason = reason
+        node.attention_at = _now()
         self._event(
-            session, "machine_quarantined",
-            payload={"machine": machine.name, "reason": reason},
+            session, "node_quarantined",
+            payload={"node": node.name, "reason": reason},
         )
-        logger.warning("machine %s quarantined: %s", machine.name, reason)
+        logger.warning("node %s quarantined: %s", node.name, reason)
 
     @staticmethod
-    def _machine_info(machine: Machine) -> MachineInfo:
-        return MachineInfo.of(machine)
+    def _machine_info(node: Node) -> MachineInfo:
+        return MachineInfo.of(node)
 
     def _driver_for(self, machine: MachineInfo) -> DeploymentDriver:
+        driver = self._cluster_driver(machine)
+        if machine.cpu_only and isinstance(driver, K8sDriver):
+            # Engine charts reserve GPUs. The platform mock runs as a CPU Deployment
+            # in the same namespace, with the same selector, credentials and RBAC.
+            return K8sDriver(
+                api=driver.api,
+                settings=replace(
+                    driver.settings,
+                    k8s_workload_kind="deployment",
+                    k8s_service_nodeport=(
+                        driver.settings.k8s_service_nodeport
+                        if driver.settings.k8s_endpoint == "nodeport" else 0
+                    ),
+                ),
+            )
+        return driver
+
+    def _cluster_driver(self, machine: MachineInfo) -> DeploymentDriver:
         """The driver that reaches this machine.
 
         A machine that names no substrate — and every test that injects a fake
@@ -693,21 +686,26 @@ class Supervisor:
         """
         wanted = machine.driver or self.driver.name
         cluster_id = getattr(machine, "cluster_id", None)
-        # The injected/default driver is only the answer when the machine names
-        # no cluster: two k8s clusters are two different drivers even though
-        # both are substrate "k8s".
-        if wanted == self.driver.name and not cluster_id:
-            return self.driver
         key = (wanted, cluster_id)
         cached = self._drivers.get(key)
-        if wanted == "k8s" and cluster_id and cached is not None:
+        if wanted == "k8s" and cluster_id and cached is not None and hasattr(cached, "settings"):
             # The resolver refreshes DB settings on its TTL. A long-lived
             # worker must adopt edits to the public endpoint without restart.
             if cached.settings != resolve_cluster(cluster_id):
                 cached = None
-        if cached is None:
-            cached = get_driver(wanted, cluster_id=cluster_id)
-            self._drivers[key] = cached
+        if cached is not None:
+            return cached
+        # Injected test doubles (CompletingDriver, NullDriver, etc.) carry a
+        # non-substrate name and take precedence unless a per-(driver, cluster)
+        # entry was explicitly cached in self._drivers.
+        if self.driver.name not in ("ssh_docker", "k8s"):
+            return self.driver
+        # The platform default ssh_docker driver serves every ssh_docker cluster;
+        # k8s clusters each get their own cached driver keyed by cluster_id.
+        if wanted == self.driver.name and (wanted != "k8s" or not cluster_id):
+            return self.driver
+        cached = get_driver(wanted, cluster_id=cluster_id)
+        self._drivers[key] = cached
         return cached
 
     def _process_stop_requests(self, session: Session) -> None:
@@ -883,50 +881,48 @@ class Supervisor:
         cluster's port, an earlier ticket, or the cards themselves."""
         if not entry.busy:
             return ("", "")  # no machine it may use; the campaign page says why
-        machines = sorted(
-            (m for m in (session.get(Machine, mid) for mid in entry.busy) if m is not None),
-            key=lambda m: m.id,
+        nodes = sorted(
+            (n for n in (session.get(Node, nid) for nid in entry.busy) if n is not None),
+            key=lambda n: n.id,
         )
-        if not machines:
+        if not nodes:
             return ("", "")
         campaign_id = (
             entry.item.id if entry.kind == "campaign"
             else getattr(entry.item, "campaign_id", None)
         )
-        for machine in machines:
+        for node in nodes:
             if entry.needs_port:
-                port = port_busy_reason(session, machine, campaign_id=campaign_id)
+                port = port_busy_reason(session, node, campaign_id=campaign_id)
                 if port is not None:
                     return (WaitingFor.NODE_PORT, port)
-        machine = machines[0]
-        ahead = held_by.get(machine.id)
+        node = nodes[0]
+        ahead = held_by.get(node.id)
         if ahead is not None and ahead is not entry:
-            if machine.id not in ahead.busy:
-                # Held for its port: the earlier waiter needs the same cluster's
-                # port, on another of its machines.
+            if node.id not in ahead.busy:
                 return (WaitingFor.NODE_PORT, (
-                    f"behind {ahead.ticket.label}: the node port {machine.name} shares "
+                    f"behind {ahead.ticket.label}: the node port {node.name} shares "
                     "goes to it first"
                 ))
             return (
-                WaitingFor.CARDS, f"behind {ahead.ticket.label}, which waits for {machine.name}",
+                WaitingFor.CARDS, f"behind {ahead.ticket.label}, which waits for {node.name}",
             )
-        why = self._occupancy_reason(session, entry, machine, campaign_id)
-        return (WaitingFor.CARDS, f"{machine.name}: {why}" if why else
-                f"no room on {machine.name} yet")
+        why = self._occupancy_reason(session, entry, node, campaign_id)
+        return (WaitingFor.CARDS, f"{node.name}: {why}" if why else
+                f"no room on {node.name} yet")
 
     def _occupancy_reason(
-        self, session: Session, entry: Entry, machine: Machine, campaign_id: int | None
+        self, session: Session, entry: Entry, node: Node, campaign_id: int | None
     ) -> str | None:
         if entry.kind == "job":
             job = entry.item
             return busy_reason(
-                session, machine, cards=job_book.cards_of(job), share=bool(job.share_machine),
+                session, node, cards=job_book.cards_of(job), share=bool(job.share_machine),
             )
         if entry.kind == "allocation":
             row = entry.item
             return busy_reason(
-                session, machine, cards=row.cards, share=bool(row.share_machine),
+                session, node, cards=row.cards, share=bool(row.share_machine),
             )
         if entry.kind != "campaign":
             return None
@@ -941,119 +937,84 @@ class Supervisor:
             return None
         cards = min(config_cards(campaign, c.config) for c in pending)
         return busy_reason(
-            session, machine, cards=cards, share=bool(campaign.share_machine),
+            session, node, cards=cards, share=bool(campaign.share_machine),
             campaign_id=campaign_id,
         )
 
     def _free_cards_for(
         self,
         session: Session,
-        machine: Machine,
+        node: Node,
         *,
         share: bool,
         campaign_id: int | None,
         blocked: set[int] | frozenset[int],
         busy: set[int],
     ) -> tuple[list[int], list[Run]] | None:
-        """The cards free on this machine for one more run, lowest first, and
-        the runs it would sit next to; None, with the machine added to `busy`,
-        when it is not to be had now. `campaign_id` is whose admission asks:
-        its own reservation does not count against it."""
-        if machine.id in blocked and not (
-            campaign_id is not None and holds(session, machine, campaign_id)
+        if node.id in blocked and not (
+            campaign_id is not None and holds(session, node, campaign_id)
         ):
-            busy.add(machine.id)
+            busy.add(node.id)
             return None
-        # Admitted to another campaign whose run is not placed yet: held,
-        # exactly as if that run were already here.
-        held = reservations_on(session, machine, exclude_campaign=campaign_id)
+        held = reservations_on(session, node, exclude_campaign=campaign_id)
         if held and (not share or any(not r.share for r in held)):
-            busy.add(machine.id)
+            busy.add(node.id)
             return None
         reserved_cards = sum(r.cards for r in held)
-        # Cards an allocation holds are taken, and one that does not share
-        # holds the whole machine.
-        allocated = alloc_book.held_on(session, machine)
-        if allocated and not is_node_pool(machine) and (
+        allocated = alloc_book.held_on(session, node)
+        if allocated and not is_node_pool(node) and (
             not share or any(not row.share_machine for row in allocated)
         ):
-            busy.add(machine.id)
+            busy.add(node.id)
             return None
-        # Free cards are no use while the cluster's one fixed NodePort is
-        # held elsewhere: the run would only wait for it on these cards.
-        if port_busy_reason(session, machine, campaign_id=campaign_id):
-            busy.add(machine.id)
+        if port_busy_reason(session, node, campaign_id=campaign_id):
+            busy.add(node.id)
             return None
-
-        # A machine deployed as part of a live multi-node run is closed to
-        # single-node work even on cards the gang is not using: its ranks
-        # share the host and the interconnect, and a co-tenant engine would
-        # contend for both, which is the skew the gang's measurement cannot
-        # afford. The other direction — not placing a gang on a member that
-        # is busy — is the group gate. Both are time-scoped: once
-        # the gang finishes, the member is an ordinary machine again, so
-        # grouping a pair of boxes does not reserve them against the
-        # single-node work they do the rest of the night.
-        if machine_hosts_live_gang(session, machine.id):
-            busy.add(machine.id)
+        if node_hosts_live_gang(session, node.id):
+            busy.add(node.id)
             return None
 
-        live = self._live_runs_on(session, machine)
-        if live and not self._may_share(session, share, live, machine):
-            busy.add(machine.id)
+        live = self._live_runs_on(session, node)
+        if live and not self._may_share(session, share, live, node):
+            busy.add(node.id)
             return None
-        # A container still tearing down holds its cards and port until the
-        # janitor confirms it gone — count it alongside live runs so the
-        # next placement never lands on hardware that is not yet free.
-        blockers = live + self._teardown_pending_on(session, machine)
-        # Card occupancy is read per NODE: on a gang's worker the run row
-        # carries rank 0's cards, and the worker's own node carries its own.
-        # A single-node node mirrors its run, so this is exactly today's
-        # answer for every run that exists.
-        nodes = self._live_nodes_on(session, machine) + self._teardown_pending_nodes_on(
-            session, machine
+        blockers = live + self._teardown_pending_on(session, node)
+        run_nodes = self._live_nodes_on(session, node) + self._teardown_pending_nodes_on(
+            session, node
         )
-        # A node that recorded no cards holds an unknown set of them — runs
-        # from before per-GPU pinning, and the baseline canary, which
-        # measures production while production owns every card. Unknown
-        # must read as "all", not "none": read as none, the scheduler
-        # placed two experiments on top of a run using the whole machine.
-        if machine.gpu_count > 0 and any(not (n.gpu_indices or []) for n in nodes):
-            busy.add(machine.id)
+        if node.gpu_count > 0 and any(not (rn.gpu_indices or []) for rn in run_nodes):
+            busy.add(node.id)
             return None
 
-        if machine.gpu_count <= 0:
-            # A CPU-only box (the mock/test host) has no cards to divide, so
-            # it hosts exactly one run and pins nothing.
+        if node.gpu_count <= 0:
             if blockers or held or allocated:
-                busy.add(machine.id)
+                busy.add(node.id)
                 return None
             return [], blockers
-        taken = {index for node in nodes for index in (node.gpu_indices or [])}
-        taken |= alloc_book.taken_on(session, machine)
-        free = free_indices(machine.gpu_count, taken)
-        # Cards a sharing reservation will take are not ours to use.
+        taken = {index for rn in run_nodes for index in (rn.gpu_indices or [])}
+        taken |= alloc_book.taken_on(session, node)
+        free = free_indices(node.gpu_count, taken)
         return free[: max(0, len(free) - reserved_cards)], blockers
 
     # ------------------------------------------------------------ jobs
 
-    def _job_machines(self, session: Session, job: Job) -> list[Machine]:
-        """The machines a job names that may take work now: ours, handed
-        over, not quarantined, not draining, and not a live policy session's
-        (that one is its session's for the night, except on a node pool)."""
-        machines = session.scalars(
-            select(Machine)
-            .where(
-                Machine.name.in_(list(job.machine_names or []) or [""]),
-                Machine.state != MachineState.AWAY.value,
-                Machine.needs_attention.is_(False),
-            )
-            .order_by(Machine.id)
-        ).all()
+    def _job_nodes(self, session: Session, job: Job) -> list[Node]:
+        from app.control import pools as pool_book
+
+        if not job.pool_id and not job.node_ids:
+            job.annotations = {**(job.annotations or {}), "placement_blocker": "missing placement"}
+            return []
+        candidates = pool_book.resolve_placement_nodes(
+            session,
+            pool_id=job.pool_id,
+            node_ids=list(job.node_ids or []) or None,
+            include_away=False,
+        )
         return [
-            m for m in machines
-            if accepts_new_work(m)
-            and (is_node_pool(m) or not machine_has_live_session(session, m))
+            n for n in candidates
+            if not n.needs_attention
+            and accepts_new_work(n)
+            and (is_node_pool(n) or not node_has_live_session(session, n))
         ]
 
     def place_job(
@@ -1064,44 +1025,45 @@ class Supervisor:
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Place a queued job's run on the first machine it names with the
-        cards free (or across its whole node group), as the queue places any
-        run. True if it did; otherwise `busy` has the machines it waits for.
-
-        A plugin that chooses the machine itself (the Hub) makes the job on
-        that machine and calls this in its own turn in the queue."""
         busy = set() if busy is None else busy
         if job.status != JobStatus.QUEUED.value or job.cancel_requested_at is not None:
             return False
         plan = job_book.plan_for(job)
         world = job_book.cards_of(job)
-        if job.node_group:
+        if int(job.nodes_count or 1) > 1 or job.gang_name:
             return self._place_job_gang(session, job, plan, world, blocked, busy)
-        for machine in self._job_machines(session, job):
+        for node in self._job_nodes(session, job):
+            cpu = node.gpu_type == "CPU" and node.gpu_count == 0 and (
+                node.driver == "ssh_docker" or not node.pool.cluster.gpu_resource
+            )
+            problem = self._can_place(node, 0 if cpu else world, {"cpu_only": cpu})
+            if problem:
+                job.annotations = {**(job.annotations or {}), "placement_blocker": problem}
+                continue
             found = self._free_cards_for(
-                session, machine, share=bool(job.share_machine), campaign_id=None,
+                session, node, share=bool(job.share_machine), campaign_id=None,
                 blocked=blocked, busy=busy,
             )
             if found is None:
                 continue
             free, blockers = found
-            if machine.gpu_count <= 0:
+            if node.gpu_count <= 0:
                 cards: list[int] = []
             elif len(free) < world:
-                if machine.gpu_count >= world:
-                    busy.add(machine.id)
+                if node.gpu_count >= world:
+                    busy.add(node.id)
                 continue
             else:
                 cards = free[:world]
-            self._create_run(session, plan, machine, None, cards, blockers, job=job)
+            if "placement_blocker" in (job.annotations or {}):
+                job.annotations = {
+                    k: v for k, v in job.annotations.items() if k != "placement_blocker"
+                }
+            self._create_run(session, plan, node, None, cards, blockers, job=job)
             return True
         return False
 
     def _place_allocation_jobs(self, session: Session) -> None:
-        """Queued jobs of a held allocation, oldest first, each on the first of
-        its machines with enough of the allocation's cards free of its other
-        runs. The allocation's cards are its holder's; only the cluster's
-        fixed NodePort is waited for, as by any run."""
         for job in session.scalars(
             select(Job).where(
                 Job.status == JobStatus.QUEUED.value,
@@ -1117,36 +1079,69 @@ class Supervisor:
                 continue
             plan = job_book.plan_for(job)
             world = job_book.cards_of(job)
-            for name, held in (row.held_cards or {}).items():
-                machine = session.scalars(select(Machine).where(Machine.name == name)).first()
-                if machine is None or port_busy_reason(session, machine):
+            held_map = dict(row.held_cards or {})
+            if len(held_map) > 1 and int(job.nodes_count or 1) > 1:
+                # Multi-node allocation gang job
+                gang_nodes: list[Node] = []
+                node_plan: list[tuple[Node, list[int]]] = []
+                per_node = world // len(held_map) if world % len(held_map) == 0 else 0
+                ok = per_node > 0
+                for name, held in held_map.items():
+                    node = session.scalars(select(Node).where(Node.name == name)).first()
+                    if node is None or not accepts_new_work(node) or node.needs_attention:
+                        ok = False
+                        break
+                    blockers = self._live_runs_on(session, node) + self._teardown_pending_on(
+                        session, node
+                    )
+                    if blockers or len(held) < per_node:
+                        ok = False
+                        break
+                    gang_nodes.append(node)
+                    node_plan.append((node, list(held[:per_node])))
+                if ok and gang_nodes:
+                    port = self._free_port_across(session, plan, gang_nodes)
+                    master = gang_nodes[0]
+                    pool = session.get(Pool, master.pool_id)
+                    dist_port = (
+                        int(pool.dist_port)
+                        if pool is not None and pool.dist_port
+                        else self._free_dist_port(session, master, exclude={port})
+                    )
+                    self._create_run(
+                        session, plan, master, None, node_plan[0][1], [],
+                        node_plan=node_plan, service_port=port, dist_port=dist_port,
+                        gang_name=row.gang_name or "", job=job,
+                    )
+                continue
+
+            for name, held in held_map.items():
+                node = session.scalars(select(Node).where(Node.name == name)).first()
+                if node is None or port_busy_reason(session, node):
                     continue
-                if not accepts_new_work(machine) or machine.needs_attention:
-                    # Draining, away or quarantined: what runs there finishes,
-                    # nothing new starts, as on any other path.
+                if not accepts_new_work(node) or node.needs_attention:
                     continue
-                live = self._live_runs_on(session, machine)
-                blockers = live + self._teardown_pending_on(session, machine)
+                live = self._live_runs_on(session, node)
+                blockers = live + self._teardown_pending_on(session, node)
                 mine = [r for r in blockers
                         if r.job_id and (r.job.allocation_id if r.job else None) == row.id]
-                if machine.gpu_count <= 0:
+                if node.gpu_count <= 0 or (
+                    row.cards == 0 and (row.annotations or {}).get("cpu_only")
+                ):
                     if mine:
                         continue
                     cards: list[int] = []
                 else:
-                    used = {i for r in mine for node in nodes_of(session, r.id)
-                            for i in (node.gpu_indices or [])}
+                    used = {i for r in mine for rn in nodes_of(session, r.id)
+                            for i in (rn.gpu_indices or [])}
                     free = [i for i in held if i not in used]
                     if len(free) < world:
                         continue
                     cards = free[:world]
-                self._create_run(session, plan, machine, None, cards, blockers, job=job)
+                self._create_run(session, plan, node, None, cards, blockers, job=job)
                 break
 
     def _place_on_deployment(self, session: Session, job: Job) -> None:
-        """A bench job on its deployment: an EXTERNAL run against the engine,
-        once it serves and nothing else is benchmarking it (two benchmarks at
-        once would measure each other). A deployment that is gone ends it."""
         deployment = session.get(Job, job.deployment_id) if job.deployment_id else None
         engine = job_book.live_run(session, deployment) if deployment is not None else None
         if deployment is None or deployment.status in JOB_TERMINAL or (
@@ -1156,7 +1151,7 @@ class Supervisor:
                             f"deployment {job.deployment_id} is no longer up")
             return
         if engine is None or engine.status != RunStatus.SERVING.value:
-            return  # still coming up
+            return
         busy = session.scalars(
             select(Run.id).where(
                 Run.launch_run_id == engine.id,
@@ -1168,11 +1163,12 @@ class Supervisor:
         run = Run(
             job_id=job.id,
             benchmark_slug=job.benchmark_slug,
-            machine_id=engine.machine_id,
+            node_id=engine.node_id,
+            pool_id=engine.pool_id,
             kind=RunKind.EXTERNAL.value,
             status=RunStatus.HEALTH_CHECK.value,
             endpoint_url=engine.endpoint_url,
-            gpu_indices=[],  # the cards are the deployment's
+            gpu_indices=[],
             service_port=0,
             launch_run_id=engine.id,
             started_at=_now(),
@@ -1193,30 +1189,86 @@ class Supervisor:
         blocked: set[int] | frozenset[int],
         busy: set[int],
     ) -> bool:
-        """A job across its whole node group, or not at all."""
-        group = session.scalars(
-            select(MachineGroup).where(MachineGroup.name == job.node_group)
-        ).first()
-        if group is None:
+        """Place a multi-node / PP job across a gang inside its Pool."""
+        from app.control import pools as pool_book
+
+        pool = session.get(Pool, job.pool_id) if job.pool_id else None
+        if pool is None:
             return False
-        members = self._gang_members(session, group, None, blocked, busy)
-        if members is None:
-            return False
-        nodes = len(members)
-        per_node_capacity = min(machine.gpu_count for machine in members)
-        if world < nodes or world % nodes or world // nodes > per_node_capacity:
-            return False
-        per_node = world // nodes
-        node_plan = [(machine, list(range(per_node))) for machine in members]
-        port = self._free_port_across(session, plan, members)
-        master = members[0]
-        dist_port = self._free_dist_port(session, master, exclude={port})
-        self._create_run(
-            session, plan, master, None, node_plan[0][1], [],
-            node_plan=node_plan, service_port=port, dist_port=dist_port,
-            node_group=group.name, job=job,
+        wanted = max(2, int(job.nodes_count or 2))
+        candidates = pool_book.resolve_gang_candidates(
+            session,
+            pool,
+            nodes_count=wanted,
+            pinned_node_ids=list(job.node_ids or []) or None,
+            gang_name=job.gang_name or "", blocked=blocked,
+            eligible=lambda n: not self._can_place(n, max(1, world // wanted), {}),
         )
-        return True
+        for gname, members in candidates:
+            ready_members = self._gang_members(session, members, None, blocked, busy)
+            if ready_members is None:
+                continue
+            nodes = len(ready_members)
+            per_node_capacity = min(n.gpu_count for n in ready_members)
+            if world < nodes or world % nodes or world // nodes > per_node_capacity:
+                continue
+            per_node = world // nodes
+            node_plan = [(n, list(range(per_node))) for n in ready_members]
+            port = self._free_port_across(session, plan, ready_members)
+            master = ready_members[0]
+            dist_port = (
+                int(pool.dist_port)
+                if pool.dist_port
+                else self._free_dist_port(session, master, exclude={port})
+            )
+            self._create_run(
+                session, plan, master, None, node_plan[0][1], [],
+                node_plan=node_plan, service_port=port, dist_port=dist_port,
+                gang_name=gname, job=job,
+            )
+            return True
+        return False
+
+    def _can_place(
+        self, node: Node, cards: int, context: dict,
+        *, hosts: dict[int, list[str]] | None = None,
+    ) -> str:
+        """Recheck capacity and retain the physical hosts where weights fit."""
+        from app.control import pools as pool_book
+
+        if not accepts_new_work(node) or node.needs_attention or lease_expired(node):
+            return "unavailable, quarantined or draining"
+        if not cards:
+            return "" if context.get("cpu_only") else "no GPU requested"
+        info = self._machine_info(node)
+        driver = self._driver_for(info)
+        if node.driver == "k8s":
+            try:
+                probe = driver.probe_capacity(info)
+                types = probe.get("gpu_types") or []
+                if len(set(types)) > 1 or (probe.get("gpu_type") and node.gpu_type
+                                            and probe["gpu_type"] != node.gpu_type):
+                    return "GPU type changed"
+                record_capacity(node, probe)
+            except Exception:
+                record_capacity(node, {"supported": False})
+        reason = pool_book.capacity_problem(node, cards)
+        if reason:
+            return reason
+        path = context.get("model_path")
+        if path:
+            try:
+                presence = driver.model_presence(
+                    info, image=context.get("image") or "", model_path=path
+                )
+            except Exception as exc:
+                return f"weight check failed: {str(exc)[:160]}"
+            usable, problem = pool_book.weight_hosts(node, presence, cards)
+            if problem:
+                return problem
+            if hosts is not None and usable:
+                hosts[node.id] = usable
+        return ""
 
     def _grant_allocation(
         self,
@@ -1226,112 +1278,124 @@ class Supervisor:
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Hold the allocation's cards on every machine it names, all at
-        once, or nothing: a holder given half its machines cannot use them.
-        Its machines it could use but found busy go into `busy`."""
+        """Reserve exactly the requested shape in one pool. Never expand a stale pin."""
+        from app.control import pools as pool_book
+
         busy = set() if busy is None else busy
-        names = list(row.machine_names or [])
-        machines = {m.name: m for m in session.scalars(
-            select(Machine).where(Machine.name.in_(names or [""]))
-        ).all()}
-        cards: dict[str, list[int]] = {}
-        waiting: set[int] = set()
-        for name in names:
-            machine = machines.get(name)
-            if machine is not None and 0 < machine.gpu_count < row.cards:
-                # Never: waiting would hold every machine it names, for good,
-                # against everything queued behind it.
-                alloc_book.release_allocation(
-                    session, row,
-                    reason=f"unplaceable: {name} has {machine.gpu_count} cards, not {row.cards}")
-                return False
-            if machine is None or not accepts_new_work(machine) or machine.needs_attention:
-                return False
-            if not is_node_pool(machine) and machine_has_live_session(session, machine):
-                # A policy session holds it, between launches too: the
-                # allocation waits for it, as a job does.
-                waiting.add(machine.id)
-                continue
-            found = self._free_cards_for(
-                session, machine, share=bool(row.share_machine), campaign_id=None,
-                blocked=blocked, busy=waiting,
+        context = row.annotations or {}
+        nodes_count = max(1, int(row.nodes_count or 1))
+        candidates = pool_book.grant_nodes(session, {
+            "pool_id": row.pool_id, "node_ids": row.node_ids,
+            "candidate_pool_ids": context.get("candidate_pool_ids"),
+            "gpu_type": context.get("gpu_type"),
+        })
+        if not candidates:
+            alloc_book.release_allocation(
+                session, row, reason="unplaceable: node or pool pin changed"
             )
-            if found is None:
-                continue
-            free, _ = found
-            if machine.gpu_count > 0 and len(free) < row.cards:
-                if machine.gpu_count >= row.cards:
-                    waiting.add(machine.id)
-                continue
-            cards[name] = free[: row.cards] if machine.gpu_count > 0 else []
-        if waiting or len(cards) != len(names):
-            # Hold every machine it names against later waiters: taking them
-            # one by one as they free up would never add up to all of them.
-            busy.update(waiting | {m.id for m in machines.values()})
             return False
-        alloc_book.grant(session, row, cards)
-        for name in names:
-            machines[name].state = MachineState.RESERVED.value
-        return True
+        waiting: set[int] = set()
+        reasons = {}
+        hosts: dict[int, list[str]] = {}
+        eligible = []
+        for node in candidates:
+            if node.id in blocked or (
+                not is_node_pool(node) and node_has_live_session(session, node)
+            ):
+                waiting.add(node.id)
+                reasons[node.name] = "busy"
+                continue
+            problem = self._can_place(node, row.cards, context, hosts=hosts)
+            if problem:
+                reasons[node.name] = problem
+                continue
+            if nodes_count > 1 and pool_book.node_blockers(session, node):
+                waiting.add(node.id)
+                reasons[node.name] = "unavailable for gang"
+                continue
+            eligible.append(node)
+        for name, members in pool_book.placement_groups(
+            eligible, nodes_count=nodes_count, gang_name=row.gang_name or "",
+        ):
+            if nodes_count > 1:
+                if self._gang_members(session, members, None, blocked, waiting) is None:
+                    continue
+                grants = {n.name: list(range(row.cards)) for n in members}
+            else:
+                node = members[0]
+                found = self._free_cards_for(
+                    session, node, share=bool(row.share_machine), campaign_id=None,
+                    blocked=blocked, busy=waiting,
+                )
+                if found is None or len(found[0]) < row.cards:
+                    waiting.add(node.id)
+                    reasons[node.name] = "insufficient unreserved cards"
+                    continue
+                grants = {node.name: found[0][:row.cards]}
+            row.pool_id = members[0].pool_id
+            row.gang_name = name
+            row.annotations = {**context, "placement_blockers": reasons,
+                               "weight_hosts": hosts.get(members[0].id, []),
+                               "assigned_node_ids": [n.id for n in members]}
+            alloc_book.grant(session, row, grants)
+            for n in members:
+                n.state = NodeState.RESERVED.value
+            return True
+        if not pool_book.placement_groups(
+            candidates, nodes_count=nodes_count, gang_name=row.gang_name
+        ):
+            alloc_book.release_allocation(
+                session, row, reason="unplaceable: requested topology changed"
+            )
+        elif all(n.driver != "k8s" and 0 < n.gpu_count < row.cards for n in candidates):
+            alloc_book.release_allocation(
+                session, row, reason=f"unplaceable: no pool node has {row.cards} cards",
+            )
+        row.annotations = {**context, "placement_blockers": reasons}
+        busy.update(waiting)
+        return False
+
 
     def _gang_members(
         self,
         session: Session,
-        group: MachineGroup,
+        members: list[Node],
         campaign_id: int | None,
         blocked: set[int] | frozenset[int],
         busy: set[int] | None,
-    ) -> list[Machine] | None:
-        """The group's members by rank, when the whole group may take a gang
-        now; None otherwise, with the members it waits for in `busy`."""
-        ranked = members_by_rank(session, group)
-        if len(ranked) < 2:
-            # A one-member group is one machine; there is no gang to place.
+    ) -> list[Node] | None:
+        if len(members) < 2:
             return None
-        members = [machine for _, machine in ranked]
         if (
-            not self._group_is_idle(session, group)
+            not self._nodes_idle_for_gang(session, members)
             or any(
-                m.id in blocked
-                and not (campaign_id is not None and holds(session, m, campaign_id))
-                for m in members
+                n.id in blocked
+                and not (campaign_id is not None and holds(session, n, campaign_id))
+                for n in members
             )
-            or any(reservations_on(session, m, exclude_campaign=campaign_id) for m in members)
+            or any(reservations_on(session, n, exclude_campaign=campaign_id) for n in members)
         ):
-            # Hold every member it could use: a single-node run slipping onto
-            # one as it frees would push the gang back indefinitely.
             if busy is not None and all(
-                accepts_new_work(m) and not m.needs_attention
-                for m in members
+                accepts_new_work(n) and not n.needs_attention
+                for n in members
             ):
-                busy.update(m.id for m in members)
+                busy.update(n.id for n in members)
             return None
-        # Defensive: campaign save refuses a non-ssh group, but a machine's
-        # substrate can be edited afterwards. Launching N separate k8s
-        # Deployments would be N single-node engines, not a gang, so wait rather
-        # than mislaunch.
-        if any((machine.driver or "ssh_docker") != "ssh_docker" for machine in members):
+        if any((n.driver or "ssh_docker") != "ssh_docker" for n in members):
             logger.info(
-                "node group %s spans a non-ssh substrate; multi-node launch is not "
-                "implemented for it yet", group.name,
+                "gang %s spans a non-ssh substrate; multi-node launch is not implemented yet",
+                [n.name for n in members],
             )
             return None
         return members
 
     def _free_port_across(
-        self, session: Session, campaign: Campaign, machines: list[Machine]
+        self, session: Session, campaign: Campaign | job_book.JobPlan, nodes: list[Node]
     ) -> int:
-        """A service port free on EVERY member.
-
-        sglang binds the same `--port` on each rank, so a port taken on any one
-        machine is taken for the whole gang. The single-node allocator cannot see
-        that — it knows one host — which is why this exists rather than being a
-        parameter of `_free_port`.
-        """
         used: set[int] = set()
-        for machine in machines:
-            for run in self._live_runs_on(session, machine) + self._teardown_pending_on(
-                session, machine
+        for node in nodes:
+            for run in self._live_runs_on(session, node) + self._teardown_pending_on(
+                session, node
             ):
                 used.add(run.service_port or (run.campaign.service_port if run.campaign else 0))
         used.discard(0)
@@ -1340,18 +1404,11 @@ class Supervisor:
             if port not in used and not 30000 <= port <= 32767:
                 return port
             port += 1
-        return campaign.service_port  # give up; the driver's pre-check will refuse
+        return campaign.service_port
 
     def _free_dist_port(
-        self, session: Session, master: Machine, exclude: set[int] | None = None
+        self, session: Session, master: Node, exclude: set[int] | None = None
     ) -> int:
-        """A rendezvous port free on the master.
-
-        Only the master needs it — that is where every rank dials — but it must
-        not collide with the gang's own service port or with anything a live
-        co-tenant holds there. 0 is not a valid answer: an absent rendezvous
-        would launch the ranks into a rendezvous that never happens.
-        """
         used = set(exclude or ())
         for run in self._live_runs_on(session, master) + self._teardown_pending_on(
             session, master
@@ -1371,21 +1428,19 @@ class Supervisor:
         self,
         session: Session,
         campaign: Campaign | job_book.JobPlan,
-        machine: Machine,
+        node: Node,
         candidate: Candidate | None,
         cards: list[int],
         blockers: list[Run],
         *,
-        node_plan: list[tuple[Machine, list[int]]] | None = None,
+        node_plan: list[tuple[Node, list[int]]] | None = None,
         service_port: int | None = None,
         dist_port: int = 0,
-        node_group: str = "",
+        gang_name: str = "",
         job: Job | None = None,
     ) -> None:
-        """A run of a campaign's candidate, or of a job (`campaign` is then the
-        job's plan and there is no candidate)."""
-        for member, _ in (node_plan or [(machine, cards)]):
-            member.state = MachineState.RESERVED.value
+        for member, _ in (node_plan or [(node, cards)]):
+            member.state = NodeState.RESERVED.value
         run = Run(
             campaign_id=campaign.id if job is None else None,
             candidate_id=candidate.id if candidate is not None else None,
@@ -1393,9 +1448,9 @@ class Supervisor:
             kind=(RunKind.DEPLOYMENT.value
                   if job is not None and job.mode == JobMode.DEPLOY.value
                   else RunKind.EXPERIMENT.value),
-            # The benchmark a job runs is its own, recorded like its files.
             benchmark_slug=job.benchmark_slug if job is not None else "",
-            machine_id=machine.id,
+            node_id=node.id,
+            pool_id=node.pool_id,
             status=RunStatus.PENDING.value,
             gpu_indices=cards,
             service_port=(
@@ -1403,9 +1458,7 @@ class Supervisor:
                 else self._free_port(campaign, blockers)
             ),
             dist_port=dist_port,
-            node_group=node_group,
-            # The campaign's files, recorded on the run like its image: what it
-            # mounted is part of what it measured.
+            gang_name=gang_name,
             files=dict(campaign.files or {}),
             started_at=_now(),
         )
@@ -1416,17 +1469,13 @@ class Supervisor:
         run.container_name = f"autotune-run-{run.id}"
         if job is not None:
             job_book.placed(job, _now())
-        # The mapper event wrote rank 0 from the run's master columns above. A
-        # gang's WORKERS are the machines `runs.machine_id` does not name, so they
-        # are explicit rows — and they are what every "which machines does this
-        # run occupy" query reads, including the exclusivity rule.
         for rank, (member, member_cards) in enumerate(node_plan or []):
             if rank == 0:
                 continue
             session.add(
                 RunNode(
                     run_id=run.id,
-                    machine_id=member.id,
+                    node_id=member.id,
                     rank=rank,
                     is_master=False,
                     gpu_indices=list(member_cards),
@@ -1442,77 +1491,53 @@ class Supervisor:
             run_id=run.id,
             job_id=run.job_id,
             payload={
-                "machine": machine.name,
+                "node": node.name,
+                "pool_id": node.pool_id,
                 "config": candidate.config if candidate is not None else {},
                 "config_id": job.config_id if job is not None else None,
                 "gpus": cards,
                 "port": run.service_port,
                 "sharing_with": [r.id for r in blockers],
-                # A gang's plan, so the audit trail says which boxes were taken
-                # together rather than only which one is the master.
                 "nodes": [member.name for member, _ in (node_plan or [])],
                 "dist_port": dist_port,
-                "node_group": node_group,
+                "gang_name": gang_name,
             },
         )
 
-    def _live_runs_on(self, session: Session, machine: Machine) -> list[Run]:
-        """Runs occupying this machine, whether as master or as a worker.
+    def _live_runs_on(self, session: Session, node: Node) -> list[Run]:
+        return live_runs_on(session, node)
 
-        Membership now comes from `run_nodes`, not `runs.machine_id`: a gang's
-        worker machines are occupied by a run whose `machine_id` points at the
-        master, and a query on the run row alone would see those machines as
-        free. For a single-node run — every run until multi-node launches — the
-        rank-0 node aliases `machine_id`, so the answer is identical.
-        """
-        return live_runs_on(session, machine)
+    def _teardown_pending_on(self, session: Session, node: Node) -> list[Run]:
+        return teardown_pending_on(session, node)
 
-    def _teardown_pending_on(self, session: Session, machine: Machine) -> list[Run]:
-        """Terminal runs on this machine whose container is not yet confirmed
-        gone. Finished for every other purpose, but still holding their cards
-        and port until the janitor sees them vanish — so a placement never
-        lands on hardware a dying container has not released."""
-        return teardown_pending_on(session, machine)
-
-    def _live_nodes_on(self, session: Session, machine: Machine) -> list[RunNode]:
-        """The live NODES on this machine — what its cards and port are held by.
-
-        The card math needs the node's own `gpu_indices`, not the run's: on a
-        gang's worker those are different (rank 0's cards live in the run row),
-        and reading the run's would under-count the worker's occupancy.
-        """
+    def _live_nodes_on(self, session: Session, node: Node) -> list[RunNode]:
         return list(
             session.scalars(
                 select(RunNode)
                 .join(Run, Run.id == RunNode.run_id)
                 .where(
-                    RunNode.machine_id == machine.id,
+                    RunNode.node_id == node.id,
                     Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
                 )
             ).all()
         )
 
-    def _teardown_pending_nodes_on(self, session: Session, machine: Machine) -> list[RunNode]:
-        """`_teardown_pending_on` at node granularity, for the same card math."""
+    def _teardown_pending_nodes_on(self, session: Session, node: Node) -> list[RunNode]:
         return list(
             session.scalars(
                 select(RunNode)
                 .join(Run, Run.id == RunNode.run_id)
                 .where(
-                    RunNode.machine_id == machine.id,
+                    RunNode.node_id == node.id,
                     Run.teardown_pending.is_(True),
                 )
             ).all()
         )
 
     def _may_share(
-        self, session: Session, share: bool, live: list[Run], machine: Machine
+        self, session: Session, share: bool, live: list[Run], node: Node
     ) -> bool:
-        """Both sides must opt in: a campaign that wants the machine to itself
-        gets it, and never has someone else's run land on top of it. A node
-        pool is always shared: nobody has it to themselves, and the scheduler
-        keeps pods off each other's cards."""
-        if is_node_pool(machine):
+        if is_node_pool(node):
             return True
         if not share:
             return False
@@ -1572,10 +1597,8 @@ class Supervisor:
         driver = self._driver_for(spec.machine)
 
         if run.status == RunStatus.PENDING.value:
-            # The cluster's one fixed NodePort, held by a run on any machine of
-            # it: wait as for cards, rather than have k8s refuse the Service.
-            machine = session.get(Machine, run.machine_id) if run.machine_id else None
-            held = port_busy_reason(session, machine, exclude_run=run.id) if machine else None
+            node = session.get(Node, run.node_id) if run.node_id else None
+            held = port_busy_reason(session, node, exclude_run=run.id) if node else None
             if held:
                 self._note_placement(session, run, held, WaitingFor.NODE_PORT)
                 return
@@ -1690,10 +1713,11 @@ class Supervisor:
                 self._transition(session, run, RunStatus.SERVING)
                 return
             try:
+                context = self._bench_context(run)
                 bench_ref = self.bench.start(
                     run.endpoint_url,
                     campaign.served_model_name,
-                    self._bench_context(run),
+                    context,
                 )
             except EvaluatorBusy as exc:
                 # Quota/cordon — the config is fine, the platform is busy.
@@ -1706,13 +1730,17 @@ class Supervisor:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
             run.llmbench_submission_id = bench_ref
+            run.benchmark_receipt = context.get("receipt") or None
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
-            outcome = self.bench.poll(run.llmbench_submission_id)
+            pin = (run.job.benchmark_pin if run.job else None) or {}
+            kwargs = {"managed": True} if pin.get("measurement_only") else {}
+            outcome = self.bench.poll(run.llmbench_submission_id, **kwargs)
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
+            outcome = checked_outcome(run, outcome)
             self._record_result(session, run, "llmbench", outcome)
             if outcome.status == EvalStatus.PASSED:
                 self._finish(session, run, RunStatus.SUCCEEDED)
@@ -1820,8 +1848,9 @@ class Supervisor:
                 self._fail(session, run, "endpoint_unhealthy", outcome.error)
                 return
             try:
+                context = self._bench_context(run)
                 bench_ref = self.bench.start(
-                    run.endpoint_url, served_model, self._bench_context(run)
+                    run.endpoint_url, served_model, context
                 )
             except EvaluatorBusy as exc:
                 logger.info("baseline run %d waiting for the platform: %s", run.id, exc)
@@ -1830,13 +1859,17 @@ class Supervisor:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
             run.llmbench_submission_id = bench_ref
+            run.benchmark_receipt = context.get("receipt") or None
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
-            outcome = self.bench.poll(run.llmbench_submission_id)
+            pin = (run.job.benchmark_pin if run.job else None) or {}
+            kwargs = {"managed": True} if pin.get("measurement_only") else {}
+            outcome = self.bench.poll(run.llmbench_submission_id, **kwargs)
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
+            outcome = checked_outcome(run, outcome)
             self._record_result(session, run, "llmbench", outcome)
             if outcome.status == EvalStatus.PASSED:
                 self._finish(session, run, RunStatus.SUCCEEDED)
@@ -1904,28 +1937,17 @@ class Supervisor:
                 f"- launch command: `{run.launch_command}`\n"
             ),
         }
-        if run.machine is not None:
-            # Cards the CONFIG actually uses, not the whole box: the platform's
-            # card-normalized metrics are only comparable across tp/dp/pp
-            # variants if each is credited with the GPUs it occupies. A baseline
-            # now carries production's real engine args, so it is counted the
-            # same way as any candidate — no special case.
+        if run.host_node is not None:
             cards = config_cards(campaign, config)
-            # `cards` is the config's WORLD size (tp×dp×pp), which is the whole
-            # deployment for a single node and the total across the gang for a
-            # multi-node one. LLMBench card-normalizes per machine, so the two
-            # numbers it gets are the per-node width and the node count — for a
-            # single-node run that is (cards, 1), exactly as before.
             session = Session.object_session(run)
-            # A benchmark of a held engine runs on that engine's nodes.
             engine_run = run.launch_run_id or run.id
             machine_count = len(nodes_of(session, engine_run)) if session is not None else 1
             machine_count = max(1, machine_count)
             context["hardware"] = {
                 "cards_per_machine": max(1, cards // machine_count)
-                if cards else (run.machine.gpu_count or None),
+                if cards else (run.host_node.gpu_count or None),
                 "machine_count": machine_count,
-                "card_type": run.machine.gpu_type or None,
+                "card_type": run.host_node.gpu_type or None,
             }
         # Who the submission is listed under on LLMBench, and the way back: a
         # row on its leaderboard should lead to the campaign that produced it.
@@ -1960,6 +1982,12 @@ class Supervisor:
                     if key in extra:
                         context[key] = extra.pop(key)
                 context.setdefault("extra_body", {}).update(extra)
+        if run.job is not None:
+            if isinstance(self.bench, LLMBenchEvaluator) and not (
+                (run.job.benchmark_pin or {}).get("benchmark_hash")
+            ):
+                raise EvaluatorRejected("Unverified benchmark. Please re-submit this job.")
+            apply_pin(context, run.job.benchmark_pin or {})
         return context
 
     def _node_assignments(self, session: Session, run: Run) -> list[NodeAssignment]:
@@ -1972,27 +2000,27 @@ class Supervisor:
         mapper event disabled).
         """
         assignments: list[NodeAssignment] = []
-        for node in nodes_of(session, run.id):
-            machine = session.get(Machine, node.machine_id) if node.machine_id else None
-            if machine is None:
+        for rn in nodes_of(session, run.id):
+            node = session.get(Node, rn.node_id) if rn.node_id else None
+            if node is None:
                 continue
-            info = self._machine_info(machine)
+            info = self._machine_info(node)
             assignments.append(
                 NodeAssignment(
                     machine=info,
-                    gpu_indices=list(node.gpu_indices or []),
-                    rank=node.rank,
-                    container_name=node.container_name
+                    gpu_indices=list(rn.gpu_indices or []),
+                    rank=rn.rank,
+                    container_name=rn.container_name
                     or f"autotune-run-{run.id}"
-                    + ("" if node.rank == 0 else f"-r{node.rank}"),
+                    + ("" if rn.rank == 0 else f"-r{rn.rank}"),
                     data_host=info.interior_host,
                 )
             )
         if assignments:
             return assignments
-        if run.machine is None:
+        if run.host_node is None:
             return []
-        info = self._machine_info(run.machine)
+        info = self._machine_info(run.host_node)
         return [
             NodeAssignment(
                 machine=info,
@@ -2003,51 +2031,50 @@ class Supervisor:
             )
         ]
 
-    def _group_for_run(self, session: Session, run: Run) -> MachineGroup | None:
-        if not run.node_group:
-            return None
-        return session.scalars(
-            select(MachineGroup).where(MachineGroup.name == run.node_group)
-        ).first()
+    def _pool_for_run(self, session: Session, run: Run) -> Pool | None:
+        if run.pool_id:
+            return session.get(Pool, run.pool_id)
+        if run.host_node is not None:
+            return run.host_node.pool or session.get(Pool, run.host_node.pool_id)
+        return None
 
     def _spec_for(self, session: Session, run: Run) -> LaunchSpec:
-        # A campaign's run launches its campaign with the candidate's config
-        # applied; a job's run launches its job's config record (jobs.py).
         campaign = plan_of(run)
         config = config_of(run)
-        machine = run.machine
-        assert machine is not None
+        node = run.host_node
+        assert node is not None
         nodes = self._node_assignments(session, run)
-        master_info = nodes[0].machine if nodes else self._machine_info(machine)
-        # The group is the fabric authority: its env and mounts apply to every
-        # rank, and its NCCL settings win over a campaign's because they describe
-        # the interconnect the boxes are actually wired with.
-        # The config's own `env.<NAME>` keys go over the campaign's env; the
-        # group's fabric settings still win over both.
+        allocation = (
+            session.get(Allocation, run.job.allocation_id)
+            if run.job and run.job.allocation_id and not run.gpu_indices else None
+        )
+        cpu_only = bool(
+            allocation and allocation.cards == 0 and (allocation.annotations or {}).get("cpu_only")
+        )
+        if cpu_only:
+            for assignment in nodes:
+                assignment.machine = assignment.machine.model_copy(
+                    update={"gpu_count": 0, "gpu_type": "CPU", "cpu_only": True}
+                )
+        master_info = nodes[0].machine if nodes else self._machine_info(node)
         stored = base_recipe(campaign)
-        # Every run carries its recipe: the LLMService driver launches it as
-        # is. The flat fields below are for the drivers that take them
-        # (ssh_docker, the Deployment kind), which apply flags and env only.
         recipe = run_recipe(campaign, config, run.image or "")
         if stored is not None:
-            engine_args, config_env = dict(recipe.flags()), dict(recipe.env())
-            # The chart renders the context length from `model.contextLength`;
-            # a driver that takes flags passes it as the engine's own flag.
-            context = str((recipe.values.get("model") or {}).get("contextLength") or "")
-            if context and not CONTEXT_FLAGS & set(engine_args):
-                engine_args["max_model_len" if recipe.engine == "vllm" else "context_length"] = (
-                    context
-                )
+            engine_args, config_env = job_book.engine_args(recipe), dict(recipe.env())
         else:
             flat, _ = split_flat(config)
             engine_args, config_env = split_env(flat)
         env = {**(campaign.extra_env or {}), **config_env}
         volumes = dict(campaign.extra_volumes or {})
-        group = self._group_for_run(session, run)
-        if group is not None:
-            env.update(group.extra_env or {})
-            env.update(group.nccl_env or {})
-            volumes = merge_volumes(volumes, group.extra_volumes or {})
+        pool = self._pool_for_run(session, run)
+        if cpu_only:
+            env["NVIDIA_VISIBLE_DEVICES"] = "void"
+            volumes = {}
+        elif pool is not None:
+            env.update(pool.extra_env or {})
+            if len(nodes) > 1:
+                env.update(pool.nccl_env or {})
+            volumes = merge_volumes(volumes, pool.extra_volumes or {})
         if len(nodes) > 1:
             # A gang needs TWO process groups on the same fabric, and the second
             # one is easy to forget: torch's Gloo backend rendezvouses on the
@@ -2504,16 +2531,10 @@ class Supervisor:
             snapshot = dict(self._driver_for(handle.machine).environment(handle))
         except Exception:
             logger.exception("environment snapshot for run %d failed", run.id)
-        if run.machine is not None and run.machine.gpu_type:
-            snapshot.setdefault("machine_gpu_type", run.machine.gpu_type)
-        # A definitive card type for this run: the card it ACTUALLY landed on
-        # (from the driver's node read) wins over the machine's declared type,
-        # which can be stale or, for a node-pool machine, one of several. The
-        # leaderboard reads this to refuse ranking an H100 run against an A100
-        # baseline. Falls back to the machine's type when the substrate cannot
-        # say (a bare-metal box, or an unreadable node).
+        if run.host_node is not None and run.host_node.gpu_type:
+            snapshot.setdefault("machine_gpu_type", run.host_node.gpu_type)
         card_type = snapshot.get("card_type") or (
-            run.machine.gpu_type if run.machine is not None else ""
+            run.host_node.gpu_type if run.host_node is not None else ""
         )
         if card_type:
             snapshot["card_type_source"] = "driver" if snapshot.get("card_type") else "machine"
@@ -2636,23 +2657,17 @@ class Supervisor:
             result.feasible = result.passed
         session.add(result)
 
-    def _group_is_idle(self, session: Session, group: MachineGroup) -> bool:
-        """Could this group host a gang RIGHT NOW?
-
-        Every member ours, handed over, un-quarantined, with no run and no
-        policy session on it. A gang is exclusive — its ranks share an
-        interconnect and a host — so "enough free cards" is not the bar; idle is.
-        """
-        for _, machine in members_by_rank(session, group):
-            if not accepts_new_work(machine) or machine.needs_attention:
+    def _nodes_idle_for_gang(self, session: Session, members: list[Node]) -> bool:
+        for node in members:
+            if not accepts_new_work(node) or node.needs_attention:
                 return False
-            if machine.gpu_count <= 0:
+            if node.gpu_count <= 0:
                 return False
-            if machine_has_live_session(session, machine):
+            if node_has_live_session(session, node):
                 return False
-            if self._live_runs_on(session, machine) or self._teardown_pending_on(session, machine):
+            if self._live_runs_on(session, node) or self._teardown_pending_on(session, node):
                 return False
-            if alloc_book.held_on(session, machine):
+            if alloc_book.held_on(session, node):
                 return False
         return True
 

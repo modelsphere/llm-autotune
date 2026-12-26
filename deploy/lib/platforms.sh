@@ -772,19 +772,17 @@ if status != 200:
     sys.exit(f"could not create {DEMO_BENCHMARK} on LLMBench: {status} {body}")
 
 
-def machine():
-    status, rows = call("GET", "/machines", token=token)
-    return next((m for m in rows if m["name"] == "local-cluster"), None) if status == 200 else None
+def demo_node():
+    status, node = call("GET", "/v1/nodes/local-cluster", token=token)
+    return node if status == 200 else None
 
 
-m = until("the local-cluster machine", machine)
-if m.get("lease_state") != "active":
-    fields = ("name", "host", "ssh_user", "ssh_port", "gpu_count", "gpu_type")
-    status, body = call("POST", "/machines/lease",
-                        {**{k: m.get(k) for k in fields}, "lease_note": "leased by deploy/demo.sh"},
-                        token)
-    if status != 200:
-        sys.exit(f"could not lease local-cluster: {status} {body}")
+node = until("the local-cluster node", demo_node)
+if node.get("lease_state") != "active":
+    status, node = call("POST", "/v1/nodes/local-cluster/lease",
+                        {"lease_note": "leased by deploy/demo.sh"}, token)
+    if status != 200 or node.get("lease_state") != "active":
+        sys.exit(f"could not lease local-cluster: {status} {node}")
 print("   local-cluster is leased to the platform")
 
 # Two speeds of the mock engine, each a config measured once by a job; the
@@ -798,7 +796,8 @@ for ms in (2, 20):
         sys.exit(f"could not import the demo config: {status} {found}")
     config = found["config"]["id"]
     status, job = call("POST", "/v1/jobs", {
-        "config": config, "benchmark": DEMO_BENCHMARK, "machine": "local-cluster",
+        "config": config, "benchmark": DEMO_BENCHMARK,
+        "pool_id": node["pool_id"], "node_ids": [node["id"]],
         "model_path": CFG["model_path"], "share_machine": True, "max_minutes": 30,
         "annotations": {"demo": f"mock_token_ms={ms}"},
     }, token)
@@ -825,7 +824,7 @@ kubeconfig:
 then in LLM AutoTune open Resources > Add GPU cluster, upload the file, and
 pick the GPU nodes to register. Lease them to the platform, then start a
 workspace through /api/v1 (docs/rework). Bare-metal boxes over ssh:
-Resources > Add machine.
+Resources > Add node.
 EOF
 fi
 cat <<EOF

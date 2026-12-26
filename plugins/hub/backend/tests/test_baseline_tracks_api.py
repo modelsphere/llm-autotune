@@ -8,11 +8,12 @@ from datetime import UTC, datetime, timedelta
 from itertools import count
 
 import httpx
+import pytest
 import pytest_asyncio
 import yaml
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Machine, MachineState, User
+from app.db.models import Cluster, Node, NodeState, Pool, User
 from app.main import app
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -39,6 +40,11 @@ class FakeBinder:
     regated: list[tuple[str, int, dict]] = []
     regate_hash = "beef9999"
 
+    @staticmethod
+    def prepare_template(document):
+        # This fixture represents the pre-manifest service and its native archived rows.
+        return document, {}
+
     def __init__(self, client=None):
         pass
 
@@ -59,7 +65,12 @@ class FakeBinder:
         FakeBinder.contest.append((slug, track_id, contest_benchmark_id))
         return list(FakeBinder.contest_notes)
 
-    def reapply_gate(self, *, slug, gate, track_id):
+    def replacement(self, slug, config_hash, pk=65):
+        self.written_binding = Binding(benchmark_id=pk, slug=slug, config_hash=config_hash,
+                                       locked=True, managed=True, status="active")
+
+    def reapply_gate(self, *, slug, gate, track_id, expected_config_hash=""):
+        self.replacement(slug + "-v1", FakeBinder.regate_hash)
         FakeBinder.regated.append((slug, track_id, gate.to_dict()))
         return FakeBinder.regate_hash, [f"redline ttft_{gate.ttft_percentile}_ms"]
 
@@ -67,13 +78,15 @@ class FakeBinder:
     floor_hash = "f100f100"
 
     def set_floors(self, *, slug, floors, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.floor_hash, 64)
         FakeBinder.floored.append((slug, track_id, dict(floors)))
         return FakeBinder.floor_hash, [f"redline {k} >= {v:g}" for k, v in floors.items()]
 
     paramed: list[tuple[str, int, dict]] = []
     param_hash = "9a9a9a9a"
 
-    def set_params(self, *, slug, params, track_id):
+    def set_params(self, *, slug, params, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.param_hash, 64)
         FakeBinder.paramed.append((slug, track_id, dict(params)))
         return FakeBinder.param_hash, [f"{k} = {v!r}" for k, v in params.items()]
 
@@ -110,6 +123,9 @@ class FakeBinder:
         taken = {made[0] for made in FakeBinder.created} | FakeBinder.existing
         return {"id": 64, "slug": slug, "config_hash": "abc12345"} if slug in taken else None
 
+    def verified_export(self, slug, benchmark_id, config_hash):
+        return {**copy.deepcopy(self.doc), "slug": slug}
+
     def live(self, slug):
         return {"id": 64, "config_hash": FakeBinder.live_hash, "is_locked": True,
                 "status": "active"}
@@ -131,6 +147,10 @@ class FakeBinder:
 
 @pytest_asyncio.fixture
 async def stack(monkeypatch):
+    monkeypatch.setattr(
+        "autotune_hub.benchmark_binding.BenchmarkBinder.get",
+        lambda self, slug: {"id": 64, "slug": slug, "config_hash": "abc12345"},
+    )
     FakeBinder.created = []
     FakeBinder.existing = set()
     FakeBinder.refuse = False
@@ -161,8 +181,14 @@ async def stack(monkeypatch):
     async with factory() as session:
         session.add(User(id=1, username="admin", password_hash="x", role="admin"))
         session.add(User(id=2, username="dev", password_hash="x", role="user"))
-        session.add(Machine(name="gpu-5", host="10.0.0.5", ssh_user="root",
-                            gpu_type="A100", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        session.add(cl)
+        await session.flush()
+        pool = Pool(id=1, name="pool-a100", cluster_id=cl.id, gpu_type="A100")
+        session.add(pool)
+        await session.flush()
+        session.add(Node(name="gpu-5", pool_id=pool.id, host="10.0.0.5", ssh_user="root",
+                         gpu_count=8))
         await session.commit()
         admin_token = create_token(await session.get(User, 1))
         user_token = create_token(await session.get(User, 2))
@@ -280,6 +306,7 @@ async def test_only_admins_open_tracks_and_the_benchmark_is_made_from_the_templa
     assert slug == "bh-qwen-a100" and track_id == track["id"]
     assert "slo_max_ttft_ms: 60000.0" in yaml_text
     assert "slo_min_request_output_tps: 15.0" in yaml_text
+    assert "Gate:" not in yaml_text and "per request" not in yaml_text
     assert f"autotune-baseline-hub track:{track['id']}" in yaml_text
     # The default template is the sweep + the quality floor, and the floor
     # rides into the created benchmark untouched by the gate.
@@ -306,11 +333,33 @@ async def test_only_admins_open_tracks_and_the_benchmark_is_made_from_the_templa
     assert defaults["gate"]["ttft_ms"] == 8000 and defaults["max_run_minutes"] == 900
 
 
-async def test_a_track_needs_a_registered_machine_of_its_card_type(stack):
+async def test_machine_registration_gates_entries_not_track_creation(stack):
+    http, factory, as_user = stack
+    track = await _open_track(http, gpu_type="H100")
+    assert track["status"] == "open"
+    url = "/api/baseline-hub/tracks/" + track["slug"]
+    assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is False
+    body = {"name": "test", "command": COMMAND}
+    blocked = await http.post(url + "/submissions", json=body, headers=as_user)
+    assert blocked.status_code == 409 and "H100" in blocked.json()["detail"]
+    async with factory() as session:
+        session.add(Node(name="new", host="10.0.0.6", ssh_user="root", gpu_count=8,
+                         pool=Pool(cluster_id=1, name="h100", gpu_type="H100")))
+        await session.commit()
+    assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is True
+    accepted = await http.post(url + "/submissions", json=body, headers=as_user)
+    assert accepted.status_code == 201
+    async with factory() as session:
+        machine = await session.scalar(select(Node).where(Node.name == "new"))
+        await session.delete(machine)
+        await session.commit()
+    assert (await http.get(url, headers=as_user)).json()["has_registered_machine"] is False
+    retry = f"/api/baseline-hub/submissions/{accepted.json()['id']}/resubmit"
+    assert (await http.post(retry, json={}, headers=as_user)).status_code == 409
+
+
+async def test_duplicate_track_images_are_rejected(stack):
     http, _, _ = stack
-    r = await http.post("/api/baseline-hub/tracks", json=_track(gpu_type="H100"))
-    assert r.status_code == 422
-    assert "no registered machine has H100" in r.json()["detail"]
     dup = await http.post("/api/baseline-hub/tracks", json=_track(images=[
         {"engine": "sglang", "image": IMAGE}, {"engine": "sglang", "image": IMAGE}]))
     assert dup.status_code == 422
@@ -738,7 +787,8 @@ async def test_a_track_can_be_renamed_when_its_name_was_wrong(stack):
     # The benchmark keeps the slug it was created under: renaming here never
     # renames anything on LLMBench.
     assert renamed["benchmark_slug"] == "bh-qwen-a100"
-    assert (await http.get("/api/baseline-hub/tracks/qwen-a100")).status_code == 404
+    alias = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()
+    assert alias["slug"] == renamed["slug"] and alias["id"] == renamed["id"]
     assert (await http.get("/api/baseline-hub/tracks/qwen-fp8-a100")).status_code == 200
 
     same = await http.patch("/api/baseline-hub/tracks/qwen-fp8-a100",
@@ -875,9 +925,8 @@ async def test_a_benchmark_edited_in_place_stops_its_old_rows_from_ranking(stack
     )
 
 
-async def test_a_row_with_no_recorded_hash_is_judged_on_its_slug_alone(stack):
-    """Rows harvested before the platform recorded a hash are not invalidated
-    for a question they cannot answer."""
+async def test_a_row_with_no_recorded_hash_cannot_cross_measurement_batches(stack):
+    """Unverified historical evidence stays visible on the old batch."""
     http, factory, _ = stack
     track = await _open_track(http)
     entry = await http.post("/api/baseline-hub/tracks/qwen-a100/submissions",
@@ -891,8 +940,7 @@ async def test_a_row_with_no_recorded_hash_is_judged_on_its_slug_alone(stack):
         await session.commit()
 
     row = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()["board"][0]
-    # Unjudgeable is not stale: nothing is hidden for a question it cannot answer.
-    assert row["rank"] == 1 and row["stale_benchmark"] is False
+    assert row["rank"] is None and row["stale_benchmark"] is True
 
 
 # -- the external contest board -------------------------------------------
@@ -1123,16 +1171,14 @@ async def test_a_new_version_keeps_being_forwarded_like_the_one_it_supersedes(st
 
 # -- changing the gate -----------------------------------------------------
 #
-# The gate used to be immutable ("a new gate is a new track"). It is now
-# changeable, because the consequence is handled rather than forbidden: the
-# benchmark is rewritten IN PLACE — its id is what a contest board binds to —
-# and the rows measured under the old gate stop ranking via the config hash.
+# Gate changes publish a sealed sibling with a fresh measurement batch.
+# An external contest binding must first be removed.
 
 
 NEW_GATE = {"ttft_ms": 8000, "ttft_percentile": "p50", "min_request_output_tps": 20}
 
 
-async def test_changing_the_gate_rewrites_the_benchmark_in_place(stack):
+async def test_changing_the_gate_binds_the_new_sealed_benchmark(stack):
     http, _, _ = stack
     track = await _open_track(http)
     assert track["benchmark_config_hash"] == "abc12345"
@@ -1145,9 +1191,8 @@ async def test_changing_the_gate_rewrites_the_benchmark_in_place(stack):
     assert body["slo"] == {"ttft_ms": 8000, "ttft_percentile": "p50",
                            "min_request_output_tps": 20}
     assert body["gate_text"] == "TTFT p50 ≤ 8000 ms, ≥ 20 tok/s per request"
-    # Same benchmark, new hash — the id an external board binds to is kept.
-    assert body["benchmark_slug"] == "bh-qwen-a100"
-    assert body["benchmark_id"] == 64
+    assert body["benchmark_slug"] == "bh-qwen-a100-v1"
+    assert body["benchmark_id"] == 65
     assert body["benchmark_config_hash"] == "beef9999"
     assert FakeBinder.regated == [("bh-qwen-a100", track["id"], NEW_GATE)]
 
@@ -1804,7 +1849,8 @@ async def test_a_rollout_stops_where_it_broke(stack, monkeypatch):
     await _open_track(http, slug="ds-a100", model_name="deepseek-ai/DeepSeek-V4")
     base, edited = await _edited(http, sample_cap_gpqa=0)
 
-    def explode(self, *, slug, params, track_id):
+    def explode(self, *, slug, params, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.param_hash, 64)
         if slug == "bh-glm-a100":
             raise BindingError("LLMBench refused the new params (503)")
         FakeBinder.paramed.append((slug, track_id, dict(params)))
@@ -1855,30 +1901,35 @@ async def test_un_ranking_several_boards_needs_saying_out_loud_once(stack):
 async def test_a_track_can_be_pinned_to_one_machine_of_its_card_type(stack):
     http, _, _ = stack
     track = await _open_track(http)
-    assert track["pinned_machine_id"] is None and track["pinned_machine_name"] == ""
-    # The fixture's machine gpu-5 is an A100 box; the track is A100.
-    machines = (await http.get("/api/machines")).json()
-    a100 = next(m for m in machines if m["gpu_type"] == "A100")
+    assert track["pool_id"] is None and track["pinned_node_ids"] == []
+    # The fixture's node gpu-5 is an A100 box in pool-a100; the track is A100.
+    nodes = (await http.get("/api/v1/nodes")).json()["items"]
+    a100 = next(n for n in nodes if n["gpu_type"] == "A100")
     r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}",
-                         json={"pinned_machine_id": a100["id"]})
+                         json={"pool_id": a100["pool_id"], "pinned_node_ids": [a100["id"]]})
     assert r.status_code == 200, r.text
-    assert r.json()["pinned_machine_id"] == a100["id"]
-    assert r.json()["pinned_machine_name"] == a100["name"]
-    # A machine of another card type is refused: the pin would queue every entry forever.
-    r = await http.post("/api/machines", json={
-        "name": "gpu-h9", "host": "10.0.0.9", "ssh_user": "root", "gpu_count": 8,
-        "gpu_type": "H100",
-    })
-    assert r.status_code in (200, 201), r.text
+    assert r.json()["pool_id"] == a100["pool_id"]
+    assert r.json()["pinned_node_ids"] == [a100["id"]]
+    assert r.json()["pinned_node_names"] == [a100["name"]]
+    # A pool/node of another card type is refused: the pin would queue every entry forever.
+    p_h100 = (await http.post("/api/v1/pools", json={
+        "name": "pool-h100", "cluster_id": 1, "gpu_type": "H100",
+    })).json()
+    n_h100 = (await http.post("/api/v1/nodes", json={
+        "name": "gpu-h9", "pool_id": p_h100["id"], "host": "10.0.0.9", "ssh_user": "root",
+        "gpu_count": 8,
+    })).json()
     r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}",
-                         json={"pinned_machine_id": r.json()["id"]})
+                         json={"pool_id": p_h100["id"], "pinned_node_ids": [n_h100["id"]]})
     assert r.status_code == 422, r.text
-    # 0 clears it.
-    r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}", json={"pinned_machine_id": 0})
-    assert r.status_code == 200 and r.json()["pinned_machine_id"] is None
+    # Clearing pool_id + pinned_node_ids unpins.
+    r = await http.patch(f"/api/baseline-hub/tracks/{track['slug']}",
+                         json={"pool_id": None, "pinned_node_ids": []})
+    assert r.status_code == 200
+    assert r.json()["pool_id"] is None and r.json()["pinned_node_ids"] == []
 
 
-async def test_moving_the_weights_moves_queued_entries_with_them(stack):
+async def test_moving_the_weights_keeps_queued_entries_on_their_original_pin(stack):
     http, _, _ = stack
     track = await _open_track(http)
     entry = await http.post(f"/api/baseline-hub/tracks/{track['slug']}/submissions",
@@ -1889,18 +1940,20 @@ async def test_moving_the_weights_moves_queued_entries_with_them(stack):
     assert r.status_code == 200, r.text
     assert r.json()["model_path"] == "/data/models/moved"
     sub = (await http.get(f"/api/baseline-hub/submissions/{entry.json()['id']}")).json()
-    assert sub["model_path"] == "/data/models/moved"
+    assert sub["model_path"] == track["model_path"]
+    assert r.json()["measurement_batch"] == track["measurement_batch"] + 1
 
 
 async def _llmservice_pool(factory, gpu_type="A100"):
-    """A k8s machine of the track's card type on an LLMService cluster: where a
+    """A k8s node of the track's card type on an LLMService cluster: where a
     recipe runs as written."""
-    from app.db.models import Cluster
-
     async with factory() as s:
-        s.add(Cluster(id=5, name="pool", workload_kind="llmservice"))
-        s.add(Machine(name="pool-a100", host="pool", ssh_user="", driver="k8s", cluster_id=5,
-                      gpu_type=gpu_type, gpu_count=8))
+        s.add(Cluster(id=5, name="pool", driver="k8s", workload_kind="llmservice"))
+        await s.flush()
+        p = Pool(name=f"k8s-{gpu_type.lower()}", cluster_id=5, gpu_type=gpu_type)
+        s.add(p)
+        await s.flush()
+        s.add(Node(name="pool-a100", pool_id=p.id, host="pool", ssh_user="", gpu_count=8))
         await s.commit()
 
 
@@ -1916,7 +1969,7 @@ async def test_a_tuned_run_enters_a_track_with_its_exact_config(stack):
                        model_path=track["model_path"] + "/", served_model_name="q",
                        search_space={"base": {"tp": 2}}, extra_env={"A": "1"}))
         s.add(Candidate(id=400, campaign_id=40, config=args, config_hash="h"))
-        s.add(Run(id=4000, campaign_id=40, candidate_id=400, machine_id=1,
+        s.add(Run(id=4000, campaign_id=40, candidate_id=400, node_id=1, pool_id=1,
                   status="succeeded", gpu_indices=[0, 1], service_port=28200))
         await s.commit()
 
@@ -1964,7 +2017,7 @@ async def test_a_run_enters_with_its_own_image_and_files(stack):
                        model_path=track["model_path"], served_model_name="q",
                        search_space={"base": {"tp": 2}}))
         s.add(Candidate(id=410, campaign_id=41, config={"tp": 2}, config_hash="h"))
-        s.add(Run(id=4100, campaign_id=41, candidate_id=410, machine_id=1,
+        s.add(Run(id=4100, campaign_id=41, candidate_id=410, node_id=1, pool_id=1,
                   status="succeeded", gpu_indices=[0, 1], service_port=28200,
                   image=IMAGE, files=files))
         await s.commit()
@@ -2048,9 +2101,9 @@ async def test_the_track_says_where_its_weights_are_and_can_check_again(stack, m
     http, factory, _ = stack
     track = await _open_track(http)
     detail = (await http.get("/api/baseline-hub/tracks/qwen-a100")).json()
-    assert [(w["machine"], w["state"]) for w in detail["weights"]] == [("gpu-5", "checking")]
+    assert [(w["node"], w["state"]) for w in detail["weights"]] == [("gpu-5", "checking")]
     async with factory() as session:
-        session.add(TrackWeights(track_id=track["id"], machine_id=1, model_path=track["model_path"],
+        session.add(TrackWeights(track_id=track["id"], node_id=1, model_path=track["model_path"],
                                  present=True, nodes=[{"node": "gpu-5", "present": True,
                                                        "detail": "exists"}]))
         await session.commit()
@@ -2066,7 +2119,7 @@ async def test_the_track_says_where_its_weights_are_and_can_check_again(stack, m
     found = await http.post("/api/baseline-hub/weights-check",
                             json={"model_path": "/data/x", "gpu_type": "A100"})
     assert found.status_code == 200, found.text
-    assert [(w["machine"], w["state"]) for w in found.json()] == [("gpu-5", "absent")]
+    assert [(w["node"], w["state"]) for w in found.json()] == [("gpu-5", "absent")]
 
 
 async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monkeypatch):
@@ -2078,7 +2131,7 @@ async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monke
     http, factory, as_user = stack
     await _open_track(http)
     async with factory() as session:
-        (await session.get(Machine, 1)).state = MachineState.AVAILABLE.value
+        (await session.get(Node, 1)).state = NodeState.AVAILABLE.value
         await session.commit()
 
     monkeypatch.setattr(weights, "probe", lambda info, driver, cluster, image, path: [
@@ -2090,14 +2143,15 @@ async def test_an_entrys_preflight_walks_the_whole_way_step_by_step(stack, monke
         "hint": "", "group": ""})
     pulled = []
 
-    class Node:
+    class FakeDriver:
         name = "k8s"
 
         def preflight(self, info, *, image, model_path, widest_candidate_cards):
+            assert model_path == ""  # do not re-probe an arbitrary node of this pool
             pulled.append((info.name, image, widest_candidate_cards))
             return [pf.Check("image", "Container image", pf.PASS, f"pulled {image}")]
 
-    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
+    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: FakeDriver())
     base = "/api/baseline-hub/tracks/qwen-a100/preflight"
 
     bad = (await http.post(base, json={"command": COMMAND.replace(IMAGE, "nope:1")},
@@ -2138,7 +2192,7 @@ async def test_submitting_an_entry_asks_again_where_the_weights_are(stack):
     track = await _open_track(http)
     async with factory() as session:
         session.add(TrackWeights(
-            track_id=track["id"], machine_id=1, model_path=track["model_path"], present=False,
+            track_id=track["id"], node_id=1, model_path=track["model_path"], present=False,
             nodes=[{"node": "gpu-5", "present": False}],
             checked_at=datetime.now(UTC) - timedelta(minutes=5)))
         await session.commit()
@@ -2191,6 +2245,7 @@ async def test_gated_bfcl_uptime_below_minimum_returns_422(stack, monkeypatch):
     doc = yaml.safe_load(FakeBinder.created[-1][2])
 
     def set_floors(self, *, slug, floors, track_id, expected_config_hash=""):
+        self.replacement(slug, FakeBinder.floor_hash, 64)
         notes = apply_floors(doc, floors)
         return FakeBinder.floor_hash, notes
 
@@ -2391,7 +2446,7 @@ async def test_weights_and_preflight_pass_empty_image_to_core_driver(stack, monk
         row = await session.get(BaselineTrack, track["id"])
         assert weights.image_of(row) == ""
         assert row.images == []
-        (await session.get(Machine, 1)).state = MachineState.AVAILABLE.value
+        (await session.get(Node, 1)).state = NodeState.AVAILABLE.value
         await session.commit()
 
     monkeypatch.setattr(tracks_api, "_benchmark_check", lambda track: {
@@ -2437,3 +2492,338 @@ async def test_reentry_resources_and_final_image_follow_initial_entry_checks(sta
     assert preview.status_code == 422
     dup = [*_track()["images"], {"image": f" {IMAGE} ", "engine": "vllm"}]
     assert (await http.patch(track, json={"images": dup})).status_code == 422
+
+
+@pytest.mark.parametrize(("present", "fallback", "expected"), [
+    (True, None, "pass"), (False, None, "fail"), (None, "fail", "fail"),
+    (None, "pass", "pass"), (None, "skip", "warn"),
+])
+async def test_preflight_one_weights_result(stack, monkeypatch, present, fallback, expected):
+    from app.plugin_api import preflight as pf
+
+    from autotune_hub import weights
+
+    http, factory, as_user = stack
+    track = await _open_track(http)
+    async with factory() as session:
+        (await session.get(Node, 1)).state = NodeState.AVAILABLE.value
+        await session.commit()
+
+    monkeypatch.setattr(weights, "probe", lambda *a: [
+        {"node": "gpu-5", "present": present, "detail": "mount result", "cards": 8}])
+    monkeypatch.setattr(tracks_api, "_benchmark_check", lambda track: tracks_api._check(
+        "benchmark", "Benchmark", "pass"))
+    paths = []
+
+    class Driver:
+        def preflight(self, info, *, image, model_path, widest_candidate_cards):
+            paths.append(model_path)
+            checks = [pf.Check("image", "Container image", pf.PASS, "pulled")]
+            if model_path:
+                checks.append(pf.Check("model_path", "Model path", fallback, "mount retry"))
+            return checks
+
+    monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Driver())
+    url = "/api/baseline-hub/tracks/qwen-a100/preflight"
+    for stream in (False, True):
+        response = await http.post(url, params={"stream": stream}, json={}, headers=as_user)
+        assert response.status_code == 200, response.text
+        if stream:
+            events = [json.loads(line) for line in response.text.splitlines()]
+            report = events[-1]
+            assert [e["key"] for e in events if e["event"] == "step"] == [
+                c["key"] for c in report["steps"]]
+        else:
+            report = response.json()
+        assert paths.pop() == (track["model_path"] if present is None else "")
+        assert report["runs_on"] == ([] if expected == "fail" else ["gpu-5"])
+        assert report["ok"] == (expected != "fail")
+        steps = report["steps"]
+        assert any(c["key"] == "image:1" for c in steps)
+        check, = [c for c in steps if c["label"] in ("Weights", "Model path")]
+        assert (check["key"], check["status"]) == ("weights:1", expected)
+        if present is False:
+            assert check["detail"] == "mount result"
+
+
+async def test_multi_module_rules_bind_instances_and_validate_limits(stack):
+    http, factory, _ = stack
+    first = "perf_guidellm_sweep.total_tpm_card_norm"
+    second = "perf_guidellm_sweep#2.request_output_tps"
+    task = "opencompass.gpqa_diamond"
+    rules = {
+        first: {"category": "performance", "direction": "maximize"},
+        second: {"category": "performance", "min": 14, "display": True},
+        task: {"category": "quality", "min": 0.8},
+    }
+    track = await _open_track(http, metric_rules=rules)
+    assert track["benchmark_captured"] and track["metric_categories"][task] == "quality"
+    assert track["metric_rules"][second]["min"] == 14
+    url = "/api/baseline-hub/tracks/" + track["slug"]
+    async with factory() as session:
+        session.add(_measurement(1, track["id"], "A", tpm=6000))
+        await session.commit()
+    board = (await http.get(url)).json()["board"]
+    assert board[0]["rank"] is None and second in board[0]["unranked_reason"]
+    for k, v in [(second, {"min": 20, "max": 1}), ("opencompass#2.gpqa", {"min": .1})]:
+        bad = await http.patch(url, json={"metric_rules": {k: {"category": "quality", **v}}})
+        assert bad.status_code == 422
+    assert (await http.get(url)).json()["current_revision_id"] == track["current_revision_id"]
+    rules[second]["min"] = 12
+    updated = await http.patch(url, json={"metric_rules": rules})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["current_revision_id"] != track["current_revision_id"]
+    assert (await http.get(url)).json()["board"][0]["rank"] == 1
+
+
+@pytest.fixture
+def managed_bfcl(monkeypatch):
+    import yaml
+    from app.plugin_api import compile_measurement
+    from llm_metric_schema import MetricCatalog, registry
+
+    class ManagedBinder(FakeBinder):
+        prepare_template = staticmethod(compile_measurement)
+        preview_digest = "a" * 64
+
+        def catalog(self, module_id):
+            keys = ["accuracy", "total_token_rate"]
+            catalog = MetricCatalog(
+                definitions=[registry()[k] for k in keys],
+                instances=[
+                    {
+                        "instance": "bfcl_v4",
+                        "module_name": "bfcl_v4",
+                        "benchmark_module_id": module_id,
+                        "axes": {"case_concurrency": "integer"},
+                        "capabilities": [{"id": k} for k in keys],
+                    }
+                ],
+            )
+            return catalog
+
+        def preview_measurement(self, doc, contract):
+            return {"preview_digest": self.preview_digest,
+                    "metric_catalog": self.catalog(None).model_dump(mode="json")}
+
+        def create(self, *, slug, yaml_text, track_id, contract):
+            assert contract.get("preview_digest") in (None, self.preview_digest)
+            binding = super().create(slug=slug, yaml_text=yaml_text, track_id=track_id)
+            binding.document = yaml.safe_load(yaml_text)
+            assert binding.document["measurement_only"]
+            assert contract["rules"]["bfcl_v4.accuracy"]["category"] == "quality"
+            catalog = self.catalog(1)
+            binding.digest = "seal"
+            binding.metric_catalog = {
+                "metric_catalog": catalog.model_dump(mode="json"),
+                "benchmark_digest": "seal",
+                "benchmark_id": 64,
+                "metric_catalog_digest": catalog.digest(),
+            }
+            return binding
+
+    monkeypatch.setattr(tracks_api, "BenchmarkBinder", ManagedBinder)
+    return ManagedBinder
+
+
+async def test_managed_template_replacement_checks_collection_preview(stack, managed_bfcl):
+    http, _, _ = stack
+    template = "bfcl-v4-tool-use-v1"
+    await _open_track(http, template=template, ranking_metric="bfcl_v4.total_tpm")
+    url = "/api/v1/hub/tracks/qwen-a100/changes"
+    body = {"benchmark": {"mode": "create", "template": template}}
+    prev = (await http.post(url + "/preview", json=body)).json()
+    managed_bfcl.preview_digest = "b" * 64
+    stale = await http.post(url + "/apply", json={**body, "preview_id": prev["preview_id"]})
+    assert stale.status_code == 409 and len(FakeBinder.created) == 1
+    plan = (await http.post(url + "/preview", json=body)).json()
+    assert plan["benchmark"] == prev["benchmark"]
+    applied = await http.post(url + "/apply", json={**body, "preview_id": plan["preview_id"]})
+    assert applied.status_code == 200, applied.text
+    saved = applied.json()["track"]
+    assert saved["benchmark_slug"] == plan["benchmark"]["to_slug"]
+    assert saved["measurement_only"] and saved["metric_choices"]
+    assert saved["measurement_batch"] == plan["measurement_batch"] == 1
+    assert len(FakeBinder.created) == 2
+
+
+async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, managed_bfcl):
+    http, factory, _ = stack
+    url = "/api/baseline-hub/tracks"
+    response = await http.post(
+        url, json=_track(template="bfcl-v4-tool-use-v1", ranking_metric="bfcl_v4.total_tpm")
+    )
+    assert response.status_code == 201, response.text
+    track = response.json()
+    assert track["measurement_only"] and track["metric_choices"]
+    labels = track["metric_displays"]
+    assert labels["bfcl_v4.total_tpm"]["unit"] == "token/min"
+    assert labels["bfcl_v4.total_tpm"]["ref"]["id"] == "total_token_rate"
+    assert labels["bfcl_v4.accuracy"]["unit"] == "ratio"
+    assert (await http.get("/api/v1/hub/tracks/qwen-a100")).json()["metric_displays"] == labels
+    url += "/qwen-a100"
+    mids = []
+    for i, values in enumerate([(1500, 2000), (1000, 4000)]):
+        entry = await http.post(
+            url + "/submissions",
+            json={"name": f"test{i}", "image": IMAGE, "engine_args": {"tp": 2}},
+        )
+        assert entry.status_code == 201, entry.text
+        async with factory() as session:
+            sub = await session.get(BaselineSubmission, entry.json()["id"])
+            assert sub.benchmark_pin["measurement_only"] and sub.benchmark_pin["evaluation"]
+            m = _measurement(sub.id, track["id"], sub.name, tpm=5)
+            m.benchmark_config_hash = track["benchmark_config_hash"]
+            m.config_id = 42
+            m.source = {"measured_result_id": i + 55, "config_status": "result"}
+            m.module_reports = [
+                {
+                    "module": "bfcl_v4",
+                    "module_name": "bfcl_v4",
+                    "status": "done",
+                    "params": {"concurrency_grid": [1, 4]},
+                    "measurement": {
+                        "version": 1,
+                        "points": [
+                            {
+                                "id": j,
+                                "phase": "measure",
+                                "status": "completed",
+                                "axes": {"case_concurrency": c},
+                                "readings": [
+                                    {"id": "accuracy", "value": acc},
+                                    {"id": "total_token_rate", "value": v / 60},
+                                ],
+                            }
+                            for j, (c, acc, v) in enumerate(
+                                zip([1, 4], [0.95, 0.8], values, strict=True), 1
+                            )
+                        ],
+                    },
+                }
+            ]
+            session.add(m)
+            await session.commit()
+            mids.append(m.id)
+    from app.db.models import Job
+
+    async def job_ids():
+        async with factory() as session:
+            return set(await session.scalars(select(Job.id)))
+
+    before = await job_ids()
+    reference = await http.post(
+        url + "/reference", json={"measurement_id": mids[0], "quality_metrics": []}
+    )
+    assert reference.status_code == 200, reference.text
+    assert reference.json()["floors"] == []
+    duplicate = await http.post(
+        url + "/redlines", json={"floors": {"bfcl_v4/accuracy": 0.9, "bfcl_v4.accuracy": 0.8}}
+    )
+    assert duplicate.status_code == 422
+    for key, floor, gain in (
+        ("bfcl_v4.accuracy", 0.8, 1),
+        ("bfcl_v4/accuracy", 0.9, -1 / 3),
+        ("bfcl_v4.accuracy", 0.8, 1),
+    ):
+        changed = await http.post(url + "/redlines", json={"floors": {key: floor}})
+        assert changed.status_code == 200, changed.text
+        detail = (await http.get(url)).json()
+        assert detail["quality_floors"] == {key: floor}
+        assert detail["reference"]["measurement_id"] == mids[0]
+        row = next(r for r in detail["board"] if r["measurement_id"] == mids[1])
+        assert row["comparison"]["gain"] == pytest.approx(gain), row
+    assert await job_ids() == before
+    assert not FakeBinder.floored and len(FakeBinder.created) == 1
+    invalid = await http.post(url + "/redlines", json={"floors": {"bfcl_v4/accuracy": 0.99}})
+    assert invalid.status_code == 200
+    rows = (await http.get(url)).json()["board"]
+    assert all(r["comparison"]["gain"] is None and r["comparison"]["reason"] for r in rows)
+    assert await job_ids() == before
+
+
+def test_reread_same_managed_benchmark_keeps_local_rules():
+    doc = {"measurement_only": True, "modules": [{"module_name": "bfcl_v4"}]}
+    track = BaselineTrack(benchmark_id=1, benchmark_slug="b", benchmark_config_hash="abc",
+                          benchmark_digest="sealed", benchmark_snapshot=doc,
+                          metric_rules={"bfcl_v4.accuracy": {"min": 0.9, "category": "quality"}})
+    exported = {**doc, "modules": [{**doc["modules"][0], "weight": 0.0, "metric_configs": []}]}
+    binding = Binding(1, "b", "abc", True, "active", True, document=exported, digest="sealed")
+    tracks_api._apply_binding(track, {"ok": True, "binding": binding, "rules": {}})
+    assert track.benchmark_snapshot == doc
+    assert track.metric_rules["bfcl_v4.accuracy"]["min"] == 0.9
+
+
+async def test_publish_benchmark_previews_without_sealing_and_rejects_changed_input(stack):
+    http, factory, _ = stack
+    t = await _open_track(http)
+    base = "/api/v1/hub/tracks/qwen-a100"
+    url = base + "/changes"
+    async with factory() as s:
+        m = _measurement(1, t["id"], "measured", tpm=20000)
+        s.add(m)
+        await s.commit()
+    before = (await http.get(base + "/publications")).json()
+    original = list(FakeBinder.created)
+    body = {"expected_sequence": t["write_sequence"], "benchmark": {"mode": "create"}}
+    for other in ({"update": {"name": "edited"}}, {"params": {"params": {"key": 1}}}):
+        r = await http.post(url + "/preview", json={**body, **other})
+        assert r.status_code == 422
+    preview = await http.post(url + "/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    plan = preview.json()
+    assert plan["impact"] == "breaking" and plan["reference_required"]
+    assert plan["new_benchmark"] and plan["fresh_measurement"]
+    assert plan["remeasure_ids"] == [m.id]
+    assert plan["benchmark"]["to_slug"] == "bh-qwen-a100-v2"
+    assert FakeBinder.created == original
+    assert (await http.get(base + "/publications")).json() == before
+    FakeBinder.existing.add(plan["benchmark"]["to_slug"])
+    stale = await http.post(url + "/apply", json={**body, "preview_id": plan["preview_id"]})
+    assert stale.status_code == 409 and FakeBinder.created == original
+    assert (await http.get(base + "/publications")).json() == before
+    plan = (await http.post(url + "/preview", json=body)).json()
+    confirmed = {**body, "preview_id": plan["preview_id"]}
+    published = await http.post(url + "/apply", json=confirmed)
+    assert published.status_code == 200, published.text
+    saved = published.json()["track"]
+    assert saved["benchmark_slug"] == plan["benchmark"]["to_slug"] == "bh-qwen-a100-v3"
+    assert saved["measurement_batch"] == plan["measurement_batch"] == 1
+    assert saved["current_revision_id"] != t["current_revision_id"]
+    assert (await http.post(url + "/apply", json=confirmed)).status_code == 409
+    assert len(FakeBinder.created) == 2
+
+
+async def test_existing_benchmark_binding_rechecks_identity_without_import(stack, monkeypatch):
+    http, _, _ = stack
+    await _open_track(http)
+    url = "/api/v1/hub/tracks/qwen-a100/changes"
+    body = {"benchmark": {"mode": "bind", "bind_benchmark_slug": "other"}}
+    first = (await http.post(url + "/preview", json=body)).json()
+    assert not first["new_benchmark"] and first["fresh_measurement"]
+    assert first["benchmark"]["to_slug"] == "other"
+    monkeypatch.setattr(
+        FakeBinder, "bind_existing",
+        lambda self, slug, **kw: Binding(21, slug, "h2", True, "active", False),
+    )
+    resp = await http.post(url + "/apply", json={**body, "preview_id": first["preview_id"]})
+    assert resp.status_code == 409, resp.text
+    fresh = (await http.post(url + "/preview", json=body)).json()
+    resp = await http.post(url + "/apply", json={**body, "preview_id": fresh["preview_id"]})
+    assert resp.status_code == 200, resp.text
+    saved = resp.json()["track"]
+    assert saved["benchmark_slug"] == "other" and not saved["benchmark_managed"]
+    assert saved["benchmark_config_hash"] == "h2"
+    assert len(FakeBinder.created) == 1
+
+
+def test_track_summary_reports_sweep_speed_per_slot(monkeypatch):
+    key = "perf_guidellm_sweep.request_output_tps"
+    display = {key: {"ref": {"id": "output_token_rate_per_slot"}}}
+    monkeypatch.setattr(BaselineTrack, "metric_displays", property(lambda self: display))
+    track = BaselineTrack(slo={"min_request_output_tps": 1})
+    assert "1 tok/s per concurrency slot" in track.gate_description()
+    display["bfcl_v4.request_output_tps"] = {"ref": {"id": "request_output_token_rate"}}
+    assert "per module definition" in track.gate_description()
+    del display[key]
+    assert "per request" in track.gate_description()

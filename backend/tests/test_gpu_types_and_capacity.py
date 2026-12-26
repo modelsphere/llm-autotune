@@ -9,7 +9,7 @@ type from the cluster), and the run's actual-card snapshot.
 import pytest
 
 from app.control.launch.base import MachineInfo
-from app.hardware import GPU_TYPES, coerce_gpu_type, normalize_gpu_type
+from app.hardware import GPU_TYPES, coerce_gpu_type, hardware_tags, normalize_gpu_type
 from app.schemas.core import BaselineIn, MachineCreate
 from tests.test_k8s_driver import FakeK8sApi, _clone, _driver, _spec
 
@@ -34,6 +34,11 @@ def _node(name: str, product: str | None, gpus: int) -> dict:
         ("NVIDIA-A100-SXM4-80GB", "A100"),
         ("A100-SXM4-80GB", "A100"),  # legacy hand-typed value
         ("NVIDIA-H800", "H800"),
+        ("NVIDIA-GeForce-RTX-3090", "RTX3090"),
+        ("RTX 3090", "RTX3090"),
+        ("NVIDIA-GeForce-RTX-3090-Ti", ""),
+        ("RTX3090 TI", ""),
+        ("RTX30900", ""),
         ("nvidia-h100", "H100"),  # case-insensitive
         ("NVIDIA-B300", "B300"),
         ("NVIDIA H200 80GB", "H200"),  # space separator, not "H20"
@@ -44,6 +49,12 @@ def _node(name: str, product: str | None, gpus: int) -> dict:
 )
 def test_normalize_maps_products_and_legacy_strings_to_canonical(raw, expected):
     assert normalize_gpu_type(raw) == expected
+
+
+def test_3090_cluster_and_track_use_the_same_card_type():
+    card = coerce_gpu_type("NVIDIA-GeForce-RTX-3090")
+    assert card == coerce_gpu_type("RTX3090")
+    assert hardware_tags(card) == {"nvidia", "ampere"}
 
 
 def test_h200_and_h20_do_not_bleed_into_each_other():

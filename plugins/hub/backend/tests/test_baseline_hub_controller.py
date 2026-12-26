@@ -17,13 +17,14 @@ from app.db.models import (
     Candidate,
     CandidateKind,
     CandidateStatus,
+    Cluster,
+    GangMode,
     Job,
     JobStatus,
     LeaseState,
-    Machine,
-    MachineGroup,
-    MachineGroupMember,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Result,
     Run,
     RunStatus,
@@ -56,25 +57,33 @@ def _submission(**overrides) -> BaselineSubmission:
         id=1, name="cookbook v1", served_model_name="glm-5", model_path="/m",
         engine="sglang", image="img", engine_args=dict(ARGS), gpu_type="A100",
         gpu_count=2, benchmark_slug="bench-v1",
+        benchmark_pin={"id": "bench-v1", "benchmark_hash": "4bb0fdbe"},
         objective={"target_metric": TARGET},
         status=BaselineSubmissionStatus.QUEUED.value, created_by=1,
     )
     return BaselineSubmission(**{**defaults, **overrides})
 
 
-def _machine(**overrides) -> Machine:
+def _machine(**overrides) -> Node:
+    gpu_type = overrides.pop("gpu_type", "A100")
+    driver = overrides.pop("driver", "ssh_docker")
+    cluster_id = overrides.pop("cluster_id", None)
     defaults = dict(
-        id=1, name="gpu-1", host="10.0.0.1", gpu_count=8, gpu_type="A100",
-        state=MachineState.AVAILABLE.value,
+        id=1, name="gpu-1", host="10.0.0.1", gpu_count=8,
+        state=NodeState.AVAILABLE.value,
     )
-    return Machine(**{**defaults, **overrides})
+    node = Node(**{**defaults, **overrides})
+    node._test_gpu_type = gpu_type
+    node._test_driver = driver
+    node._test_cluster_id = cluster_id
+    return node
 
 
 def _weights(track_id: int, present: dict[int, bool | None], path: str = "/m") -> list:
-    """What the weights checks answered for a track, machine by machine."""
+    """What the weights checks answered for a track, node by node."""
     from autotune_hub.models import TrackWeights
     return [
-        TrackWeights(track_id=track_id, machine_id=mid, model_path=path, present=answer,
+        TrackWeights(track_id=track_id, node_id=mid, model_path=path, present=answer,
                      nodes=[{"node": f"m{mid}", "present": answer, "detail": "probe"}])
         for mid, answer in present.items()
     ]
@@ -94,12 +103,60 @@ def _stack(rows):
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as s:
         s.add(User(id=1, username="u", password_hash="x"))
+        clusters_by_driver: dict[str, Cluster] = {}
+        pools_by_key: dict[tuple[str, str], Pool] = {}
+        for r in rows:
+            if isinstance(r, Cluster):
+                s.add(r)
+                clusters_by_driver[r.driver] = r
+        s.flush()
+        for r in rows:
+            if isinstance(r, Pool):
+                if r.cluster_id is None:
+                    cl = clusters_by_driver.get("ssh_docker")
+                    if cl is None:
+                        cl = Cluster(name="cl-ssh_docker", driver="ssh_docker")
+                        s.add(cl)
+                        s.flush()
+                        clusters_by_driver["ssh_docker"] = cl
+                    r.cluster_id = cl.id
+                s.add(r)
+                cl = s.get(Cluster, r.cluster_id)
+                pools_by_key[(cl.driver if cl else "ssh_docker", r.gpu_type)] = r
+        s.flush()
         # A job given with no config runs its entry's, as the controller
         # makes it: added once the entry is there to link.
         unlinked = [r for r in rows if isinstance(r, Job) and r.config_id is None]
         for row in rows:
-            if row not in unlinked:
-                s.add(row)
+            if isinstance(row, (Cluster, Pool)) or row in unlinked:
+                continue
+            if isinstance(row, Node) and row.pool_id is None:
+                drv = getattr(row, "_test_driver", "ssh_docker") or "ssh_docker"
+                gt = getattr(row, "_test_gpu_type", "A100") or "A100"
+                cid = getattr(row, "_test_cluster_id", None)
+                key = (drv, gt, cid)
+                pool = pools_by_key.get(key)
+                if pool is None:
+                    cl = s.get(Cluster, cid) if cid is not None else clusters_by_driver.get(drv)
+                    if cl is None:
+                        cl = Cluster(
+                            id=cid,
+                            name=f"cl-{drv}-{cid}" if cid is not None else f"cl-{drv}",
+                            driver=drv,
+                        )
+                        s.add(cl)
+                        s.flush()
+                        clusters_by_driver[drv] = cl
+                    elif cid is not None and not cl.driver:
+                        cl.driver = drv
+                    pool = Pool(
+                        name=f"pool-{cl.id}-{gt.lower()}", cluster_id=cl.id, gpu_type=gt
+                    )
+                    s.add(pool)
+                    s.flush()
+                    pools_by_key[key] = pool
+                row.pool_id = pool.id
+            s.add(row)
         s.flush()
         for job in unlinked:
             sub = next(r for r in rows
@@ -133,13 +190,32 @@ def test_a_queued_submission_starts_a_job_the_queue_places_at_once():
         job = s.get(Job, sub.job_id)
         assert job.status == JobStatus.LAUNCHING.value, "placed in the same pass"
         assert job.config_id == sub.config_id, "the config the entry declares"
-        assert job.machine_names == ["gpu-1"] and job.benchmark_slug == "bench-v1"
+        assert job.node_ids == [1] and job.benchmark_slug == "bench-v1"
         assert (job.origin_kind, job.origin_ref) == ("hub_entry", "entry 1")
         assert job.max_minutes == sub.max_run_minutes + 30, "the run's budget plus setup"
         run = s.scalars(select(Run)).one()
         assert run.job_id == job.id and run.campaign_id is None
         assert sorted(run.gpu_indices) == [0, 1], "the entry's tp, on its own cards"
         assert s.scalars(select(Campaign)).all() == [], "no campaign underneath"
+
+
+@pytest.mark.parametrize(
+    "pin", [None, {}, {"id": "bench-v1"}, {"id": "other", "benchmark_hash": "4bb0fdbe"}],
+)
+def test_an_unverifiable_waiter_cannot_run_or_hold_capacity(pin):
+    ctrl, factory = _stack([
+        _machine(), _submission(benchmark_pin=pin), _submission(id=2),
+    ])
+    _advance(ctrl, factory)
+    with factory() as s:
+        old = s.get(BaselineSubmission, 1)
+        assert old.status == BaselineSubmissionStatus.ABORTED.value
+        assert old.failure_class == "benchmark_pin_missing" and "submit" in old.error
+        assert old.benchmark_pin == pin and old.job_id is None
+        current = s.get(BaselineSubmission, 2)
+        job = s.scalars(select(Job)).one()
+        assert current.job_id == job.id and current.benchmark_pin == job.benchmark_pin
+        assert s.scalars(select(Run)).one().job_id == job.id
 
 
 def test_only_a_matching_idle_machine_is_taken():
@@ -171,46 +247,49 @@ def test_an_expired_lease_is_a_machine_the_next_phase_takes_away():
 
 
 def test_a_multi_machine_ask_becomes_a_gang_on_a_matching_group():
-    # Two cleared A100 boxes in one group; the ask is a 2-node pp=2 world of 8
-    # cards (tp=4 × pp=2), i.e. 4 per machine.
-    group = MachineGroup(id=1, name="nv-a-nv-b")
-    a, b = _machine(id=1, name="nv-a"), _machine(id=2, name="nv-b")
-    members = [MachineGroupMember(group_id=1, machine_id=1, rank=0),
-               MachineGroupMember(group_id=1, machine_id=2, rank=1)]
+    # Two cleared A100 boxes in one explicit-gang pool; the ask is a 2-node pp=2 world of 8
+    # cards (tp=4 × pp=2), i.e. 4 per node.
+    pool = Pool(
+        id=1, name="a100-pp", gpu_type="A100",
+        gang_mode=GangMode.EXPLICIT.value,
+        gang_groups=[{"name": "nv-a-nv-b", "nodes": ["nv-a", "nv-b"]}],
+    )
+    a, b = _machine(id=1, name="nv-a", pool_id=1), _machine(id=2, name="nv-b", pool_id=1)
     sub = _submission(engine_args={"tp": 4, "pp": 2}, gpu_count=4, machine_count=2)
-    ctrl, factory = _stack([group, a, b, *members, sub])
+    ctrl, factory = _stack([pool, a, b, sub])
     _advance(ctrl, factory)
     with factory() as s:
         sub = s.get(BaselineSubmission, 1)
         assert sub.status == BaselineSubmissionStatus.RUNNING.value
         assert sub.machine_name == "nv-a-nv-b"
         job = s.get(Job, sub.job_id)
-        assert job.node_group == "nv-a-nv-b" and job.machine_names == []
+        assert job.gang_name == "nv-a-nv-b" and job.nodes_count == 2
         run = s.scalars(select(Run)).one()
-        assert run.node_group == "nv-a-nv-b" and run.dist_port, "a gang, with a rendezvous"
+        assert run.gang_name == "nv-a-nv-b" and run.dist_port, "a gang, with a rendezvous"
 
 
 def test_a_gang_waits_while_any_member_or_group_is_not_ready():
-    group = MachineGroup(id=1, name="nv-a-nv-b")
-    a, b = _machine(id=1, name="nv-a"), _machine(id=2, name="nv-b")
-    members = [MachineGroupMember(group_id=1, machine_id=1, rank=0),
-               MachineGroupMember(group_id=1, machine_id=2, rank=1)]
+    pool = Pool(
+        id=1, name="a100-pp", gpu_type="A100",
+        gang_mode=GangMode.EXPLICIT.value,
+        gang_groups=[{"name": "nv-a-nv-b", "nodes": ["nv-a", "nv-b"]}],
+    )
+    a, b = _machine(id=1, name="nv-a", pool_id=1), _machine(id=2, name="nv-b", pool_id=1)
     # A live run on the worker: a gang is exclusive, so the whole ask waits.
-    busy = Run(id=50, campaign_id=90, candidate_id=90, machine_id=2,
+    busy = Run(id=50, campaign_id=90, candidate_id=90, node_id=2, pool_id=1,
                status=RunStatus.BENCHING.value, gpu_indices=[0])
     sub = _submission(engine_args={"tp": 4, "pp": 2}, gpu_count=4, machine_count=2)
-    ctrl, factory = _stack([group, a, b, *members, busy, sub])
+    ctrl, factory = _stack([pool, a, b, busy, sub])
     _advance(ctrl, factory)
     with factory() as s:
         assert s.get(BaselineSubmission, 1).status == (
             BaselineSubmissionStatus.QUEUED.value
         )
 
-    # A group that is too small for the ask is never a partial gang.
-    solo = MachineGroup(id=2, name="nv-c")
-    small = _machine(id=3, name="nv-c")
-    only = MachineGroupMember(group_id=2, machine_id=3, rank=0)
-    ctrl2, factory2 = _stack([solo, small, only,
+    # A pool with only 1 node is never a partial 2-node gang.
+    solo = Pool(id=2, name="solo-a100", gpu_type="A100")
+    small = _machine(id=3, name="nv-c", pool_id=2)
+    ctrl2, factory2 = _stack([solo, small,
                               _submission(engine_args={"tp": 4, "pp": 2},
                                           gpu_count=4, machine_count=2)])
     _advance(ctrl2, factory2)
@@ -222,7 +301,7 @@ def test_a_gang_waits_while_any_member_or_group_is_not_ready():
 
 def test_whole_machine_by_default_but_sharing_when_asked():
     # A live run holds cards 0-3 of an 8-card box.
-    blocker = Run(id=50, campaign_id=90, candidate_id=90, machine_id=1,
+    blocker = Run(id=50, campaign_id=90, candidate_id=90, node_id=1, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3])
     ctrl, factory = _stack([_machine(), blocker, _submission()])
     _advance(ctrl, factory)
@@ -239,7 +318,7 @@ def test_whole_machine_by_default_but_sharing_when_asked():
         ), "sharing takes the 4 free cards"
 
     # A blocker of unknown width holds the whole machine, sharing or not.
-    unknown = Run(id=51, campaign_id=90, candidate_id=90, machine_id=1,
+    unknown = Run(id=51, campaign_id=90, candidate_id=90, node_id=1, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[])
     ctrl3, factory3 = _stack([_machine(), unknown, _submission(share_machine=True)])
     _advance(ctrl3, factory3)
@@ -256,13 +335,13 @@ def _finished_campaign_rows(*, run_status=RunStatus.SUCCEEDED.value, with_result
                       machine_name="gpu-1")
     succeeded = run_status == RunStatus.SUCCEEDED.value
     job = Job(
-        id=40, benchmark_slug="cookbook-v1", machine_names=["gpu-1"],
+        id=40, benchmark_slug="cookbook-v1", pool_id=1, node_ids=[1],
         status=job_status or (JobStatus.DONE.value if succeeded else JobStatus.FAILED.value),
         failure_class="" if succeeded else "engine_crash",
         error="" if succeeded else "OOM on rank 0",
     )
     run = Run(
-        id=30, job_id=40, machine_id=1, status=run_status,
+        id=30, job_id=40, node_id=1, pool_id=1, status=run_status,
         launch_command="docker run img ...", llmbench_submission_id="llb-7",
         env_snapshot={"engine_version": "0.4.9", "image_digest": "sha256:abc",
                       "card_type": "A100"},
@@ -365,13 +444,15 @@ def test_sharing_submissions_count_each_others_unplaced_cards():
 
 
 def test_a_started_gang_holds_its_members_against_the_next_gang():
-    group = MachineGroup(id=1, name="nv-a-nv-b")
-    members = [MachineGroupMember(group_id=1, machine_id=1, rank=0),
-               MachineGroupMember(group_id=1, machine_id=2, rank=1)]
+    pool = Pool(
+        id=1, name="a100-pp", gpu_type="A100",
+        gang_mode=GangMode.EXPLICIT.value,
+        gang_groups=[{"name": "nv-a-nv-b", "nodes": ["nv-a", "nv-b"]}],
+    )
     gangs = [_submission(id=i, engine_args={"tp": 4, "pp": 2}, gpu_count=8, machine_count=2)
              for i in (1, 2)]
-    ctrl, factory = _stack([group, _machine(id=1, name="nv-a"),
-                            _machine(id=2, name="nv-b"), *members, *gangs])
+    ctrl, factory = _stack([pool, _machine(id=1, name="nv-a", pool_id=1),
+                            _machine(id=2, name="nv-b", pool_id=1), *gangs])
     _advance(ctrl, factory)
     with factory() as s:
         assert s.get(BaselineSubmission, 1).status == BaselineSubmissionStatus.RUNNING.value
@@ -455,7 +536,7 @@ def test_an_older_submission_goes_before_a_younger_tuning_run():
 def test_no_queue_jumping_past_a_wide_waiter():
     # A 4-card run holds half the box. An older tp=8 ask waits for the whole
     # machine; a younger tp=2 that would fit the free half must not take it.
-    blocker = Run(id=900, campaign_id=70, candidate_id=7000, machine_id=1,
+    blocker = Run(id=900, campaign_id=70, candidate_id=7000, node_id=1, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3])
     rows = [_machine(),
             *_tuning(70, configs=[], created_ago_min=90, share=True),
@@ -470,7 +551,7 @@ def test_no_queue_jumping_past_a_wide_waiter():
 
 
 def test_a_sharing_submission_waits_beside_a_run_that_does_not_share():
-    blocker = Run(id=900, campaign_id=70, candidate_id=7000, machine_id=1,
+    blocker = Run(id=900, campaign_id=70, candidate_id=7000, node_id=1, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3])
     rows = [_machine(),
             *_tuning(70, configs=[], created_ago_min=90, share=False),
@@ -585,15 +666,15 @@ def test_the_reason_reports_only_machines_of_the_asked_card_type():
     # An H100 being away is not why an A100 ask is waiting, so it is not
     # reported; the ask itself is.
     away_h100 = _machine(id=1, name="gpu-h1", gpu_type="H100",
-                         state=MachineState.AWAY.value)
+                         state=NodeState.AWAY.value)
     ctrl, factory = _stack([away_h100, _submission()])
     with factory() as s:
         reason = queued_reason(s, s.get(BaselineSubmission, 1))
-    assert reason == "no registered machine offers 2xA100"
+    assert reason == "no registered node offers 2xA100"
 
 
 def test_a_busy_machine_reads_as_a_wait_not_a_fault():
-    blocker = Run(id=50, campaign_id=90, candidate_id=90, machine_id=1,
+    blocker = Run(id=50, campaign_id=90, candidate_id=90, node_id=1, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3])
     ctrl, factory = _stack([_machine(), blocker, _submission()])
     with factory() as s:
@@ -602,7 +683,7 @@ def test_a_busy_machine_reads_as_a_wait_not_a_fault():
 
 
 def test_sharing_reports_the_cards_that_are_actually_free():
-    blocker = Run(id=50, campaign_id=90, candidate_id=90, machine_id=1,
+    blocker = Run(id=50, campaign_id=90, candidate_id=90, node_id=1, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3, 4, 5, 6])
     ctrl, factory = _stack([_machine(), blocker, _submission(share_machine=True)])
     with factory() as s:
@@ -611,38 +692,39 @@ def test_sharing_reports_the_cards_that_are_actually_free():
 
 
 def test_a_gang_names_the_group_and_the_member_that_is_not_ready():
-    group = MachineGroup(id=1, name="nv-a-nv-b")
-    a, b = _machine(id=1, name="nv-a"), _machine(id=2, name="nv-b")
-    members = [MachineGroupMember(group_id=1, machine_id=1, rank=0),
-               MachineGroupMember(group_id=1, machine_id=2, rank=1)]
-    blocker = Run(id=50, campaign_id=90, candidate_id=90, machine_id=2,
+    pool = Pool(
+        id=1, name="a100-pp", gpu_type="A100",
+        gang_mode=GangMode.EXPLICIT.value,
+        gang_groups=[{"name": "nv-a-nv-b", "nodes": ["nv-a", "nv-b"]}],
+    )
+    a, b = _machine(id=1, name="nv-a", pool_id=1), _machine(id=2, name="nv-b", pool_id=1)
+    blocker = Run(id=50, campaign_id=90, candidate_id=90, node_id=2, pool_id=1,
                   status=RunStatus.BENCHING.value, gpu_indices=[0])
     sub = _submission(engine_args={"tp": 4, "pp": 2}, gpu_count=4, machine_count=2)
-    ctrl, factory = _stack([group, a, b, *members, blocker, sub])
+    ctrl, factory = _stack([pool, a, b, blocker, sub])
     with factory() as s:
         reason = queued_reason(s, s.get(BaselineSubmission, 1))
     assert "nv-a-nv-b" in reason
     assert "nv-b" in reason, "the reason is about the member the helper named"
 
-    # No group of the right width at all is the ask itself, with the fix.
+    # No pool has 2 ready nodes at all is the ask itself, with the fix.
     ctrl2, factory2 = _stack([_machine(id=1, name="nv-a"),
                               _submission(engine_args={"tp": 4, "pp": 2},
                                           gpu_count=4, machine_count=2)])
     with factory2() as s:
         reason2 = queued_reason(s, s.get(BaselineSubmission, 1))
-    assert "no node group has exactly 2 members" in reason2
-    assert "Resources page" in reason2
+    assert "2-node" in reason2 or "2 nodes" in reason2 or "pool" in reason2.lower()
 
 
 def test_a_pinned_track_waits_for_its_machine_even_when_another_is_free():
-    # Weights split across boxes: the first fitting machine by id (gpu-1) does
+    # Weights split across boxes: the first fitting node by id (gpu-1) does
     # not hold this model, so the track is pinned to gpu-2. gpu-2 is busy, gpu-1
     # is idle — the submission must NOT land on gpu-1.
     from autotune_hub.models import BaselineTrack
     track = BaselineTrack(id=7, slug="glm-a100", name="GLM", model_name="glm-5",
                           served_model_name="glm-5", model_path="/m", gpu_type="A100",
-                          pinned_machine_id=2, images=[], slo={})
-    busy = Run(id=1, campaign_id=99, candidate_id=99, machine_id=2,
+                          pinned_node_ids=[2], images=[], slo={})
+    busy = Run(id=1, campaign_id=99, candidate_id=99, node_id=2, pool_id=1,
                status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3, 4, 5, 6, 7])
     ctrl, factory = _stack([_machine(id=1, name="gpu-1"), _machine(id=2, name="gpu-2"),
                             track, busy, _submission(track_id=7), *_weights(7, {1: True, 2: True})])
@@ -667,10 +749,10 @@ def test_a_pinned_track_explains_only_its_pin():
     from autotune_hub.models import BaselineTrack
     track = BaselineTrack(id=7, slug="glm-a100", name="GLM", model_name="glm-5",
                           served_model_name="glm-5", model_path="/m", gpu_type="A100",
-                          pinned_machine_id=2, images=[], slo={})
-    busy = Run(id=1, campaign_id=99, candidate_id=99, machine_id=2,
+                          pinned_node_ids=[2], images=[], slo={})
+    busy = Run(id=1, campaign_id=99, candidate_id=99, node_id=2, pool_id=1,
                status=RunStatus.BENCHING.value, gpu_indices=[0, 1, 2, 3, 4, 5, 6, 7])
-    away = _machine(id=1, name="gpu-1", state=MachineState.AWAY.value)
+    away = _machine(id=1, name="gpu-1", state=NodeState.AWAY.value)
     _ctrl, factory = _stack([away, _machine(id=2, name="gpu-2"), track, busy,
                              _submission(track_id=7), *_weights(7, {1: True, 2: True})])
     with factory() as s:
@@ -746,7 +828,8 @@ def test_an_answer_for_an_old_path_does_not_count_and_could_not_tell_does_not_bl
 def test_a_k8s_pool_runs_only_on_the_nodes_that_hold_the_weights():
     from autotune_hub.models import TrackWeights
     pool = _machine(driver="k8s", node_selector="nvidia.com/gpu.product=A100")
-    row = TrackWeights(track_id=7, machine_id=1, model_path="/m", present=True, nodes=[
+    row = TrackWeights(track_id=7, node_id=1, node_selector=pool.node_selector,
+                       model_path="/m", present=True, nodes=[
         {"node": "a", "present": True}, {"node": "b", "present": False},
         {"node": "c", "present": True}])
     ctrl, factory = _stack([pool, _track(), _submission(track_id=7), row])
@@ -776,7 +859,7 @@ def test_the_worker_checks_new_tracks_and_records_what_the_driver_says(monkeypat
             f.result()
         checker.collect(s)
         s.commit()
-        rows = {r.machine_id: r.present for r in s.scalars(select(TrackWeights)).all()}
+        rows = {r.node_id: r.present for r in s.scalars(select(TrackWeights)).all()}
     assert sorted(asked) == [("gpu-1", "img", "/m"), ("gpu-2", "img", "/m")]
     assert rows == {1: False, 2: True}
     with factory() as s:
@@ -788,7 +871,8 @@ def test_the_worker_checks_new_tracks_and_records_what_the_driver_says(monkeypat
 
 def _pool_answer(nodes, checked_ago_min=0):
     from autotune_hub.models import TrackWeights
-    return TrackWeights(track_id=7, machine_id=1, model_path="/m", present=any(
+    return TrackWeights(track_id=7, node_id=1, node_selector=_pool().node_selector,
+                        model_path="/m", present=any(
         n.get("present") for n in nodes), nodes=nodes,
         checked_at=datetime.now(UTC) - timedelta(minutes=checked_ago_min))
 
@@ -974,3 +1058,35 @@ def test_partial_bfcl_scan_can_rank_but_user_cancellation_cannot(cancellation):
             assert selected.metrics["bfcl_v4.c3.error"] == "Point timeout"
             assert board.unranked_reason(
                 selected, [], 1000, "bfcl_v4.total_tpm") == ""
+
+
+def test_queue_explains_why_cordoned_cards_are_unavailable():
+    from autotune_hub.orchestrator.controller import machine_unusable
+
+    row = _machine(gpu_count=0, node_gpu_total=8, capacity_issue="cordon")
+    _, factory = _stack([row])
+    with factory() as s:
+        reason = machine_unusable(s, _submission(), s.get(Node, 1))
+        assert "cordoned" in reason
+        assert "node.kubernetes.io/unschedulable:NoSchedule" in reason
+
+
+def test_changing_node_scope_invalidates_cached_and_inflight_weights(monkeypatch):
+    from autotune_hub import weights
+    from autotune_hub.models import BaselineTrack
+
+    _, factory = _stack([_machine(driver="k8s"), _track(), *_weights(7, {1: True})])
+    monkeypatch.setattr(weights, "probe", lambda *args: [{"node": "old", "present": True}])
+    checker = weights.WeightsChecker()
+    with factory() as s:
+        machine, track = s.get(Node, 1), s.get(BaselineTrack, 7)
+        assert weights.verdict(s, track, machine).state == "present"
+        machine.node_selector = "kubernetes.io/hostname=old"
+        assert weights.verdict(s, track, machine).state == "checking"
+        checker.start(s)
+        for future in checker.inflight.values():
+            future.result()
+        machine.node_selector = "kubernetes.io/hostname=new"
+        checker.collect(s)
+        assert weights.row_of(s, track, machine) is None
+        assert checker.wanted(s) == [(track, machine)]

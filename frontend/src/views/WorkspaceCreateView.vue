@@ -12,7 +12,10 @@ interface AgentKind {
   description?: string
 }
 
-interface MachineOption {
+interface NodeOption {
+  id: number
+  pool_id: number
+  pool_name: string
   name: string
   gpu_type?: string
   gpu_count?: number
@@ -33,8 +36,13 @@ const submitMode = ref<'auto' | 'approve' | 'off'>('approve')
 const winners = ref(1)
 const notes = ref('')
 
-const selectedMachines = ref<string[]>([])
-const cardsPerMachine = ref(2)
+const selectedNodes = ref<number[]>([])
+const poolId = ref<number>()
+const nodesCount = ref(1)
+const maxGpus = ref<number>()
+const gangName = ref('')
+const pin = ref<{pool_id: number | null, node_ids: number[], gpu_type: string}>()
+const cardsPerNode = ref(2)
 const hours = ref(4)
 const maxDeployments = ref(2)
 const llmTokensM = ref<number | null>(50)
@@ -42,7 +50,13 @@ const agentKind = ref('tuning-agent')
 
 // Reference lists & track prefill
 const agents = ref<AgentKind[]>([])
-const machines = ref<MachineOption[]>([])
+const nodes = ref<NodeOption[]>([])
+const eligible = computed(() => nodes.value.filter(n =>
+  (!pin.value?.gpu_type || pin.value.gpu_type === n.gpu_type)
+  && (!pin.value?.pool_id || pin.value.pool_id === n.pool_id)
+  && (!pin.value?.node_ids.length || pin.value.node_ids.includes(n.id))))
+const pools = computed(() => [...new Map(eligible.value.map(n => [n.pool_id, n])).values()])
+const candidates = computed(() => eligible.value.filter(n => n.pool_id === poolId.value))
 const warnings = ref<string[]>([])
 const draftBase = ref<Record<string, any> | null>(null)
 const loadingDraft = ref(false)
@@ -77,10 +91,15 @@ function buildPayload(): Record<string, any> {
     search.notes = notes.value.trim()
   }
 
-  const count = Math.max(1, Number(cardsPerMachine.value) || 1)
-  const cards = selectedMachines.value.map((m) => ({ machine: m, count }))
+  const count = Math.max(1, Number(cardsPerNode.value) || 1)
   const grant: Record<string, any> = {
-    cards,
+    ...(poolId.value ? { pool_id: poolId.value, node_ids: selectedNodes.value } : {
+      candidate_pool_ids: pools.value.map(p => p.pool_id),
+    }),
+    nodes_count: nodesCount.value,
+    max_gpus: maxGpus.value || undefined,
+    gang_name: nodesCount.value > 1 ? gangName.value.trim() : '',
+    cards_per_node: count,
     hours: Number(hours.value) || 1,
     max_deployments: Math.max(1, Number(maxDeployments.value) || 1),
   }
@@ -112,7 +131,7 @@ function syncJson() {
 }
 
 watch(
-  [name, trackSlug, targetId, startConfig, submitMode, winners, notes, selectedMachines, cardsPerMachine, hours, maxDeployments, llmTokensM, agentKind],
+  [name, trackSlug, targetId, startConfig, submitMode, winners, notes, poolId, selectedNodes, nodesCount, maxGpus, gangName, cardsPerNode, hours, maxDeployments, llmTokensM, agentKind],
   syncJson,
   { deep: true },
 )
@@ -134,6 +153,9 @@ async function loadTrackDraft(slug: string) {
     const { data } = await api.get(`/v1/hub/tracks/${encodeURIComponent(slug)}/workspace`)
     const ws = data?.workspace ?? {}
     draftBase.value = ws
+    pin.value = data.placement
+    poolId.value = pin.value?.pool_id ?? undefined
+    selectedNodes.value = [...(pin.value?.node_ids || [])]
     trackSlug.value = ws?.target?.track || slug
     name.value = `tune ${trackSlug.value}`
     if (ws?.search?.start?.config) {
@@ -193,16 +215,13 @@ onMounted(async () => {
         }
       })
       .catch(() => { agents.value = [] }),
-    api.get('/machines')
+    api.get('/v1/nodes')
       .then(({ data }) => {
         const list = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : []
-        machines.value = list.map((m: any) => ({
-          name: String(m.name ?? m.machine_name ?? ''),
-          gpu_type: m.gpu_type,
-          gpu_count: m.gpu_count,
-        })).filter((m: MachineOption) => m.name)
+        nodes.value = list
+        if (pools.value.length === 1) poolId.value = pools.value[0].pool_id
       })
-      .catch(() => { machines.value = [] }),
+      .catch(() => { nodes.value = [] }),
   ])
 
   if (trackParam.value) {
@@ -277,27 +296,33 @@ onMounted(async () => {
         <el-card shadow="never" class="mb">
           <template #header><strong>{{ t('workspaces.sectionGrant') }}</strong></template>
           <el-form label-position="top">
-            <el-form-item :label="t('workspaces.machines')">
-              <el-select
-                v-model="selectedMachines"
-                multiple
-                filterable
-                allow-create
-                default-first-option
-                :placeholder="t('workspaces.machinesPlaceholder')"
-                style="width: 100%"
-              >
-                <el-option
-                  v-for="m in machines"
-                  :key="m.name"
-                  :value="m.name"
-                  :label="m.gpu_type ? `${m.name} (${m.gpu_count ?? '?'}x ${m.gpu_type})` : m.name"
-                />
+            <el-form-item :label="t('workspaces.pool')">
+              <el-select v-model="poolId" filterable :disabled="!!pin?.pool_id"
+                :clearable="!!pin?.gpu_type" :placeholder="t('workspaces.selectPool')"
+                @change="selectedNodes = []; gangName = ''">
+                <el-option v-for="p in pools" :key="p.pool_id" :value="p.pool_id"
+                  :label="p.pool_name + ' · ' + p.gpu_type" />
+              </el-select>
+            </el-form-item>
+            <el-form-item :label="t('workspaces.candidates')">
+              <el-select v-model="selectedNodes" multiple filterable clearable :disabled="!poolId"
+                :placeholder="t('workspaces.machinesPlaceholder')" style="width: 100%">
+                <el-option v-for="m in candidates" :key="m.id" :value="m.id"
+                  :label="m.name + ' (' + m.gpu_count + ' × ' + m.gpu_type + ')'" />
               </el-select>
             </el-form-item>
             <div class="row">
-              <el-form-item :label="t('workspaces.cardsPerMachine')" class="num">
-                <el-input v-model.number="cardsPerMachine" type="number" min="1" max="64" step="1" />
+              <el-form-item :label="t('workspaces.nodesCount')" class="num">
+                <el-input-number v-model="nodesCount" :min="1" :precision="0" />
+              </el-form-item>
+              <el-form-item :label="t('workspaces.maxGpus')" class="num">
+                <el-input-number v-model="maxGpus" :min="1" :precision="0" />
+              </el-form-item>
+              <el-form-item v-if="nodesCount > 1 && poolId" :label="t('workspaces.gangName')">
+                <el-input v-model="gangName" clearable />
+              </el-form-item>
+              <el-form-item :label="t('workspaces.cardsPerNode')" class="num">
+                <el-input v-model.number="cardsPerNode" type="number" min="1" max="64" step="1" />
               </el-form-item>
               <el-form-item :label="t('workspaces.hours')" class="num">
                 <el-input v-model.number="hours" type="number" min="0.1" step="any" />

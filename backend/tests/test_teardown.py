@@ -16,13 +16,14 @@ from app.control.orchestrator.supervisor import Supervisor
 from app.db.base import Base
 from app.db.models import (
     Job,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunKind,
     RunStatus,
     User,
 )
+from tests.resources import resource_pool
 from tests.test_supervisor import FakeDriver, PassEvaluator, make_supervisor
 
 
@@ -75,7 +76,7 @@ def test_a_lingering_container_holds_its_machine_until_the_janitor_confirms_it_g
     with factory() as session:
         run = session.scalars(select(Run)).first()
         assert run.teardown_pending is True
-        assert session.get(Machine, 1).state == MachineState.RESERVED.value
+        assert session.get(Node, 1).state == NodeState.RESERVED.value
     assert sup.driver.torn_down == []  # only the (ignored) SIGTERM so far
 
     # Once the graceful grace elapses the janitor forces the removal...
@@ -88,7 +89,7 @@ def test_a_lingering_container_holds_its_machine_until_the_janitor_confirms_it_g
     with factory() as session:
         run = session.scalars(select(Run)).first()
         assert run.teardown_pending is False
-        assert session.get(Machine, 1).state == MachineState.AVAILABLE.value
+        assert session.get(Node, 1).state == NodeState.AVAILABLE.value
 
 
 def test_a_container_that_never_dies_quarantines_the_machine():
@@ -103,13 +104,13 @@ def test_a_container_that_never_dies_quarantines_the_machine():
     sup.tick()
 
     with factory() as session:
-        machine = session.get(Machine, 1)
+        machine = session.get(Node, 1)
         assert machine.needs_attention is True
         assert "would not tear down" in machine.attention_reason
         run = session.scalars(select(Run)).first()
         assert run.teardown_pending is False  # stopped retrying
         # A quarantined machine is no longer offered to scheduling.
-        assert sup._job_machines(session, session.get(Job, 1)) == []
+        assert sup._job_nodes(session, session.get(Job, 1)) == []
 
 
 def _occupancy_env():
@@ -125,16 +126,16 @@ def _occupancy_env():
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
         session.add(
-            Machine(
+            Node(pool=resource_pool(),
                 id=1, name="gpu-01", host="10.0.0.1", gpu_count=4,
-                state=MachineState.RESERVED.value,
+                state=NodeState.RESERVED.value,
             )
         )
         # The dying run: terminal, but its container is not confirmed gone, so
         # it still owns cards 0 and 1.
         session.add(
             Run(
-                id=1, machine_id=1,
+                id=1, node_id=1,
                 kind=RunKind.EXPERIMENT.value, status=RunStatus.SUCCEEDED.value,
                 gpu_indices=[0, 1], service_port=28200,
                 container_name="autotune-run-1", teardown_pending=True,
@@ -146,7 +147,7 @@ def _occupancy_env():
                              engine_args={"tp_size": 2})
         config = ledger_configs.record(session, recipe, {}, model="m", origin_kind="recipe")
         job_book.create_job(
-            session, config=config, benchmark_slug="bench", machine_names=["gpu-01"],
+            session, config=config, benchmark_slug="bench", node_ids=[1],
             model_path="/m", actor="u", origin_kind="api", share_machine=True,
         )
         session.commit()

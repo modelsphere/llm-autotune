@@ -20,7 +20,7 @@ import pytest
 import pytest_asyncio
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Campaign, Candidate, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, Cluster, Node, Pool, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics
 from app.main import app
 from app.plugin_api import RunOverlay
@@ -107,7 +107,13 @@ async def stack():
     app.dependency_overrides[get_async_session] = _session
     async with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="node-5", host="10.0.0.5", gpu_type="H800", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        s.add(cl)
+        await s.flush()
+        pool = Pool(id=1, name="pool-h800", cluster_id=cl.id, gpu_type="H800")
+        s.add(pool)
+        await s.flush()
+        s.add(Node(id=1, name="node-5", pool_id=pool.id, host="10.0.0.5", gpu_count=8))
         for cid in (1, 2):
             s.add(Campaign(
                 id=cid, owner_id=1, name=f"c{cid}", engine="sglang", image=IMAGE,
@@ -129,7 +135,7 @@ async def _seed(factory, rid: int, campaign: int, args: dict, base: float, *,
     async with factory() as s:
         s.add(Candidate(id=rid, campaign_id=campaign, config=args, config_hash=f"h{rid}",
                         is_baseline=rid in (101, 201)))
-        s.add(Run(id=rid, campaign_id=campaign, candidate_id=rid, machine_id=1,
+        s.add(Run(id=rid, campaign_id=campaign, candidate_id=rid, node_id=1, pool_id=1,
                   status="succeeded", gpu_indices=[0, 1, 2, 3], service_port=28200,
                   launch_command=f"docker run {IMAGE}",
                   env_snapshot={"card_type": "H800", "gpu_name": "NVIDIA H800"}))

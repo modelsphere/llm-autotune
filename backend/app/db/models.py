@@ -33,12 +33,20 @@ JsonCol = JSON().with_variant(JSONB(), "postgresql")
 class UserRole(StrEnum):
     ADMIN = "admin"
     USER = "user"
+    CONTESTANT = "contestant"
 
 
-class MachineState(StrEnum):
+class NodeState(StrEnum):
     AWAY = "away"            # in production, not ours tonight
     AVAILABLE = "available"  # borrowed to the platform
     RESERVED = "reserved"    # held by a run
+
+
+class GangMode(StrEnum):
+    """How multi-node / pipeline-parallel (PP) gangs are formed within a Pool."""
+
+    DYNAMIC = "dynamic"    # any N idle nodes in the pool may form a gang
+    EXPLICIT = "explicit"  # multi-node runs use declared ordered gang_groups only
 
 
 class LeaseState(StrEnum):
@@ -282,6 +290,9 @@ class Cluster(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(64), unique=True)
+    # Deployment substrate for every pool & node in this cluster:
+    # "k8s" (Kubernetes cluster) or "ssh_docker" (bare-metal SSH hosts).
+    driver: Mapped[str] = mapped_column(String(24), default="k8s", server_default="k8s")
     notes: Mapped[str] = mapped_column(Text, default="")
     # "client" (the Python client; the normal path), "kubectl", or "unavailable".
     api_mode: Mapped[str] = mapped_column(String(16), default="client")
@@ -363,92 +374,111 @@ class Cluster(Base):
         DateTime(timezone=True), server_default=func.now()
     )
 
+    pools: Mapped[list["Pool"]] = relationship(back_populates="cluster")
 
-class Machine(Base):
-    __tablename__ = "machines"
+
+class Pool(Base):
+    """A homogeneous, mutually-interconnected compute pool inside one Cluster.
+
+    Strict containment: every Pool belongs to exactly one Cluster (`cluster_id`),
+    and every Node belongs to exactly one Pool (`nodes.pool_id`). A Pool owns
+    homogeneity (`gpu_type`) and multi-node / pipeline-parallel (PP) topology
+    (`gang_mode`, `gang_groups`, `nccl_env`, `dist_port`).
+    """
+
+    __tablename__ = "pools"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    cluster_id: Mapped[int] = mapped_column(
+        ForeignKey("clusters.id"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    gpu_type: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    # Optional K8s label selector fallback for namespace-scoped clusters that
+    # cannot enumerate individual GPU nodes.
+    node_selector: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    # "dynamic": any N idle nodes in this pool may form a gang (preferring any
+    # declared gang_groups first). "explicit": multi-node runs only use declared
+    # ordered topologies in `gang_groups`.
+    gang_mode: Mapped[str] = mapped_column(
+        String(16), default=GangMode.DYNAMIC.value, server_default="dynamic"
+    )
+    # Optional ordered multi-node topologies inside this pool:
+    # [{"name": "rail-a", "nodes": ["h200-01", "h200-02"]}]. Rank 0 = master.
+    gang_groups: Mapped[list] = mapped_column(JsonCol, default=list)
+    # Shared interconnect configuration for multi-node / PP deployments.
+    nccl_env: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    dist_port: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    extra_env: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    extra_volumes: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    cluster: Mapped[Cluster] = relationship(back_populates="pools", lazy="joined")
+    nodes: Mapped[list["Node"]] = relationship(back_populates="pool")
+
+    @property
+    def driver(self) -> str:
+        return (self.cluster.driver if self.cluster is not None else "") or "ssh_docker"
+
+
+class Node(Base):
+    """One physical bare-metal host or one Kubernetes GPU node.
+
+    Strict containment: belongs to exactly one Pool (`pool_id NOT NULL`), and
+    transitively to that Pool's Cluster. `gpu_type`, `driver`, and `cluster_id`
+    are inherited from the owning Pool and Cluster so they can never drift.
+    """
+
+    __tablename__ = "nodes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pool_id: Mapped[int] = mapped_column(
+        ForeignKey("pools.id"), nullable=False, index=True
+    )
     name: Mapped[str] = mapped_column(String(64), unique=True)
-    host: Mapped[str] = mapped_column(String(255))
+    host: Mapped[str] = mapped_column(String(255), default="", server_default="")
     ssh_user: Mapped[str] = mapped_column(String(64), default="root")
     ssh_port: Mapped[int] = mapped_column(Integer, default=22)
     gpu_count: Mapped[int] = mapped_column(Integer, default=8)
-    gpu_type: Mapped[str] = mapped_column(String(64), default="")
-    # Deployment substrate: "ssh_docker" (bare metal we ssh into) or "k8s" (a
-    # slice of the GPU cluster). Empty = the platform default driver. The fleet
-    # is heterogeneous through the k8s migration, so this is per machine rather
-    # than a global setting. See app/control/launch/base.py:MachineInfo.driver.
-    driver: Mapped[str] = mapped_column(String(24), default="")
-    # k8s only: which `clusters` row this slice belongs to. NULL = the platform
-    # default cluster, i.e. today's global AUTOTUNE_K8S_* settings — which is
-    # what every machine registered before clusters existed means, so the
-    # migration rewrites no intent and a single-cluster deployment never notices
-    # this column. Placement (node_selector) is per machine; the cluster is the
-    # apiserver/namespace/workload-kind it is placed in.
-    cluster_id: Mapped[int | None] = mapped_column(
-        ForeignKey("clusters.id"), nullable=True, index=True
-    )
-    # k8s only: constrains which cluster nodes this slice's pods may land on, as
-    # comma-separated `label=value` pairs (e.g. "kubernetes.io/hostname=gpu-a100-1"
-    # or "nvidia.com/gpu.product=NVIDIA-A100-SXM4-80GB"). Empty = the scheduler
-    # is free. This is what makes a k8s "machine" a named node-slice rather than
-    # the whole cluster; weights served as a per-node hostPath live on only some
-    # nodes, so without it the scheduler can place a pod where the model is
-    # absent. Falls back to the global AUTOTUNE_K8S_NODE_SELECTOR when empty.
+    # k8s only: constrains pods pinned to this node (typically kubernetes.io/hostname=<node>).
     node_selector: Mapped[str] = mapped_column(String(512), default="")
-    # -- the interior address -------------------------------------------------
-    #
-    # `host` is the ssh target AND the address LLMBench is given. A multi-node
-    # deployment adds a third use — where the engine listens for its peers — and
-    # on a real box that is often a different NIC (an IB/RoCE rail) from the
-    # management address. Empty = `host`, so every machine registered before
-    # multi-node keeps working with no migration of intent.
+    # Interior inter-node address (IB/RoCE rail) when distinct from `host`.
     data_host: Mapped[str] = mapped_column(String(255), default="")
-    # Interface name for NCCL when the routable IP and the rail differ, rendered
-    # as NCCL_SOCKET_IFNAME. Empty = the engine/driver default.
     nccl_ifname: Mapped[str] = mapped_column(String(64), default="")
-    state: Mapped[str] = mapped_column(String(16), default=MachineState.AWAY.value, index=True)
-    # Quarantine: a machine the platform could not clean (a container that would
-    # not tear down, cards it can no longer account for). Held out of scheduling
-    # until a human clears it, rather than silently reused and colliding with
-    # whatever is still stuck on it. `state` says what the box is doing;
-    # this says "do not trust it is clean".
+    state: Mapped[str] = mapped_column(String(16), default=NodeState.AWAY.value, index=True)
     needs_attention: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     attention_reason: Mapped[str] = mapped_column(Text, default="")
     attention_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     notes: Mapped[str] = mapped_column(Text, default="")
-    # k8s only, read from the cluster (lease, probe, and every few minutes while
-    # leased): how many nodes the selector matches, the most cards any one node
-    # that takes new pods has, and how many are free now after other pods'
-    # requests (None = unknown). For people, and to refuse a launch no node
-    # could hold; never to decide whether a run is running or waiting.
-    node_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # k8s capacity reading (informative, refreshed on probe/lease).
+    node_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     node_gpu_max: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     gpu_free: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Node allocatable before readiness, cordon and quota filters. Display only.
+    node_gpu_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capacity_issue: Mapped[str | None] = mapped_column(String(32), nullable=True)
     capacity_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
-    # -- the lease: who handed this machine over, and until when --------------
-    #
-    # `state` says what the machine is doing; the lease says on whose authority.
-    # They are separate because a machine can be AVAILABLE-and-draining: still
-    # ours, still finishing a run, but promised back and refusing new work.
+    # -- the lease: who handed this node over, and until when -----------------
     lease_state: Mapped[str] = mapped_column(
         String(16), default=LeaseState.NONE.value, index=True
     )
-    # Free-form identity of whoever lent it: an API key's name, or "ui:alice".
     lease_holder: Mapped[str] = mapped_column(String(128), default="")
     lease_note: Mapped[str] = mapped_column(Text, default="")
     leased_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # When we promised it back. Reaching it starts a polite drain on its own,
-    # so a caller that forgets to end the lease still gets the machine returned.
     lease_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lease_end_mode: Mapped[str] = mapped_column(String(16), default="")
-    # The point past which we stop being graceful: live runs are killed even
-    # mid-benchmark. Set from the end request; None means "no hard stop".
     lease_deadline_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -461,80 +491,24 @@ class Machine(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
+    pool: Mapped[Pool] = relationship(back_populates="nodes", lazy="joined")
 
-class MachineGroup(Base):
-    """A named, ordered set of machines that can be deployed as ONE gang.
+    @property
+    def gpu_type(self) -> str:
+        return (self.pool.gpu_type if self.pool is not None else "") or ""
 
-    The multi-node resource: the operator leases N boxes, groups them, and picks
-    a master, once. A campaign then pins the group
-    by name and the platform knows the node count, the rank order and the
-    interior network without re-deciding any of it at launch time.
+    @property
+    def driver(self) -> str:
+        return (self.pool.driver if self.pool is not None else "") or "ssh_docker"
 
-    **A group is a topology, not a reservation.** Membership says which boxes
-    *can* form a gang; it does not take them out of the single-node fleet. A
-    member is occupied only while a gang is actually live on it — see
-    app/control/run_nodes.py:machine_hosts_live_gang — so the same two boxes can
-    run independent single-node work all evening and one 2-node deployment in
-    between. Nothing here is a lock, and there is deliberately no "reserved"
-    column to set and forget.
-    """
+    @property
+    def cluster_id(self) -> int | None:
+        return self.pool.cluster_id if self.pool is not None else None
 
-    __tablename__ = "machine_groups"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(64), unique=True)
-    # Substrate for every member. Empty = each machine's own `driver` column.
-    # A single deployment cannot span substrates, so a group is either
-    # homogeneous or refused (validated at create, not trusted at launch).
-    driver: Mapped[str] = mapped_column(String(24), default="")
-    # Which cluster the gang lives in. A gang's pods talk to each other over the
-    # cluster network, so a group cannot span clusters any more than it can span
-    # substrates — validated at create against its members, not trusted at launch.
-    cluster_id: Mapped[int | None] = mapped_column(
-        ForeignKey("clusters.id"), nullable=True, index=True
-    )
-    # How the members reach each other: the interface and the NCCL knobs that
-    # go with it. One fact about one interconnect, so it lives on the group
-    # rather than being retyped per member.
-    nccl_env: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    # 0 = the platform allocates a free rendezvous port per run on the master.
-    # A fixed port collides the first time two runs share the master's host.
-    dist_port: Mapped[int] = mapped_column(Integer, default=0)
-    extra_env: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    extra_volumes: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    notes: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-    members: Mapped[list["MachineGroupMember"]] = relationship(
-        back_populates="group", cascade="all, delete-orphan", order_by="MachineGroupMember.rank"
-    )
-
-
-class MachineGroupMember(Base):
-    """One machine's place in a group: which group, and at which rank.
-
-    Rank 0 is the master. The rank order is what the driver launches in, so it
-    is stored rather than derived from insertion order — a set that reordered
-    itself would produce a different gang every time it was re-read.
-    """
-
-    __tablename__ = "machine_group_members"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    group_id: Mapped[int] = mapped_column(ForeignKey("machine_groups.id"), index=True)
-    machine_id: Mapped[int] = mapped_column(ForeignKey("machines.id"))
-    rank: Mapped[int] = mapped_column(Integer, default=0)
-
-    group: Mapped[MachineGroup] = relationship(back_populates="members")
-    machine: Mapped[Machine] = relationship()
-
-    __table_args__ = (
-        UniqueConstraint("group_id", "rank"),
-        # A box belongs to at most one group. Two groups sharing a member would
-        # make "which gang owns this machine" ambiguous exactly when it matters
-        # (a placement decision), and there is no use case that needs it.
-        UniqueConstraint("machine_id"),
-    )
+    @property
+    def effective_node_selector(self) -> str:
+        inherited = self.pool.node_selector if self.pool is not None else ""
+        return self.node_selector or inherited or ""
 
 
 class Campaign(Base):
@@ -790,7 +764,10 @@ class Run(Base):
         ForeignKey("candidates.id"), nullable=True, index=True
     )
     job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, index=True)
-    machine_id: Mapped[int | None] = mapped_column(ForeignKey("machines.id"), nullable=True)
+    node_id: Mapped[int | None] = mapped_column(ForeignKey("nodes.id"), nullable=True)
+    pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("pools.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     kind: Mapped[str] = mapped_column(String(16), default=RunKind.EXPERIMENT.value, index=True)
     status: Mapped[str] = mapped_column(String(24), default=RunStatus.PENDING.value, index=True)
     container_name: Mapped[str] = mapped_column(String(128), default="")
@@ -806,6 +783,7 @@ class Run(Base):
     # two nights that both say "sglang:latest" can be different builds, and
     # without this the difference reads as measurement noise.
     env_snapshot: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    benchmark_receipt: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
     llmbench_submission_id: Mapped[str] = mapped_column(String(64), default="")
     failure_class: Mapped[str] = mapped_column(String(64), default="")
     error: Mapped[str] = mapped_column(Text, default="")
@@ -894,21 +872,18 @@ class Run(Base):
     # every rank can be told the same `--dist-init-addr`. 0 for a single-node
     # run, which needs no rendezvous.
     dist_port: Mapped[int] = mapped_column(Integer, default=0)
-    # The node group this run was placed from, by name. Empty for a run placed
-    # on loose machines. Recorded rather than derived because a group can be
-    # edited after the night, and "which topology produced this number" is
-    # provenance that must not move under a result.
-    node_group: Mapped[str] = mapped_column(String(64), default="")
+    # The gang topology name inside the pool (or empty for single-node / dynamic gang).
+    gang_name: Mapped[str] = mapped_column(String(64), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     campaign: Mapped[Campaign | None] = relationship()
     candidate: Mapped[Candidate | None] = relationship()
     job: Mapped["Job | None"] = relationship()
-    machine: Mapped[Machine | None] = relationship()
+    host_node: Mapped[Node | None] = relationship()
+    pool: Mapped[Pool | None] = relationship()
     # Every run has at least one RunNode (rank 0, the master); a multi-node run
-    # has one per machine. Kept in lockstep with the master columns above by the
-    # mapper events at the bottom of this module, so `machine_id`/`gpu_indices`
-    # keep meaning "the master node" for every reader that predates multi-node.
+    # has one per node. Kept in lockstep with the master columns above by the
+    # mapper events at the bottom of this module.
     run_nodes: Mapped[list["RunNode"]] = relationship(
         back_populates="run", cascade="all, delete-orphan", order_by="RunNode.rank"
     )
@@ -952,11 +927,10 @@ class RunNode(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id"), index=True)
-    # Nullable for the same reason `runs.machine_id` is: removing a machine from
-    # the fleet keeps the history and nulls the link, and the node's cards,
-    # command and rank are the measurement's provenance, not the fleet's.
-    machine_id: Mapped[int | None] = mapped_column(
-        ForeignKey("machines.id"), nullable=True, index=True
+    # Nullable for the same reason `runs.node_id` is: removing a node from
+    # the fleet keeps the history and nulls the link.
+    node_id: Mapped[int | None] = mapped_column(
+        ForeignKey("nodes.id"), nullable=True, index=True
     )
     # 0 = master. Dense and unique per run — the workers are ranks 1..N-1 in the
     # order the driver launches them, and that order is reproducible from here.
@@ -977,7 +951,7 @@ class RunNode(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     run: Mapped[Run] = relationship(back_populates="run_nodes")
-    machine: Mapped[Machine | None] = relationship()
+    node: Mapped[Node | None] = relationship()
 
     __table_args__ = (UniqueConstraint("run_id", "rank"),)
 
@@ -990,7 +964,7 @@ def _master_node_values(run: Run) -> dict:
     """
     return {
         "run_id": run.id,
-        "machine_id": run.machine_id,
+        "node_id": run.node_id,
         "rank": 0,
         "is_master": True,
         "gpu_indices": list(run.gpu_indices or []),
@@ -1040,6 +1014,7 @@ def _sync_master_run_node(mapper, connection, target: Run) -> None:
 
 class Result(Base):
     __tablename__ = "results"
+    historical_evidence: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id"), index=True)
@@ -1189,6 +1164,12 @@ class DatasetRecord(Base):
     profile_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     build_row_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     frozen_name: Mapped[str] = mapped_column(String(128), default="")
+    frozen_build_id: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    managed_benchmarks: Mapped[list] = mapped_column(JsonCol, default=list, server_default="[]")
+    cleanup_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cleanup_status: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    cleanup_error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    cleanup_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str] = mapped_column(Text, default="")
     actor: Mapped[str] = mapped_column(String(128), default="")
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
@@ -1330,6 +1311,11 @@ class LlmEndpoint(Base):
     base_url: Mapped[str] = mapped_column(String(512))
     model: Mapped[str] = mapped_column(String(255))
     api_key: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # 3-part pricing per 1M tokens (nullable = unpriced / metered by tokens only).
+    input_price_per_1m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cached_input_price_per_1m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_price_per_1m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", server_default="USD")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -1624,7 +1610,7 @@ class PolicySession(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), index=True)
     policy_id: Mapped[int] = mapped_column(ForeignKey("policies.id"), index=True)
-    machine_id: Mapped[int | None] = mapped_column(ForeignKey("machines.id"), nullable=True)
+    node_id: Mapped[int | None] = mapped_column(ForeignKey("nodes.id"), nullable=True)
     # The window occurrence this session belongs to: one session per window,
     # and the next window makes a new one rather than resurrecting this row.
     window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1701,7 +1687,7 @@ class PolicySession(Base):
 
     campaign: Mapped[Campaign] = relationship()
     policy: Mapped[Policy] = relationship()
-    machine: Mapped[Machine | None] = relationship()
+    node: Mapped[Node | None] = relationship()
 
     @property
     def terminal(self) -> bool:
@@ -1965,16 +1951,22 @@ class Job(Base):
     config_id: Mapped[int] = mapped_column(ForeignKey("configs.id"), index=True)
     # The locked LLMBench benchmark it runs, by slug; its hash is LLMBench's
     # own, stamped on each result and copied here from the first one.
+    benchmark_pin: Mapped[dict | None] = mapped_column(JsonCol, nullable=True)
     benchmark_slug: Mapped[str] = mapped_column(String(100))
     benchmark_hash: Mapped[str] = mapped_column(String(16), default="", server_default="")
     method: Mapped[str] = mapped_column(String(16), default="llmbench", server_default="llmbench")
     # Where the weights are on the machine. Not part of the config: the same
     # config reads its weights from wherever a machine keeps them.
     model_path: Mapped[str] = mapped_column(String(512), default="", server_default="")
-    # Where it may run: machines by name, or one node group (a gang); and on a
-    # cluster, the nodes the engine may land on ([] = any).
-    machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
-    node_group: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    # Unified placement pin: Pool (required) + optional node restriction inside
+    # that pool (ordered; rank 0 = master for multi-node/PP), plus desired node
+    # count and optional explicit gang topology name inside `pool.gang_groups`.
+    pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("pools.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
+    nodes_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    gang_name: Mapped[str] = mapped_column(String(64), default="", server_default="")
     node_names: Mapped[list] = mapped_column(JsonCol, default=list)
     share_machine: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # How long a placed run may take, setup included; its deadline is set when
@@ -2033,19 +2025,25 @@ class AllocationStatus(StrEnum):
 
 
 class Allocation(Base):
-    """Cards held on named machines until a deadline
+    """Cards held on node(s) from a Pool until a deadline
     (app/control/orchestrator/allocations.py).
 
-    It waits in the machine queue in arrival order like a job, and once
-    granted its cards count as taken wherever the scheduler counts cards. The
-    deadline is the safety net: whatever its holder does, the cards come back
-    then."""
+    It waits in the queue in arrival order like a job, and once granted its
+    cards count as taken wherever the scheduler counts cards. The deadline is
+    the safety net: whatever its holder does, the cards come back then."""
 
     __tablename__ = "allocations"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    machine_names: Mapped[list] = mapped_column(JsonCol, default=list)
-    cards: Mapped[int] = mapped_column(Integer, default=1)  # per machine
+    # Unified placement pin: Pool + optional restrictive node_ids (inside pool)
+    # + nodes_count (1 = single-node, N > 1 = multi-node/PP gang) + optional gang_name.
+    pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("pools.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    node_ids: Mapped[list] = mapped_column(JsonCol, default=list)
+    nodes_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    gang_name: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    cards: Mapped[int] = mapped_column(Integer, default=1)  # per node
     share_machine: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     minutes: Mapped[int] = mapped_column(Integer, default=60)
     status: Mapped[str] = mapped_column(
@@ -2079,6 +2077,7 @@ class Target(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     track: Mapped[str] = mapped_column(String(64), default="", server_default="", index=True)
+    track_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)
     latest_revision: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(
@@ -2130,6 +2129,8 @@ class Workspace(Base):
     target_id: Mapped[int | None] = mapped_column(ForeignKey("targets.id"), index=True,
                                                   nullable=True)
     target_revision: Mapped[int] = mapped_column(Integer, default=1)
+    # An execution pin. Several Track publications can share one TargetRevision.
+    track_revision_id: Mapped[str | None] = mapped_column(String(32))
     # {start: config id, bases, levers, stop, notes, datasets, submit}
     search: Mapped[dict] = mapped_column(JsonCol, default=dict)
     # {cards: [{machine, count}], hours, llm: {tokens}, max_deployments}
@@ -2145,8 +2146,14 @@ class Workspace(Base):
         DateTime(timezone=True), nullable=True
     )
     doing: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    llm_proxy_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     llm_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_cached_input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     llm_output_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    gpu_hours: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    isolated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    hands_off: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     stop_requested_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -2271,9 +2278,16 @@ class AgentKindRow(Base):
     hosting: Mapped[str] = mapped_column(String(16), default="hosted")
     capabilities: Mapped[list] = mapped_column(JsonCol, default=list)
     params_schema: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    manifest_extensions: Mapped[dict] = mapped_column(JsonCol, default=dict, server_default="{}")
     # A hosted kind's pod: {containers: [{name, image, command, env, mounts}]}.
     pod: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    digest_map: Mapped[dict] = mapped_column(JsonCol, default=dict)
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner: Mapped[str] = mapped_column(String(128), default="", server_default="")
     actor: Mapped[str] = mapped_column(String(128), default="", server_default="")
     registered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

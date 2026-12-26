@@ -153,10 +153,11 @@ BUILTIN_OBJECTIVES = [
 
 
 def main(argv: list[str] | None = None) -> None:
-    """`--schema-only`: migrate and stop. The chart runs that before an
-    upgrade replaces any pod, so the new code never meets the old schema (it
-    answered 500 until the migration caught up). The full run, seeding
-    included, follows once the new release's settings are in place."""
+    """Run schema checks and migrations before seeding.
+
+    Helm passes --rolling-upgrade because the previous pods are still live
+    during its pre-upgrade hook. An offline migration uses --schema-only.
+    """
     args = sys.argv[1:] if argv is None else argv
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = get_settings()
@@ -164,11 +165,25 @@ def main(argv: list[str] | None = None) -> None:
     config = Config("alembic.ini")
     _wait_for_database(engine)
 
+    # Each Alembic history commits separately. Check the old layout and all
+    # required plugin inputs before the first one can change the database.
+    rolling = "--rolling-upgrade" in args
+    if rolling and inspect(engine).has_table("machines"):
+        raise RuntimeError(
+            "Core 049 replaces machines with nodes. Drain and stop old API and worker "
+            "pods, back up the database, then run python -m app.db.bootstrap --schema-only "
+            "offline before retrying Helm. See docs/upgrading.md."
+        )
+    enabled = plugins.enabled()
+    for plugin in enabled:
+        if plugin.check_upgrade is not None:
+            with engine.connect() as conn:
+                plugin.check_upgrade(conn, rolling)
+
     _platform_schema(engine, config)
     # A plugin's schema comes after the platform's (its tables may point at
     # the platform's) and before seeding; a plugin migration that fails stops
     # the job like the platform's own would.
-    enabled = plugins.enabled()
     for plugin in enabled:
         plugins.upgrade(plugin, settings.sync_database_url)
     if "--schema-only" in args:
@@ -377,18 +392,19 @@ def _register_local_cluster(engine) -> None:
     """
     from sqlalchemy.orm import Session
 
-    from app.db.models import Cluster, Machine, MachineState
+    from app.db.models import Cluster, Node, NodeState, Pool
 
     settings = get_settings()
     if not (settings.auto_register_cluster and settings.k8s_in_cluster):
         return
     try:
         with Session(engine) as session:
-            if (session.query(Machine.id).first() is not None
+            if (session.query(Node.id).first() is not None
                     or session.query(Cluster.id).first() is not None):
                 return
             cluster = Cluster(
                 name=settings.local_cluster_name,
+                driver="k8s",
                 notes="The cluster AutoTune runs in, registered automatically on an empty install.",
                 api_mode="client",
                 in_cluster=True,
@@ -418,24 +434,30 @@ def _register_local_cluster(engine) -> None:
             session.add(cluster)
             session.flush()
             if settings.auto_register_machine:
+                pool = Pool(
+                    cluster_id=cluster.id,
+                    name=f"{settings.local_cluster_name}-default",
+                    gpu_type="" if settings.k8s_gpu_resource else "CPU",
+                    description="Default pool registered automatically on an empty install.",
+                )
+                session.add(pool)
+                session.flush()
                 session.add(
-                    Machine(
+                    Node(
+                        pool_id=pool.id,
                         name="local-cluster",
-                        host="",  # k8s placement is by selector, never by address
-                        driver="k8s",
-                        cluster_id=cluster.id,
-                        gpu_count=0,  # filled by the capacity probe
-                        state=MachineState.AWAY.value,
+                        host="",
+                        gpu_count=0,
+                        state=NodeState.AWAY.value,
                         notes=(
                             "Every node of the cluster this release runs in, registered "
-                            "automatically on an empty install. Probe it from the Resources "
-                            "page to fill in its GPUs, then mark it available."
+                            "automatically on an empty install."
                         ),
                     )
                 )
             session.commit()
         logger.info("registered the local cluster as %r%s", settings.local_cluster_name,
-                    " with machine 'local-cluster'" if settings.auto_register_machine else "")
+                    " with node 'local-cluster'" if settings.auto_register_machine else "")
     except Exception:  # noqa: BLE001 — never block a deploy
         logger.exception("could not register the local cluster")
 

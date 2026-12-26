@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     # Whether anyone who can open the UI may create an account on the sign-in
     # page. Off: an admin adds users on the Account page.
     allow_signup: bool = True
+    contestant_signup: bool = False
 
     # Installed plugins to enable, comma-separated entry-point names
     # (app/plugins.py, docs/plugins.md). Installed but unlisted ones stay off.

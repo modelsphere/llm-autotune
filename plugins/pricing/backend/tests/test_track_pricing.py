@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Machine, User
+from app.db.models import Cluster, Node, Pool, User
 from app.main import app
 from autotune_hub.api import submissions as hub_api
 from autotune_hub.api import tracks as tracks_api
@@ -36,6 +36,11 @@ class FakeBinder:
     contest_notes: list[str] = []
     regated: list[tuple[str, int, dict]] = []
     regate_hash = "beef9999"
+
+    @staticmethod
+    def prepare_template(document):
+        # The price fixture replays native, pre-manifest Hub measurements.
+        return document, {}
 
     def __init__(self, client=None):
         pass
@@ -159,8 +164,14 @@ async def stack(monkeypatch):
     async with factory() as session:
         session.add(User(id=1, username="admin", password_hash="x", role="admin"))
         session.add(User(id=2, username="dev", password_hash="x", role="user"))
-        session.add(Machine(name="gpu-5", host="10.0.0.5", ssh_user="root",
-                            gpu_type="A100", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        session.add(cl)
+        await session.flush()
+        pool = Pool(id=1, name="pool-a100", cluster_id=cl.id, gpu_type="A100")
+        session.add(pool)
+        await session.flush()
+        session.add(Node(name="gpu-5", pool_id=pool.id, host="10.0.0.5", ssh_user="root",
+                         gpu_count=8))
         await session.commit()
         admin_token = create_token(await session.get(User, 1))
         user_token = create_token(await session.get(User, 2))
@@ -281,11 +292,19 @@ async def _measured_track(http, factory, *, slug, model, gpu_type, tpm, name="A"
     """A track with one winner on it — the unit the revenue board is made of."""
     async with factory() as session:
         have = (await session.execute(
-            select(Machine).where(Machine.gpu_type == gpu_type)
+            select(Node).join(Pool, Pool.id == Node.pool_id).where(Pool.gpu_type == gpu_type)
         )).scalars().first()
         if have is None:
-            session.add(Machine(name=f"nv-{gpu_type.lower()}", host="10.0.0.9",
-                                ssh_user="root", gpu_type=gpu_type, gpu_count=8))
+            cl = (await session.execute(select(Cluster).limit(1))).scalars().first()
+            if cl is None:
+                cl = Cluster(name="ssh-default", driver="ssh_docker")
+                session.add(cl)
+                await session.flush()
+            pool = Pool(name=f"pool-{gpu_type.lower()}", cluster_id=cl.id, gpu_type=gpu_type)
+            session.add(pool)
+            await session.flush()
+            session.add(Node(name=f"nv-{gpu_type.lower()}", pool_id=pool.id, host="10.0.0.9",
+                             ssh_user="root", gpu_count=8))
             await session.commit()
     track = await _open_track(http, slug=slug, name=slug, model_name=model,
                               served_model_name=model, gpu_type=gpu_type)

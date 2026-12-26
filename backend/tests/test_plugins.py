@@ -20,6 +20,7 @@ from app.db.models import Event
 from app.plugins import ENTRY_POINT_GROUP, PLUGIN_API_VERSION, Plugin, PluginError
 from app.worker import _stamped
 from tests.fakes import NullDriver, StubEvaluator
+from tests.resources import resource_pool
 
 GOOD = Plugin(name="good", api_version=PLUGIN_API_VERSION)
 OLD = Plugin(name="old", api_version=PLUGIN_API_VERSION - 1)
@@ -197,6 +198,50 @@ def test_the_worker_waits_for_a_version_table_with_a_row():
 # ------------------------------------------------------------------ bootstrap
 
 
+def test_rolling_upgrade_stops_before_renaming_the_live_inventory(monkeypatch):
+    from app.db import bootstrap
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE machines (id INTEGER PRIMARY KEY)"))
+    steps = []
+    monkeypatch.setattr(bootstrap, "create_engine", lambda url: engine)
+    monkeypatch.setattr(bootstrap, "_platform_schema", lambda e, c: steps.append("core"))
+    monkeypatch.setattr(plugins, "enabled", lambda: ())
+    with pytest.raises(RuntimeError, match="049.*--schema-only"):
+        bootstrap.main(["--schema-only", "--rolling-upgrade"])
+    assert steps == []
+    bootstrap.main(["--schema-only"])
+    assert steps == ["core"]
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE machines RENAME TO nodes"))
+    bootstrap.main(["--schema-only", "--rolling-upgrade"])
+    assert steps == ["core", "core"]
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+def test_a_plugin_can_reject_missing_inputs_before_any_migration(monkeypatch, rolling):
+    from app.db import bootstrap
+
+    engine = create_engine("sqlite://")
+    calls = []
+
+    def check(conn, live):
+        assert conn.scalar(text("SELECT 1")) == 1
+        calls.append(("check", live))
+        raise ValueError("missing migration input")
+
+    first = Plugin(name="first", api_version=PLUGIN_API_VERSION, migrations="/first")
+    last = Plugin(name="last", api_version=PLUGIN_API_VERSION, check_upgrade=check)
+    monkeypatch.setattr(bootstrap, "create_engine", lambda url: engine)
+    monkeypatch.setattr(bootstrap, "_platform_schema", lambda e, c: calls.append("core"))
+    monkeypatch.setattr(plugins, "enabled", lambda: (first, last))
+    monkeypatch.setattr(plugins, "upgrade", lambda p, url: calls.append(p.name))
+    with pytest.raises(ValueError, match="missing migration input"):
+        bootstrap.main(["--schema-only", "--rolling-upgrade"] if rolling else [])
+    assert calls == [("check", rolling)]
+
+
 def test_bootstrap_builds_plugin_schemas_after_the_platforms_and_seeds_them_last(
     monkeypatch, caplog
 ):
@@ -263,17 +308,17 @@ def test_routes_are_mounted_and_their_tags_described():
 
 
 def _run_on_a_machine():
-    from app.db.models import Campaign, Candidate, Machine, MachineState, Run, User
+    from app.db.models import Campaign, Candidate, Node, NodeState, Run, User
 
     supervisor, factory = _supervisor()
     with factory() as session:
         session.add(User(id=1, username="alice", password_hash="x"))
-        session.add(Machine(id=1, name="node-1", host="h", gpu_count=8, gpu_type="H100",
-                            state=MachineState.AVAILABLE.value))
+        session.add(Node(pool=resource_pool(), id=1, name="node-1", host="h", gpu_count=8,
+                            state=NodeState.AVAILABLE.value))
         session.add(Campaign(id=1, owner_id=1, name="c", engine="sglang", image="i",
                              model_path="/m", served_model_name="m", search_space={}))
         session.add(Candidate(id=1, campaign_id=1, config={"tp": 2}, config_hash="h"))
-        session.add(Run(id=1, campaign_id=1, candidate_id=1, machine_id=1, status="benching"))
+        session.add(Run(id=1, campaign_id=1, candidate_id=1, node_id=1, status="benching"))
         session.commit()
     return supervisor, factory
 

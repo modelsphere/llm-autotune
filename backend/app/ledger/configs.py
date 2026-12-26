@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.control.recipe.campaign import config_hash, file_digests, run_recipe
 from app.control.recipe.model import Recipe
-from app.db.models import ConfigRecord, Machine, Run
+from app.db.models import ConfigRecord, Node, Run
 
 logger = logging.getLogger(__name__)
 
@@ -150,13 +150,13 @@ def of_run(session: Session, run: Run) -> ConfigRecord | None:
     except Exception:
         logger.exception("could not read what run %s ran; its result has no config", run.id)
         return None
-    machine = session.get(Machine, run.machine_id) if run.machine_id else None
+    node = session.get(Node, run.node_id) if run.node_id else None
     return record(
         session,
         recipe,
         dict(run.files or {}),
         model=str(getattr(campaign, "served_model_name", "") or ""),
-        gpu_type=str(getattr(machine, "gpu_type", "") or ""),
+        gpu_type=str(getattr(node, "gpu_type", "") or ""),
         origin_kind="run",
         origin_ref=f"campaign {campaign.id}, run {run.id}",
     )

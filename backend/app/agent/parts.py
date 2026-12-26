@@ -32,7 +32,6 @@ from app.control.launch.base import LaunchSpec, MachineInfo
 from app.control.launch_config import LaunchConfig
 from app.core.config import get_settings
 from app.db.models import RunStatus
-from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS, bfcl_levels, select_bfcl_level
 from app.evaluation.gate import Gate
 from app.evaluation.llmbench import _keyed_runs, module_reports
 from app.evaluation.scenarios import (
@@ -42,6 +41,7 @@ from app.evaluation.scenarios import (
     scenario_label,
     scenarios_of,
 )
+from app.evaluation.track_metrics import evaluate_track
 from app.measures import Reader
 from app.objective import redlines, target_metric
 from app.schemas.agent import (
@@ -510,7 +510,12 @@ def _per_machine(level: dict[str, Any]) -> dict[str, Any]:
 
 
 def best_level_of(
-    scenario: ScenarioOut, *, cards: int, ttft_percentile: str, gate: Gate | None
+    scenario: ScenarioOut,
+    *,
+    cards: int,
+    ttft_percentile: str,
+    gate: Gate | None,
+    selected: dict | None = None,
 ) -> dict[str, Any]:
     """The level a reader would pick: the highest total throughput among the
     levels that met the SLO — not necessarily the one the sweep reported,
@@ -555,8 +560,13 @@ def best_level_of(
             "request_output_tps": _number(scenario.summary.get("request_output_tps")),
         })
     passing = [
-        lv for lv in scenario.levels
-        if _meets(lv.metrics, gate, ttft_percentile)
+        lv
+        for lv in scenario.levels
+        if (
+            lv.concurrency == selected.get("concurrency")
+            if selected is not None
+            else _meets(lv.metrics, gate, ttft_percentile)
+        )
         and _number(lv.metrics.get("total_tps_mean")) is not None
     ]
     if not passing:
@@ -705,17 +715,19 @@ def results_part(b: RunBundle) -> ResultsPart:
     }
     reports = frozen_reports(b)
     floors = dict(b.overlay.quality_floors or {}) if b.overlay else {}
-    for report in reports:
-        if not is_bfcl(report):
-            continue
-        key = str(report.get("module") or report.get("module_name"))
-        best = select_bfcl_level(metrics, report, floors)
-        if best is not None:
-            for level in bfcl_levels(metrics, key):
-                for name in level["metrics"]:
-                    metrics.pop(f"{key}.{name}", None)
-            metrics.update({f"{key}.{k}": v for k, v in best["metrics"].items()})
-            metrics[f"{key}.reported_concurrency"] = best["concurrency"]
+    pin = (getattr(getattr(b.run, "job", None), "benchmark_pin", None) or {}).get(
+        "evaluation"
+    ) or {}
+    if b.overlay is None:
+        floors = {
+            q["task"]: q["floor"] for q in pin.get("quality", []) if q.get("floor") is not None
+        }
+    rules = b.overlay.metric_rules if b.overlay else pin.get("metric_rules")
+    decision = evaluate_track(metrics, reports, cards_of(b), "", floors, rules)
+    metrics = decision["metrics"]
+    # Legacy flat fields may mention other modules. Only the report instances
+    # declared by the run or its overlay can influence a published route.
+    reports = decision["reports"][: len(reports)]
     raw_runs = _raw_runs(b)
     gate = _gate(b)
     pct = (gate.ttft_percentile if gate else "") or "p50"
@@ -731,6 +743,8 @@ def results_part(b: RunBundle) -> ResultsPart:
         raw_run = raw_runs.get(key) or {}
         metrics_json = raw_run.get("metrics_json") if isinstance(raw_run, dict) else None
         metrics_json = metrics_json if isinstance(metrics_json, dict) else {}
+        if report.get("measurement") is not None:
+            metrics_json = {}
         modules.append(
             ModuleStatusOut(
                 key=key,
@@ -771,7 +785,7 @@ def results_part(b: RunBundle) -> ResultsPart:
                 },
                 **_scalars(metrics_json),
             }
-            if is_bfcl(report):
+            if is_bfcl(report) or report.get("measurement"):
                 module_scalars = ({
                     k[len(key) + 1:]: v for k, v in metrics.items()
                     if k.startswith(f"{key}.") and k.count(".") == 1
@@ -785,26 +799,29 @@ def results_part(b: RunBundle) -> ResultsPart:
                     output_tokens=_as_int(params.get("output_tokens")),
                     summary=summary,
                     metrics=module_scalars,
-                    levels=_levels(metrics_json) or _levels_from_flat(metrics, key),
+                    levels=(
+                        _levels_from_flat(metrics, key)
+                        if report.get("measurement")
+                        else _levels(metrics_json) or _levels_from_flat(metrics, key)
+                    ),
                 )
             )
             if is_bfcl(report) and scenarios[-1].levels:
-                selected = select_bfcl_level(metrics, report, floors)
+                chosen = decision["selected"].get(key)
+                rejected = {p["level"] for p in decision["rejected"].get(key,[])}
                 for level in scenarios[-1].levels:
-                    # This value is a report overlay; raw point verdicts remain frozen.
-                    point_report = {**report}
-                    point_metrics = {f"{key}.c{level.concurrency}.{k}": v
-                                     for k, v in level.metrics.items()}
-                    for scan_key in BFCL_SCAN_METRIC_KEYS:
-                        full_key = f"{key}.{scan_key}"
-                        if full_key in metrics:
-                            point_metrics[full_key] = metrics[full_key]
-                    eligible = select_bfcl_level(point_metrics, point_report, floors)
-                    level.metrics["eligible"] = int(eligible is not None)
-                if selected is None:
-                    scenarios[-1].summary["case_concurrency"] = None
+                    level.metrics["eligible"] = int(
+                        bool(chosen) and level.concurrency not in rejected
+                    )
+                scenarios[-1].summary["case_concurrency"] = (
+                    chosen["concurrency"] if chosen else None
+                )
             scenarios[-1].best_level = best_level_of(
-                scenarios[-1], cards=cards_of(b), ttft_percentile=pct, gate=gate
+                scenarios[-1],
+                cards=cards_of(b),
+                ttft_percentile=pct,
+                gate=gate,
+                selected=decision["selected"].get(key, {}) if report.get("measurement") else None,
             )
         if not is_scenario(report) or is_bfcl(report):
             scores = {

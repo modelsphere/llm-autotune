@@ -60,7 +60,7 @@ from app.db.models import (
     Candidate,
     CatalogEnvCategory,
     Event,
-    Machine,
+    Node,
     Policy,
     RecipeOutput,
     Result,
@@ -137,9 +137,9 @@ async def _latest_result(session: AsyncSession, run_id: int) -> Result | None:
 async def _card_type(session: AsyncSession, run: Run) -> str:
     snap = run.env_snapshot or {}
     card = snap.get("card_type") or snap.get("machine_gpu_type") or ""
-    if not card and run.machine_id:
-        machine = await session.get(Machine, run.machine_id)
-        card = machine.gpu_type if machine is not None else ""
+    if not card and run.node_id:
+        node = await session.get(Node, run.node_id)
+        card = node.gpu_type if node is not None else ""
     return normalize_gpu_type(card or "")
 
 

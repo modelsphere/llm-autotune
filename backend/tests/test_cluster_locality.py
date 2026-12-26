@@ -83,21 +83,21 @@ def test_only_service_names_on_another_cluster_are_unreachable(own_ca):
 
 
 async def test_another_cluster_by_service_name_is_refused_at_save(client, own_ca):  # noqa: F811
-    response = await client.post("/api/clusters", json={
+    response = await client.post("/api/v1/clusters", json={
         "name": "b300", "kubeconfig": _kubeconfig(OTHER), "namespace": "runs",
         "workload_kind": "llmservice", "endpoint": "dns",
     })
     assert response.status_code == 422
-    assert "NodePort" in response.json()["detail"]
+    assert "NodePort" in response.json()["error"]["message"]
 
     created = await _add(client, "b300", kubeconfig=_kubeconfig(OTHER),
                          workload_kind="llmservice", endpoint="nodeport")
     assert created["same_cluster"] is False
     # Switching it back to Service names is refused too, and changes nothing.
     edit = {**created, "kubeconfig": "", "endpoint": "dns"}
-    response = await client.put(f"/api/clusters/{created['id']}", json=edit)
+    response = await client.put(f"/api/v1/clusters/{created['id']}", json=edit)
     assert response.status_code == 422
-    listed = (await client.get("/api/clusters")).json()
+    listed = (await client.get("/api/v1/clusters")).json()
     assert [c["endpoint"] for c in listed] == ["nodeport"]
 
 
@@ -108,9 +108,9 @@ async def test_the_platforms_own_cluster_keeps_service_names(client, own_ca):  #
 
 
 async def test_the_form_can_ask_before_saving(client, own_ca):  # noqa: F811
-    ask = lambda ca: client.post("/api/clusters/locality", json={"kubeconfig": _kubeconfig(ca)})  # noqa: E731
+    ask = lambda ca: client.post("/api/v1/clusters/locality", json={"kubeconfig": _kubeconfig(ca)})  # noqa: E731
     assert (await ask(OWN)).json() == {"same_cluster": True}
     assert (await ask(OTHER)).json() == {"same_cluster": False}
     assert (await ask(None)).json() == {"same_cluster": None}
-    assert (await client.post("/api/clusters/locality", json={"in_cluster": True})).json() == {
+    assert (await client.post("/api/v1/clusters/locality", json={"in_cluster": True})).json() == {
         "same_cluster": True}

@@ -30,19 +30,20 @@ from app.db.models import (
     Event,
     Job,
     JobStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     QueueTicket,
     Run,
     RunKind,
     RunStatus,
 )
+from tests.resources import resource_pool
 from tests.test_node_ports import _kubeconfig
 from tests.test_supervisor import make_supervisor
 
 
 def _fixed_port_fleet(factory):
-    """Machine 1 ("gpu-01") and machine 8 ("m8"): two registrations of one
+    """Node 1 ("gpu-01") and machine 8 ("m8"): two registrations of one
     cluster (same node host), one fixed NodePort between them; machine 9 on
     another cluster."""
     from app.core.secrets import encrypt_secret
@@ -54,11 +55,19 @@ def _fixed_port_fleet(factory):
                 node_host=host, service_nodeport=31080, namespace="runs", api_mode="client",
                 kubeconfig_enc=encrypt_secret(_kubeconfig(f"https://{cid}.example:6443")),
             ))
-        m = s.get(Machine, 1)
-        m.driver, m.cluster_id = "k8s", 7
+        m = s.get(Node, 1)
+        m.pool.cluster_id = 7
         for mid, cid in ((8, 8), (9, 9)):
-            s.add(Machine(id=mid, name=f"m{mid}", host="", driver="k8s", cluster_id=cid,
-                          gpu_count=8, state=MachineState.AVAILABLE.value))
+            s.add(
+                Node(
+                    pool=resource_pool("H100", name=f"m{mid}", cluster_id=cid),
+                    id=mid,
+                    name=f"m{mid}",
+                    host="",
+                    gpu_count=8,
+                    state=NodeState.AVAILABLE.value,
+                )
+            )
         s.commit()
 
 
@@ -72,8 +81,13 @@ def _job(s, machine_name, *, ready_at=None, tp=2) -> int:
                          engine_args={"tp_size": tp})
     config = ledger_configs.record(s, recipe, {}, model="m", origin_kind="recipe")
     job = job_book.create_job(
-        s, config=config, benchmark_slug="bench", machine_names=[machine_name],
-        model_path="/models/m", actor="u", origin_kind="api",
+        s,
+        config=config,
+        benchmark_slug="bench",
+        node_ids=[s.scalar(select(Node.id).where(Node.name == machine_name))],
+        model_path="/models/m",
+        actor="u",
+        origin_kind="api",
     )
     job.created_at = ready_at or now()
     s.flush()
@@ -86,10 +100,10 @@ def _campaign(s, cid, machine_name, *, ready_at=None):
     assert made == cid, (made, cid)
 
 
-def _whole_machine_held(s, machine_id, rid):
+def _whole_machine_held(s, node_id, rid):
     """Something holding a machine's cards but not the port: a measurement
     of an endpoint nobody here launched, of unknown width."""
-    s.add(Run(id=rid, job_id=1, machine_id=machine_id,
+    s.add(Run(id=rid, job_id=1, node_id=node_id,
               kind=RunKind.EXTERNAL.value, status=RunStatus.BENCHING.value))
 
 
@@ -165,7 +179,7 @@ def test_a_finished_runs_left_over_port_service_is_released_and_the_next_run_sta
     supervisor, factory = _supervisor()
     _fixed_port_fleet(factory)
     with factory() as s:
-        s.add(Run(id=50, job_id=1, machine_id=1, status=RunStatus.FAILED.value))
+        s.add(Run(id=50, job_id=1, node_id=1, status=RunStatus.FAILED.value))
         _campaign(s, 2, "gpu-01")
         s.commit()
     orphan = {"autotune-run-50-np": 50}
@@ -207,9 +221,9 @@ def test_a_port_service_that_may_still_be_in_use_is_waited_for(holder_state):
     supervisor.driver.release_orphan_port = lambda service, run_id: released.append(service)
     with factory() as s:
         _campaign(s, 2, "gpu-01")
-        s.add(Run(id=60, job_id=2, machine_id=1, status=RunStatus.PENDING.value))
+        s.add(Run(id=60, job_id=2, node_id=1, status=RunStatus.PENDING.value))
         if holder_state in ("live", "tearing_down"):
-            s.add(Run(id=50, job_id=2, machine_id=1,
+            s.add(Run(id=50, job_id=2, node_id=1,
                       status=(RunStatus.BENCHING.value if holder_state == "live"
                               else RunStatus.FAILED.value),
                       teardown_pending=holder_state == "tearing_down"))
@@ -363,7 +377,7 @@ class _ChaosDriver:
 def _port_holders(s):
     """Runs the platform counts as holding the cluster's port (machines 1, 8)."""
     return [
-        r for r in s.scalars(select(Run).where(Run.machine_id.in_([1, 8]))).all()
+        r for r in s.scalars(select(Run).where(Run.node_id.in_([1, 8]))).all()
         if r.kind not in (RunKind.BASELINE.value, RunKind.EXTERNAL.value)
         and (r.status not in {st.value for st in TERMINAL} or r.teardown_pending)
     ]

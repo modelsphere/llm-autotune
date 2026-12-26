@@ -53,7 +53,9 @@ def test_a_measurement_takes_the_config_the_platform_linked_to_its_result():
         other_id = other.id
     _advance(ctrl, factory)
     with factory() as s:
-        assert s.scalars(select(BaselineMeasurement)).one().config_id == other_id
+        measured = s.scalars(select(BaselineMeasurement)).one()
+        assert measured.config_id == other_id
+        assert measured.source["config_status"] == "conflict"
 
 
 def test_a_recipe_entry_is_its_recipe_and_files():

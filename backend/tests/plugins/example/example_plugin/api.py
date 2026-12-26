@@ -49,7 +49,7 @@ async def setting(
 class MeasureIn(BaseModel):
     config_id: int
     benchmark: str = Field(max_length=100)
-    machines: list[str]
+    node_ids: list[int] = Field(min_length=1)
 
 
 @router.post("/measurements")
@@ -63,7 +63,7 @@ async def measure(
         if config is None:
             raise HTTPException(404, "unknown config")
         job = create_job(
-            sync, config=config, benchmark_slug=body.benchmark, machine_names=body.machines,
+            sync, config=config, benchmark_slug=body.benchmark, node_ids=body.node_ids,
             origin_kind="example", origin_ref=str(principal.user.id), actor=principal.actor,
         )
         return job_out(sync, job)

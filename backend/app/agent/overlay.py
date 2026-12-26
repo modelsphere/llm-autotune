@@ -46,6 +46,7 @@ class RunOverlay:
     # passed, feasible, score, objective_value — used when there is no result
     gate: Gate | None = None  # the SLO levels are judged against
     quality_floors: dict[str, float] | None = None  # in place of the objective's
+    metric_rules: dict[str, Any] = field(default_factory=dict)
     ranking_metric: str = ""
     ranking_value: float | None = None  # the plugin's value for ranking_metric
     # -- comparison

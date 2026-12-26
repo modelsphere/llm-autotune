@@ -10,7 +10,7 @@ import {
   CircleCheckFilled, CircleCloseFilled, Loading, Remove, WarningFilled,
 } from '@element-plus/icons-vue'
 import InfoHint from './InfoHint.vue'
-import { postLines, type Machine } from '../api/client'
+import { api, type Machine } from '../api/client'
 import { useI18n } from '../i18n'
 
 interface Step {
@@ -18,6 +18,8 @@ interface Step {
   status: 'waiting' | 'running' | 'pass' | 'warn' | 'fail' | 'skip'
   detail: string
   ms: number | null
+  blocker?: string
+  scheduled_node?: string
 }
 
 const open = defineModel<boolean>({ required: true })
@@ -33,34 +35,6 @@ const elapsed = ref(0)
 let timer: ReturnType<typeof setInterval> | undefined
 let abort: AbortController | undefined
 
-function step(name: string): Step {
-  let row = steps.value.find((s) => s.name === name)
-  if (!row) {
-    row = { name, status: 'waiting', detail: '', ms: null }
-    steps.value.push(row)
-  }
-  return row
-}
-
-function onEvent(event: any) {
-  if (event.event === 'plan') {
-    steps.value = event.steps.map((name: string) => (
-      { name, status: 'waiting', detail: '', ms: null }))
-  } else if (event.event === 'start') {
-    step(event.name).status = 'running'
-  } else if (event.event === 'step') {
-    Object.assign(step(event.name), { status: event.status, detail: event.detail, ms: event.ms })
-  } else if (event.event === 'done') {
-    ok.value = event.ok
-    // The report is the record: every step, in order, with its answer.
-    for (const check of event.checks ?? []) {
-      Object.assign(step(check.name), {
-        status: check.status, detail: check.detail, ms: check.ms ?? step(check.name).ms,
-      })
-    }
-  }
-}
-
 async function run() {
   const machine = props.machine
   if (!machine) return
@@ -75,9 +49,11 @@ async function run() {
   clearInterval(timer)
   timer = setInterval(() => { elapsed.value = performance.now() - started }, 100)
   try {
-    await postLines(
-      `/machines/${machine.id}/smoke-test?stream=true&pod=${pod.value}`, onEvent, abort.signal)
-    if (ok.value === null) error.value = t('resources.err.smoke')
+    const { data } = await api.post(
+      `/v1/nodes/${machine.id}/smoke-test`, {}, { params: { probe_pod: pod.value }, signal: abort.signal },
+    )
+    ok.value = data.ok
+    steps.value = data.checks ?? []
   } catch (err: any) {
     if (err?.name !== 'AbortError') error.value = err?.message || t('resources.err.smoke')
   } finally {
@@ -89,7 +65,7 @@ async function run() {
 
 watch(open, (now) => {
   if (now) {
-    pod.value = false
+    pod.value = props.machine?.driver === 'k8s'
     void run()
   } else {
     abort?.abort()
@@ -100,6 +76,22 @@ onBeforeUnmount(() => {
   clearInterval(timer)
 })
 
+// Describe the completed report even when the checkbox for the next run changes.
+const placement = computed(() => {
+  if (props.machine?.driver !== 'k8s' || ok.value === null) return null
+  const node = steps.value.find((s) => s.name === 'node')
+  const probe = steps.value.find((s) => s.name === 'probe pod')
+  if (node?.blocker === 'cordon') return { type: 'error', text: t('resources.smokeCordon') } as const
+  if (probe?.status === 'pass') {
+    return {
+      type: ok.value ? 'success' : 'warning',
+      text: t('resources.smokePlaced', { node: probe.scheduled_node ?? probe.detail }),
+    } as const
+  }
+  if (probe?.status === 'fail') return { type: 'error', text: t('resources.smokeNotPlaced') } as const
+  return { type: 'warning', text: t('resources.smokeUnverified') } as const
+})
+
 const seconds = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`)
 const finished = computed(() => steps.value.filter((s) => !['waiting', 'running'].includes(s.status)).length)
 </script>
@@ -107,6 +99,9 @@ const finished = computed(() => steps.value.filter((s) => !['waiting', 'running'
 <template>
   <el-dialog v-model="open" :title="`${t('resources.smokeTest')} · ${machine?.name ?? ''}`" width="640px">
     <el-alert v-if="error" type="error" :closable="false" :title="error" style="margin-bottom: 12px" />
+    <el-alert v-else-if="placement" :type="placement.type" :closable="false" show-icon
+      :title="placement.text" :description="ok ? t('resources.smokeScope') : t('resources.smokeFailed')"
+      style="margin-bottom: 12px" />
     <el-alert v-else-if="ok === true" type="success" :closable="false" show-icon
       :title="t('resources.smokeOk')" style="margin-bottom: 12px" />
     <el-alert v-else-if="ok === false" type="error" :closable="false" show-icon

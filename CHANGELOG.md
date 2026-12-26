@@ -480,6 +480,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Plugin API
 
+- Added optional `Plugin.check_upgrade(connection, rolling)` for read-only
+  checks before the first migration. The Helm schema hook stops before
+  incompatible resource and Track conversions. See the
+  [one-time offline procedure](docs/upgrading.md).
+
 - **`recipe_flags` and `LaunchConfig.from_recipe`.** One reading of what a
   recipe runs: its flags (`extraArgs`, or those its `commandOverride` script
   passes), env and image, as a `LaunchConfig`. A plugin that keeps flat fields

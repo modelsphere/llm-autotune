@@ -11,18 +11,14 @@ from itertools import count
 
 import httpx
 import pytest_asyncio
-from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
 
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
 from app.db.models import (
     Campaign,
-    LeaseState,
-    Machine,
-    MachineState,
+    Cluster,
+    Pool,
     User,
 )
 from app.main import app
@@ -34,27 +30,10 @@ _counter = count()
 async def client(monkeypatch):
     name = f"mg_{next(_counter)}"
     db = f"sqlite+aiosqlite:///file:{name}?mode=memory&cache=shared&uri=true"
-    # The group endpoints read their derived fields (deployable, blockers,
-    # busy cards) through the WORKER's sync predicates, deliberately — so they
-    # cannot promise a deployment the scheduler would refuse. That means the
-    # test has to point the sync factory at the same database as the async one.
-    sync_db = f"sqlite:///file:{name}?mode=memory&cache=shared&uri=true"
-
     engine = create_async_engine(db)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
-
-    # NullPool + check_same_thread: the endpoints run these reads in a worker
-    # thread (`to_thread.run_sync`), and a pooled sqlite connection would be
-    # opened in one thread and reused in another.
-    sync_engine = create_engine(
-        sync_db, poolclass=NullPool, connect_args={"check_same_thread": False}
-    )
-    sync_factory = sessionmaker(sync_engine, expire_on_commit=False)
-    monkeypatch.setattr(
-        "app.api.machine_groups.sync_session_factory", sync_factory
-    )
 
     async def _session():
         async with factory() as session:
@@ -62,6 +41,9 @@ async def client(monkeypatch):
 
     app.dependency_overrides[get_async_session] = _session
     async with factory() as session:
+        session.add(Cluster(id=1, name="lab", driver="ssh_docker"))
+        session.add(Pool(id=1, cluster_id=1, name="lab", gpu_type="H100"))
+        session.add(Pool(id=2, cluster_id=1, name="other", gpu_type="A100"))
         session.add(User(id=1, username="admin", password_hash="x", role="admin"))
         await session.commit()
         token = create_token(await session.get(User, 1))
@@ -74,237 +56,162 @@ async def client(monkeypatch):
 
     app.dependency_overrides.clear()
     await engine.dispose()
-    sync_engine.dispose()
 
 
-async def _machine(client, name="node-1", **over) -> dict:
-    body = {"name": name, "host": "10.0.0.1", "gpu_count": 8, **over}
-    return (await client.post("/api/machines", json=body)).json()
+async def _node(client, name="node-1", *, pool_id=1, lease=True, **over):
+    response = await client.post("/api/v1/nodes", json={
+        "pool_id": pool_id, "name": name, "host": "10.0.0.1", "gpu_count": 8,
+        "lease": lease, **over,
+    })
+    assert response.status_code == 201, response.text
+    return response.json()
 
 
-async def _ready(factory, *names: str) -> None:
-    """A leased, handed-over machine: the state a group is actually deployed in."""
-    async with factory() as session:
-        for row in (await session.execute(select(Machine))).scalars():
-            if row.name in names:
-                row.state = MachineState.AVAILABLE.value
-                row.lease_state = LeaseState.ACTIVE.value
-                row.leased_at = row.created_at
-        await session.commit()
+async def _group(client, members=("node-1", "node-2"), **settings):
+    groups = [{"name": "pair", "nodes": list(members)}] if members else []
+    return await client.patch("/api/v1/pools/lab", json={"gang_groups": groups, **settings})
 
 
-async def _group(client, name="pair", members=("node-1", "node-2"), **over):
-    return await client.post(
-        "/api/machine-groups", json={"name": name, "members": list(members), **over}
-    )
-
-
-# -- creating -----------------------------------------------------------------
+async def _pair(client, *, lease=True):
+    await _node(client)
+    await _node(client, "node-2", lease=lease)
+    response = await _group(client)
+    assert response.status_code == 200, response.text
+    return response.json()["gangs"][0]
 
 
 async def test_members_keep_the_given_rank_order_and_index_zero_is_master(client):
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    resp = await _group(client)
-    assert resp.status_code == 201
-    body = resp.json()
-    assert [m["name"] for m in body["members"]] == ["node-1", "node-2"]
-    assert [m["rank"] for m in body["members"]] == [0, 1]
-    assert [m["is_master"] for m in body["members"]] == [True, False]
-    assert body["node_count"] == 2
+    await _node(client, "node-2")
+    await _node(client)
+    group = (await _group(client)).json()["gangs"][0]
+    assert group["node_ids"] == [2, 1]
+    assert [m["rank"] for m in group["members"]] == [0, 1]
+    assert [m["is_master"] for m in group["members"]] == [True, False]
+    assert group["size"] == 2
 
 
 async def test_an_unregistered_member_is_refused(client):
-    await _machine(client, "node-1")
-    resp = await _group(client, members=("node-1", "ghost"))
-    assert resp.status_code == 422
-    assert "ghost" in resp.json()["detail"]
+    await _node(client)
+    resp = await _group(client, ("node-1", "ghost"))
+    assert resp.status_code == 422 and "ghost" in resp.text
 
 
-async def test_a_machine_has_one_rank_so_duplicates_are_refused(client):
-    await _machine(client, "node-1")
-    resp = await _group(client, members=("node-1", "node-1"))
-    assert resp.status_code == 422
-    assert "duplicate" in resp.json()["detail"]
+async def test_a_node_has_one_rank_so_duplicates_are_refused(client):
+    await _node(client)
+    resp = await _group(client, ("node-1", "node-1"))
+    assert resp.status_code == 422 and "duplicate" in resp.text
 
 
-async def test_a_machine_can_belong_to_only_one_group(client):
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    await _machine(client, "node-3")
-    assert (await _group(client, "a", ("node-1", "node-2"))).status_code == 201
-    resp = await _group(client, "b", ("node-1", "node-3"))
-    assert resp.status_code == 409
-    assert "only one node group" in resp.json()["detail"]
+async def test_a_pin_cannot_override_explicit_topology(client):
+    await _pair(client)
+    await _node(client, "node-3")
+    await _group(client, gang_mode="explicit")
+    response = await client.post("/api/v1/pools/lab/preflight", json={
+        "nodes": ["node-1", "node-3"], "nodes_count": 2,
+    })
+    assert response.status_code == 200 and not response.json()["ok"]
 
 
 async def test_a_group_must_be_one_card_type_and_count(client):
-    await _machine(client, "node-1", gpu_type="A100", gpu_count=8)
-    await _machine(client, "node-2", gpu_type="H100", gpu_count=8)
+    await _node(client)
+    await _node(client, "node-2", pool_id=2)
     resp = await _group(client)
-    assert resp.status_code == 422
-    assert "one GPU type" in resp.json()["detail"]
-
-    await _machine(client, "node-3", gpu_type="A100", gpu_count=4)
-    resp = await _group(client, "counts", ("node-1", "node-3"))
-    assert resp.status_code == 422
-    assert "same card count" in resp.json()["detail"]
-
-
-# -- the topology, not a reservation ------------------------------------------
+    assert resp.status_code == 422 and "not in this pool" in resp.text
+    await _node(client, "node-3", gpu_count=4)
+    resp = await _group(client, ("node-1", "node-3"))
+    assert resp.status_code == 422 and "equal per-node" in resp.text
 
 
 async def test_an_unleased_member_is_a_blocker_not_a_refusal(client):
-    """A lease is nightly and a group is a standing topology. Forcing the group
-    to be rebuilt every evening would be worse than telling the operator what is
-    missing, so this is a 201 with a named blocker."""
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    body = (await _group(client)).json()
-    assert body["deployable"] is False
-    assert any("not leased" in blocker for blocker in body["blockers"])
+    group = await _pair(client, lease=False)
+    assert not group["deployable"] and "node-2 is not leased" in group["blockers"]
 
 
 async def test_a_leased_handed_over_pair_is_deployable(client):
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    await _ready(client.factory, "node-1", "node-2")
-    body = (await _group(client)).json()
-    assert body["deployable"] is True
-    assert body["blockers"] == []
-    assert all(m["leased"] for m in body["members"])
+    group = await _pair(client)
+    assert group["deployable"] and not group["blockers"]
 
 
-async def test_forming_a_group_leaves_the_machines_schedulable(client):
-    """The whole contract in one test: grouping is not a reservation. The
-    machines stay in the fleet list, still available, and nothing about their
-    state changed."""
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    await _ready(client.factory, "node-1", "node-2")
-    await _group(client)
-    machines = {m["name"]: m for m in (await client.get("/api/machines")).json()}
-    assert machines["node-1"]["state"] == MachineState.AVAILABLE.value
-    assert machines["node-1"]["group"] == "pair"
-    assert machines["node-1"]["group_rank"] == 0
-    assert machines["node-2"]["group_rank"] == 1
+async def test_forming_a_group_leaves_the_nodes_schedulable(client):
+    await _pair(client)
+    check = await client.post("/api/v1/pools/lab/preflight", json={
+        "nodes": ["node-1", "node-2"], "cards_per_node": 2,
+    })
+    assert [item["node_ids"] for item in check.json()["choices"]] == [[1], [2]]
+    assert check.json()["total_cards"] == 2
+    assert all(
+        n["state"] == "available" for n in (await client.get("/api/v1/nodes")).json()["items"]
+    )
 
 
-async def test_deleting_a_group_never_touches_the_machines(client):
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    await _ready(client.factory, "node-1", "node-2")
-    created = (await _group(client)).json()
-    assert (await client.delete(f"/api/machine-groups/{created['id']}")).status_code == 200
-
-    machines = (await client.get("/api/machines")).json()
-    assert {m["name"] for m in machines} == {"node-1", "node-2"}
-    assert all(m["group"] == "" for m in machines)
-    assert (await client.get("/api/machine-groups")).json() == []
+async def test_deleting_a_group_never_touches_the_nodes(client):
+    before = await _pair(client)
+    body = (await _group(client, ())).json()
+    assert body["gangs"] == []
+    assert [n["id"] for n in body["nodes"]] == before["node_ids"]
+    assert all(n["ready"] for n in body["nodes"])
 
 
 async def _campaign_across(factory, status: str) -> None:
     async with factory() as session:
-        session.add(Campaign(
-            owner_id=1, name="c", engine="sglang", image="i", model_path="/m",
-            served_model_name="m", search_space={}, node_group="pair", status=status,
-        ))
+        session.add(
+            Campaign(
+                owner_id=1,
+                name="c",
+                engine="sglang",
+                image="i",
+                model_path="/m",
+                served_model_name="m",
+                search_space={},
+                node_group="pair",
+                status=status,
+            )
+        )
         await session.commit()
 
 
 async def test_deleting_is_refused_while_a_campaign_deploys_across_it(client):
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    created = (await _group(client)).json()
+    await _pair(client)
     await _campaign_across(client.factory, "active")
-    resp = await client.delete(f"/api/machine-groups/{created['id']}")
-    assert resp.status_code == 409
-    assert "campaign" in resp.json()["detail"]
+    resp = await _group(client, ())
+    assert resp.status_code == 409 and "campaign" in resp.text
 
 
 async def test_deleting_is_allowed_while_only_a_frozen_campaign_names_it(client):
-    """Paused is frozen and draft never ran, so neither speaks for the group —
-    the same rule the machine guard follows. On an install where campaigns are
-    retired nothing can close one, and the group could never be dissolved."""
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    created = (await _group(client)).json()
+    await _pair(client)
     await _campaign_across(client.factory, "paused")
-    assert (await client.delete(f"/api/machine-groups/{created['id']}")).status_code == 200
-
-
-# -- editing ------------------------------------------------------------------
+    assert (await _group(client, ())).json()["gangs"] == []
 
 
 async def test_replacing_members_re_ranks_the_set(client):
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    await _machine(client, "node-3")
-    created = (await _group(client, members=("node-1", "node-2"))).json()
-    edited = await client.put(
-        f"/api/machine-groups/{created['id']}", json={"members": ["node-3", "node-1"]}
-    )
-    assert edited.status_code == 200
-    body = edited.json()
-    assert [m["name"] for m in body["members"]] == ["node-3", "node-1"]
-    assert body["members"][0]["is_master"] is True
-    # node-2 was released by the edit, so it is available to another group.
-    assert (await _group(client, "other", ("node-2",))).status_code == 201
+    await _pair(client)
+    await _node(client, "node-3")
+    new = (await _group(client, ("node-3", "node-1"))).json()
+    assert new["gangs"][0]["node_ids"] == [3, 1]
+    assert len(new["nodes"]) == 3
 
 
 async def test_notes_and_network_settings_round_trip(client):
-    await _machine(client, "node-1")
-    resp = await _group(
-        client,
-        members=("node-1",),
-        driver="ssh_docker",
-        nccl_env={"NCCL_SOCKET_IFNAME": "ib0"},
-        dist_port=29500,
-        notes="rack 4",
-    )
-    assert resp.status_code == 201
-    body = resp.json()
+    await _pair(client)
+    body = (await _group(client, nccl_env={"NCCL_SOCKET_IFNAME": "ib0"},
+                         dist_port=29500, description="rack 4")).json()
     assert body["nccl_env"] == {"NCCL_SOCKET_IFNAME": "ib0"}
-    assert body["dist_port"] == 29500
-    assert body["notes"] == "rack 4"
-
-
-# -- the machine address columns ----------------------------------------------
+    assert body["dist_port"] == 29500 and body["description"] == "rack 4"
 
 
 async def test_data_host_round_trips_and_defaults_to_host(client):
-    plain = await _machine(client, "node-1")
-    assert plain["data_host"] == ""
-    assert plain["nccl_ifname"] == ""
-
-    rail = await _machine(
-        client, "node-2", host="10.0.0.2", data_host="192.168.9.2", nccl_ifname="ib0"
-    )
-    assert rail["data_host"] == "192.168.9.2"
-    assert rail["nccl_ifname"] == "ib0"
+    plain = await _node(client)
+    assert plain["data_host"] == "" and plain["nccl_ifname"] == ""
+    rail = await _node(client, "node-2", data_host="192.168.9.1", nccl_ifname="ib0")
+    assert rail["data_host"] == "192.168.9.1" and rail["nccl_ifname"] == "ib0"
 
 
 async def test_a_group_reports_each_members_interior_address(client):
-    await _machine(client, "node-1", host="10.0.0.1", data_host="192.168.9.1")
-    await _machine(client, "node-2", host="10.0.0.2")  # no rail: falls back to host
-    body = (await _group(client)).json()
-    by_name = {m["name"]: m for m in body["members"]}
-    assert by_name["node-1"]["data_host"] == "192.168.9.1"
-    assert by_name["node-2"]["data_host"] == "10.0.0.2"
+    await _node(client, data_host="192.168.9.1")
+    await _node(client, "node-2", host="10.0.0.2")
+    members = (await _group(client)).json()["gangs"][0]["members"]
+    assert [n["data_host"] for n in members] == ["192.168.9.1", "10.0.0.2"]
 
-
-# -- campaigns pinning a group ------------------------------------------------
-
-
-def _campaign_body(**over) -> dict:
-    return {
-        "name": "c", "engine": "sglang", "image": "img", "model_path": "/m",
-        "served_model_name": "m", "search_space": {"grid": {"tp_size": [2]}},
-        **over,
-    }
-
-
-# -- group preflight ----------------------------------------------------------
 
 
 class _ProbeResult:
@@ -317,9 +224,9 @@ class _ProbeResult:
 async def test_group_preflight_probes_every_member_and_the_interior_link(client, monkeypatch):
     """The whole point of the group preflight: a per-machine view cannot see
     that two individually-healthy boxes cannot reach each other."""
-    await _machine(client, "node-1", host="10.0.0.1", data_host="192.168.9.1")
-    await _machine(client, "node-2", host="10.0.0.2")
-    group = (await _group(client)).json()
+    await _node(client, "node-1", host="10.0.0.1", data_host="192.168.9.1")
+    await _node(client, "node-2", host="10.0.0.2")
+    assert (await _group(client)).status_code == 200
 
     scripts: dict[str, str] = {}
 
@@ -331,17 +238,19 @@ async def test_group_preflight_probes_every_member_and_the_interior_link(client,
                 out += "peer ok 192.168.9.1\n"
             return _ProbeResult(out)
 
-    monkeypatch.setattr("app.api.machine_groups.get_driver", lambda name: _Driver())
-    resp = await client.post(f"/api/machine-groups/{group['id']}/preflight", json={})
+    monkeypatch.setattr("app.control.pools.get_driver", lambda name, **kw: _Driver())
+    resp = await client.post(
+        "/api/v1/pools/lab/preflight", json={"gang_name": "pair", "nodes_count": 2}
+    )
     assert resp.status_code == 200
     body = resp.json()
-    assert {row["machine"] for row in body["machines"]} == {"node-1", "node-2"}
+    assert {row["node"] for row in body["nodes"]} == {"node-1", "node-2"}
     assert body["ok"] is True
     # Every member is probed, and the worker is told to reach the MASTER's
     # interior address — the master is not asked to ping itself.
     assert "ping -c1 -W2 192.168.9.1" in scripts["node-2"]
     assert "ping -c1 -W2" not in scripts["node-1"]
-    for row in body["machines"]:
+    for row in body["nodes"]:
         parity = next(c for c in row["checks"] if c["key"] == "homogeneity")
         assert parity["status"] == "pass"
 
@@ -349,17 +258,19 @@ async def test_group_preflight_probes_every_member_and_the_interior_link(client,
 async def test_group_preflight_without_an_image_does_not_claim_it_is_missing(client, monkeypatch):
     """A fabric-only check must not report "image absent" on every member —
     the image was never given, so that check was never asked."""
-    await _machine(client, "node-1")
-    await _machine(client, "node-2")
-    group = (await _group(client)).json()
+    await _node(client, "node-1")
+    await _node(client, "node-2")
+    assert (await _group(client)).status_code == 200
 
     class _Driver:
         def _ssh(self, machine, script, timeout=45):
             assert "docker image inspect" not in script
             return _ProbeResult("ssh ok\nports 22\nportholder\nkube no\ngpus 8\nib 2\n")
 
-    monkeypatch.setattr("app.api.machine_groups.get_driver", lambda name: _Driver())
-    resp = await client.post(f"/api/machine-groups/{group['id']}/preflight", json={})
+    monkeypatch.setattr("app.control.pools.get_driver", lambda name, **kw: _Driver())
+    resp = await client.post(
+        "/api/v1/pools/lab/preflight", json={"gang_name": "pair", "nodes_count": 2}
+    )
     assert resp.status_code == 200
-    keys = {c["key"] for row in resp.json()["machines"] for c in row["checks"]}
+    keys = {c["key"] for row in resp.json()["nodes"] for c in row["checks"]}
     assert "image" not in keys

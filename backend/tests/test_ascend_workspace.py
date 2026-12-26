@@ -12,7 +12,7 @@ from app.control.engines import references, vocabulary_store
 from app.control.launch.base import MachineInfo
 from app.control.recipe.legacy import from_fields
 from app.core.config import get_settings
-from app.db.models import EngineVocabulary, Job, Machine, Workspace
+from app.db.models import EngineVocabulary, Job, Node, Pool, Workspace
 from app.ledger import configs as ledger
 from app.workspaces import core
 from scripts.index_engine import build
@@ -27,7 +27,7 @@ DIGEST = "sha256:" + "a" * 64
 async def ascend_workspace(resources, *, engine="vllm", recipe=None):
     http, _, factory, _ = resources
     with factory() as s:
-        s.get(Machine, 1).gpu_type = CARD
+        s.get(Pool, 1).gpu_type = CARD
         configs = []
         for name in [engine, "sglang" if engine == "vllm" else "vllm"]:
             args = (
@@ -110,7 +110,7 @@ async def test_context_and_references_without_a_card(stack, tmp_path, monkeypatc
     with factory() as s:
         ws = s.get(Workspace, int(base.split("/")[-1]))
         assert core.engine_images(s, ws) == [("vllm", "vllm:npu"), ("sglang", "sglang:npu")]
-        assert vocabulary_store.accelerator_of(MachineInfo.of(s.get(Machine, 1))) == "ascend"
+        assert vocabulary_store.accelerator_of(MachineInfo.of(s.get(Node, 1))) == "ascend"
     info = (await http.get(base + "/engine/context")).json()
     assert info["accelerator"]["vendor"] == "ascend"
     assert info["tools"]["docs"] and not info["tools"]["profile"]

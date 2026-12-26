@@ -18,8 +18,8 @@ from app.db.models import (
     CampaignStatus,
     Candidate,
     CandidateStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunKind,
     RunStatus,
@@ -27,6 +27,7 @@ from app.db.models import (
 )
 from app.evaluation.base import EvalOutcome, EvalStatus, Evaluator
 from tests.fakes import CompletingDriver, StubEvaluator
+from tests.resources import resource_pool
 
 
 class UnreachableEvaluator(Evaluator):
@@ -60,8 +61,8 @@ def _platform(health: Evaluator):
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
-        session.add(Machine(id=1, name="node-24", host="10.0.0.1", gpu_count=8,
-                            state=MachineState.AVAILABLE.value))
+        session.add(Node(pool=resource_pool(), id=1, name="node-24", host="10.0.0.1", gpu_count=8,
+                            state=NodeState.AVAILABLE.value))
         session.add(
             Campaign(id=21, owner_id=1, name="tonight", engine="sglang", image="img",
                      model_path="/m", served_model_name="m", search_space={},
@@ -69,7 +70,7 @@ def _platform(health: Evaluator):
         )
         session.add(Candidate(id=1, campaign_id=21, config={"tp": 2}, config_hash="c1",
                               status=CandidateStatus.EXHAUSTED.value))
-        session.add(Run(id=1, campaign_id=21, candidate_id=1, machine_id=1,
+        session.add(Run(id=1, campaign_id=21, candidate_id=1, node_id=1,
                         kind=RunKind.EXTERNAL.value, status=RunStatus.HEALTH_CHECK.value,
                         endpoint_url="http://10.0.0.1:8050", started_at=datetime.now(UTC)))
         session.commit()

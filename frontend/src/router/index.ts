@@ -11,7 +11,6 @@ export const router = createRouter({
     { path: '/login', component: () => import('../views/LoginView.vue') },
     { path: '/', redirect: '/runs' },
     { path: '/datasets', component: () => import('../views/DatasetsView.vue') },
-    { path: '/baselines', component: () => import('../views/BaselinesView.vue') },
     { path: '/workspaces', component: () => import('../views/WorkspacesView.vue') },
     { path: '/workspaces/new', component: () => import('../views/WorkspaceCreateView.vue') },
     { path: '/workspaces/:id(\\d+)', component: () => import('../views/WorkspaceDetailView.vue') },
@@ -57,6 +56,8 @@ router.beforeEach((to) => {
   if (to.path !== '/login' && !auth.isAuthenticated) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
+  if (auth.user?.role === 'contestant' && to.path !== '/account' &&
+      !to.path.startsWith('/arena') && router.resolve('/arena').matched.length) return '/arena'
   if (to.path === '/login' && auth.isAuthenticated) return '/runs'
 
 })

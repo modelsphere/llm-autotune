@@ -78,14 +78,29 @@ def link_entry(db: Session, sub: BaselineSubmission) -> ConfigRecord | None:
 def link_measurement(
     db: Session, measurement: BaselineMeasurement, result: Result | None = None, run=None
 ) -> None:
-    """Point the measurement at the config its run ran: the one the platform
-    linked to the run's result, else the run's, else the one its copy of the
-    entry declares (a measurement whose run is gone)."""
-    if result is not None and result.config_id:
-        measurement.config_id = result.config_id
+    """Keep declared recipes separate from verified run/result mappings."""
+    origin = dict(measurement.source or {})
+    linked = result.config_id if result is not None else None
+    actual = run.job.config_id if run is not None and getattr(run, "job", None) else None
+    if result is not None:
+        origin["measured_result_id"] = result.id
+    if linked and actual and actual != linked:
+        measurement.source = {
+            **origin,
+            "config_status": "conflict",
+            "run_config_id": actual,
+            "result_config_id": linked,
+        }
+        # Retain Result's exact link for inspection, but refuse it as a reference.
+        measurement.config_id = linked
+        return
+    if linked or actual:
+        measurement.source = {**origin, "config_status": "result" if linked else "run"}
+        measurement.config_id = linked or actual
         return
     try:
         config = config_of_run(db, run) if run is not None else None
+        measurement.source = {**origin,"config_status":"run" if config else "unverified"}
         if config is None:
             config = record_config(
                 db, declared_recipe(measurement), dict(measurement.files or {}),

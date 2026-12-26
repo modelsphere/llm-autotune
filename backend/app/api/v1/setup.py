@@ -30,6 +30,7 @@ from app.api.v1 import ApiError
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
+from app.evaluation.benchmark_pin import reference
 from app.workspaces import brief as brief_book
 from app.workspaces import core, discovery
 from app.workspaces import datasets as dataset_book
@@ -80,21 +81,6 @@ async def list_endpoints(model: str = Query(..., min_length=1), hours: float = Q
                            str(exc)) from exc
 
     return _page(await db.run_sync(_read), limit, cursor)
-
-
-@router.get("/machines", summary="Machines a grant's cards can come from")
-async def list_machines(card_type: str = "", limit: int = Query(100, ge=1, le=1000),
-                        cursor: str | None = None, db: AsyncSession = Depends(get_async_session),
-                        principal: Principal = Depends(get_principal)):
-    _person(principal)
-    return _page(await db.run_sync(lambda s: discovery.machines(s, card_type)), limit, cursor)
-
-
-@router.get("/pools", summary="Pools of machines")
-async def list_pools(db: AsyncSession = Depends(get_async_session),
-                     principal: Principal = Depends(get_principal)):
-    _person(principal)
-    return {"items": await db.run_sync(discovery.pools), "next_cursor": None}
 
 
 # -- datasets -----------------------------------------------------------------------
@@ -154,7 +140,11 @@ async def create_dataset(body: dict[str, Any] = Body(...),
 
 @router.get("/datasets/{dataset_id}", summary="A dataset's metadata")
 async def get_dataset(dataset_id: str, db: AsyncSession = Depends(get_async_session),
-                      _: Principal = Depends(get_principal)):
+                      principal: Principal = Depends(get_principal)):
+    if principal.is_agent:
+        ws = await db.get(Workspace, principal.workspace_id)
+        if not ws or (ws.isolated and dataset_id not in (ws.search.get("search_datasets") or [])):
+            raise ApiError(404, "not_found", "unknown workspace dataset")
     return await db.run_sync(lambda s: dataset_book.out(_dataset(s, dataset_id)))
 
 
@@ -267,6 +257,8 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
                 merged, held_hash if held_hash is not None else doc["benchmark"]["benchmark_hash"])
         except target_book.TargetRefused as exc:
             raise ApiError(422, "invalid", str(exc), exc.problems) from exc
+        new["benchmark"] = (reference({**held, "slug": body["benchmark"]})
+                            if held_hash is not None else doc["benchmark"])
         for key in ("final_benchmark", "validation_dataset"):
             if doc.get(key) is not None:
                 new[key] = doc[key]

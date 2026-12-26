@@ -67,27 +67,47 @@ async def test_the_draft_is_a_body_the_workspace_api_takes(stack):  # noqa: F811
     http, factory, _ = stack
     track = await _open_track(http)
     config_id = await _config(factory)
-    await _reference(factory, track["id"], config_id=config_id)
+    mid = await _reference(factory, track["id"], config_id=config_id)
     r = await http.get(WORKSPACE)
     assert r.status_code == 200, r.text
     body = r.json()
     # The whole body: the track by slug, and the config to start from. The
     # model, cards, images, benchmark and redlines are the target's, which the
     # platform resolves from the slug.
+    async with factory() as s:
+        revision = (await s.get(BaselineTrack, track["id"])).current_revision_id
+    assert revision
     assert body["workspace"] == {
-        "target": {"track": "qwen-a100"},
+        "target": {"track": "qwen-a100", "track_revision": revision},
         "search": {"start": {"config": str(config_id)}},
     }
     assert body["warnings"] == []
+    agent = {"kind": "test", "version": "1", "hosting": "external", "contract": "1"}
+    assert (await http.post("/api/v1/agents", json=agent)).status_code == 201
+    payload = {**body["workspace"], "grant": {"pool_id": 1, "hours": 1},
+               "agent": {"kind": "test", "version": "1"}}
+    payload["search"]["start_source"] = {"kind": "forged", "measurement_id": 900}
+    ws = await http.post("/api/v1/workspaces", json=payload)
+    assert ws.status_code == 201, ws.text
+    assert ws.json()["search"]["start_source"] == {
+        "kind": "track_reference", "revision": revision, "track_id": track["id"],
+        "measurement_id": mid, "config_id": str(config_id),
+    }
+    payload["target"]["track_revision"] = "stale"
+    refused = await http.post("/api/v1/workspaces", json=payload)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["problems"][0]["path"] == "/target/track_revision"
 
 
 async def test_a_track_with_no_reference_says_what_to_name(stack):  # noqa: F811
     http, _, _ = stack
-    await _open_track(http)
+    track = await _open_track(http)
     body = (await http.get(WORKSPACE)).json()
     # No start config to be had: the target alone, and a warning rather than a
     # body the workspace API would refuse.
-    assert body["workspace"] == {"target": {"track": "qwen-a100"}}
+    assert body["workspace"] == {"target": {
+        "track": "qwen-a100", "track_revision": track["current_revision_id"],
+    }}
     assert "no confirmed reference entry" in body["warnings"][0]
     assert "search.start" in body["warnings"][0]
 

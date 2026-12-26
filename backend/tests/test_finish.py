@@ -114,6 +114,8 @@ async def test_the_final_check_runs_the_final_benchmark_and_holds_quality(stack)
         job = s.scalars(select(Job).where(Job.workspace_id == int(wid),
                                           Job.final.is_(True))).one()
         assert job.benchmark_slug == "bench-final"
+        assert job.benchmark_pin["benchmark_hash"] == "f1"
+        assert job.benchmark_pin["target_revision"] == ws.target_revision
         reserve = core.final_check_reserve(s, s.get(Workspace, int(wid)))
         # 30 + 40 for the quality tasks, held to half the 2-hour grant.
         assert reserve == timedelta(minutes=60), "the quality tasks are kept time for too"

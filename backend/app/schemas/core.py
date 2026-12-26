@@ -159,6 +159,8 @@ class MachineOut(BaseModel):
     node_count: int = 0
     node_gpu_max: int = 0
     gpu_free: int | None = None
+    node_gpu_total: int | None = None
+    capacity_issue: str | None = None
     capacity_checked_at: datetime | None = None
     # Which node group this machine belongs to, and its rank in it (0 = master).
     # Empty / None = not grouped, which is the ordinary single-node machine.
@@ -323,7 +325,8 @@ class RunOut(BaseModel):
     campaign_id: int | None = None
     candidate_id: int | None = None
     job_id: int | None = None
-    machine_id: int | None
+    node_id: int | None
+    pool_id: int | None
     kind: str
     # "screen" (the cheap benchmark, every candidate) or "verify" (the
     # expensive one, the shortlist). Read off the run's candidate, so every

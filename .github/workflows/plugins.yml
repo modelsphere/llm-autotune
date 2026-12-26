@@ -33,26 +33,26 @@ jobs:
           (cd backend && uv sync --extra dev)
           uv pip install --python backend/.venv/bin/python --no-deps \
             -e plugins/testing -e plugins/hub/backend -e plugins/pricing/backend \
-            -e plugins/autoreport/backend
+            -e plugins/autoreport/backend -e plugins/arena/backend
       - name: Import boundary lists are complete
         run: backend/.venv/bin/python scripts/check_plugin_boundaries.py
       - name: Plugin Alembic migrations are valid and conflict-free
         run: backend/.venv/bin/python scripts/check_plugin_migrations.py
       - name: Lint (including the import boundary)
         run: |
-          for p in hub pricing autoreport; do
+          for p in hub pricing autoreport arena; do
             (cd plugins/$p/backend && ../../../backend/.venv/bin/ruff check .) || exit 1
           done
       - name: Plugin tests, each on its own
         run: |
-          for p in hub pricing autoreport; do
+          for p in hub pricing autoreport arena; do
             (cd plugins/$p/backend && ../../../backend/.venv/bin/python -m pytest -q) || exit 1
           done
       - name: Plugin tests, all enabled together
         env:
-          AUTOTUNE_PLUGINS: hub,pricing,autoreport
+          AUTOTUNE_PLUGINS: hub,pricing,autoreport,arena
         run: |
-          for p in hub pricing autoreport; do
+          for p in hub pricing autoreport arena; do
             (cd plugins/$p/backend && ../../../backend/.venv/bin/python -m pytest -q) || exit 1
           done
       - name: Platform tests, plugins installed but not enabled

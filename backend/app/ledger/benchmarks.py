@@ -100,7 +100,9 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:8]
 
 
-def compile_benchmark(body: dict[str, Any], client: LLMBenchClient | None = None) -> Compiled:
+def compile_benchmark(
+    body: dict[str, Any], client: LLMBenchClient | None = None, *, workspace_measurement=False,
+) -> Compiled:
     """The LLMBench document for a benchmark in any of its forms."""
     if "llmbench_yaml" in body:
         try:
@@ -114,18 +116,37 @@ def compile_benchmark(body: dict[str, Any], client: LLMBenchClient | None = None
                 "path": "/llmbench_yaml",
                 "message": "an LLMBench export has a slug and a list of modules",
             }])
+        if type(doc.get("measurement_only", False)) is not bool:
+            return Compiled({}, problems=[{
+                "path": "/measurement_only", "message": "expected a boolean",
+            }])
+        if doc.get("measurement_only") and any(
+            not isinstance(m, dict) or not m.get("module_name") or "params_json" in m
+            or "metric_configs_json" in m for m in doc["modules"]
+        ):
+            return Compiled({}, problems=[{
+                "path": "/modules", "message": "expected LLMBench YAML module fields",
+            }])
         return Compiled(doc, spec=to_spec(doc, client))
     if "spec" not in body:
         return Compiled({}, problems=[{
             "path": "", "message": "give spec (optionally with params) or llmbench_yaml",
         }])
     spec = BenchmarkSpec.model_validate(body["spec"])
-    doc = document(spec, client)
+    doc = document(spec, client, native_metrics=not workspace_measurement)
     params = dict(body.get("params") or {})
     problems = apply_params(doc, params, client) if params else []
     if params:
         # Another document, so another benchmark: the spec's slug, marked.
         doc["slug"] = f"{spec.slug}-p{_digest(params)}"
+    if workspace_measurement:
+        from app.evaluation.track_rules import compile_measurement
+
+        # Setup owns the objective, redlines and quality checks. Keep old native
+        # slugs intact, including in deployments with a pre-existing spec.
+        doc, _ = compile_measurement(doc)
+        doc["slug"] += "-measure"
+        return Compiled(doc, params=params, problems=problems)
     return Compiled(doc, spec=spec.model_dump(mode="json"), params=params, problems=problems)
 
 
@@ -151,6 +172,8 @@ def differences(doc: dict[str, Any], held: dict[str, Any]) -> list[str]:
     returns it): every field its config hash covers. Empty = the same
     benchmark, so the same hash."""
     out: list[str] = []
+    if doc.get("measurement_only", False) is not held.get("measurement_only", False):
+        out.append("measurement_only differs")
     for name in ("slug", "version"):
         if str(doc.get(name, "1" if name == "version" else "")) != str(held.get(name) or ""):
             out.append(f"{name}: {doc.get(name)!r} here, {held.get(name)!r} on LLMBench")
@@ -240,6 +263,8 @@ def _quality(module: dict[str, Any]) -> dict[str, Any] | None:
 def to_spec(doc: dict[str, Any], client: LLMBenchClient | None = None) -> dict[str, Any] | None:
     """The spec `doc` is, or None when no spec compiles to exactly it (other
     modules, other metric configs, parameters a spec does not set)."""
+    if doc.get("measurement_only"):
+        return None  # Native specs cannot reproduce this execution mode.
     modules = sorted(copy.deepcopy(doc.get("modules") or []),
                      key=lambda m: m.get("order_index", 0))
     workloads: list[dict[str, Any]] = []

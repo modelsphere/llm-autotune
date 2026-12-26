@@ -236,7 +236,16 @@ def _sweep(sc: Scenario, raw: dict[str, Any], params: dict[str, Any], cards: flo
     reported = number(raw.get("reported_concurrency"))
     if levels:
         sc.points["peak"] = sc.points[f"c{max(levels, key=total)}"]
-    if "search_probes" in raw and reported is not None and int(reported) in levels:
+    if params.get("search_mode") != "auto" and params.get("report_level") == "fixed":
+        level = params.get("fixed_level")
+        chosen = level if level in levels and total(level) >= 0 else None
+        sc.operating_rule = "the configured fixed concurrency"
+    elif params.get("search_mode") != "auto" and params.get("report_level") == "peak":
+        chosen = max(
+            (c for c in levels if total(c) >= 0), key=lambda c: (total(c), -c), default=None
+        )
+        sc.operating_rule = "peak total throughput"
+    elif "search_probes" in raw and reported is not None and int(reported) in levels:
         chosen = int(reported)
         sc.operating_rule = "the level the auto search confirmed at full length"
     elif any(v is not None for v in flagged.values()):

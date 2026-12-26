@@ -20,8 +20,8 @@ from app.db.models import (
     Candidate,
     CandidateKind,
     CandidateStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Result,
     Run,
     RunStatus,
@@ -31,6 +31,7 @@ from app.db.models import (
 )
 from app.staging import VERIFY, stage_of
 from tests.fakes import NullDriver
+from tests.resources import resource_pool
 
 
 def _platform(*, baseline_args=None, card_type="A100", staged=True, canary=True):
@@ -39,9 +40,9 @@ def _platform(*, baseline_args=None, card_type="A100", staged=True, canary=True)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
-        session.add(Machine(
-            id=1, name="node-24", host="10.0.0.1", gpu_count=8, gpu_type=card_type,
-            state=MachineState.AVAILABLE.value,
+        session.add(Node(pool=resource_pool(card_type),
+            id=1, name="node-24", host="10.0.0.1", gpu_count=8,
+            state=NodeState.AVAILABLE.value,
         ))
         session.add(Campaign(
             id=1, owner_id=1, name="c", engine="sglang", image="img",
@@ -72,7 +73,7 @@ def _screened(session, run_id, candidate_id, config, value, is_baseline=False,
                           kind=kind, is_baseline=is_baseline,
                           status=CandidateStatus.EXHAUSTED.value))
     session.add(Run(id=run_id, campaign_id=1, candidate_id=candidate_id,
-                    machine_id=1, status=RunStatus.SUCCEEDED.value))
+                    node_id=1, status=RunStatus.SUCCEEDED.value))
     session.add(Result(
         run_id=run_id, source="llmbench", passed=True,
         metrics={"perf_guidellm_sweep.output_tpm_card_norm": value,

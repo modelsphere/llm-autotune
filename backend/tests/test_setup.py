@@ -13,12 +13,12 @@ import pytest
 
 from app.api.v1 import benchmarks as bench_route
 from app.core import platform_settings
-from app.db.models import DatasetRecord, EngineVocabulary, Machine, MachineState, Workspace
+from app.db.models import DatasetRecord, EngineVocabulary, Node, NodeState, Workspace
 from app.evaluation.benchmark_spec import BenchmarkSpec
 from app.workspaces import datasets as dataset_book
 from app.workspaces import discovery, live
 from app.workspaces import measurement as measure
-from tests.test_workspaces import METRIC, _ticks, stack  # noqa: F401
+from tests.test_workspaces import METRIC, _ticks, _workspace, stack  # noqa: F401
 
 MODEL = "Qwen/Qwen3.6-35B-A3B"
 SERVED = "qwen3.6"
@@ -60,7 +60,7 @@ class FakeProfiles:
         b = self.builds[row]
         b["looks"] += 1
         if b["looks"] >= 2:
-            b.update(status="ready", records=1500, sha256="feed",
+            b.update(status="ready", records=1500, sha256="feed" * 16, build_id=f"build-{row}",
                      stats_json={"load": {"category": "moderate", "c_typ": 6, "knee_group": 4},
                                  "summary": {"input_tokens": {"p50": 3100}},
                                  "timed": {"windows": 1}})
@@ -68,7 +68,13 @@ class FakeProfiles:
 
     def freeze(self, pid, row, name):
         self.frozen_names.append(name)
-        return {"name": name, "records": 1500, "sha256": "feed"}
+        return {"name": name, "records": 1500, "sha256": "feed" * 16,
+                "source_profile": name, "source_build_id": f"build-{row}"}
+
+    def release_frozen(self, name, **kwargs):
+        assert kwargs["profile"] == name and kwargs["sha256"] == "feed" * 16
+        assert kwargs["build"].startswith("build-")
+        self.deleted.append(name)
 
     def delete_frozen(self, name):
         self.deleted.append(name)
@@ -87,10 +93,13 @@ def _llmbench(monkeypatch):
     monkeypatch.setattr(dataset_book, "_client", lambda: FakeProfiles())
     monkeypatch.setattr("app.datasets.profiles.DatasetProfileClient", FakeProfiles)
     monkeypatch.setattr(platform_settings, "resolve_sync",
-                        lambda s: types.SimpleNamespace(victorialogs_url="http://vl"))
+                        lambda s: types.SimpleNamespace(
+                            victorialogs_url="http://vl",
+                            agent_hosting=platform_settings.merge_agent_hosting({})))
     locked: list[dict] = []
 
-    def _lock(body, client=None):
+    def _lock(body, client=None, *, workspace_measurement=False):
+        assert workspace_measurement
         spec = BenchmarkSpec.model_validate(body["spec"])
         locked.append(body["spec"])
         return {"id": spec.slug, "benchmark_hash": spec.slug[-8:]}
@@ -153,9 +162,8 @@ async def test_setup_builds_a_ready_workspace_from_a_replica(stack, _llmbench): 
     assert [e["address"] for e in eps] == [ADDRESS, "10.0.0.9:8050"]
     assert eps[0]["load"] == {"category": "unclear"} and eps[0]["requests_24h"] == 41200
     endpoint = eps[0]["id"]
-    machines = (await http.get("/machines", params={"card_type": "h100"})).json()["items"]
-    assert machines[0] == {"id": "node-1", "card_type": "H100", "cards_total": 8,
-                           "cards_free": 8, "status": "ready", "pool": None, "images": []}
+    nodes = (await http.get("/nodes", params={"gpu_type": "H100"})).json()["items"]
+    assert [(n["name"], n["gpu_type"], n["gpu_count"]) for n in nodes] == [("node-1", "H100", 8)]
 
     await http.post("/agents", json={"kind": "ta", "version": "1", "contract": "1",
                                      "hosting": "external",
@@ -168,7 +176,7 @@ async def test_setup_builds_a_ready_workspace_from_a_replica(stack, _llmbench): 
                                            "requests": 1500}},
                    "measurement": {"replay": "timed", "objective": "total_tpm_per_gpu",
                                    "quality": [{"task": "gpqa_diamond", "floor": 0.6}]}},
-        "grant": {"cards": [{"machine": "node-1", "count": 8}], "hours": 4},
+        "grant": {"nodes": ["node-1"], "cards_per_node": 8, "hours": 4},
         "agent": {"kind": "ta"}})
     assert r.status_code == 201, r.text
     ws = r.json()
@@ -261,7 +269,7 @@ async def test_a_failed_step_says_why_and_runs_again(stack):  # noqa: F811
     endpoint = discovery.EndpointRef(SERVED, ADDRESS).id
     r = await http.post("/workspaces", json={
         "target": {"model": {"hf_id": MODEL}, "workload": {"online": {"endpoint": endpoint}}},
-        "grant": {"cards": [{"machine": "node-1", "count": 8}], "hours": 1},
+        "grant": {"nodes": ["node-1"], "cards_per_node": 8, "hours": 1},
         "agent": {"kind": "minimal"}})
     wid = r.json()["id"]
     _ticks(sup, 1)
@@ -284,8 +292,8 @@ async def test_a_failed_step_says_why_and_runs_again(stack):  # noqa: F811
 async def test_preflight_names_the_machine_that_is_not_ours(stack):  # noqa: F811
     http, sup, factory, configs = stack
     with factory() as s:
-        s.add(Machine(id=2, name="prod-1", host="10.0.0.2", gpu_count=8, gpu_type="H100",
-                      state=MachineState.AWAY.value))
+        s.add(Node(id=2, name="prod-1", host="10.0.0.2", gpu_count=8, pool_id=1,
+                      state=NodeState.AWAY.value))
         s.commit()
     await http.post("/agents", json={"kind": "minimal", "version": "0.1", "contract": "1",
                                      "hosting": "external"})
@@ -295,7 +303,7 @@ async def test_preflight_names_the_machine_that_is_not_ours(stack):  # noqa: F81
                                               "output_tokens": 256}},
                    "measurement": {"replay": {"fixed": {"concurrency": 16}}, "quality": []}},
         "search": {"start": {"config": configs[0]}},
-        "grant": {"cards": [{"machine": "prod-1", "count": 8}], "hours": 1},
+        "grant": {"nodes": ["prod-1"], "cards_per_node": 8, "hours": 1},
         "agent": {"kind": "minimal"}})
     wid = r.json()["id"]
     _ticks(sup, 2)
@@ -303,7 +311,7 @@ async def test_preflight_names_the_machine_that_is_not_ours(stack):  # noqa: F81
     assert [steps[n]["status"] for n in ("start_config", "workload", "measurement", "lock")] == \
         ["done"] * 4
     assert steps["preflight"]["status"] == "failed"
-    assert "prod-1 is away" in steps["preflight"]["problems"][0]["message"]
+    assert "0 ready node(s)" in steps["preflight"]["problems"][0]["message"]
     with factory() as s:
         assert s.get(Workspace, int(wid)).status == "draft"
 
@@ -395,14 +403,14 @@ def test_a_config_with_no_served_name_is_served_under_the_weights_name():
               "values": {"image": {"repository": "lmsysorg/sglang", "tag": "v0.5.19"},
                          "model": {"gpus": 1}, "extraArgs": []}}
     job = Job(config=ConfigRecord(recipe=recipe, files={}), model_path="/mnt/models/Model-A1/",
-              machine_names=[])
+              node_names=[])
     plan = plan_for(job)
     assert plan.served_model_name == "Model-A1"
     assert plan.recipe["values"]["model"] == {"gpus": 1, "name": "Model-A1"}
     assert "name" not in recipe["values"]["model"], "the config itself is not changed"
     named = {**recipe, "values": {**recipe["values"], "model": {"gpus": 1, "name": "x"}}}
     assert plan_for(Job(config=ConfigRecord(recipe=named, files={}), model_path="/m/y",
-                        machine_names=[])).served_model_name == "x"
+                        node_names=[])).served_model_name == "x"
 
 
 async def test_a_workspace_job_serves_under_the_targets_served_name(stack):  # noqa: F811
@@ -424,7 +432,7 @@ async def test_a_workspace_job_serves_under_the_targets_served_name(stack):  # n
         recipe = dict(config.recipe or {})
         recipe["values"] = {**(recipe.get("values") or {}), "model": {"gpus": 1}}
         job = Job(config=ConfigRecord(recipe=recipe, files={}), model_path="/models/qwen",
-                  machine_names=[], workspace_id=w.id)
+                  node_names=[], workspace_id=w.id)
         s.commit()
         with s.no_autoflush:
             s.add(job)
@@ -494,7 +502,7 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
                                    "objective": METRIC}},
         "search": {"start": {"config": configs[0]},
                    "datasets": {"held_out": {"search_on": [screen]}}},
-        "grant": {"cards": [{"machine": "node-1", "count": 4}], "hours": 2},
+        "grant": {"nodes": ["node-1"], "cards_per_node": 4, "hours": 2},
         "agent": {"kind": "minimal"}}
     made = (await http.post("/targets", json={
         "model": {"hf_id": MODEL}, "card_type": "H100", "benchmark": "bench",
@@ -526,6 +534,8 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
     _ticks(sup, 12)
     rows = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
     assert {r["dataset"] for r in rows} == {screen}
+    assert all(r["feasible"] for r in rows), rows
+    assert all(not r["decisions"][0]["missing"] for r in rows)
     none = (await http.get(f"/workspaces/{wid}/results", params={"dataset": "validation"},
                            headers=agent)).json()["items"]
     assert none == [], "nothing was searched on the held-out dataset"
@@ -582,3 +592,110 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
     assert h["status"] == "preview", h["problems"]
     assert [v["role"] for v in h["preview"]["variants"]] == ["baseline", "optimized"], \
         "both from the final check: the only benchmark the config and the start both ran"
+
+
+async def test_two_refusals_leave_setup_and_an_unrelated_allocation_live(stack, monkeypatch):  # noqa: F811
+    from datetime import timedelta
+
+    from app.datasets.profiles import DatasetProfileError
+    from app.db.models import Allocation
+    from app.workspaces import core
+
+    http, sup, factory, configs = stack
+    ws = await _workspace(http, configs)
+    path = f"/workspaces/{ws['id']}"
+    await http.post(f"{path}/confirm")
+    moment = core.now()
+    monkeypatch.setattr(dataset_book, "now", lambda: moment)
+    attempts = []
+
+    def release(self, name, **kwargs):
+        attempts.append(name)
+        if name == "busy":
+            raise DatasetProfileError("still referenced", status=409)
+        if name == "foreign":
+            raise DatasetProfileError("forbidden", status=403)
+        if name == "offline":
+            raise TimeoutError("try later")
+        if name == "broken":
+            raise ValueError("bad data")
+
+    monkeypatch.setattr(FakeProfiles, "release_frozen", release)
+    with factory() as db:
+        for name in ("busy", "foreign", "offline", "broken", "gone"):
+            db.add(DatasetRecord(
+                name=name, origin={"online": {}}, frozen_name=name, status="frozen",
+                profile_name=name, frozen_build_id="b1", sha256="d" * 64,
+                retention_days=1, frozen_at=moment - timedelta(days=2),
+            ))
+        db.commit()
+    _ticks(sup, 1)
+    assert (await http.get(path)).json()["status"] == "running"
+    await http.post(f"{path}/stop")
+    monkeypatch.setattr(core, "STOP_GRACE", timedelta(0))
+    moment += timedelta(seconds=31)
+    _ticks(sup, 3)
+    done = (await http.get(path)).json()
+    assert done["status"] == "stopped"
+    with factory() as db:
+        rows = {row.name: row for row in db.query(DatasetRecord)}
+        assert rows["busy"].cleanup_attempts == 2
+        assert rows["busy"].cleanup_status == "in_use" and rows["busy"].cleanup_retry_at
+        assert rows["busy"].cleanup_error.endswith("still referenced")
+        assert rows["foreign"].cleanup_status == "permission_denied"
+        assert rows["offline"].cleanup_attempts == 2 and rows["broken"].cleanup_attempts == 2
+        assert rows["gone"].status == "content_deleted"
+        assert db.get(Allocation, int(done["allocation"]["id"])).status == "released"
+        assert db.get(Node, 1).state == NodeState.AVAILABLE
+    assert attempts.count("foreign") == attempts.count("gone") == 1
+    assert attempts.count("busy") == 2
+
+
+async def test_frozen_identity_and_local_execution_pins(stack, monkeypatch):  # noqa: F811
+    from app.db.models import Job
+
+    _, _, factory, configs = stack
+    with factory() as db:
+        row = DatasetRecord(origin={"online": {}}, profile_name="sample",
+                            profile_id=1, build_row_id=1, status="building")
+        db.add(row)
+        db.commit()
+        FakeProfiles.builds[1] = {"looks": 1}
+        original = FakeProfiles.freeze
+        monkeypatch.setattr(FakeProfiles, "freeze", lambda *a: {
+            **original(*a), "source_build_id": "someone-else",
+        })
+        dataset_book.advance(db)
+        assert row.status == "failed" and not row.frozen_name
+        row.status = "building"
+        monkeypatch.setattr(FakeProfiles, "freeze", original)
+        dataset_book.advance(db)
+        assert row.status == "frozen"
+        job = Job(config_id=int(configs[0]), benchmark_slug="p",
+                  benchmark_pin={"dataset_sha256": row.sha256})
+        db.add(job)
+        db.flush()
+        for state in ("queued", "benchmarking", "queued"):
+            job.status = state
+            with pytest.raises(dataset_book.DatasetRefused, match="job"):
+                dataset_book.delete_content(db, row, actor="test")
+        job.status = "done"
+        ws = Workspace(owner_id=1, status="draft",
+                       setup={"steps": {"workload": {"dataset": str(row.id)}}})
+        db.add(ws)
+        db.flush()
+        with pytest.raises(dataset_book.DatasetRefused, match="workspace"):
+            dataset_book.delete_content(db, row, actor="test")
+        raw = {"datasets": {"held_out": {"search_on": [str(row.id)]}}}
+        for ws.setup, ws.search in (
+            ({"input": {"search": raw}}, {}),
+            ({}, {"pending": raw}),
+            ({}, {"search_datasets": [str(row.id)]}),
+            ({}, {"benchmarks": {"other": {"dataset_sha256": row.sha256}}}),
+        ):
+            db.flush()
+            with pytest.raises(dataset_book.DatasetRefused, match="workspace"):
+                dataset_book.delete_content(db, row, actor="test")
+        ws.status = "stopped"
+        dataset_book.delete_content(db, row, actor="test")
+        assert row.status == "content_deleted" and job.benchmark_pin["dataset_sha256"] == row.sha256
