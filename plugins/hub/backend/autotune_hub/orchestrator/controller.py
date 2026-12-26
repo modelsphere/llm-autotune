@@ -338,6 +338,17 @@ class BaselineHubController:
         now and that no older waiter holds, or report — through `busy` — the
         machines it could use once they free up, so nothing behind it in the
         queue takes them first."""
+        # Legacy waiters have only a slug. Resolving it now could run a different
+        # benchmark. Retire them before they can claim a node or start a job.
+        pin = sub.benchmark_pin or {}
+        if not pin.get("benchmark_hash") or pin.get("id") != sub.benchmark_slug:
+            sub.failure_class = "benchmark_pin_missing"
+            sub.error = (
+                "Cannot verify the benchmark version at the time of submission. "
+                "Please submit a new entry."
+            )
+            self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
+            return False
         if is_gang(sub):
             plan = self._find_gang(db, sub, blocked, busy)
             if plan is None:

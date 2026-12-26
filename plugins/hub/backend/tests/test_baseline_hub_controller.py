@@ -57,6 +57,7 @@ def _submission(**overrides) -> BaselineSubmission:
         id=1, name="cookbook v1", served_model_name="glm-5", model_path="/m",
         engine="sglang", image="img", engine_args=dict(ARGS), gpu_type="A100",
         gpu_count=2, benchmark_slug="bench-v1",
+        benchmark_pin={"id": "bench-v1", "benchmark_hash": "4bb0fdbe"},
         objective={"target_metric": TARGET},
         status=BaselineSubmissionStatus.QUEUED.value, created_by=1,
     )
@@ -196,6 +197,25 @@ def test_a_queued_submission_starts_a_job_the_queue_places_at_once():
         assert run.job_id == job.id and run.campaign_id is None
         assert sorted(run.gpu_indices) == [0, 1], "the entry's tp, on its own cards"
         assert s.scalars(select(Campaign)).all() == [], "no campaign underneath"
+
+
+@pytest.mark.parametrize(
+    "pin", [None, {}, {"id": "bench-v1"}, {"id": "other", "benchmark_hash": "4bb0fdbe"}],
+)
+def test_an_unverifiable_waiter_cannot_run_or_hold_capacity(pin):
+    ctrl, factory = _stack([
+        _machine(), _submission(benchmark_pin=pin), _submission(id=2),
+    ])
+    _advance(ctrl, factory)
+    with factory() as s:
+        old = s.get(BaselineSubmission, 1)
+        assert old.status == BaselineSubmissionStatus.ABORTED.value
+        assert old.failure_class == "benchmark_pin_missing" and "submit" in old.error
+        assert old.benchmark_pin == pin and old.job_id is None
+        current = s.get(BaselineSubmission, 2)
+        job = s.scalars(select(Job)).one()
+        assert current.job_id == job.id and current.benchmark_pin == job.benchmark_pin
+        assert s.scalars(select(Run)).one().job_id == job.id
 
 
 def test_only_a_matching_idle_machine_is_taken():

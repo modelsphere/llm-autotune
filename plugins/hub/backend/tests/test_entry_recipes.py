@@ -8,7 +8,7 @@ from app.db.models import Cluster, Job, Run
 from sqlalchemy import select
 
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineSubmissionStatus
-from tests.test_baseline_hub_controller import _advance, _machine, _stack
+from tests.test_baseline_hub_controller import _advance, _machine, _stack, _submission
 from tests.test_baseline_tracks_api import IMAGE, _open_track, stack  # noqa: F401
 
 BASE = "/api/baseline-hub/tracks/qwen-a100/submissions"
@@ -157,11 +157,8 @@ def _recipe_submission() -> BaselineSubmission:
                          "extraArgs": ["--tp-size=2"],
                          "startupProbe": {"failureThreshold": 310}},
               "image_digest": ""}
-    return BaselineSubmission(
-        id=1, name="recipe", served_model_name="glm-5", model_path="/m", engine="sglang",
-        image="img:v1", engine_args={"tp": 2}, gpu_type="A100", gpu_count=2,
-        benchmark_slug="bench-v1", objective={"target_metric": "perf_mock.output_tps"},
-        status=BaselineSubmissionStatus.QUEUED.value, created_by=1,
+    return _submission(
+        name="recipe", image="img:v1", engine_args={"tp": 2},
         recipe=recipe, recipe_source="glm/sglang-tp2@1.0.0",
     )
 
