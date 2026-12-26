@@ -21,8 +21,21 @@ def test_resource_upgrade(tmp_path, monkeypatch, source, orphan_status):
     monkeypatch.setattr(get_settings(), "sync_database_url", url)
     engine = sa.create_engine(url)
     with engine.begin() as db:
-        for name in ("agent_kinds", "llm_endpoints", "targets"):
+        for name in ("agent_kinds", "targets"):
             db.exec_driver_sql(f"CREATE TABLE {name} (id INTEGER PRIMARY KEY)")
+        # An incremental installation can already be stamped past 044 with
+        # nullable timestamps from the original 018 and 042 migrations.
+        db.exec_driver_sql(
+            "CREATE TABLE llm_endpoints (id INTEGER PRIMARY KEY, created_at TIMESTAMP, "
+            "updated_at TIMESTAMP)"
+        )
+        db.exec_driver_sql("INSERT INTO llm_endpoints VALUES (1, NULL, '2024-02-01')")
+        db.exec_driver_sql(
+            "CREATE TABLE platform_settings (key TEXT PRIMARY KEY, updated_at TIMESTAMP)"
+        )
+        db.exec_driver_sql(
+            "INSERT INTO platform_settings VALUES ('old', '2024-02-02'), ('x', NULL)"
+        )
         db.exec_driver_sql(
             "CREATE TABLE workspaces (id INTEGER PRIMARY KEY, target_id INTEGER, "
             "target_revision INTEGER)"
@@ -34,8 +47,11 @@ def test_resource_upgrade(tmp_path, monkeypatch, source, orphan_status):
         db.exec_driver_sql("INSERT INTO workspaces VALUES (1,4,1),(2,4,2)")
         db.exec_driver_sql("INSERT INTO target_revisions VALUES (4,1,'{}'),(4,2,?)",
                            (json.dumps({"track_revision":"proven"}),))
-        db.exec_driver_sql("CREATE TABLE workload_datasets (id INTEGER PRIMARY KEY, name TEXT)")
-        db.exec_driver_sql("INSERT INTO workload_datasets VALUES (13,'previous')")
+        db.exec_driver_sql(
+            "CREATE TABLE workload_datasets (id INTEGER PRIMARY KEY, name TEXT, "
+            "created_at TIMESTAMP, frozen_at TIMESTAMP)"
+        )
+        db.exec_driver_sql("INSERT INTO workload_datasets VALUES (13,'previous',NULL,'2024-02-03')")
         db.exec_driver_sql("CREATE TABLE clusters (id INTEGER PRIMARY KEY, name TEXT)")
         db.exec_driver_sql("INSERT INTO clusters VALUES (4, 'lab')")
         db.exec_driver_sql(
@@ -93,6 +109,21 @@ def test_resource_upgrade(tmp_path, monkeypatch, source, orphan_status):
     with engine.connect() as db:
         inspector = sa.inspect(db)
         assert not inspector.has_table("machines")
+        for table, field in [
+            ("llm_endpoints", "created_at"),
+            ("platform_settings", "updated_at"),
+            ("workload_datasets", "created_at"),
+        ]:
+            assert not {c["name"]: c["nullable"] for c in inspector.get_columns(table)}[field]
+        assert (
+            db.exec_driver_sql("SELECT created_at FROM llm_endpoints").scalar_one() == "2024-02-01"
+        )
+        settings = dict(db.exec_driver_sql("SELECT key,updated_at FROM platform_settings").all())
+        assert settings["old"] == "2024-02-02" and settings["x"]
+        assert (
+            db.exec_driver_sql("SELECT created_at FROM workload_datasets").scalar_one()
+            == "2024-02-03"
+        )
         assert db.exec_driver_sql(
             "SELECT id, name, cleanup_attempts, cleanup_retry_at, frozen_build_id, "
             "managed_benchmarks FROM workload_datasets"

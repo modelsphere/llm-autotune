@@ -63,6 +63,15 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
             "CREATE TABLE baseline_track_weights (id INTEGER PRIMARY KEY, node_id INTEGER)"
         )
         conn.exec_driver_sql("INSERT INTO baseline_track_weights VALUES (1, 5)")
+        for name in ("baseline_track_templates", "baseline_recipe_rules"):
+            conn.exec_driver_sql(
+                f"CREATE TABLE {name} (name TEXT PRIMARY KEY, created_at TIMESTAMP, "
+                "updated_at TIMESTAMP)"
+            )
+            conn.exec_driver_sql(
+                f"INSERT INTO {name} VALUES ('a', NULL, '2024-01-01'), ('b', '2024-01-02', NULL), "
+                "('c', NULL, NULL), ('d', '2024-01-03', '2024-01-04')"
+            )
     command.stamp(cfg, "hub_013_track_pool_node_pin")
     archive = {}
     with engine.begin() as conn:
@@ -138,6 +147,15 @@ def test_hub_013_lossless_conversion(tmp_path, monkeypatch):
             "SELECT id,node_id,node_selector FROM baseline_track_weights"
         ).one() == (1, 5, "")
     with engine.connect() as conn:
+        for name in ("baseline_track_templates", "baseline_recipe_rules"):
+            columns = {c["name"]: c for c in sa.inspect(conn).get_columns(name)}
+            assert not columns["created_at"]["nullable"] and not columns["updated_at"]["nullable"]
+            a, b, c, d = conn.exec_driver_sql(
+                f"SELECT created_at, updated_at FROM {name} ORDER BY name"
+            ).all()
+            assert a == ("2024-01-01", "2024-01-01") and b == ("2024-01-02", "2024-01-02")
+            assert c[0] and c[0] == c[1]
+            assert d == ("2024-01-03", "2024-01-04")
         pins = conn.exec_driver_sql("SELECT benchmark_pin FROM baseline_submissions")
         assert pins.one() == (None,)
     command.downgrade(cfg, "hub_013_track_pool_node_pin")
