@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { workspaceFit, workspacePools } from '../src/utils/workspaceGrant.ts'
+import {
+  candidateLimitInput, validCandidateLimit, workspaceFit, workspacePools,
+} from '../src/utils/workspaceGrant.ts'
+
+test('a blank cap is omitted and zero is independent of concurrent deployments', () => {
+  const request = input => JSON.parse(JSON.stringify({
+    max_deployments: 2, max_candidates: candidateLimitInput(input),
+  }))
+  assert.deepEqual(request('  '), { max_deployments: 2 })
+  assert.deepEqual(request('0'), { max_deployments: 2, max_candidates: 0 })
+  assert.deepEqual(request(' 03 '), { max_deployments: 2, max_candidates: 3 })
+})
+
+test('candidate limits reject malformed inputs and require numbers in manual JSON', () => {
+  for (const text of ['-1', '0.5', '1e2', 'two', '9007199254740993']) {
+    assert.equal(validCandidateLimit(candidateLimitInput(text)), false)
+  }
+  for (const raw of [null, false, '0', '', -1, 2.1, NaN, Infinity]) {
+    assert.equal(validCandidateLimit(raw), false)
+  }
+  for (const raw of [undefined, 0, 2]) assert.equal(validCandidateLimit(raw), true)
+})
 
 const pool = {
   pool_id: 1, driver: 'ssh_docker', gpu_type: 'RTX3090', gang_mode: 'dynamic', gang_groups: [],

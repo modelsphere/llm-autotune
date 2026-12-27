@@ -1,5 +1,17 @@
 import type { ResourcePool } from '../api/client'
 
+/** Keep invalid input visible for correction. An empty field omits the cap,
+ *  while zero explicitly limits tuning to the starting configuration. */
+export function candidateLimitInput(text: string) {
+  const value = text.trim()
+  if (!value) return undefined
+  return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : value
+}
+
+export function validCandidateLimit(value: unknown) {
+  return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+}
+
 export interface PlacementPin {
   pool_id: number | null
   node_ids: number[]

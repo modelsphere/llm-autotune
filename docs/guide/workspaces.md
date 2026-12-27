@@ -48,9 +48,10 @@ version, use a regular account with permission to import agents.
    an SSH Docker pool. For a pool with explicit groups, include every node of
    a matching group in your selection or leave the node list empty.
    If all suitable nodes are busy, you can still queue the workspace.
-   **Max deployments** limits live deployments. A measurement can use
-   several cards. **LLM tokens (M)** sets the workspace budget in millions
-   of tokens, so `0.1` means 100,000 tokens.
+   **Max active deployments** limits concurrent deployments. **LLM tokens (M)**
+   sets the workspace budget in millions of tokens, so `0.1` means 100,000 tokens.
+   To try at most two new configurations over the whole workspace, enter `2`
+   in **New config limit**. A note to the agent alone does not enforce this limit.
 3. Select an active agent version and check its parameters. For an external
    agent, arrange to run it yourself and connect it with a workspace token.
 4. Review the request. If you edit the JSON directly, the form locks and only
@@ -64,6 +65,21 @@ version, use a regular account with permission to import agents.
    before **Confirm & Start**. Auto-refresh keeps your local edits. They are
    sent only when you confirm, so copy them before leaving or reloading the page.
    If the agent submits a different plan, review the latest one before starting.
+
+### Limit new configurations
+
+Leave **New config limit** blank to omit the cap, or enter `0` to use only
+the starting configuration. In the JSON request, omit `grant.max_candidates`
+or supply a non-negative integer. Check any prefilled value before submitting.
+
+Each distinct new configuration counts once when accepted, even if a job
+later fails or is cancelled. The starting configuration, repeated uses and
+independent final checks do not consume slots. The count spans the entire
+workspace, including pauses and restarts. For capped workspaces, **New configs
+used** shows the count and limit. For example, `1 / 2` leaves room for one
+more distinct configuration.
+
+### Planning and usage
 
 For a metered hosted agent, only the owner can request a plan. The request
 starts a 15-minute window for model calls while the plan is being drafted.

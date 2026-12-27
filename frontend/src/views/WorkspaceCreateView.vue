@@ -7,7 +7,9 @@ import WorkspaceIdPicker from '../components/WorkspaceIdPicker.vue'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar, type WorkspaceChoice } from '../utils/workspace'
-import { workspaceFit, workspacePools, type PlacementPin } from '../utils/workspaceGrant'
+import {
+  candidateLimitInput, validCandidateLimit, workspaceFit, workspacePools, type PlacementPin,
+} from '../utils/workspaceGrant'
 
 const route = useRoute()
 const router = useRouter()
@@ -55,6 +57,12 @@ const sameType = computed(() => new Set(pools.value.map(p => p.gpu_type)).size =
 const warnings = ref<string[]>([])
 const draftBase = ref<Record<string, any> | null>(null)
 const loadingDraft = ref(false)
+// A deliberate edit, including clearing a track default, survives a refresh.
+const editedLimit = ref<string>()
+const maxCandidates = computed({
+  get: () => editedLimit.value ?? String(draftBase.value?.grant?.max_candidates ?? ''),
+  set: (value: string) => { editedLimit.value = value },
+})
 
 // JSON editor & submission
 const manualJson = ref(false)
@@ -91,14 +99,23 @@ const payload = computed(() => {
       cards_per_node: cardsPerNode.value,
       hours: hours.value,
       max_deployments: maxDeployments.value,
+      max_candidates: candidateLimitInput(maxCandidates.value),
       llm: llmTokensM.value === '' ? undefined : { tokens: Math.round(llmTokensM.value * 1_000_000) },
     },
     agent: selected ? { kind: selected.kind, version: selected.version, params: params.value } : undefined,
   }
 })
 
+const validLimit = computed(() => validCandidateLimit(payload.value.grant.max_candidates))
 const formError = computed(() => {
-  if (manualJson.value || loadingOptions.value || loadingDraft.value) return ''
+  if (loadingOptions.value || loadingDraft.value) return ''
+  if (manualJson.value) {
+    try {
+      const grant = JSON.parse(override.value)?.grant
+      return validCandidateLimit(grant?.max_candidates) ? '' : t('workspaces.invalidCandidates')
+    } catch { return '' } // createWorkspace reports JSON syntax errors on submit.
+  }
+  if (!validLimit.value) return t('workspaces.invalidCandidates')
   if (trackSlug.value.trim()) {
     if (!draftBase.value?.target?.track_revision) return t('workspaces.loadTrackHint')
   } else if (!targetId.value.trim()) return t('workspaces.needTarget')
@@ -391,6 +408,14 @@ onMounted(loadOptions)
                 <el-input v-model.number="llmTokensM" type="number" min="0.000001" step="any" />
               </el-form-item>
             </div>
+            <el-form-item :label="t('workspaces.maxCandidates')">
+              <el-input id="workspace-max-candidates" v-model="maxCandidates" inputmode="numeric"
+                name="grant.max_candidates" aria-describedby="workspace-max-candidates-help"
+                :aria-invalid="!validLimit" />
+              <span id="workspace-max-candidates-help" class="hint" :class="{ invalid: !validLimit }">
+                {{ t(validLimit ? 'workspaces.maxCandidatesHint' : 'workspaces.invalidCandidates') }}
+              </span>
+            </el-form-item>
           </el-form>
         </el-card>
 
@@ -457,7 +482,7 @@ onMounted(loadOptions)
             </div>
           </template>
           <el-alert v-if="manualJson || formError" type="warning" :closable="false" class="mb"
-            :title="manualJson ? t('workspaces.jsonOverride') : formError" />
+            :title="formError || t('workspaces.jsonOverride')" />
           <el-input
             v-model="jsonText"
             type="textarea"
@@ -500,6 +525,7 @@ onMounted(loadOptions)
   margin-bottom: 12px;
 }
 .form-col[inert] { opacity: 0.6; }
+.hint.invalid { color: var(--el-color-danger); }
 .json-col { position: sticky; top: 12px; }
 .grid {
   display: grid;

@@ -633,6 +633,11 @@ onBeforeUnmount(() => currentRead?.abort())
       <span v-if="workspace.grant?.nodes?.length">
         {{ t('workspaces.candidates') }} · {{ workspace.grant.nodes.join(', ') }}
       </span>
+      <span v-if="!managed && workspace.grant?.max_candidates != null"
+        data-testid="workspace-candidate-usage" :title="t('workspaces.maxCandidatesHint')">
+        {{ t('workspaces.candidateUsage') }} · {{ workspace.grant.used?.candidates ?? '—' }} / {{ workspace.grant.max_candidates }}
+        <template v-if="workspace.grant.max_candidates === 0"> · {{ t('workspaces.startOnly') }}</template>
+      </span>
       <el-tag v-if="usage.tokens" effect="plain">{{ t('workspaces.llmTokens') }} · {{ usage.tokens }}</el-tag>
       <el-tag v-if="usage.cost" effect="plain">{{ t('workspaces.llmCost') }} · {{ usage.cost }}</el-tag>
       <details v-if="Object.keys(workspace.agent?.params || {}).length">
