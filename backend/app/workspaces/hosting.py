@@ -119,19 +119,31 @@ def _arena_settings(session: Session, conf: dict, raw: dict) -> dict:
             or not re.fullmatch(r"[a-z][a-z0-9.-]*[.][a-z][a-z0-9-]*", host)
             or api != f"https://{host}/api/v1"):
         raise HostingRefused("use a dedicated Arena HTTPS gateway and a fixed IPv4 address")
-    return {"namespace": namespace, "api_url": api, "gateway_ip": str(ip),
-            "cni_verified": raw.get("cni_verified") is True}
+    isolated = {"namespace": namespace, "api_url": api, "gateway_ip": str(ip),
+                "cni_verified": raw.get("cni_verified") is True}
+    if "gateway_namespace" in raw:
+        gateway = raw["gateway_namespace"]
+        if (not isinstance(gateway, str) or gateway == namespace
+                or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", gateway)):
+            raise HostingRefused("gateway_namespace must name a separate Kubernetes namespace")
+        isolated["gateway_namespace"] = gateway
+    return isolated
 
 
-def arena_policies(ip: str) -> dict:
+def arena_policies(ip: str, gateway_namespace: str | None = None) -> dict:
     """Expected full set of policy specs. Kubernetes combines all allowances."""
+    # Some CNIs treat ipBlock as external IPs only. Keep both selectors in ONE
+    # peer (AND), never two peers (OR), and never add the IP as a fallback.
+    peer = {"ipBlock": {"cidr": f"{ip}/32"}} if gateway_namespace is None else {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": gateway_namespace}},
+        "podSelector": {"matchLabels": {"app.kubernetes.io/name": "autotune-arena-gateway"}},
+    }
     return {
         "arena-deny": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]},
         "arena-gateway": {
             "podSelector": {"matchLabels": {"app.kubernetes.io/name": "autotune-agent"}},
             "policyTypes": ["Egress"],
-            "egress": [{"to": [{"ipBlock": {"cidr": f"{ip}/32"}}],
-                        "ports": [{"protocol": "TCP", "port": 443}]}],
+            "egress": [{"to": [peer], "ports": [{"protocol": "TCP", "port": 443}]}],
         },
     }
 
@@ -144,11 +156,11 @@ def _arena_host(session: Session, conf: dict):
         raise HostingRefused("verify Arena CNI enforcement before dispatch")
     merged = {**conf, **isolated}
     kube = kube_for(session, merged)
-    expected = arena_policies(isolated["gateway_ip"])
+    expected = arena_policies(isolated["gateway_ip"], isolated.get("gateway_namespace"))
     policies = kube.list("networkpolicies")
-    if len(policies) != len(expected) or any(
+    names = {item["metadata"]["name"] for item in policies}
+    if len(policies) != len(expected) or names != expected.keys() or any(
         item["metadata"].get("deletionTimestamp")
-        or item["metadata"]["name"] not in expected
         or item["spec"] != expected[item["metadata"]["name"]] for item in policies
     ):
         raise HostingRefused("Arena network policies missing, changed or additive")
@@ -431,6 +443,7 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
                      "resources": {"requests": {"storage": f"{conf.get('volume_gi', 10)}Gi"}}}}]},
     }
     if managed:
+        statefulset["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenDeleted": "Delete"}
         pod = statefulset["spec"]["template"]["spec"]
         pod.update(dnsPolicy="None", dnsConfig={"nameservers": ["127.0.0.1"]},
                    hostAliases=[{"ip": conf["gateway_ip"],
@@ -522,6 +535,8 @@ def _managed_tick(session: Session, conf: dict, ws: Workspace) -> None:
             location = {key: isolated[key] for key in (
                 "namespace", "cluster", "gateway_ip", "api_url"
             )}
+            if "gateway_namespace" in isolated:
+                location["gateway_namespace"] = isolated["gateway_namespace"]
             if (pinned or ws.pod_applied) and pinned != location:
                 raise HostingRefused("Arena host changed during a run")
         except Exception:

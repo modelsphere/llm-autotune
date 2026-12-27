@@ -95,6 +95,7 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
     assert secret["stringData"]["token"].startswith("atk_")
     sts = kube.objects[("statefulset", name)]
     spec = sts["spec"]["template"]["spec"]
+    assert "persistentVolumeClaimRetentionPolicy" not in sts["spec"]
     assert spec["nodeSelector"] == {"kubernetes.io/hostname": "a100-5"}
     assert sts["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] == "ceph-block"
     env = {e["name"]: e for e in spec["containers"][0]["env"]}

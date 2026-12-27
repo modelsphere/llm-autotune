@@ -513,6 +513,10 @@ async def test_llm_proxy_openai_anthropic_streaming_and_budget_cutoff(env, monke
             "atk_wstok"
         )
         assert secret["stringData"]["llm_api_key"] == "atk_wstok"
+        assert sts["spec"]["persistentVolumeClaimRetentionPolicy"] == {"whenDeleted": "Delete"}
+        assert sts["spec"]["template"]["spec"]["hostAliases"] == [
+            {"ip": "192.0.2.10", "hostnames": ["agent.example"]},
+        ]
         env_map = {
             e["name"]: e.get("value")
             for e in sts["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -942,13 +946,65 @@ async def test_arena_network_settings_fail_closed(env, monkeypatch):
                 "gateway_ip": "192.0.2.10"}
     for bad in [{"api_url": "http://arena.test/api/v1"}, {"api_url": host["api_url"]},
                 {"namespace": "product"}, {"namespace": "autotune"},
-                {"gateway_ip": "169.254.169.254"}, {"gateway_ip": "192.0.2.0/24"}]:
+                {"gateway_ip": "169.254.169.254"}, {"gateway_ip": "192.0.2.0/24"},
+                {"gateway_namespace": "arena"}, {"gateway_namespace": ""},
+                {"gateway_namespace": "Gateway"}, {"gateway_namespace": 12},
+                {"gateway_namespace": None}, {"gateway_namespace": "a" * 64}]:
         r = await c.put(url, headers=admin, json={**host, "arena": {**isolated, **bad}})
         assert r.status_code == 422, r.text
     assert (await c.put(url, headers=admin, json={**host, "arena": isolated})).is_success
     monkeypatch.setattr(hosting, "kube_for", lambda *args: pytest.fail("unverified CNI"))
     with env["factory"]() as s:
         assert not hosting.arena_hosting_ready(s)
+
+
+@pytest.mark.asyncio
+async def test_arena_gateway_peers_and_location_are_exclusive(env, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.workspaces import core
+
+    url = "/api/v1/agents/hosting"
+    host = {"cluster": 1, "api_url": "https://product.test/api/v1", "namespace": "product"}
+    arena = {
+        "namespace": "arena", "api_url": "https://arena.test/api/v1", "gateway_ip": "192.0.2.10",
+        "gateway_namespace": "arena-gw", "cni_verified": True,
+    }
+    r = await env["client"].put(url, headers=env["admin"], json={**host, "arena": arena})
+    assert r.is_success, r.text
+    rules = hosting.arena_policies(arena["gateway_ip"], arena["gateway_namespace"])
+    policies = [{"metadata": {"name": name}, "spec": spec} for name, spec in rules.items()]
+    kube = SimpleNamespace(list=lambda resource: policies)
+    monkeypatch.setattr(hosting, "kube_for", lambda *args: kube)
+    stopped = []
+    monkeypatch.setattr(core, "request_stop", lambda *args, **kw: stopped.append(kw["reason"]))
+    monkeypatch.setattr(hosting, "_one", lambda *args: None)
+    ws = Workspace(status=hosting.St.RUNNING.value, pod_applied=False)
+    with env["factory"]() as session:
+        conf = hosting.settings(session)
+        assert conf["arena"] == arena
+        assert hosting.arena_hosting_ready(session)
+        hosting._managed_tick(session, conf, ws)
+        assert ws.hosting["location"]["gateway_namespace"] == "arena-gw"
+        assert not stopped
+        egress = rules["arena-gateway"]["egress"][0]
+        peer = {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "arena-gw"}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "autotune-arena-gateway"}},
+        }
+        assert egress == {"to": [peer], "ports": [{"protocol": "TCP", "port": 443}]}
+        cidr = {"ipBlock": {"cidr": "192.0.2.10/32"}}
+        for wrong in ([{k: v} for k, v in peer.items()], [peer, cidr], [cidr]):
+            egress["to"] = wrong
+            assert not hosting.arena_hosting_ready(session)
+        # Even a valid change back to IP mode must stop a running agent.
+        del conf["arena"]["gateway_namespace"]
+        hosting._managed_tick(session, conf, ws)
+        assert stopped == ["isolation"]
+        old = Workspace(status=hosting.St.RUNNING.value, pod_applied=False)
+        hosting._managed_tick(session, conf, old)
+        assert "gateway_namespace" not in old.hosting["location"]
+        assert stopped == ["isolation"]
 
 
 @pytest.mark.asyncio

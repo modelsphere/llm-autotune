@@ -23,6 +23,20 @@ CPU 验收与正式比赛共用专用命名空间和专用网关。普通产品 
 }
 ```
 
+默认用 `ipBlock` 放行单个网关 IPv4 地址。若 CNI 通过集群内 Pod 身份控制流量，在 `arena` 内增加 `"gateway_namespace": "arena-gw"`，并用下列完整的 `to` 替换示例中的 `to`。两个选择器必须在同一项中，同时匹配独立命名空间与网关 Pod。仅网关管理员可在该命名空间创建工作负载和设置标签。保留 TCP 443、固定 `gateway_ip`、HTTPS 主机名与 CNI 实测确认。切换模式或变更命名空间前先排空任务。
+
+```yaml
+to:
+  - namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: arena-gw
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: autotune-arena-gateway
+```
+
+托管竞赛任务将 StatefulSet 的 `persistentVolumeClaimRetentionPolicy.whenDeleted` 设为 `Delete`。集群需支持该策略。验收时同时确认任务结束后 StatefulSet、Secret 与本次 PVC 已删除，并核对存储类的 PV 回收策略。普通托管 Workspace 仍保留原存储行为。
+
 节点负责拉取镜像。Pod 通过 hostAliases 绑定唯一的 HTTPS 入口，DNS 指向本机回环地址，容器之间使用 localhost。策略拒绝入站和其他出站。策略缺失、额外策略叠加、规则变更、API 不可用或缺少确认时，暂停新派发。调度器再次检查时会停止已失去隔离的任务，并在记录的原命名空间重试清理。策略检查与网络实际生效之间存在时间差，节点本地流量及地址转换取决于 CNI，需独立验证节点防火墙、元数据阻断和网络路由。
 
 ## 任务权限
