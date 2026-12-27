@@ -57,6 +57,7 @@ const enrollRef = ref<{ reload: () => void } | null>(null)
 
 let requestId = 0
 const loadError = ref('')
+const optionErrors = ref<string[]>([])
 async function load(liveOnly = false) {
   const current = slug.value
   if (!current || (liveOnly && acting.value)) return
@@ -82,18 +83,23 @@ async function load(liveOnly = false) {
     }
     const [tRow, hTracks, pList, aList, epList] = await Promise.all([
       arenaApi.getTournament(current),
-      isAdmin.value ? arenaApi.listHubTracks().catch(() => [] as HubTrackSummary[]) : Promise.resolve([]),
-      isAdmin.value ? arenaApi.listPools().catch(() => [] as ArenaPool[]) : Promise.resolve([]),
+      isAdmin.value ? arenaApi.listHubTracks().catch(() => null) : [],
+      isAdmin.value ? arenaApi.listPools().catch(() => null) : [],
       arenaApi.listAgents().catch(() => null),
-      isAdmin.value ? arenaApi.listLlmEndpoints().catch(() => [] as LlmEndpoint[]) : Promise.resolve([]),
+      isAdmin.value ? arenaApi.listLlmEndpoints().catch(() => null) : [],
     ])
     if (id !== requestId) return
     loadError.value = aList == null ? t('arena.agents.loadFailed') : ''
     tournament.value = tRow
-    hubTracks.value = hTracks
-    pools.value = pList
+    optionErrors.value = [
+      hTracks == null && 'hubTracksUnavailable',
+      pList == null && 'poolsUnavailable',
+      epList == null && 'endpointsUnavailable',
+    ].filter((key): key is string => !!key)
+    hubTracks.value = hTracks ?? []
+    pools.value = pList ?? []
     agents.value = aList ?? []
-    endpoints.value = epList
+    endpoints.value = epList ?? []
   } catch (error) {
     if (id === requestId) loadError.value = apiErrorText(error, t('arena.tournament.loadFailed'))
   } finally {
@@ -105,6 +111,7 @@ watch(slug, () => {
   tournament.value = null
   archiveBlocks.value = []
   loadError.value = ''
+  optionErrors.value = []
   void load()
 }, { immediate: true })
 
@@ -176,6 +183,10 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
 
     <el-alert v-if="loadError" type="error" :title="loadError" :closable="false">
       <el-button size="small" :loading="loading" @click="load(!!tournament)">{{ t('common.refresh') }}</el-button>
+    </el-alert>
+    <el-alert v-if="optionErrors.length" type="warning" :closable="false"
+      :title="optionErrors.map(key => t('arena.tournament.' + key)).join(' · ')">
+      <el-button size="small" :loading="loading" @click="load()">{{ t('common.retry') }}</el-button>
     </el-alert>
     <el-skeleton v-if="loading && !tournament" :rows="6" animated class="mt" />
 
@@ -266,6 +277,8 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             :hub-tracks="hubTracks"
             :pools="pools"
             :is-admin="editable"
+            :loading="loading || acting"
+            @refresh="load()"
             @changed="refreshAll"
           />
         </el-tab-pane>

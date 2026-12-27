@@ -41,6 +41,10 @@ smaller value wins at the first difference. Equal scores with equal configured
 costs share a rank. A recorded zero dollar amount can also mean the endpoint
 has no configured rates. Sorting by efficiency preserves official ranks.
 
+For tournaments using legacy scoring, organizers can review the suggested
+rules in **Settings**. Compare the rank and score changes before confirming
+the upgrade. **Archived standings** keeps the previous leaderboard.
+
 ## Review a result
 
 Select a track cell for its run, configuration, objective and reference.
@@ -57,14 +61,49 @@ If the tournament requires approval, an organizer can choose **Approve
 handoff**. Look for the **Hub Entry #** on the cell. If the connection drops,
 refresh the leaderboard and check for the receipt before trying again.
 
-## Manage a tournament
+## Organize a first tournament
 
-- In **Tracks**, check the reference measurement and eligible pool. Review
-  the impact preview before switching revisions, especially which results
-  will be judged again or measured again.
-- In **Settings**, review the allocation limits and track overrides. Check
-  endpoint prices before relying on a cost cap. Review ranking changes before
-  upgrading a tournament that still uses legacy scoring.
-- **Pause** holds new launches. **Close** also closes enrollment. Active
-  evaluations continue in both cases. **Archive** permanently freezes the
-  leaderboard and closes Hub approvals. Review pending work first.
+1. Have the platform administrator set up [isolated Arena hosting and verify
+   the network policy](../../deploy/arena/README.zh.md) before accepting
+   third-party images. The CPU check uses the same hosted agent environment
+   as the competition. It also needs the locked LLMBench benchmark
+   `autotune-quickstart-v1` or permission to create it automatically.
+2. Choose **Arena → New tournament**. Set the resource pool and per-workspace
+   limits. If the agent uses an LLM, verify its endpoint. Use a token limit
+   when pricing is unavailable. Review coverage, failure scoring, tie-breakers
+   and **Hub handoff**. Creating the tournament leaves it in **Draft**.
+3. Choose **Tracks → Adopt track** and select a shared Baseline Hub track.
+   Confirm its weight. A pool selected here overrides the tournament pool
+   for this track only. If the track has no confirmed reference, supply a
+   baseline config ID and use **Refresh** to check initialization. If it
+   fails, review the Hub entry and confirm a valid reference in Hub. Verify
+   the reference measurement, starting config and pinned revision. Run
+   **Preflight** to check the resource assignment.
+4. As an administrator, choose **Agent Registry → Run check** and select
+   the draft. With no tournament pool, the check uses the first active track
+   with an available pool. If a check is stuck in the queue, check the pool
+   and isolated hosting setup. A successful check confirms the agent workflow.
+   Verify GPU execution and network isolation separately before public entry.
+5. Choose **Open** to accept entries and start dispatching runs according
+   to the schedule. Check each active track on the leaderboard.
+
+### Update a track
+
+**Edit track** changes the shared Hub publication. Use **Dry-run preview**
+to review affected tournaments before publishing. **Follow compatible
+changes** lets an open tournament adopt compatible updates and rejudge
+saved measurements. **Manual** keeps the current revision until you switch.
+
+Use **Tracks → Refresh → Pin & Sync** to review a revision for this tournament.
+Breaking changes require separate confirmation in each tournament. If a
+reference is missing, confirm it in Hub first. Already running workspaces
+keep their tuning revision and can continue consuming resources. Pause and
+wait for them to finish before applying a switch if capacity is limited.
+
+### Finish a tournament
+
+**Pause** and **Close** both stop new entries and launches. Active runs
+continue. During a pause, restores, retries and backfills can queue. After
+closing, reopen the tournament to allow these actions. Review pending results
+and approve any Hub handoffs before **Archive**. Archiving cancels queued
+runs, permanently freezes the leaderboard and closes approvals.
