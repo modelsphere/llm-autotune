@@ -37,6 +37,7 @@ from app.plugin_api import (
     UserRole,
     busy_reason,
     coerce_gpu_type,
+    command_recipe,
     compile_limits,
     config_hash,
     encrypt_secret,
@@ -1938,6 +1939,8 @@ async def enter_track(
     entry_recipe, engine, verified = entry.recipe, entry.engine, {"image": entry.image}
     engine_args, extra_env, extra_volumes = entry.engine_args, entry.extra_env, entry.extra_volumes
     nodes, per_node = entry.nodes, entry.per_node
+    if entry_recipe and (source or {}).get("kind") == "handoff":
+        await _require_recipe_destination(session, track, entry_recipe.recipe, entry.files)
 
     # The contest identity is the entrant's: a token typed here, else the one
     # they saved on their user page. Copied onto the entry rather than read
@@ -2082,12 +2085,27 @@ def _same_weights(a: str, b: str) -> bool:
     return bool(a) and a.rstrip("/") == (b or "").rstrip("/")
 
 
-def _launches_recipes(sync, track: BaselineTrack, config: _RunConfig) -> bool:
+async def _require_recipe_destination(
+    session: AsyncSession, track: BaselineTrack, recipe: Recipe, files: dict,
+) -> None:
+    """Check the exact recipe against the Track's placement before accepting a transfer.
+    Busy, quarantined and unleased nodes are still compatible destinations.
+    """
     from autotune_hub.orchestrator.queue import runs_recipes
 
-    return any(
-        runs_recipes(sync, node, config.recipe.model_dump(), config.files)
+    document = recipe.model_dump()
+    if await session.run_sync(lambda sync: any(
+        runs_recipes(sync, node, document, files)
         for node in hub_weights.machines_for(sync, track, away=True)
+    )):
+        return
+    required = "Kubernetes LLMService"
+    if command_recipe(document, files):
+        required += " or Deployment"
+    raise HTTPException(
+        status.HTTP_422_UNPROCESSABLE_ENTITY,
+        f"Track {track.slug} has no compatible {track.gpu_type} node for this recipe. "
+        f"Ask an administrator to assign a {required} node to the track, then retry.",
     )
 
 
@@ -2144,12 +2162,7 @@ async def enter_run(
             f"{config.gpu_type or 'an unknown card'}; track {track.slug} is "
             f"{track.model_path} on {track.gpu_type}",
         )
-    if not await session.run_sync(lambda sync: _launches_recipes(sync, track, config)):
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"track {track.slug} has no compatible {track.gpu_type} node. Chart recipes "
-            "require LLMService. Plain commands can also use a Deployment.",
-        )
+    await _require_recipe_destination(session, track, config.recipe, config.files)
     if not track.allow_custom_image and match_image(track.images or [], config.image) is None:
         if principal.user.role != UserRole.ADMIN.value:
             raise HTTPException(

@@ -4,7 +4,7 @@ submit an entry, follow its job, read the board — with nothing else."""
 from __future__ import annotations
 
 import pytest
-from app.plugin_api import ConfigRecord, create_job
+from app.plugin_api import Cluster, ConfigRecord, create_job
 from sqlalchemy import select
 
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission
@@ -128,6 +128,78 @@ async def test_the_board_ranks_as_the_hub_page_does(stack):  # noqa: F811
     assert wrong.status_code == 422
 
 
+async def _k8s(session, kind="llmservice"):
+    cluster = await session.get(Cluster, 1)
+    cluster.driver = "k8s"
+    cluster.workload_kind = kind
+    await session.flush()
+
+
+@pytest.mark.parametrize(
+    "driver,kind,files,accepted",
+    [
+        ("ssh_docker", "", {}, False),
+        ("k8s", "deployment", {"/opt/config.json": "{}"}, False),
+        ("k8s", "deployment", {}, True),
+        ("k8s", "llmservice", {"/opt/config.json": "{}"}, True),
+    ],
+)
+async def test_handoff_checks_pinned_runtime_before_creating_an_entry(
+    stack, driver, kind, files, accepted,  # noqa: F811
+):
+    from app.plugin_api import Node, Pool, recipe_from_fields
+
+    http, factory, _ = stack
+    track = await _open_track(http, pool_id=1, pinned_node_ids=[1])
+    async with factory() as session:
+        if driver == "k8s":
+            await _k8s(session, kind)
+        # A compatible cluster outside this Track cannot make the transfer runnable.
+        session.add(Cluster(id=2, name="other", driver="k8s", workload_kind="llmservice"))
+        await session.flush()
+        session.add(Pool(id=2, name="other", cluster_id=2, gpu_type="A100"))
+        await session.flush()
+        session.add(Node(id=2, name="other", pool_id=2, gpu_count=8, state="available"))
+        # No live capacity is required. The Track's own node is still away.
+        assert (await session.get(Node, 1)).state == "away"
+        recipe = recipe_from_fields(
+            engine="sglang", image=IMAGE, served_model_name="Qwen3.8-27B", engine_args={"tp": 2},
+        )
+        config = ConfigRecord(config_hash="sha256:handoff", recipe=recipe.model_dump(), files=files)
+        session.add(config)
+        await session.flush()
+
+        def measured(sync):
+            job = create_job(sync, config=config, benchmark_pin={"benchmark_hash": "abc12345"},
+                             benchmark_slug="bh-qwen-a100", pool_id=1, node_ids=[1],
+                             origin_kind="workspace", origin_ref="test")
+            job.status = "done"
+            return str(job.id)
+
+        job_id = await session.run_sync(measured)
+        await session.commit()
+    body = {"config": str(config.id), "evidence": {"job": job_id}, "to": {"track": track["slug"]}}
+    headers = {"Idempotency-Key": "transfer"}
+    response = await http.post("/api/v1/handoffs", json=body, headers=headers)
+    assert response.status_code == 202, response.text
+    result = response.json()
+    assert result["status"] == ("done" if accepted else "failed"), result
+    if not accepted:
+        assert not result.get("outcome")
+        message = result["problems"][0]["message"]
+        assert "LLMService" in message and "administrator" in message
+        assert ("Deployment" in message) is (not files)
+    repeated = await http.post("/api/v1/handoffs", json=body, headers=headers)
+    assert repeated.json()["id"] == result["id"]
+    async with factory() as session:
+        entries = (await session.scalars(select(BaselineSubmission))).all()
+        assert len(entries) == int(accepted)
+        if accepted:
+            assert entries[0].status == "queued"
+            assert entries[0].files == files
+            assert entries[0].benchmark_pin["track_revision"] == track["current_revision_id"]
+
+
 async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
     from app.plugin_api import ConfigRecord, Principal, User, Workspace
 
@@ -137,6 +209,7 @@ async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
     await _open_track(http)
     config_id = await _known_config(http)
     async with factory() as session:
+        await _k8s(session)
         doc = await session.run_sync(lambda s: track_target(s, "qwen-a100"))
         assert doc["benchmark"] == {
             "id": "bh-qwen-a100", "benchmark_hash": "abc12345", "benchmark_id": 64,
@@ -378,6 +451,7 @@ async def test_track_target_document_matches_core_target_contract(stack):  # noq
     http, factory, _ = stack
     await _open_track(http)
     async with factory() as session:
+        await _k8s(session)
         doc = await session.run_sync(lambda s: track_target(s, "qwen-a100"))
     assert set(doc) == set(TARGET_DOCUMENT_KEYS)
     r = await http.get("/api/v1/hub/tracks/qwen-a100")
@@ -399,6 +473,7 @@ async def test_handoff_tracks_the_receiver_and_rolls_back_with_approval(
     cid = await _known_config(http)
     monkeypatch.setenv("AUTOTUNE_HUB_PUBLIC_URL", "https://hub.test/site/")
     async with factory() as session:
+        await _k8s(session)
         session.add(TrackAddress(slug="old-address", track_id=track["id"]))
         await session.flush()
         principal = Principal(user=await session.get(User, 1), actor="admin")

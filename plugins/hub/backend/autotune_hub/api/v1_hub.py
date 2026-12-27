@@ -1069,7 +1069,7 @@ async def handoff_to_track(session: AsyncSession, principal, config, evidence: d
         files=dict(config.files or {}),
     )
     try:
-        track = await _track_or_404(session, slug)
+        track = await _track_or_404(session, slug, lock=True)
         if "track_id" in settings and str(settings["track_id"]) != str(track.id):
             raise ValueError("the destination no longer matches this track; reload the workspace")
         out = await enter_track(track.slug, entry, principal, session, source=source, commit=False)
