@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
-  workspaceEvents, workspacePlacement, workspaceUsage,
+  messageDraft, messageThread, workspaceEvents, workspacePlacement, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -35,6 +35,30 @@ test('only a queued job with visible earlier attempts is identified as a retry',
   assert.equal(jobStatusKey({ status: 'queued', runs: ['17'] }), 'requeued')
   assert.equal(jobStatusKey({ status: 'failed', runs: ['17'] }), 'failed')
   assert.equal(jobStatusKey({ status: 'new_stage', runs: ['17'] }), 'new_stage')
+})
+
+test('a pending answer cannot become a steering message when its question closes', () => {
+  const ask = { id: '3', kind: 'ask', status: 'open' }
+  assert.deepEqual(messageDraft('steer', ' yes ', '3', [ask]),
+    { kind: 'answer', in_reply_to: '3', text: 'yes' })
+  for (const messages of [[], [{ ...ask, status: 'answered' }], [{ ...ask, kind: 'query' }]]) {
+    assert.equal(messageDraft('steer', 'yes', '3', messages), undefined)
+  }
+  assert.equal(messageDraft('', 'yes', '', []), undefined)
+  assert.equal(messageDraft('steer', '    ', '', []), undefined)
+  assert.deepEqual(messageDraft('review', 'check', '', []), { kind: 'review', text: 'check' })
+})
+
+test('blocking questions precede open questions and the latest messages', () => {
+  const messages = [
+    { id: '1', kind: 'ask', status: 'open', blocking: true },
+    { id: '2', kind: 'ask', status: 'answered', blocking: true },
+    { id: '3', kind: 'ask', status: 'open' },
+    { id: '4', kind: 'notice' },
+    { id: '5', kind: 'query', status: 'open' },
+  ]
+  assert.deepEqual(messageThread(messages).map(m => m.id), ['1', '3', '5', '4', '2'])
+  assert.equal(messages[0].id, '1')
 })
 
 test('long workspace histories include the last decision and refresh only newer events', async () => {

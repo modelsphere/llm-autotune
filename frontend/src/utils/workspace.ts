@@ -76,6 +76,23 @@ export function jobStatusKey(job: WorkspaceJob) {
   return job.status
 }
 
+export function messageDraft(kind: string, text: string, replyTo: string,
+  messages: { id: string; kind?: string; status?: string }[]) {
+  const content = text.trim()
+  if (!content) return
+  if (!replyTo) return kind ? { kind, text: content } : undefined
+  // A refresh must never turn an answer into an unsolicited steering command.
+  if (!messages.some(m => m.id === replyTo && m.kind === 'ask' && m.status === 'open')) return
+  return { kind: 'answer', in_reply_to: replyTo, text: content }
+}
+
+export function messageThread<T extends { kind?: string; status?: string; blocking?: boolean }>(items: T[]) {
+  // Questions waiting for a person stay next to the composer, including when
+  // the thread is long enough to hide older messages.
+  const priority = (m: T) => m.kind === 'ask' && m.status === 'open' ? (m.blocking ? 0 : 1) : 2
+  return [...items].reverse().sort((a, b) => priority(a) - priority(b))
+}
+
 // The server pages forward from the oldest event, including events for jobs.
 // Publish a complete batch at once so a failed intermediate page is retryable.
 export async function workspaceEvents(

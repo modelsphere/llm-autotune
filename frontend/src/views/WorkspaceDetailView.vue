@@ -9,7 +9,10 @@ import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
-import { workspaceEvents, workspacePlacement, workspaceUsage, type WorkspaceEvent, type WorkspaceJob } from '../utils/workspace'
+import {
+  messageDraft, messageThread, workspaceEvents, workspacePlacement, workspaceUsage,
+  type WorkspaceEvent, type WorkspaceJob,
+} from '../utils/workspace'
 
 interface ArtifactMeta {
   name: string
@@ -25,10 +28,12 @@ interface MessageItem {
   from?: string
   kind?: string
   text?: string
-  body?: string
+  body?: Record<string, unknown>
+  notice?: { type: string; status?: string }
   status?: string
   blocking?: boolean
   default?: string
+  in_reply_to?: string
 }
 
 const route = useRoute()
@@ -69,6 +74,8 @@ const lastSha = ref('')
 
 // Messages
 const messages = ref<MessageItem[]>([])
+const messageCount = ref(100)
+const visibleMessages = computed(() => messageThread(messages.value).slice(0, messageCount.value))
 const managed = computed(() => !!(workspace.value?.isolated && workspace.value?.hands_off))
 const canSend = computed(() => workspace.value && !workspace.value.hands_off &&
   !['stopping', 'stopped'].includes(workspace.value.status))
@@ -76,11 +83,25 @@ const msgKinds = computed(() => ['steer', 'query', 'review'].filter(kind =>
   workspace.value?.agent?.capabilities?.includes(kind)))
 const msgKind = ref('')
 const replyTo = ref('')
-watch(msgKinds, kinds => {
-  if (!kinds.includes(msgKind.value)) msgKind.value = kinds[0] || ''
-})
 const msgText = ref('')
 const sending = ref(false)
+const sendError = ref('')
+const rejectedReply = ref('')
+const replyClosed = computed(() => !!replyTo.value && (rejectedReply.value === replyTo.value ||
+  !messages.value.some(m => m.id === replyTo.value && m.kind === 'ask' && m.status === 'open')))
+const draft = computed(() => replyClosed.value ? undefined
+  : messageDraft(msgKind.value, msgText.value, replyTo.value, messages.value))
+let pendingMessage: { signature: string; key: string } | undefined
+watch([msgText, replyTo, msgKind], () => { sendError.value = '' })
+watch(msgKinds, kinds => {
+  if (!kinds.includes(msgKind.value)) msgKind.value = msgText.value.trim() ? '' : kinds[0] || ''
+})
+
+function closeReply() {
+  if (sending.value) return
+  replyTo.value = ''
+  if (msgText.value.trim()) msgKind.value = ''
+}
 
 // Logs & Events
 const logsText = ref('')
@@ -142,28 +163,47 @@ async function loadMessages(signal: AbortSignal) {
     all.push(...data.items)
     after = data.next_cursor
   } while (after)
-  messages.value = all
-  if (!all.some(m => m.id === replyTo.value && m.status === 'open')) replyTo.value = ''
+  if (!signal.aborted) messages.value = all
 }
 
 async function sendMessage() {
-  if (!msgText.value.trim() || !canSend.value || sending.value || !(replyTo.value || msgKind.value)) return
+  const body = draft.value
+  if (!body || !canSend.value || sending.value || (replyTo.value && (loading.value || error.value))) return
+  const signature = JSON.stringify(body)
+  if (pendingMessage?.signature !== signature) {
+    pendingMessage = { signature, key: crypto.getRandomValues(new Uint32Array(4)).join('-') }
+  }
   sending.value = true
+  sendError.value = ''
   try {
-    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/messages`, {
-      kind: replyTo.value ? 'answer' : msgKind.value,
-      in_reply_to: replyTo.value || undefined,
-      text: msgText.value.trim(),
+    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/messages`, body, {
+      headers: { 'Idempotency-Key': pendingMessage.key },
     })
+    pendingMessage = undefined
     msgText.value = ''
     replyTo.value = ''
     ElMessage.success(t('workspaces.sent'))
     await refreshCurrentTab()
   } catch (err: any) {
-    ElMessage.error(apiErrorText(err, err?.message || t('common.loadFailed')))
+    if (body.kind === 'answer' && err?.response?.status === 409 &&
+      err.response.data?.error?.problems?.some((p: { path: string }) => p.path === '/in_reply_to')) {
+      // Another window may have replied after our last read. Keep the draft
+      // bound to that question even if refreshing the thread also fails.
+      rejectedReply.value = replyTo.value
+      await refreshCurrentTab()
+    } else {
+      sendError.value = apiErrorText(err, t('workspaces.messageUnconfirmed'))
+    }
   } finally {
     sending.value = false
   }
+}
+
+function onMessageEnter(event: KeyboardEvent) {
+  // Enter also accepts a candidate in a Chinese input method.
+  if (event.isComposing || event.keyCode === 229 || event.repeat) return
+  event.preventDefault()
+  void sendMessage()
 }
 
 async function loadLogs(signal: AbortSignal) {
@@ -500,37 +540,61 @@ onBeforeUnmount(() => currentRead?.abort())
           :title="t('workspaces.handsOffNotice')"
         />
         <div v-else-if="canSend && (msgKinds.length || replyTo)" class="msg-form">
-          <el-tag v-if="replyTo" closable @close="replyTo = ''">{{ t('workspaces.answer') }} #{{ replyTo }}</el-tag>
-          <el-select v-else v-model="msgKind" style="width: 120px">
+          <el-tag v-if="replyTo" :closable="!sending && (!!msgKinds.length || !msgText.trim())"
+            @close="closeReply">{{ t('workspaces.answer') }} #{{ replyTo }}</el-tag>
+          <el-select v-else v-model="msgKind" :disabled="sending" :placeholder="t('workspaces.kind')" style="width: 130px">
             <el-option v-for="kind in msgKinds" :key="kind" :value="kind" :label="kind" />
           </el-select>
           <el-input
             v-model="msgText"
+            :disabled="sending"
             :placeholder="t('workspaces.messagePlaceholder')"
-            @keyup.enter="sendMessage"
+            @keydown.enter="onMessageEnter"
           />
-          <el-button type="primary" :disabled="!msgText.trim()" :loading="sending" @click="sendMessage">
+          <el-button type="primary" :disabled="!draft || (!!replyTo && (loading || !!error))"
+            :loading="sending" @click="sendMessage">
             {{ t('workspaces.send') }}
           </el-button>
         </div>
 
         <p v-else-if="canSend">{{ t('workspaces.noMessages') }}</p>
-        <el-table :data="messages" style="width: 100%">
+        <el-alert v-if="canSend && replyClosed" :title="t('workspaces.replyClosed')"
+          :description="msgKinds.length ? t('workspaces.sendSeparately') : ''"
+          type="warning" :closable="false" class="mb" />
+        <el-alert v-else-if="sendError" :title="sendError" type="error" :closable="false" class="mb" />
+        <el-table :data="visibleMessages" row-key="id" style="width: 100%" v-loading="loading && !messages.length">
           <el-table-column prop="id" label="ID" width="70" />
           <el-table-column prop="from" :label="t('workspaces.from')" width="110" />
-          <el-table-column prop="kind" :label="t('workspaces.kind')" width="100" />
+          <el-table-column :label="t('workspaces.kind')" width="122">
+            <template #default="{ row }">
+              {{ row.kind }}
+              <span v-if="row.in_reply_to"> ↪ #{{ row.in_reply_to }}</span>
+              <div v-if="row.status === 'answered'" class="muted">{{ t('workspaces.answered') }}</div>
+            </template>
+          </el-table-column>
           <el-table-column :label="t('workspaces.content')">
             <template #default="{ row }">
-              <pre class="inline-pre">{{ row.text || row.body || '' }}</pre>
+              <details v-if="row.kind === 'notice' && row.notice?.type">
+                <summary>{{ row.notice.type }} {{ row.notice.status || '' }}</summary>
+                <pre class="inline-pre">{{ row.body }}</pre>
+              </details>
+              <pre v-else class="inline-pre">{{ row.text || row.body || '' }}</pre>
               <span v-if="row.default">{{ t('workspaces.defaultReply') }} {{ row.default }}</span>
               <el-button v-if="canSend && row.kind === 'ask' && row.status === 'open'"
-                link type="primary" @click="replyTo = row.id">
+                link type="primary" :disabled="sending" @click="replyTo = row.id">
                 {{ t(row.blocking ? 'workspaces.answerRequired' : 'workspaces.answer') }}
               </el-button>
             </template>
           </el-table-column>
-          <el-table-column prop="at" :label="t('workspaces.time')" width="180" />
+          <el-table-column :label="t('workspaces.time')" width="180">
+            <template #default="{ row }">
+              <span :title="exactTime(row.at)">{{ absoluteTime(row.at) }}</span>
+            </template>
+          </el-table-column>
         </el-table>
+        <el-button v-if="messageCount < messages.length" @click="messageCount += 100">
+          {{ t('workspaces.olderMessages') }}
+        </el-button>
       </el-tab-pane>
 
       <el-tab-pane :label="t('workspaces.logs')" name="logs">
@@ -556,7 +620,11 @@ onBeforeUnmount(() => currentRead?.abort())
               <pre class="inline-pre">{{ JSON.stringify(row.data ?? {}, null, 2) }}</pre>
             </template>
           </el-table-column>
-          <el-table-column prop="at" :label="t('workspaces.time')" width="180" />
+          <el-table-column :label="t('workspaces.time')" width="180">
+            <template #default="{ row }">
+              <span :title="exactTime(row.at)">{{ absoluteTime(row.at) }}</span>
+            </template>
+          </el-table-column>
         </el-table>
         <el-button v-if="eventCount < events.length" @click="eventCount += 200">
           {{ t('workspaces.olderEvents') }}
@@ -591,7 +659,7 @@ onBeforeUnmount(() => currentRead?.abort())
 }
 .allocation.waiting { background: var(--el-color-warning-light-9); }
 .allocation ul { flex-basis: 100%; margin: 0; padding-left: 18px; line-height: 1.6; }
-.run-info summary { cursor: pointer; }
+summary { cursor: pointer; }
 .left,
 .right,
 .run-info {
