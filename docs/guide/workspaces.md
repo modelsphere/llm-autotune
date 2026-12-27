@@ -36,6 +36,11 @@ A job can have several **runs** if the system retries an interrupted attempt.
    sent only when you confirm, so copy them before leaving or reloading the page.
    If the agent submits a different plan, review the latest one before starting.
 
+A job in **Health check** is still validating the inference service. It may
+be answering sanity questions after the engine starts. The time next to this
+step is time spent in the current gate. The run drawer shows the duration of
+the whole attempt. The benchmark starts after the checks pass.
+
 If the track changed during setup, reload it and review the new revision,
 start config and eligible nodes before creating the workspace. Use **Refresh**
 to retry loading agents or pools without leaving the form.

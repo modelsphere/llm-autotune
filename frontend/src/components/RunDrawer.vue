@@ -198,7 +198,7 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
     <template v-if="run">
       <div class="facts">
         <div><span class="muted">{{ t('runs.status') }}</span>
-          <el-tag :type="runStatus(run.status).type" size="small">{{ runLabel(run.status) }}</el-tag>
+          <el-tag :type="runStatus(run.status).type" size="small">{{ run.status === 'health_check' ? t('workspaces.jobStatus.gating') : runLabel(run.status) }}</el-tag>
           <span v-if="run.failure_class" class="mono muted"> · {{ failureLabel(run.failure_class) }}</span>
         </div>
         <div v-if="run.job_id"><span class="muted">{{ t('runs.of') }}</span>
@@ -217,10 +217,11 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
         <div><span class="muted">{{ t('runs.started') }}</span>
           <span :title="exactTime(run.started_at)">{{ relativeTime(run.started_at) }}</span>
           <span class="muted"> · {{ t('runs.took') }} </span>
-          {{ duration(run.started_at, run.finished_at) }}
+          {{ duration(run.started_at, run.finished_at ?? (isLive(run.status) ? new Date().toISOString() : null)) }}
         </div>
         <div v-if="run.llmbench_submission_id"><span class="muted">LLMBench</span>
           <span class="mono">#{{ run.llmbench_submission_id }}</span></div>
+        <div v-if="run.status === 'health_check'" class="wide muted">{{ t('runs.gateHint') }}</div>
         <div v-if="run.waiting_since && isLive(run.status)" class="wide waiting">
           <div>
             <el-tag size="small" type="warning" effect="plain">{{ waitingLabel }}</el-tag>

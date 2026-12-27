@@ -182,3 +182,14 @@ test('the model picker deduplicates config IDs and drops raw input fields', () =
     { id: '15', label: '#15' },
   ])
 })
+
+test('time the active gate, not a previous run, queue or benchmark', async () => {
+  const { gateStart } = await import('../src/utils/workspace.ts')
+  const start = '2026-12-27T19:10:00Z'
+  const gate = { step: 'gate', status: 'running', started_at: start }
+  assert.equal(gateStart({ status: 'gating', steps: [gate] }), start)
+  assert.equal(gateStart({ status: 'releasing', steps: [gate] }), undefined)
+  assert.equal(gateStart({ status: 'gating', steps: [{ ...gate, ended_at: start }] }), undefined)
+  assert.equal(gateStart({ status: 'gating', steps: [{ ...gate, status: 'done' }] }), undefined)
+  assert.equal(gateStart({ status: 'gating' }), undefined)
+})

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from '../i18n'
-import { absoluteTime, exactTime } from '../utils/time'
-import { jobStatusKey, type WorkspaceJob } from '../utils/workspace'
+import { absoluteTime, duration, exactTime } from '../utils/time'
+import { gateStart, jobStatusKey, type WorkspaceJob } from '../utils/workspace'
 import RunDrawer from './RunDrawer.vue'
 
 const props = defineProps<{ jobs: WorkspaceJob[]; loading: boolean; error: string }>()
@@ -46,6 +46,10 @@ function openRun(id: string) {
     <el-table-column :label="t('common.status')" min-width="250">
       <template #default="{ row }">
         <strong :class="{ failed: row.status === 'failed' }">{{ status(row) }}</strong>
+        <span v-if="gateStart(row)" :title="exactTime(gateStart(row))">
+          · {{ duration(gateStart(row), new Date().toISOString()) }}
+        </span>
+        <div v-if="row.status === 'gating'" class="muted">{{ t('runs.gateHint') }}</div>
         <template v-if="row.failure">
           <span v-if="row.status === 'failed' && ['config', 'infra'].includes(row.failure.class)">
             · {{ t('workspaces.jobFailure.' + row.failure.class) }}

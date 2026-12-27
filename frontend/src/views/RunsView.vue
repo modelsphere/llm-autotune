@@ -75,7 +75,8 @@ const filterFields = computed(() => [
   {
     key: 'status', label: t('common.status'),
     options: STATUSES.map((s) => ({
-      value: s, label: s === 'live' ? t('filters.live') : runLabel(s),
+      value: s, label: s === 'live' ? t('filters.live')
+        : s === 'health_check' ? t('workspaces.jobStatus.gating') : runLabel(s),
     })),
   },
 ])
@@ -117,7 +118,7 @@ function waitingHint(run: Run): string {
       <el-table-column :label="t('common.status')" min-width="190">
         <template #default="{ row }">
           <el-tag :type="runStatus(row.status).type" size="small">
-            {{ runLabel(row.status) }}
+            {{ row.status === 'health_check' ? t('workspaces.jobStatus.gating') : runLabel(row.status) }}
           </el-tag>
           <el-tooltip v-if="row.waiting_since && isLive(row.status)"
             :content="waitingHint(row)" placement="top">
@@ -143,7 +144,7 @@ function waitingHint(run: Run): string {
         </template>
       </el-table-column>
       <el-table-column :label="t('common.took')" width="90">
-        <template #default="{ row }">{{ duration(row.started_at, row.finished_at) }}</template>
+        <template #default="{ row }">{{ duration(row.started_at, row.finished_at ?? (isLive(row.status) ? new Date().toISOString() : null)) }}</template>
       </el-table-column>
       <el-table-column label="" width="90">
         <template #default="{ row }">

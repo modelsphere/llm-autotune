@@ -103,9 +103,17 @@ export interface WorkspaceJob {
   final: boolean
   status: string
   dataset: string
+  steps?: { step: string; status: string; started_at?: string | null; ended_at?: string | null }[]
   created_at: string
   failure?: { class: string; reason: string; message?: string } | null
   runs?: string[]
+}
+
+/** A previous attempt's completed gate must never become the active timer. */
+export function gateStart(job: WorkspaceJob): string | undefined {
+  if (job.status !== 'gating') return
+  return job.steps?.find(step => step.step === 'gate' && step.status === 'running' &&
+    !step.ended_at)?.started_at || undefined
 }
 
 export function jobStatusKey(job: WorkspaceJob) {

@@ -293,6 +293,7 @@ const zh: typeof en = {
     noResults: '还没有结果。',
     error: '错误',
     capturedLog: '捕获的日志',
+    gateHint: '正在检查推理服务。若启用了试题检查，还需等待模型生成回答。长推理可能需要几分钟。',
     logWhileLive: 'run 仍在运行：日志随输出持续更新。',
     logEmpty: '还没有捕获到日志。',
     logFailed: '无法读取最新日志，请刷新重试。',
@@ -1615,7 +1616,7 @@ const zh: typeof en = {
     jobRuns: '运行与日志',
     jobStatus: {
       queued: '排队中', requeued: '重新排队等待重试', launching: '启动中',
-      gating: '检查服务是否就绪', benchmarking: '测量中', releasing: '释放资源中',
+      gating: '健康检查中', benchmarking: '测量中', releasing: '释放资源中',
       serving: '提供服务中', done: '已完成', failed: '失败', cancelled: '已取消',
     },
     jobFailure: { config: '配置问题', infra: '基础设施问题' },

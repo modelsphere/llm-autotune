@@ -302,6 +302,7 @@ export default {
     noResults: 'No result yet.',
     error: 'Error',
     capturedLog: 'Captured log',
+    gateHint: 'Checking the inference service. If sanity questions are enabled, the model must finish answering them. Longer reasoning can take several minutes.',
     logWhileLive: 'Run still live: the log follows it as it grows.',
     logEmpty: 'No log captured yet.',
     logFailed: 'Could not read the latest log. Refresh to try again.',
@@ -1630,7 +1631,7 @@ export default {
     jobRuns: 'Runs and logs',
     jobStatus: {
       queued: 'Queued', requeued: 'Queued for retry', launching: 'Launching',
-      gating: 'Checking readiness', benchmarking: 'Measuring', releasing: 'Releasing resources',
+      gating: 'Health check', benchmarking: 'Measuring', releasing: 'Releasing resources',
       serving: 'Serving', done: 'Completed', failed: 'Failed', cancelled: 'Cancelled',
     },
     jobFailure: { config: 'Configuration', infra: 'Infrastructure' },
