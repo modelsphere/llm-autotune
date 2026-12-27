@@ -59,6 +59,7 @@ from app.evaluation.benchmark_pin import workspace_pin, workspace_rules
 from app.evaluation.llmbench import module_reports
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
+from app.objective import sort_key
 from app.workspaces import targets as target_book
 
 logger = logging.getLogger(__name__)
@@ -1868,9 +1869,17 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
         return out
 
     final = next((r for r in every if r["declared"] == "final"), None)
-    feasible = [r for r in rows.values() if r["feasible"] and r.get("objective")]
     declared_best = next((r for r in rows.values() if r["declared"] == "best"), None)
-    leader = max(feasible, key=lambda r: r["objective"].get("gain") or 0.0, default=None)
+    leader = declared_best
+    if leader is None:
+        # Gain is undefined for a zero, unqualified or unmeasured start. Rank
+        # qualified means in the target direction within a single benchmark.
+        feasible = [r for r in rows.values() if r["feasible"] and r.get("objective")]
+        if start and start["runs"]:
+            feasible = [r for r in feasible if r["benchmark_hash"] == start["benchmark_hash"]]
+        if len({r["benchmark_hash"] for r in feasible}) == 1:
+            objective = target_document(session, ws)["objective"]
+            leader = min(feasible, key=lambda r: sort_key(r["objective"]["mean"], objective))
     found = insights.directions(session, ws)
     cards = _allocated_cards(session, ws)
     hours = run_hours(ws)
@@ -1878,7 +1887,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
         "status": ws.status,
         "outcome": ws.outcome or None,
         "final": {**brief(final), "final_check": final["final_check"]} if final else None,
-        "best": brief(declared_best or leader),
+        "best": brief(leader),
         "best_declared": declared_best is not None,
         "start": brief(start) or {"config": str(ws.search["start"]), "runs": 0, "cv": None},
         "measured_configs": len([r for r in rows.values() if r["runs"]]),

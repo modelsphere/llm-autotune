@@ -37,6 +37,7 @@ from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from app.main import app
 from app.plugins import PLUGIN_API_VERSION, Plugin
+from app.workspaces import core
 from tests.fakes import CompletingDriver, StubEvaluator
 
 _counter = itertools.count()
@@ -123,18 +124,20 @@ def _ticks(sup, n):
         sup.tick()
 
 
-async def _workspace(http, configs, *, card_type="H100", images=(), **search):
+async def _workspace(http, configs, *, card_type="H100", images=(), objective=METRIC, **search):
     r = await http.post("/agents", json={"kind": "minimal", "version": "0.1",
                                          "contract": "1", "hosting": "external"})
     assert r.status_code == 201, r.text
     r = await http.post("/targets", json={
         "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": card_type, "benchmark": "bench",
-        "objective": METRIC, "model_path": "/models/qwen", "images": list(images),
+        "objective": objective, "model_path": "/models/qwen", "images": list(images),
         "redlines": [{"metric": "perf_guidellm_sweep.ttft_p99_ms", "op": "<=", "value": 500}]})
     assert r.status_code == 201, r.text
     target = r.json()
     assert target["benchmark"] == {"id": "bench", "benchmark_hash": "abcd1234"}
-    assert target["objective"] == {"metric": METRIC, "direction": "maximize"}
+    assert target["objective"] == (
+        {"metric": METRIC, "direction": "maximize"} if objective == METRIC else objective
+    )
     r = await http.post("/workspaces", json={
         "name": "thin", "target": {"id": target["id"]},
         "search": {"start": {"config": configs[0]}, **search},
@@ -142,6 +145,73 @@ async def _workspace(http, configs, *, card_type="H100", images=(), **search):
         "agent": {"kind": "minimal", "params": {"configs": configs[1:]}}})
     assert r.status_code == 201, r.text
     return r.json()
+
+
+@pytest.mark.parametrize(
+    "direction,values,winner",
+    [
+        ("maximize", (0, 120, 120), 1),  # Zero start, tied qualified candidates.
+        ("minimize", (800, 320, 220), 2),  # Start fails the latency ceiling.
+    ],
+)
+async def test_summary_can_rank_qualified_means_without_gain(
+    stack, monkeypatch, direction, values, winner
+):
+    http, sup, _, configs = stack
+    latency = "perf_guidellm_sweep.ttft_p99_ms"
+    metric = latency if direction == "minimize" else METRIC
+    ws = await _workspace(http, configs, objective={"metric": metric, "direction": direction})
+    path = f"/workspaces/{ws['id']}"
+    await http.post(f"{path}/confirm")
+    _ticks(sup, 1)
+    poll = sup.bench.poll
+
+    def measured(ref):
+        out = poll(ref)
+        out.metrics[metric] = values[int(ref[1:])]
+        return out
+
+    monkeypatch.setattr(sup.bench, "poll", measured)
+    for config in configs:
+        assert (await http.post(f"{path}/jobs", json={"config": config})).status_code == 202
+    _ticks(sup, 14)
+    rows = (await http.get(f"{path}/results")).json()["items"]
+    assert [r["objective"]["mean"] for r in rows] == list(values)
+    assert all(r["objective"]["gain"] is None for r in rows)
+    summary = (await http.get(f"{path}/summary")).json()
+    assert summary["best"]["config"] == configs[winner]
+    assert summary["best"]["gain"] is None
+    assert not summary["best_declared"]
+
+    # Explicit choice still takes precedence over the automatic leader.
+    picked = rows[2 if winner == 1 else 1]
+    response = await http.post(f"{path}/results/{picked['id']}/declare", json={"as": "best"})
+    assert response.status_code == 200, response.text
+    summary = (await http.get(f"{path}/summary")).json()
+    assert summary["best"]["result"] == picked["id"]
+    assert summary["best_declared"]
+
+
+async def test_summary_never_compares_means_across_datasets_or_benchmarks(stack, monkeypatch):
+    http, _, _, configs = stack
+    ws = await _workspace(http, configs)
+    path = f"/workspaces/{ws['id']}/summary"
+
+    def row(i, mean, dataset="validation", benchmark="A"):
+        return {
+            "id": str(i), "dataset": dataset, "config": {"id": configs[i]},
+            "benchmark_hash": benchmark, "runs": 1, "declared": None, "feasible": True,
+            "objective": {"mean": mean, "gain": None},
+        }
+
+    rows = [row(2, 999, benchmark="B"), row(0, 0), row(1, 12), row(1, 888, dataset="other")]
+    monkeypatch.setattr(core, "results", lambda session, ws: rows)
+    best = (await http.get(path)).json()["best"]
+    assert best["config"] == configs[1] and best["mean"] == 12
+    rows.pop(1)  # With no start and incompatible measurements, no overall leader.
+    assert (await http.get(path)).json()["best"] is None
+    rows.pop(0)
+    assert (await http.get(path)).json()["best"]["mean"] == 12
 
 
 async def test_the_main_flow_end_to_end(stack, monkeypatch):
