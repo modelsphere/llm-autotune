@@ -158,7 +158,8 @@ async def stack(monkeypatch, tmp_path):
         s.add(Cluster(id=2, name="arena-host", driver="k8s", namespace="ordinary"))
         s.flush()
         cpu_pool = Pool(id=1, name="mock-cpu-pool", cluster_id=cl.id, gpu_type="CPU")
-        pool = Pool(id=2, name="arena-h100", cluster_id=cl.id, gpu_type="H100")
+        # The Hub receives a recipe for independent verification on this pool.
+        pool = Pool(id=2, name="arena-h100", cluster_id=2, gpu_type="H100")
         s.add_all([cpu_pool, pool])
         s.flush()
         s.add(
@@ -790,6 +791,17 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
             assert record.final_result_id == run_data["final_result_id"]
 
     if dual:
+        # An incompatible destination must not consume the approval or enqueue
+        # a recipe indefinitely. The same receipt works once routing is fixed.
+        with stack["factory"].begin() as s:
+            s.get(Pool, 2).cluster_id = 1
+        rejected = await c.post(attempts + "/approve-handoff", headers=admin)
+        assert rejected.status_code == 422 and "no compatible" in rejected.text
+        with stack["factory"].begin() as s:
+            assert s.get(ArenaRun, run_id).hub_handoff_status == "pending_approval"
+            assert len(list(s.scalars(select(BaselineSubmission)))) == 1
+            s.get(Pool, 2).cluster_id = 2
+
         # Failure after the Hub insert must leave no receipt and allow a retry.
         from autotune_arena import api
 
@@ -1611,6 +1623,9 @@ async def test_slot_preflight_and_run_use_the_same_gpu_limit_and_candidates(stac
     c, admin = stack["client"], stack["admin"]
     tours = "/api/v1/arena/tournaments"
     url = tours + "/shape"
+    # This probe selects two named SSH hosts and checks their model paths.
+    with stack["factory"].begin() as s:
+        s.get(Pool, 2).cluster_id = 1
     budget = {"max_gpus": 8, "cards_per_node": 2, "nodes_count": 2,
               "wall_clock_hours": 2, "gpu_hours": 1}
     created = await c.post(tours, headers=admin, json={
