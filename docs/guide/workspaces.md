@@ -52,6 +52,33 @@ The dialog cannot recover an earlier token. If the connection drops during
 generation, you can generate a replacement and update the external agent.
 Stopping the workspace revokes its token. Hosted agents connect automatically.
 
+### Run the external reference agent
+
+Use a dedicated workspace configured for an **external** agent with no
+briefing step. The [minimal script](../../agents/minimal/agent.py) uses
+Python 3.9+ and the standard library. Its [example
+manifest](../../agents/minimal/agent-v2.yaml) is for hosted containers.
+For a local run, export the three variables from the token dialog in the
+agent's environment and run this command from the repository root.
+
+```sh
+python3 agents/minimal/agent.py
+```
+
+Use a single process for this workspace. The script waits until the owner
+confirms and the allocation is running. It measures the starting config
+and any extra IDs in `agent.params.configs`, then asks for a fresh final
+check of the best qualified mean. If verification fails it can check the
+runner-up. It asks the workspace to stop even if neither passes. The script
+uses real measurement time on the assigned GPUs and makes no LLM calls.
+
+If disconnected, restart the same command with the same workspace and
+unchanged parameters. It replays the measurement keys and inspects existing
+verification results. After a pause, it replaces interrupted jobs once the
+allocation resumes. If the workspace has stopped, check **Results** as the
+owner. A verified log line names the final job and value. The search mean
+can differ.
+
 ## Check progress
 
 | What you see | What to check |
