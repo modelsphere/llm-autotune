@@ -9,6 +9,14 @@ import type { WorkspaceJob } from './workspace'
 
 export interface JobDetail extends WorkspaceJob {
   benchmark: string
+  benchmark_hash?: string | null
+  benchmark_pin?: {
+    target_id?: number | string | null
+    target_revision?: number | null
+    track_revision?: string | null
+    measurement_only?: boolean
+    benchmark_hash?: string | null
+  } | null
   workspace: string | null
   pool?: string | null
   nodes?: string[]
@@ -20,6 +28,34 @@ export interface JobDetail extends WorkspaceJob {
     partial: boolean
     metrics: Record<string, number>
   }[]
+}
+
+// The pin may contain much more than identifiers. Only expose the public
+// version fields, and leave missing fields blank for older jobs.
+export function jobVersions(job: JobDetail) {
+  const pin = job.benchmark_pin
+  const token = (value: unknown) =>
+    typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value) ? value : undefined
+  const positiveId = (value: unknown) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value)
+      : typeof value === 'string' && /^[1-9]\d*$/.test(value) ? value : undefined
+  const pinned = token(pin?.benchmark_hash)
+  const measured = token(job.benchmark_hash)
+  const versions = {
+    targetId: positiveId(pin?.target_id),
+    targetRevision: positiveId(pin?.target_revision),
+    trackRevision: token(pin?.track_revision),
+    measurementOnly: pin?.measurement_only === true,
+    pinned,
+    // The ledger keeps only the first 16 characters of the measured hash.
+    measured: measured && measured !== pinned?.slice(0, 16) && measured !== pinned ? measured : undefined,
+  }
+  return Object.values(versions).some(Boolean) ? versions : undefined
+}
+
+export function missingJobRules(job: JobDetail) {
+  return job.status === 'failed' &&
+    job.failure?.message === 'No pinned evaluation rules for managed measurement'
 }
 
 /** A queued job may have no runs or only failed attempts. Its own state

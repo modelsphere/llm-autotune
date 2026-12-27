@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from '../i18n'
-import type { JobDetail } from '../utils/runList'
+import { jobVersions, missingJobRules, type JobDetail } from '../utils/runList'
 import { jobStatusKey } from '../utils/workspace'
 
 const props = defineProps<{ job: JobDetail }>()
 const { t } = useI18n()
+const versions = computed(() => jobVersions(props.job))
 const status = computed(() => {
   const key = 'workspaces.jobStatus.' + jobStatusKey(props.job)
   const label = t(key)
@@ -27,13 +28,31 @@ const status = computed(() => {
         Workspace #{{ job.workspace }}
       </router-link>
     </div>
+    <div v-if="versions" class="line versions">
+      <el-tag v-if="versions.measurementOnly" size="small" effect="plain">{{ t('runs.measurementOnly') }}</el-tag>
+      <span v-if="versions.targetId || versions.targetRevision">
+        Target<template v-if="versions.targetId"> #{{ versions.targetId }}</template>
+        <template v-if="versions.targetRevision"> · {{ t('runs.targetRevision', { revision: versions.targetRevision }) }}</template>
+      </span>
+      <span v-if="versions.trackRevision">{{ t('runs.trackRevision') }} · <code>{{ versions.trackRevision }}</code></span>
+      <span v-if="versions.pinned">{{ t('runs.pinnedBenchmark') }} · <code>{{ versions.pinned }}</code></span>
+      <span v-if="versions.measured">{{ t('runs.measuredBenchmark') }} · <code>{{ versions.measured }}</code></span>
+    </div>
     <div class="line tiny">
       <span v-if="job.pool">{{ t('workspaces.pool') }} · {{ job.pool }}</span>
       <span v-if="job.nodes?.length">{{ t('workspaces.candidates') }} · {{ job.nodes.join(', ') }}</span>
       <span>{{ t('workspaces.nodesCount') }} · {{ job.nodes_count }}</span>
       <span v-if="job.cards != null">{{ t('runs.requestedCards') }} · {{ job.cards }}</span>
     </div>
-    <div v-if="job.failure" class="failure">
+    <div v-if="missingJobRules(job)" class="advice">
+      <strong>{{ t('runs.noRules') }}</strong>
+      <div>
+        {{ t('runs.retryWithTarget') }}
+        <a href="/api/docs" target="_blank" rel="noopener noreferrer">/api/docs ↗</a>
+      </div>
+      <router-link to="/workspaces/new">{{ t('runs.startFromTrack') }}</router-link>
+    </div>
+    <div v-else-if="job.failure" class="failure">
       <span v-if="job.status === 'failed' && ['config', 'infra'].includes(job.failure.class)">
         {{ t('workspaces.jobFailure.' + job.failure.class) }} ·
       </span>
@@ -59,6 +78,10 @@ const status = computed(() => {
   background: var(--el-fill-color-light); border-radius: 6px; overflow-wrap: anywhere;
 }
 .line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.versions, .advice { font-size: 14px; line-height: 1.5; }
+.versions code { font-size: 13px; }
+.advice { display: grid; gap: 4px; }
+.advice a { color: var(--el-color-primary); }
 .failure { color: var(--el-color-danger); }
 .failure pre { margin: 4px 0 0; white-space: pre-wrap; max-height: 10em; overflow: auto; }
 summary { cursor: pointer; }

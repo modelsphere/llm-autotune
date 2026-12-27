@@ -14,7 +14,7 @@ const stubs = `
 `
 const { outputFiles } = await build({
   stdin: {
-    contents: `export { useJobDetail, useRunList } from './src/utils/runList.ts'
+    contents: `export { jobVersions, missingJobRules, useJobDetail, useRunList } from './src/utils/runList.ts'
       export { api, ElMessageBox } from 'element-plus'`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
@@ -29,7 +29,7 @@ const { outputFiles } = await build({
     },
   }],
 })
-const { useJobDetail, useRunList, api, ElMessageBox } =
+const { jobVersions, missingJobRules, useJobDetail, useRunList, api, ElMessageBox } =
   await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString('base64')}`)
 
 function mountState(t, create) {
@@ -49,6 +49,38 @@ function mountState(t, create) {
 function mountJob(t, scope) {
   return mountState(t, () => useJobDetail(computed(() => new URLSearchParams(scope.value))))
 }
+
+test('a job only exposes its recorded version fields, keeping long IDs exact', () => {
+  const pin = {
+    target_id: '9007199254740993', target_revision: 4, track_revision: 'rev-1',
+    measurement_only: true, benchmark_hash: '0123456789abcdef0123456789abcdef',
+    evaluation: { secret: 'private' }, dataset_sha256: 'raw', spec: { endpoint: 'private' },
+  }
+  const job = { benchmark_pin: pin, benchmark_hash: '0123456789abcdef' }
+  assert.deepEqual(jobVersions(job), {
+    targetId: '9007199254740993', targetRevision: '4', trackRevision: 'rev-1',
+    measurementOnly: true, pinned: pin.benchmark_hash, measured: undefined,
+  })
+  assert.equal(jobVersions({ ...job, benchmark_hash: 'other' }).measured, 'other')
+  assert.equal(jobVersions({ benchmark_pin: { target_id: 7 } }).targetId, '7')
+  assert.equal(jobVersions({ benchmark_pin: null, benchmark_hash: 'recorded' }).measured, 'recorded')
+  assert.equal(jobVersions({}), undefined)
+  assert.equal(jobVersions({ benchmark_pin: { target_id: 0, measurement_only: 'true',
+    target_revision: -1, track_revision: { raw: 'private' }, benchmark_hash: ['private'] } }), undefined)
+})
+
+test('only a failed job with the exact missing-rules message offers a new request', () => {
+  const message = 'No pinned evaluation rules for managed measurement'
+  const job = { status: 'failed', failure: { message } }
+  assert.equal(missingJobRules(job), true)
+  for (const status of ['queued', 'done', 'cancelled']) {
+    assert.equal(missingJobRules({ ...job, status }), false)
+  }
+  assert.equal(missingJobRules({ status: 'failed' }), false)
+  for (const other of ['no score', ' ' + message, message + ' (upstream)']) {
+    assert.equal(missingJobRules({ ...job, failure: { message: other } }), false)
+  }
+})
 
 test('a single job has its own status even without runs, and older requests cannot replace it', async t => {
   const first = Promise.withResolvers()
