@@ -10,7 +10,12 @@ A job can have several **runs** if the system retries an interrupted attempt.
 
 1. Open **Workspaces → New workspace**. Enter a published Baseline Hub track
    slug and choose **Load track**. Verify the tuning revision and starting
-   config. For an independent target, enter its target ID and start config ID.
+   config. For an independent target, choose **Find IDs by model**. Select a
+   model and target, review the revision, GPU type and benchmark, then choose
+   a start config. **Use these IDs** pins the displayed target revision.
+   The picker lists up to 50 recent configs under each of the model's names.
+   You can also enter both IDs directly. A manually entered target ID uses
+   the latest revision when you create the workspace.
 2. In **Grant**, choose the node count, GPUs per node and time limit. Selecting
    candidate nodes restricts where the scheduler can place the job. All
    requested nodes must fit in one eligible GPU pool. Multi-node jobs require

@@ -24,6 +24,32 @@ export function validWorkspaceId(value: string) {
   return /^0*[1-9]\d*$/.test(value.trim())
 }
 
+export interface ConfigOption { id: string; label: string }
+export interface WorkspaceChoice {
+  id: string
+  revision: number
+  model: string
+  cardType: string
+  config: ConfigOption
+}
+
+interface ConfigSummary {
+  id: string
+  document: { model?: string; card_type?: string; cards?: number; engine?: string }
+}
+
+// Keep only the fields needed to distinguish choices. A config document
+// can also include user-supplied chart values and inputs.
+export function configOptions(records: ConfigSummary[]): ConfigOption[] {
+  const options = new Map<string, ConfigOption>()
+  for (const { id, document: doc } of records) {
+    const cards = doc.cards ? doc.cards + ' × ' + (doc.card_type || 'GPU') : doc.card_type
+    const label = ['#' + id, doc.model, doc.engine, cards].filter(Boolean).join(' · ')
+    options.set(id, { id, label })
+  }
+  return [...options.values()]
+}
+
 export function agentKey(agent: Pick<AgentKind, 'kind' | 'version'>) {
   return agent.kind + '@' + agent.version
 }

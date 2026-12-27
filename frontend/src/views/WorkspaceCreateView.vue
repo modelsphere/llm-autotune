@@ -3,9 +3,10 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, type ResourcePool } from '../api/client'
+import WorkspaceIdPicker from '../components/WorkspaceIdPicker.vue'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
-import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar } from '../utils/workspace'
+import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar, type WorkspaceChoice } from '../utils/workspace'
 import { workspaceFit, workspacePools, type PlacementPin } from '../utils/workspaceGrant'
 
 const route = useRoute()
@@ -18,6 +19,7 @@ const trackParam = computed(() => String(route.query.track ?? '').trim())
 const name = ref('')
 const trackSlug = ref('')
 const targetId = ref('')
+const choice = ref<WorkspaceChoice>()
 const startConfig = ref('')
 const notes = ref('')
 
@@ -74,7 +76,7 @@ const payload = computed(() => {
     ...base,
     name: name.value.trim() || (track ? 'tune ' + track : 'tuning workspace'),
     ...(labels.size ? { labels: [...labels] } : {}),
-    target: track ? { ...base.target, track } : { id: targetId.value.trim() },
+    target: track ? { ...base.target, track } : { id: targetId.value.trim(), revision: choice.value?.revision },
     search: {
       ...base.search,
       start: { config: startConfig.value.trim() },
@@ -118,6 +120,23 @@ const formError = computed(() => {
   if (capacity.value !== 'ready' && capacity.value !== 'busy') return t('workspaces.' + capacity.value)
   return ''
 })
+
+// Only the target explicitly reviewed in the picker carries its revision.
+watch(targetId, () => {
+  if (choice.value?.config.id === startConfig.value) startConfig.value = ''
+  choice.value = undefined
+}, { flush: 'sync' })
+
+function useIds(picked: WorkspaceChoice) {
+  targetId.value = picked.id
+  choice.value = picked
+  startConfig.value = picked.config.id
+}
+
+function useTrack(slug: string) {
+  trackSlug.value = slug
+  void loadTrackDraft()
+}
 
 let draftRequest = 0
 function clearDraft() {
@@ -285,7 +304,12 @@ onMounted(loadOptions)
     <div v-loading="loadingDraft || loadingOptions" class="grid">
       <div class="form-col" :inert="manualJson || submitting">
         <el-card shadow="never" class="mb">
-          <template #header><strong>{{ t('workspaces.sectionTarget') }}</strong></template>
+          <template #header>
+            <div class="json-bar">
+              <strong>{{ t('workspaces.sectionTarget') }}</strong>
+              <WorkspaceIdPicker v-if="!trackSlug.trim()" @use="useIds" @track="useTrack" />
+            </div>
+          </template>
           <el-form label-position="top">
             <el-form-item :label="t('workspaces.name')">
               <el-input v-model="name" placeholder="tune p6-v1-qwen36-h100" />
@@ -303,11 +327,15 @@ onMounted(loadOptions)
               </el-form-item>
               <el-form-item v-if="!trackSlug.trim()" :label="t('workspaces.targetId')" class="grow">
                 <el-input v-model="targetId" placeholder="1" />
+                <span v-if="choice" class="hint">
+                  {{ choice.model }} · {{ choice.cardType }} · {{ t('workspaces.tuningRevision') }} {{ choice.revision }}
+                </span>
               </el-form-item>
             </div>
             <div class="row">
               <el-form-item :label="t('workspaces.startConfig')" class="grow">
                 <el-input v-model="startConfig" placeholder="274" />
+                <span v-if="choice && choice.config.id === startConfig" class="hint">{{ choice.config.label }}</span>
               </el-form-item>
             </div>
             <p v-if="trackSlug" class="hint">{{ t('workspaces.returnHint') }}</p>
@@ -518,6 +546,7 @@ onMounted(loadOptions)
 }
 .hint {
   margin: 8px 0 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
   line-height: 1.45;
   color: var(--el-text-color-regular);

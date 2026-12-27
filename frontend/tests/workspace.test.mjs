@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
+  activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
   messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
@@ -146,4 +146,14 @@ test('workspace target and config IDs are positive decimal references', () => {
   for (const value of ['0', '000', '-1', '1.2', '1e3', 'NaN', '', 'name', '4 2']) {
     assert.equal(validWorkspaceId(value), false)
   }
+})
+
+test('the model picker deduplicates config IDs and drops raw input fields', () => {
+  const row = { id: '12', document: {
+    model: 'model', engine: 'vLLM', cards: 2, card_type: 'RTX3090', inputs: { secret: 'private' },
+  } }
+  assert.deepEqual(configOptions([row, row, { id: '15', document: {} }]), [
+    { id: '12', label: '#12 · model · vLLM · 2 × RTX3090' },
+    { id: '15', label: '#15' },
+  ])
 })
