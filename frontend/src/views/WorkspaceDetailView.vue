@@ -46,6 +46,8 @@ const tab = ref<'results' | 'jobs' | 'artifacts' | 'messages' | 'logs' | 'events
 
 const loading = ref(false)
 const acting = ref(false)
+const confirmError = ref('')
+const checkingStart = ref(false)
 const workspace = ref<Record<string, any> | null>(null)
 const error = ref('')
 const usage = computed(() => workspaceUsage(workspace.value))
@@ -236,6 +238,7 @@ async function loadEvents(signal: AbortSignal) {
 }
 
 async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
+  if (acting.value || (action === 'confirm' && checkingStart.value)) return
   if (action === 'confirm' || action === 'pause' || action === 'stop') {
     const promptKey =
       action === 'confirm'
@@ -258,16 +261,29 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
     }
   }
   acting.value = true
+  if (action === 'confirm') confirmError.value = ''
   try {
     await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/${action}`)
     ElMessage.success(t('workspaces.actionDone'))
     await refreshCurrentTab()
   } catch (err: any) {
-    const e = err?.response?.data?.error
-    if (action === 'confirm' && e?.problems?.some((p: any) => p.path?.startsWith('/messages/'))) {
-      tab.value = 'messages'
+    if (action !== 'confirm') {
+      ElMessage.error(apiErrorText(err, err?.message || t('common.loadFailed')))
+      return
     }
-    ElMessage.error(apiErrorText(err, err?.message || t('common.loadFailed')))
+    const problems = err?.response?.data?.error?.problems
+    const status = err?.response?.status
+    const uncertain = !status || status === 408 || status >= 500
+    confirmError.value = apiErrorText(err,
+      t(uncertain ? 'workspaces.startUnconfirmed' : 'workspaces.startRefused'))
+    if (Array.isArray(problems) && problems.some(p => p?.path?.startsWith('/messages/'))) {
+      tab.value = 'messages'
+    } else if (uncertain || status === 409) {
+      // A lost response can follow a successful allocation request. Read
+      // the workspace before offering the same action a second time.
+      checkingStart.value = true
+      await refreshCurrentTab()
+    }
   } finally {
     acting.value = false
   }
@@ -282,6 +298,8 @@ async function refreshCurrentTab() {
     const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}`, { signal })
     if (signal.aborted) return
     workspace.value = data
+    checkingStart.value = false
+    if (data.status !== 'ready') confirmError.value = ''
     error.value = ''
     if (tab.value === 'artifacts') await loadArtifacts(signal)
     else if (tab.value === 'jobs') await loadJobs(signal)
@@ -385,6 +403,7 @@ onBeforeUnmount(() => currentRead?.abort())
           type="primary"
           size="small"
           :loading="acting"
+          :disabled="checkingStart"
           @click="lifecycleAction('confirm')"
         >
           {{ t('workspaces.confirm') }}
@@ -422,6 +441,8 @@ onBeforeUnmount(() => currentRead?.abort())
     </div>
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon class="mb" />
+    <el-alert v-if="confirmError" :title="confirmError" type="error" show-icon class="mb"
+      :closable="!checkingStart" @close="confirmError = ''" />
     <el-alert
       v-if="workspace?.agent?.pod?.error"
       :title="`${t('workspaces.podError')}: ${workspace.agent.pod.error}`"

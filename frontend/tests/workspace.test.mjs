@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
-  messageDraft, messageThread, workspaceEvents, workspacePlacement, workspaceUsage,
+  messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -139,4 +139,11 @@ test('missing usage stays distinct from zero cost and an absent limit', () => {
     { tokens: '', cost: '$0.00 / $2.00', notice: '' })
   assert.deepEqual(workspaceUsage({ grant: { used: { llm_tokens: 2000 } } }),
     { tokens: '2,000', cost: '', notice: '' })
+})
+
+test('workspace target and config IDs are positive decimal references', () => {
+  for (const value of ['1', ' 42 ', '9007199254740993']) assert.ok(validWorkspaceId(value))
+  for (const value of ['0', '000', '-1', '1.2', '1e3', 'NaN', '', 'name', '4 2']) {
+    assert.equal(validWorkspaceId(value), false)
+  }
 })

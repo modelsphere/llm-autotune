@@ -4,7 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
-import { activeAgents, agentKey, invalidParam, paramDefaults, type AgentKind, type Scalar } from '../utils/workspace'
+import { apiErrorText } from '../utils/apiError'
+import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar } from '../utils/workspace'
 
 interface NodeOption {
   id: number
@@ -71,7 +72,6 @@ const jsonText = computed({
 })
 const submitting = ref(false)
 const errorMessage = ref('')
-const errorProblems = ref<string[]>([])
 
 const payload = computed(() => {
   const base = draftBase.value ?? {}
@@ -109,7 +109,9 @@ const formError = computed(() => {
   if (trackSlug.value.trim()) {
     if (!draftBase.value?.target?.track_revision) return t('workspaces.loadTrackHint')
   } else if (!targetId.value.trim()) return t('workspaces.needTarget')
+  if (!trackSlug.value.trim() && !validWorkspaceId(targetId.value)) return t('workspaces.invalidTargetId')
   if (!startConfig.value.trim()) return t('workspaces.needStart')
+  if (!validWorkspaceId(startConfig.value)) return t('workspaces.invalidConfigId')
   if (!selectedAgent.value) return t('workspaces.needAgent')
   const invalid = invalidParam(selectedAgent.value, params.value)
   if (invalid) return t('workspaces.paramError', { key: invalid })
@@ -146,7 +148,6 @@ function clearDraft() {
   startConfig.value = ''
   warnings.value = []
   errorMessage.value = ''
-  errorProblems.value = []
 }
 
 // Invalidate the old revision, reference config and node pin before a new
@@ -184,8 +185,8 @@ async function loadTrackDraft() {
   }
 }
 
-function explain(err: any) {
-  return err?.response?.data?.error?.message || err?.response?.data?.detail || err?.message || String(err)
+function explain(err: unknown) {
+  return apiErrorText(err, t('common.loadFailed'))
 }
 
 function selectAgent(key: string) {
@@ -224,7 +225,6 @@ let key = ''
 async function createWorkspace() {
   if (submitting.value || formError.value || loadingDraft.value || loadingOptions.value) return
   errorMessage.value = ''
-  errorProblems.value = []
   let body
   try {
     body = JSON.parse(jsonText.value)
@@ -251,19 +251,13 @@ async function createWorkspace() {
     ElMessage.success(t('workspaces.createdOk'))
     router.push(`/workspaces/${data.id}`)
   } catch (err: any) {
-    const e = err?.response?.data?.error
-    errorMessage.value = explain(err)
-    if (Array.isArray(e?.problems)) {
-      if (e.problems.some((p: any) => p.path === '/target/track_revision')) {
-        errorMessage.value = t('workspaces.staleTrack')
-      }
-      if (e.problems.some((p: any) => p.path === '/agent/version')) {
-        errorMessage.value = t('workspaces.agentArchived')
-      }
-      errorProblems.value = e.problems.map((p: any) =>
-        typeof p === 'string' ? p : [p?.path, p?.message].filter(Boolean).join(': '),
-      )
-    }
+    const problems = err?.response?.data?.error?.problems
+    const has = (path: string) => Array.isArray(problems) && problems.some(p => p?.path === path)
+    const hint = has('/target/track_revision') ? t('workspaces.staleTrack')
+      : has('/agent/version') ? t('workspaces.agentArchived') : ''
+    const fallback = err?.response && err.response.status < 500
+      ? t('workspaces.createRefused') : t('workspaces.createUnconfirmed')
+    errorMessage.value = [hint, apiErrorText(err, fallback)].filter(Boolean).join(' ')
   } finally {
     submitting.value = false
   }
@@ -299,11 +293,8 @@ onMounted(loadOptions)
       class="mb"
     />
 
-    <el-alert v-if="errorMessage" :title="errorMessage" type="error" show-icon class="mb">
-      <ul v-if="errorProblems.length" class="problems">
-        <li v-for="(p, i) in errorProblems" :key="i">{{ p }}</li>
-      </ul>
-    </el-alert>
+    <el-alert v-if="errorMessage" :title="errorMessage" type="error" show-icon class="mb"
+      @close="errorMessage = ''" />
 
     <div v-loading="loadingDraft || loadingOptions" class="grid">
       <div class="form-col" :inert="manualJson || submitting">
@@ -537,9 +528,5 @@ onMounted(loadOptions)
   font-size: 12px;
   line-height: 1.45;
   color: var(--el-text-color-regular);
-}
-.problems {
-  margin: 6px 0 0;
-  padding-left: 18px;
 }
 </style>

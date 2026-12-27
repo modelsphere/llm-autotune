@@ -19,6 +19,11 @@ export interface AgentKind {
   params_schema?: { properties?: Record<string, AgentParam>; required?: string[] }
 }
 
+// Keep IDs as strings. Parsing them to JS numbers can silently change a reference.
+export function validWorkspaceId(value: string) {
+  return /^0*[1-9]\d*$/.test(value.trim())
+}
+
 export function agentKey(agent: Pick<AgentKind, 'kind' | 'version'>) {
   return agent.kind + '@' + agent.version
 }
