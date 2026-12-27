@@ -290,6 +290,7 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
       </el-tabs>
 
       <h3>{{ t('runs.results') }}</h3>
+      <p v-if="run.job_id && run.results.length" class="muted tiny">{{ t('runs.jobResultNote') }}</p>
       <el-table v-if="run.results.length" :data="run.results" size="small">
         <el-table-column prop="source" :label="t('runs.source')" width="110" />
         <el-table-column :label="t('runs.passed')" width="90">

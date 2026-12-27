@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, paramDefaults,
+  activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
   workspaceEvents, workspacePlacement, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
@@ -27,6 +27,14 @@ test('an entry requires a declared final and successful remeasurement', () => {
   assert.equal(isFinal({ declared: 'best', final_check: { status: 'passed' } }), false)
   assert.equal(isFinal({ declared: 'final', final_check: { status: 'running' } }), false)
   assert.equal(isFinal({ declared: 'final', final_check: { status: 'passed' } }), true)
+})
+
+test('only a queued job with visible earlier attempts is identified as a retry', () => {
+  assert.equal(jobStatusKey({ status: 'queued' }), 'queued')
+  assert.equal(jobStatusKey({ status: 'queued', runs: [] }), 'queued')
+  assert.equal(jobStatusKey({ status: 'queued', runs: ['17'] }), 'requeued')
+  assert.equal(jobStatusKey({ status: 'failed', runs: ['17'] }), 'failed')
+  assert.equal(jobStatusKey({ status: 'new_stage', runs: ['17'] }), 'new_stage')
 })
 
 test('long workspace histories include the last decision and refresh only newer events', async () => {

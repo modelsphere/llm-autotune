@@ -51,10 +51,29 @@ export interface TrackTarget { track: string; track_id?: number; track_revision?
 
 export interface WorkspaceEvent {
   id: string
+  subject?: { type: string; id: string }
   at?: string
   kind?: string
   actor?: string
   data?: Record<string, unknown>
+}
+
+export interface WorkspaceJob {
+  id: string
+  config: { id: string }
+  final: boolean
+  status: string
+  dataset: string
+  created_at: string
+  failure?: { class: string; reason: string; message?: string } | null
+  runs?: string[]
+}
+
+export function jobStatusKey(job: WorkspaceJob) {
+  // A requeued job keeps its earlier runs. Only the job status distinguishes
+  // an automatic retry from a terminal failure.
+  if (job.status === 'queued' && job.runs?.length) return 'requeued'
+  return job.status
 }
 
 // The server pages forward from the oldest event, including events for jobs.

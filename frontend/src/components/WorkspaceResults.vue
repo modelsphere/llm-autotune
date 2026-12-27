@@ -12,6 +12,7 @@ const props = defineProps<{
   workspace: Record<string, any>
   managed: boolean
 }>()
+const emit = defineEmits<{ showJob: [id: string] }>()
 const { t } = useI18n()
 const rows = ref<WorkspaceResult[]>([])
 const handoffs = ref<Handoff[]>([])
@@ -119,7 +120,10 @@ watch(() => props.workspace, load, { immediate: true })
           {{ format(final.final_check?.value) }} {{ workspace.target?.objective?.unit }}
           <small v-if="final.final_check?.gain != null">{{ format(final.final_check.gain, true) }}</small>
         </div>
-        <span>Job #{{ final.final_check?.job }} · {{ t('workspaces.tuningRevision') }}
+        <el-button v-if="final.final_check?.job" type="primary" link @click="emit('showJob', final.final_check.job)">
+          Job #{{ final.final_check.job }}
+        </el-button>
+        <span> · {{ t('workspaces.tuningRevision') }}
           {{ workspace.target?.track_revision ?? workspace.target?.revision }}</span>
       </div>
       <template v-if="target">
@@ -165,7 +169,9 @@ watch(() => props.workspace, load, { immediate: true })
         <template #default="{ row }">
           <template v-if="row.final_check">
             {{ row.final_check.status }}
-            <span v-if="row.final_check.job"> · Job #{{ row.final_check.job }}</span>
+            <el-button v-if="row.final_check.job" type="primary" link @click="emit('showJob', row.final_check.job)">
+              Job #{{ row.final_check.job }}
+            </el-button>
             <div class="error">{{ problems(row.final_check.problems) }}</div>
           </template>
           <template v-else>—</template>

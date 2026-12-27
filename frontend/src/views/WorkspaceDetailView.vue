@@ -3,12 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vu
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkspaceResults from '../components/WorkspaceResults.vue'
+import WorkspaceJobs from '../components/WorkspaceJobs.vue'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
-import { workspaceEvents, workspacePlacement, workspaceUsage, type WorkspaceEvent } from '../utils/workspace'
+import { workspaceEvents, workspacePlacement, workspaceUsage, type WorkspaceEvent, type WorkspaceJob } from '../utils/workspace'
 
 interface ArtifactMeta {
   name: string
@@ -36,7 +37,7 @@ const { t } = useI18n()
 
 // App keys router-view by path, so late actions stay bound to this workspace.
 const workspaceId = String(route.params.id ?? '')
-const tab = ref<'results' | 'artifacts' | 'messages' | 'logs' | 'events'>('results')
+const tab = ref<'results' | 'jobs' | 'artifacts' | 'messages' | 'logs' | 'events'>('results')
 
 const loading = ref(false)
 const acting = ref(false)
@@ -44,6 +45,18 @@ const workspace = ref<Record<string, any> | null>(null)
 const error = ref('')
 const usage = computed(() => workspaceUsage(workspace.value))
 const placement = computed(() => workspacePlacement(workspace.value?.allocation))
+const jobs = shallowRef<WorkspaceJob[]>([])
+const jobFocus = ref('')
+
+function showJob(id: string) {
+  jobFocus.value = id
+  tab.value = 'jobs'
+}
+
+async function loadJobs(signal: AbortSignal) {
+  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/jobs`, { signal })
+  if (!signal.aborted) jobs.value = data.items
+}
 
 // Artifacts
 const artifacts = ref<ArtifactMeta[]>([])
@@ -231,6 +244,7 @@ async function refreshCurrentTab() {
     workspace.value = data
     error.value = ''
     if (tab.value === 'artifacts') await loadArtifacts(signal)
+    else if (tab.value === 'jobs') await loadJobs(signal)
     else if (tab.value === 'messages') await loadMessages(signal)
     else if (tab.value === 'logs') await loadLogs(signal)
     else if (tab.value === 'events') await loadEvents(signal)
@@ -272,7 +286,11 @@ watch(selectedName, async (name) => {
   }
 })
 
-watch(tab, () => {
+watch(tab, value => {
+  if (value !== 'jobs') {
+    jobFocus.value = ''
+    jobs.value = []
+  }
   refreshCurrentTab()
 })
 
@@ -373,7 +391,9 @@ onBeforeUnmount(() => currentRead?.abort())
     />
     <el-alert
       v-else-if="workspace?.agent?.stalled && isActive"
-      :title="t('workspaces.agentStalled')"
+      :title="workspace.agent.last_heartbeat
+        ? t('workspaces.agentHeartbeatLost', { time: exactTime(workspace.agent.last_heartbeat) })
+        : t('workspaces.agentStalled')"
       type="warning"
       show-icon
       class="mb"
@@ -435,7 +455,11 @@ onBeforeUnmount(() => currentRead?.abort())
     <el-tabs v-model="tab">
       <el-tab-pane :label="t('workspaces.results')" name="results">
         <WorkspaceResults v-if="workspace && workspace.target && tab === 'results' && !error"
-          :workspace="workspace" :managed="managed" />
+          :workspace="workspace" :managed="managed" @show-job="showJob" />
+      </el-tab-pane>
+      <el-tab-pane :label="t('workspaces.jobs')" name="jobs">
+        <WorkspaceJobs v-if="tab === 'jobs'" v-model:focus="jobFocus"
+          :jobs="jobs" :loading="loading" :error="error" />
       </el-tab-pane>
       <el-tab-pane :label="t('workspaces.artifacts')" name="artifacts">
         <div v-if="!artifacts.length" class="empty">
@@ -518,7 +542,14 @@ onBeforeUnmount(() => currentRead?.abort())
         <el-table :data="visibleEvents" row-key="id" style="width: 100%"
           v-loading="loading && !events.length">
           <el-table-column prop="id" label="ID" width="80" />
-          <el-table-column prop="kind" :label="t('workspaces.kind')" width="200" />
+          <el-table-column :label="t('workspaces.kind')" width="200">
+            <template #default="{ row }">
+              {{ row.kind }}
+              <el-button v-if="row.subject?.type === 'job'" link type="primary" @click="showJob(row.subject.id)">
+                Job #{{ row.subject.id }}
+              </el-button>
+            </template>
+          </el-table-column>
           <el-table-column prop="actor" :label="t('workspaces.from')" width="120" />
           <el-table-column :label="t('workspaces.content')">
             <template #default="{ row }">
