@@ -194,6 +194,11 @@ def points_for(module, report, raw, cards):
             for name in ("total", "input", "output"):
                 rate = fields.get(name + "_tps_mean")
                 if finite(rate):
+                    # Native GuideLLM exposes input/output_tps on its representative,
+                    # but records only *_tps_mean per level. Resolve the aliases here
+                    # so the newly selected point supplies both the objective and gates.
+                    if name in ("input", "output"):
+                        values.setdefault(f"{module}.{name}_tps", rate)
                     values[f"{module}.{name}_tpm"] = rate * 60
         derived(values, module, cards)
         yield f"c{level}", level, values, {}, issue

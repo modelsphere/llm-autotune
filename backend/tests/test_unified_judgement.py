@@ -213,3 +213,26 @@ def test_metric_display_uses_the_requested_units_and_preserves_ref():
     assert info["a.schedule_lag_p99_s"]["ref"]["stat"] == "p99"
     assert info["a.output_tpm"]["ref"]["dimensions"] == {"window": "full_run"}
     assert choice["unit"] == "token/s"
+
+
+@pytest.mark.parametrize("name", ["input", "output"])
+def test_quickstart_legacy_sweep_promotes_only_the_selected_rate(name):
+    module = "perf_guidellm_sweep"
+    metric = f"{module}.{name}_tps"
+    mean = f"{module}.c4.{name}_tps_mean"
+    raw = {
+        metric: 990,  # Representative from another level must never leak through.
+        f"{module}.c1.total_tps_mean": 51,
+        f"{module}.c1.{name}_tps_mean": 25,
+        f"{module}.c4.total_tps_mean": 7200,
+        f"{module}.c4.request_output_tps": 465.7,
+        mean: 1862.8,
+    }
+    report = {"module": module, "params": {"search_mode": "grid"}, "status": "done"}
+    result = evaluate_track(raw, [report], 0, metric, {})
+    assert result["selected"][module]["point_id"] == "c4"
+    assert result["status"] == "qualified" and result["value"] == 1862.8
+    assert raw[metric] == 990
+    del raw[mean]
+    missing = evaluate_track(raw, [report], 0, metric, {})
+    assert missing["status"] == "insufficient_evidence" and missing["value"] is None
