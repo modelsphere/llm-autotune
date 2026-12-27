@@ -26,7 +26,7 @@ from app.plugin_api import (
     resolve_placement,
 )
 from autotune_hub.public import BaselineTrack
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from autotune_arena import scoring, sync
@@ -433,6 +433,21 @@ def run_out(r: ArenaRun, *, track_slug: str = "", agent: str = "") -> dict[str, 
         "started_at": iso(r.started_at),
         "finished_at": iso(r.finished_at),
     }
+
+
+def transition_check(session: Session, check: ArenaAgentCheck, status: AgentCheckStatus) -> bool:
+    """Only the transaction that still owns this attempt may launch, stop or finish it."""
+    if check.status not in (AgentCheckStatus.QUEUED.value, AgentCheckStatus.RUNNING.value):
+        return False
+    changed = session.execute(
+        update(ArenaAgentCheck).where(
+            ArenaAgentCheck.id == check.id,
+            ArenaAgentCheck.status == check.status,
+            ArenaAgentCheck.workspace_id == check.workspace_id,
+        ).values(status=status.value).execution_options(synchronize_session=False)
+    )
+    session.refresh(check)
+    return changed.rowcount == 1
 
 
 def check_out(c: ArenaAgentCheck) -> dict[str, Any]:

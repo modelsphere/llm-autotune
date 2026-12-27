@@ -348,7 +348,6 @@ def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> W
     )
     confirm_workspace(session, ws, actor="plugin:arena", cpu_only=True)
     check.workspace_id = ws.id
-    check.status = AgentCheckStatus.RUNNING.value
     session.flush()
     return ws
 
@@ -389,9 +388,11 @@ def _evaluate_smoke_check(session: Session, check: ArenaAgentCheck, ws: Workspac
             "detail": f"workspace outcome={ws.outcome or ws.status}",
         },
     ]
-    check.checks = steps
     passed = all(s["ok"] for s in steps)
-    check.status = AgentCheckStatus.PASSED.value if passed else AgentCheckStatus.FAILED.value
+    status = AgentCheckStatus.PASSED if passed else AgentCheckStatus.FAILED
+    if not h.transition_check(session, check, status):
+        return  # cancellation won while the worker was collecting evidence
+    check.checks = steps
     if not passed:
         failed_names = [s["name"] for s in steps if not s["ok"]]
         check.error = f"failed smoke checks: {', '.join(failed_names)}"
@@ -415,7 +416,8 @@ def _reconcile_checks(session: Session) -> None:
     for chk in running:
         ws = session.get(Workspace, chk.workspace_id) if chk.workspace_id else None
         if ws is None:
-            chk.status = AgentCheckStatus.FAILED.value
+            if not h.transition_check(session, chk, AgentCheckStatus.FAILED):
+                continue
             chk.error = "smoke-check workspace vanished"
             chk.finished_at = now()
         elif ws.status == WorkspaceStatus.STOPPED.value:
@@ -436,8 +438,13 @@ def _reconcile_checks(session: Session) -> None:
         if active_count >= max_conc:
             break
         if not arena_hosting_ready(session):
-            chk.error = "waiting for isolated Arena hosting"
+            if not chk.error and h.transition_check(session, chk, AgentCheckStatus.QUEUED):
+                chk.error = "waiting for isolated Arena hosting"
             break
+        # Claim before creating any Workspace. A competing cancellation or
+        # second worker must not leave an orphan running, even on SQLite.
+        if not h.transition_check(session, chk, AgentCheckStatus.RUNNING):
+            continue
         chk.error = ""
         kind_row = _agent_kind_row(session, chk.agent_kind, chk.agent_version)
         if kind_row is None:

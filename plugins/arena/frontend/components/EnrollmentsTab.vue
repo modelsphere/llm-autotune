@@ -6,6 +6,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiErrorText, useAuthStore, useI18n, type LlmEndpoint } from '@/plugins/api'
 
 import { arenaApi } from '../api'
+import CancelCheckButton from './CancelCheckButton.vue'
 import { agentKey, checking, images, pinned, useChecks } from '../checks'
 import type { ArenaEnrollment, ArenaTournament, RegisteredAgent } from '../types'
 
@@ -306,6 +307,7 @@ defineExpose({ reload: load })
               {{ t('arena.agents.' + (latest?.phase ?? latest?.status ?? 'unverified')) }}
             </el-tag>
             <span v-if="history.verified && latest?.status !== 'passed'">{{ t('arena.agents.previousPass') }}</span>
+            <CancelCheckButton v-if="latest" :key="latest.id" :item="latest" @refresh="refresh" />
             <p v-if="latest?.error">{{ latest.error }}</p>
             <p v-for="step in latest?.checks.filter(s => !s.ok)" :key="step.name">{{ step.name }} · {{ step.detail }}</p>
             <template v-if="!history.verified && !checking(latest?.status)">

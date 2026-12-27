@@ -6,6 +6,7 @@ import { apiErrorText, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi } from '../api'
 import RegisterAgentDialog from '../components/RegisterAgentDialog.vue'
+import CancelCheckButton from '../components/CancelCheckButton.vue'
 import { agentKey, checking, images, pinned, useChecks } from '../checks'
 import type { ArenaTournament, RegisteredAgent, RegistrationQuota, CheckStatus } from '../types'
 
@@ -303,6 +304,7 @@ function openChecks(a: RegisteredAgent) {
                 <span class="muted small ml">#{{ item.id }}</span>
                 <span v-if="item.tournament_slug" class="muted small ml">{{ item.tournament_slug }}</span>
               </div>
+              <CancelCheckButton :item="item" @refresh="refreshChecks" />
               <el-button
                 v-if="item.workspace_id && auth.user?.role !== 'contestant'"
                 link
@@ -373,6 +375,8 @@ function openChecks(a: RegisteredAgent) {
 }
 .check-card-head {
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 8px;

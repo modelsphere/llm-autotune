@@ -205,6 +205,69 @@ async def trigger_agent_check(
     return await db.run_sync(lambda s: h.check_out(s.get(ArenaAgentCheck, chk_id)))
 
 
+@router.post(
+    "/agents/{kind}/{version}/checks/{check_id}/cancel",
+    summary="Cancel a queued or running CPU check for this agent version",
+)
+@contestant_access
+async def cancel_agent_check(
+    kind: str,
+    version: str,
+    check_id: int,
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    if principal.is_agent:
+        raise ApiError(403, "forbidden", "workspace tokens cannot cancel smoke checks")
+
+    def _cancel(session: Session):
+        agent = session.scalar(
+            select(AgentKindRow).where(AgentKindRow.kind == kind, AgentKindRow.version == version)
+        )
+        if not agent:
+            raise ApiError(404, "not_found", "unknown agent")
+        h.require_owner_or_admin(principal, agent.owner_id, f"agent {kind}@{version}")
+        check = session.get(ArenaAgentCheck, check_id)
+        if not check or (check.agent_kind, check.agent_version) != (kind, version):
+            raise ApiError(404, "not_found", "unknown check for this agent version")
+        if check.status not in (AgentCheckStatus.QUEUED.value, AgentCheckStatus.RUNNING.value):
+            raise ApiError(409, "state_conflict", "only pending checks can be cancelled")
+        if (check.status == AgentCheckStatus.RUNNING.value) != (check.workspace_id is not None):
+            raise ApiError(409, "state_conflict", "inconsistent check workspace")
+        # The worker may already hold the Workspace while finishing its tick.
+        # Take locks in the same order, then claim this exact check and binding.
+        ws = None
+        if check.workspace_id is not None:
+            ws = session.get(Workspace, check.workspace_id, with_for_update=True)
+            if (
+                not ws or ws.owner_id != agent.owner_id or not ws.isolated or not ws.hands_off
+                or (ws.agent or {}).get("hosting") != "hosted"
+                or (ws.agent or {}).get("kind") != kind
+                or (ws.agent or {}).get("version") != version
+                or (ws.annotations or {}).get("arena_agent_check_id") != check.id
+                or "arena_run_id" in (ws.annotations or {})
+                or (ws.grant or {}).get("cards_per_node") != 0
+                or session.scalar(select(ArenaRun.id).where(ArenaRun.workspace_id == ws.id))
+            ):
+                raise ApiError(409, "state_conflict", "cannot verify the CPU check workspace")
+        if not h.transition_check(session, check, AgentCheckStatus.CANCELLED):
+            raise ApiError(409, "state_conflict", "check changed, refresh before cancelling")
+        if ws is not None:
+            stop_workspace(session, ws, by=principal.actor, reason="user")
+        check.error = ""
+        check.finished_at = now()
+        record_event(
+            session, "arena_agent_check_cancelled", plugin="arena", actor=principal.actor,
+            payload={"check_id": check.id, "agent": f"{kind}@{version}",
+                     "workspace_id": check.workspace_id, "tournament": check.tournament_slug},
+        )
+        return h.check_out(check)
+
+    result = await db.run_sync(_cancel)
+    await db.commit()
+    return result
+
+
 @router.get("/agents/{kind}/{version}/checks", summary="List contract smoke-check history")
 @contestant_access
 async def list_agent_checks(

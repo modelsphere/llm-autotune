@@ -247,6 +247,12 @@ export const arenaApi = {
     const { data } = await api.get<{ items: Record<string, CheckStatus> }>(`${BASE}/agents/checks`)
     return data.items
   },
+  async cancelSmokeCheck(kind: string, version: string, id: number): Promise<SmokeCheckItem> {
+    const { data } = await api.post<SmokeCheckItem>(
+      `${BASE}/agents/${encodeURIComponent(kind)}/${encodeURIComponent(version)}/checks/${id}/cancel`,
+    )
+    return data
+  },
   async getSmokeChecks(kind: string, version: string): Promise<SmokeCheckHistory> {
     const { data } = await api.get<SmokeCheckHistory>(
       `${BASE}/agents/${encodeURIComponent(kind)}/${encodeURIComponent(version)}/checks`,

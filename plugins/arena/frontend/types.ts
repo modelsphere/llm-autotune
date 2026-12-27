@@ -361,7 +361,7 @@ export interface SmokeCheckItem {
   id: number
   agent_kind: string
   agent_version: string
-  status: 'queued' | 'running' | 'passed' | 'failed'
+  status: 'queued' | 'running' | 'passed' | 'failed' | 'cancelled'
   workspace_id: string | null
   checks: SmokeCheckStep[]
   error: string

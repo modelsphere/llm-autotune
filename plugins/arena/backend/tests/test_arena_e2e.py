@@ -1843,3 +1843,103 @@ async def test_only_executable_settings_can_be_written_and_old_values_remain_vis
     assert updated.json()["schedule"]["window_cron"] == "0 22 * * *"
     assert updated.json()["rules"]["hub_handoff"] == "auto"
     assert updated.json()["pin_sync_policy"] == "auto_all"
+
+
+@pytest.mark.asyncio
+async def test_cancel_cpu_check_owns_only_its_attempt_and_preserves_prior_acceptance(
+    stack, monkeypatch,
+):
+    from app.workspaces import hosting
+
+    from autotune_arena import api_helpers, controller
+    from autotune_arena.models import AgentCheckStatus
+
+    c, admin, alice, sup = stack["client"], stack["admin"], stack["alice"], stack["sup"]
+    kube = FakeHost()
+    monkeypatch.setattr(hosting, "kube_for", lambda *args: kube)
+    monkeypatch.setattr(controller, "_smoke_benchmark", lambda: {
+        "id": 11, "is_locked": True, "config_hash": "checked_hash",
+    })
+    setup = await c.put("/api/v1/agents/hosting", headers=admin, json={
+        "cluster": 2, "api_url": "http://test/api/v1", "arena": ARENA_HOST,
+    })
+    assert setup.is_success
+    for version in ("1", "2"):
+        assert (await c.post("/api/v1/agents", headers=alice,
+                             json=hosted("candidate", version))).is_success
+    tours = "/api/v1/arena/tournaments"
+    assert (await c.post(tours, headers=admin, json={
+        "slug": "cpu-test", "name": "CPU", "pool": "arena-h100",
+    })).is_success
+    assert (await c.post(tours + "/cpu-test/open", headers=admin)).is_success
+    with stack["factory"].begin() as s:
+        user = User(id=3, username="other", password_hash="x", role=UserRole.CONTESTANT.value)
+        s.add(user)
+        s.flush()
+        other = {"Authorization": f"Bearer {create_token(user)}"}
+
+    root = "/api/v1/arena/agents/candidate/1"
+    start = root + "/check?tournament=cpu-test"
+    queued = (await c.post(start, headers=alice)).json()
+    cancel = f"{root}/checks/{queued['id']}/cancel"
+    assert (await c.post(cancel, headers=other)).status_code == 403
+    wrong_version = cancel.replace("/1/checks", "/2/checks")
+    assert (await c.post(wrong_version, headers=admin)).status_code == 404
+    with stack["factory"]() as worker:
+        stale = worker.get(ArenaAgentCheck, queued["id"])
+        results = await asyncio.gather(*(c.post(cancel, headers=alice) for _ in range(2)))
+        assert sorted(r.status_code for r in results) == [200, 409]
+        assert not api_helpers.transition_check(worker, stale, AgentCheckStatus.RUNNING)
+    sup.tick()
+    history = (await c.get(root + "/checks", headers=alice)).json()
+    assert not history["verified"] and history["items"][0]["status"] == "cancelled"
+    assert history["items"][0]["finished_at"] and not history["items"][0]["workspace_id"]
+    assert not kube.objects
+
+    with stack["factory"].begin() as s:
+        passed = ArenaAgentCheck(agent_kind="candidate", agent_version="1", status="passed")
+        s.add(passed)
+    assert (await c.post(f"{root}/checks/{passed.id}/cancel", headers=admin)).status_code == 409
+    running = (await c.post(start, headers=alice)).json()
+    cancel = f"{root}/checks/{running['id']}/cancel"
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"].begin() as s:
+        check = s.get(ArenaAgentCheck, running["id"])
+        assert check.status == "running", check.error
+        wid = check.workspace_id
+        ws = s.get(Workspace, wid)
+        original = ws.annotations
+        ws.annotations = {**original, "arena_run_id": 10}
+    # Refuse even a linked workspace when its metadata identifies a competition run.
+    assert (await c.post(cancel, headers=admin)).status_code == 409
+    with stack["factory"].begin() as s:
+        assert s.get(ArenaAgentCheck, running["id"]).status == "running"
+        ws = s.get(Workspace, wid)
+        assert ws.status == "running" and not ws.stop_requested_at
+        ws.annotations = original
+    secret = kube.objects["secret", f"agent-ws{wid}"]["stringData"]
+    token = {"Authorization": "Bearer " + secret["token"]}
+    assert (await c.post(cancel, headers=token)).status_code == 403
+    with stack["factory"]() as worker:
+        stale = worker.get(ArenaAgentCheck, running["id"])
+        result = await c.post(cancel, headers=admin)
+        assert result.status_code == 200, result.text
+        assert result.json()["status"] == "cancelled"
+        assert not api_helpers.transition_check(worker, stale, AgentCheckStatus.PASSED)
+    assert (await c.get(f"/api/v1/workspaces/{wid}", headers=token)).status_code == 401
+    with stack["factory"]() as s:
+        assert s.get(Workspace, wid).status == "stopping"
+    sup.tick()
+    history = (await c.get(root + "/checks", headers=alice)).json()
+    assert history["verified"]
+    assert [r["status"] for r in history["items"]] == ["cancelled", "passed", "cancelled"]
+    next_check = await c.post(start, headers=alice)
+    assert next_check.status_code == 202
+    with stack["factory"].begin() as s:
+        controller._reconcile_checks(s)
+        waiting = s.get(ArenaAgentCheck, next_check.json()["id"])
+        assert s.get(Workspace, waiting.workspace_id).status == "waiting"
+    assert (await c.post(f"{root}/checks/{waiting.id}/cancel", headers=alice)).is_success
+    with stack["factory"]() as s:
+        assert s.get(Workspace, waiting.workspace_id).status == "stopped"

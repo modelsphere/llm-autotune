@@ -68,7 +68,7 @@ Hub 管理公共 Track。每个 Tournament 独立持有赛道快照、版本、T
 
 ### CPU 验收
 
-在 Agent 注册表中选择版本和开放中的赛事，调用 `POST /api/v1/arena/agents/{kind}/{version}/check?tournament={slug}`。管理员还可选择草稿赛事。同一版本的通过记录可以跨场复用。升级到 `arena_005_check_tournament` 会保留历史验收记录，旧队列中没有指定赛事的检查需要重新提交。
+在 Agent 注册表中选择版本和开放中的赛事，调用 `POST /api/v1/arena/agents/{kind}/{version}/check?tournament={slug}`。管理员还可选择草稿赛事。同一版本的通过记录可以跨场复用。版本所有者和管理员可在检查记录中取消排队或运行中的 CPU 验收，对应接口为 `POST /api/v1/arena/agents/{kind}/{version}/checks/{check_id}/cancel`。取消时会请求停止绑定的验收 Workspace，不会撤销已有的通过资格或停止正式比赛。Workspace 令牌不能取消验收。升级到 `arena_005_check_tournament` 会保留历史验收记录，旧队列中没有指定赛事的检查需要重新提交。
 
 模拟引擎使用赛事资源池及其节点限制。赛事按赛道分配资源时，选取首个有可用资源池的活跃赛道。无绑定时拒绝检查。Agent 本身仍由隔离托管环境启动。模拟引擎只使用 CPU，不挂载模型权重。Kubernetes 环境需要允许在评测命名空间管理 Deployment 和 Service。使用集群内 DNS 时只创建 ClusterIP 服务。
 

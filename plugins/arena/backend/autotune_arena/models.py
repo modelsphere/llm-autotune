@@ -72,6 +72,7 @@ TERMINAL_ARENA_RUN_STATES = frozenset(
 
 
 class AgentCheckStatus(StrEnum):
+    CANCELLED = "cancelled"
     QUEUED = "queued"
     RUNNING = "running"
     PASSED = "passed"
