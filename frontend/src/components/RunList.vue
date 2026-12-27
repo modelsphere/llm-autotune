@@ -5,12 +5,10 @@
  *
  *  Polls on its own while a run is live, so a page that mounts it needs no
  *  wiring beyond the id. */
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, ref, watch } from 'vue'
-import { api, fetchRunLog, type LogSource, type Run } from '../api/client'
+import { computed, ref, watch } from 'vue'
+import { fetchRunLog, type LogSource, type Run } from '../api/client'
 import { useI18n } from '../i18n'
-import { apiErrorText } from '../utils/apiError'
-import { usePoll } from '../utils/poll'
+import { useRunList } from '../utils/runList'
 import { isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
 import { WAITING, WAITING_HINTS } from '../utils/waiting'
@@ -27,8 +25,6 @@ const props = defineProps<{
 }>()
 const { t } = useI18n()
 
-const runs = ref<Run[]>([])
-const loaded = ref(false)
 const openId = ref<number | null>(null)
 const drawerOpen = ref(false)
 const logOpen = ref(false)
@@ -38,49 +34,15 @@ const filter = computed((): Record<string, number> | null =>
   props.jobId != null ? { job_id: props.jobId }
     : props.campaignId != null ? { campaign_id: props.campaignId } : null)
 
-async function load() {
-  const params = filter.value
-  if (params == null) {
-    runs.value = []
-    loaded.value = true
-    return
-  }
-  const key = JSON.stringify(params)
-  try {
-    const data = (await api.get('/runs', { params })).data
-    // The id changed while this was in flight: its answer is stale.
-    if (key === JSON.stringify(filter.value)) runs.value = data
-  } catch {
-    if (key === JSON.stringify(filter.value)) runs.value = []
-  } finally {
-    loaded.value = true
-  }
-}
-
-const anyLive = computed(() => runs.value.some((r) => isLive(r.status)))
+const { runs, error, loading, load, canStop, stopping, stopRun } = useRunList(filter)
+watch(filter, () => {
+  drawerOpen.value = false
+  logOpen.value = false
+})
 
 function openRun(run: Run) {
   openId.value = run.id
   drawerOpen.value = true
-}
-
-async function stopRun(run: Run) {
-  try {
-    await ElMessageBox.confirm(
-      t('runs.stopConfirm', { id: run.id }), t('runs.stopTitle'),
-      { confirmButtonText: t('runs.stopIt'), cancelButtonText: t('common.cancel'),
-        type: 'warning' },
-    )
-  } catch {
-    return
-  }
-  try {
-    await api.post(`/runs/${run.id}/stop`)
-    ElMessage.success(t('runs.stopRequested'))
-    await load()
-  } catch (error: any) {
-    ElMessage.error(apiErrorText(error, t('runs.stopFailed')))
-  }
 }
 
 /** Every run's engine log, newest first, for the one-dialog view. */
@@ -103,28 +65,22 @@ function waitingHint(run: Run): string {
   return run.waiting_reason ? `${hint} ${run.waiting_reason}` : hint
 }
 
-// Poll only while something is live, or nothing has started yet (a queued
-// entry's first run appears on its own); finished runs do not move.
-const poll = usePoll(() => (anyLive.value || !runs.value.length ? load() : undefined), 10_000)
-onMounted(async () => {
-  await load()
-  poll.start()
-})
-watch(filter, load)
-
 defineExpose({ reload: load })
 </script>
 
 <template>
   <div class="run-list">
     <div class="runs-head">
-      <span class="muted tiny">
-        {{ runs.length ? t('runs.count', { n: runs.length }) : (loaded ? t('runs.none') : t('common.loading')) }}
+      <span v-if="runs.length || !error" class="muted tiny">
+        {{ runs.length ? t('runs.count', { n: runs.length }) : (loading ? t('common.loading') : t('runs.none')) }}
       </span>
       <el-button v-if="runs.length" size="small" @click="logOpen = true">
         {{ t('runs.logs') }}
       </el-button>
     </div>
+    <el-alert v-if="error" :closable="false" type="error" :title="error">
+      <el-button size="small" :loading="loading" @click="load">{{ t('common.retry') }}</el-button>
+    </el-alert>
     <el-table v-if="runs.length" :data="runs" size="small" @row-click="openRun"
       class="clickable">
       <el-table-column prop="id" :label="t('common.id')" width="70" />
@@ -160,6 +116,8 @@ defineExpose({ reload: load })
       <el-table-column label="" width="90">
         <template #default="{ row }">
           <el-button v-if="isLive(row.status)" size="small" type="danger" plain
+            :disabled="!canStop(row) || stopping != null" :loading="stopping === row.id"
+            :title="row.can_stop === false ? t('runs.stopUnavailable') : undefined"
             @click.stop="stopRun(row)">{{ t('runs.stop') }}</el-button>
         </template>
       </el-table-column>

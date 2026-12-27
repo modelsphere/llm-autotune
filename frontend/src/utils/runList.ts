@@ -1,0 +1,103 @@
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { onBeforeUnmount, onMounted, ref, watch, type ComputedRef } from 'vue'
+import { api, type Run } from '../api/client'
+import { useI18n } from '../i18n'
+import { apiErrorText } from './apiError'
+import { usePoll } from './poll'
+import { isLive } from './status'
+
+/** Both the runs page and an embedded job list must invalidate the old
+ *  selection before exposing actions on the new one. */
+export function useRunList(
+  filter: ComputedRef<URLSearchParams | Record<string, number> | null>,
+  pollFinished = false,
+) {
+  const { t } = useI18n()
+  const runs = ref<Run[]>([])
+  const error = ref('')
+  const loading = ref(false)
+  const stopping = ref<number | null>(null)
+  let current: AbortController | undefined
+  let closed = false
+  onBeforeUnmount(() => {
+    closed = true
+    current?.abort()
+  })
+
+  async function load() {
+    if (closed) return
+    current?.abort()
+    const params = filter.value
+    if (params == null) {
+      current = undefined
+      loading.value = false
+      return
+    }
+    const request = new AbortController()
+    current = request
+    if (!runs.value.length) loading.value = true
+    try {
+      const { data } = await api.get<Run[]>('/runs', { params, signal: request.signal })
+      if (request.signal.aborted) return
+      runs.value = data
+      error.value = ''
+    } catch (e) {
+      if (!request.signal.aborted) error.value = apiErrorText(e, t('runs.listFailed'))
+    } finally {
+      if (current === request) {
+        current = undefined
+        loading.value = false
+      }
+    }
+  }
+  watch(filter, () => {
+    runs.value = []
+    error.value = ''
+    void load()
+  }, { immediate: true })
+  const poll = usePoll(() => {
+    if (current) return
+    if (pollFinished || error.value || !runs.value.length || runs.value.some(r => isLive(r.status))) {
+      return load()
+    }
+  }, 10_000)
+  onMounted(poll.start)
+
+  function canStop(run: Run) {
+    return !closed && !error.value && run.can_stop !== false && isLive(run.status)
+  }
+
+  async function stopRun(run: Run) {
+    if (stopping.value != null || !canStop(run)) return
+    const scope = filter.value
+    stopping.value = run.id
+    try {
+      const prompt = run.job_id != null
+        ? t('runs.stopJobConfirm', { id: run.id, job: run.job_id })
+        : t('runs.stopConfirm', { id: run.id })
+      try {
+        await ElMessageBox.confirm(prompt, t('runs.stopTitle'), {
+          confirmButtonText: t('runs.stopIt'), cancelButtonText: t('common.cancel'), type: 'warning',
+        })
+      } catch { return }
+      // Polls may have completed the run or changed its permissions in the meantime.
+      const latest = runs.value.find(row => row.id === run.id)
+      if (closed || scope !== filter.value) return
+      if (!latest || !canStop(latest)) {
+        ElMessage.info(t('runs.stopUnavailable'))
+        return
+      }
+      try {
+        await api.post(`/runs/${run.id}/stop`)
+        ElMessage.success(t('runs.stopRequested'))
+      } catch (e) {
+        ElMessage.error(apiErrorText(e, t('runs.stopFailed')))
+      }
+      if (scope === filter.value) await load()
+    } finally {
+      stopping.value = null
+    }
+  }
+
+  return { runs, error, loading, load, stopping, canStop, stopRun }
+}

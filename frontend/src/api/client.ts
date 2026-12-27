@@ -436,6 +436,8 @@ export interface PreflightResult {
 
 export interface Run {
   id: number
+  /** Permission for the current user. Older servers omit this flag. */
+  can_stop?: boolean
   /** The job it measured; an old run has a campaign instead. */
   job_id?: number | null
   campaign_id: number | null

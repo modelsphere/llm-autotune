@@ -1,14 +1,11 @@
 <script setup lang="ts">
-import { apiErrorText } from '../utils/apiError'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, type Run } from '../api/client'
+import type { Run } from '../api/client'
 import ListFilters from '../components/ListFilters.vue'
 import RunDrawer from '../components/RunDrawer.vue'
 import { useI18n } from '../i18n'
-import { useFirstLoad } from '../utils/load'
-import { usePoll } from '../utils/poll'
+import { useRunList } from '../utils/runList'
 import { useQueryFilters } from '../utils/queryFilters'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { WAITING, WAITING_HINTS } from '../utils/waiting'
@@ -17,7 +14,6 @@ import { duration, exactTime, relativeTime } from '../utils/time'
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const runs = ref<Run[]>([])
 
 // The server filters: the list is the newest 200 runs, and a filter has to
 // reach past them to the runs it asks for. `job` and `campaign` narrow it to
@@ -44,13 +40,14 @@ function clearScope() {
   selected.value = { ...selected.value, job: [], campaign: [] }
 }
 
-async function load() {
+const filter = computed(() => {
   const params = new URLSearchParams()
   for (const s of selected.value.status ?? []) params.append('status', s)
   for (const j of selected.value.job ?? []) params.append('job_id', j)
   for (const c of selected.value.campaign ?? []) params.append('campaign_id', c)
-  runs.value = (await api.get('/runs', { params })).data
-}
+  return params
+})
+const { runs, error, loading, load, canStop, stopping, stopRun } = useRunList(filter, true)
 
 // -- one run, in a drawer; ?run=<id> opens it, so a run can be linked to -----
 const openId = ref<number | null>(null)
@@ -74,8 +71,7 @@ watch(() => route.query.run, () => {
   if (id != null && (id !== openId.value || !drawerOpen.value)) openRun({ id })
 })
 
-const first = useFirstLoad(load)
-watch(selected, () => { page.value = 1; void load() }, { deep: true })
+watch(filter, () => { page.value = 1 })
 
 /** A page at a time: 200 rows in one table was a page you scroll for a minute. */
 const PAGE = 50
@@ -103,33 +99,7 @@ function waitingHint(run: Run): string {
   return run.waiting_reason ? `${hint} ${run.waiting_reason}` : hint
 }
 
-async function stopRun(run: Run) {
-  try {
-    await ElMessageBox.confirm(
-      t('runs.stopConfirm', { id: run.id }),
-      t('runs.stopTitle'),
-      {
-        confirmButtonText: t('runs.stopIt'),
-        cancelButtonText: t('common.cancel'),
-        type: 'warning',
-      },
-    )
-  } catch {
-    return
-  }
-  try {
-    await api.post(`/runs/${run.id}/stop`)
-    ElMessage.success(t('runs.stopRequested'))
-    await load()
-  } catch (error: any) {
-    ElMessage.error(apiErrorText(error, t('runs.stopFailed')))
-  }
-}
-
-const poll = usePoll(load, 10000)
 onMounted(() => {
-  void first.run()
-  poll.start()
   const linked = queryRun()
   if (linked != null) openRun({ id: linked })
 })
@@ -142,8 +112,11 @@ onMounted(() => {
       <el-tag v-if="scope" closable class="scope" @close="clearScope">{{ scope.label }}</el-tag>
       <ListFilters v-model="statusFilter" :fields="filterFields" class="grow" />
     </div>
-    <el-table :data="pageRows" class="clickable" @row-click="openRun"
-      v-loading="first.loading" :empty-text="first.emptyText()">
+    <el-alert v-if="error" :closable="false" type="error" :title="error">
+      <el-button size="small" :loading="loading" @click="load">{{ t('common.retry') }}</el-button>
+    </el-alert>
+    <el-table v-if="!error || runs.length" :data="pageRows" class="clickable" @row-click="openRun"
+      v-loading="loading">
       <el-table-column prop="id" :label="t('common.id')" width="70" />
       <el-table-column :label="t('runs.of')" min-width="200">
         <template #default="{ row }">
@@ -186,13 +159,15 @@ onMounted(() => {
       <el-table-column label="" width="90">
         <template #default="{ row }">
           <el-button v-if="isLive(row.status)" size="small" type="danger" plain
+            :disabled="!canStop(row) || stopping != null" :loading="stopping === row.id"
+            :title="row.can_stop === false ? t('runs.stopUnavailable') : undefined"
             @click.stop="stopRun(row)">
             {{ t('common.stop') }}
           </el-button>
         </template>
       </el-table-column>
       <template #empty>
-        <span class="muted">{{ first.emptyText(t('runs.noneMatch')) }}</span>
+        <span class="muted">{{ loading ? t('common.loading') : t('runs.noneMatch') }}</span>
       </template>
     </el-table>
     <el-pagination v-if="runs.length > PAGE" v-model:current-page="page" :page-size="PAGE"
