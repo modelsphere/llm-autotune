@@ -300,6 +300,7 @@ def rank_tournament(
     ranked_statuses = {EnrollmentStatus.ACTIVE.value, EnrollmentStatus.WITHDRAWN.value}
     # Visibility of provisional rows must never change points, opponents or SOTA.
     eligible = set()
+    progress: dict[int, tuple[int, float, bool]] = {}
     for enr in enr_list:
         finished = [
             run
@@ -307,9 +308,16 @@ def rank_tournament(
             if (run := latest.get((enr.id, slot.id))) is not None
             and run.status in (ArenaRunStatus.COMPLETED.value, ArenaRunStatus.FAILED.value)
         ]
+        done = len(finished)
+        cov = done / len(active_slots) if active_slots else 0.0
+        provisional = done == 0 or cov < min_cov
+        progress[enr.id] = done, cov, provisional
+        # Keep v1 standings reproducible until migration. Multiplying the threshold
+        # can round it past a whole track, so v2 uses the same fraction as the row.
+        covered = done >= min_cov * len(active_slots) if legacy else not provisional
         if (
             enr.status in ranked_statuses
-            and len(finished) >= min_cov * len(active_slots)
+            and covered
             and any(_qualified(r, slots_by_id[r.track_slot_id], legacy) for r in finished)
         ):
             eligible.add(enr.id)
@@ -353,11 +361,14 @@ def rank_tournament(
 
     rows: list[dict[str, Any]] = []
     for enr in enr_list:
+        done, cov, provisional = progress[enr.id]
+        if provisional and not include_provisional:
+            continue
         cells: dict[str, dict[str, Any]] = {}
         w_scores: list[tuple[float, float]] = []
         w_ratios: list[tuple[float, float]] = []
         pts = 0.0
-        done = feas = 0
+        feas = 0
         gpu_h = wall_h = llm_cost = 0.0
         llm_toks = 0
 
@@ -413,7 +424,6 @@ def rank_tournament(
                     w_scores.append((no_gain, w))
                 w_ratios.append((1.0 if legacy or fail_pol == "clamp_1x" else 0.0, w))
                 continue
-            done += 1
             ok = _qualified(run, slot, legacy)
             if ok:
                 feas += 1
@@ -471,11 +481,6 @@ def rank_tournament(
                 "hub_entry_id": run.hub_entry_id,
                 "error": run.error or "",
             }
-
-        cov = (done / len(active_slots)) if active_slots else 0.0
-        provisional = cov < min_cov or done == 0
-        if provisional and not include_provisional:
-            continue
 
         # A floor can fill gaps in a partial result, but a queued agent has
         # no measured score. Keep historical v1 boards reproducible.

@@ -241,6 +241,35 @@ def test_withdrawn_agent_remains_ranked_with_status():
     assert by_agent["alpha@1.0"]["rank"] == 1
 
 
+def test_coverage_threshold_uses_the_same_fraction_for_rank_and_provisional_rows():
+    t, _, enrs, _ = _fixture()
+    t.scoring["min_track_coverage"] = 0.28
+    slots = [
+        ArenaTrackSlot(id=i, track_slug=f"track-{i}", weight=1.0, status="active",
+                       pinned_revision_id="rev", pinned_reference_value=100.0)
+        for i in range(1, 26)
+    ]
+    runs = [
+        ArenaRun(id=i, enrollment_id=1, track_slot_id=i, pinned_revision_id="rev",
+                 status="completed" if i == 1 else "failed", raw_objective=150.0, feasible=i == 1)
+        for i in range(1, 8)
+    ]
+
+    # Seven out of 25 is exactly 28%, yet 0.28 * 25 rounds up above seven.
+    row = rank_tournament(t, slots, enrs[:1], runs, include_provisional=False)["rows"][0]
+    assert row["coverage"] == 0.28 and row["feasible_tracks"] == 1
+    assert not row["provisional"] and row["rank"] == 1
+    assert row["tracks"]["track-1"]["track_rank"] == 1
+    below = rank_tournament(t, slots, enrs[:1], runs[:-1])["rows"][0]
+    assert below["provisional"] and below["rank"] is None
+    assert not rank_tournament(t, slots, enrs[:1], runs[:-1], include_provisional=False)["rows"]
+
+    t.scoring_version = 1
+    assert rank_tournament(t, slots, enrs[:1], runs)["rows"][0]["rank"] is None
+    preview = rank_tournament(t, slots, enrs[:1], runs, scoring_override=t.scoring)
+    assert preview["rows"][0]["rank"] == 1
+
+
 def test_strict_zero_never_falls_back_to_arithmetic_and_legacy_is_readable():
     from autotune_arena.scoring import _weighted_geo
 
