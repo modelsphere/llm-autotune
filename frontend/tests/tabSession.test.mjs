@@ -69,3 +69,18 @@ test('an expired current session is cleared and retains the full destination', a
   assert.equal(shared.has(TOKEN_KEY), false)
   assert.deepEqual(navigations, ['/login?redirect=%2Fruns%3Frun%3D42%23log'])
 })
+
+test('requests keep the identity visible at dispatch, including same-turn sign-in', async () => {
+  shared.set(TOKEN_KEY, 'previous')
+  session.token = 'previous'
+  let sent
+  api.defaults.adapter = async config => {
+    sent = config.headers.Authorization
+    return { config, status: 200, data: null }
+  }
+  const request = api.get('/runs')
+  shared.set(TOKEN_KEY, 'replacement')
+  session.token = 'replacement'
+  await assert.rejects(request, { code: 'ERR_CANCELED' })
+  assert.equal(sent, 'Bearer previous')
+})

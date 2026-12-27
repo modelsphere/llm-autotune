@@ -28,11 +28,12 @@ function checkResponse(sent: unknown) {
   if (sent !== authorization()) throw new axios.CanceledError('Session changed')
 }
 
+// Bind the request before a later microtask can observe another account.
 api.interceptors.request.use((config) => {
   const header = authorization()
   if (header) config.headers.Authorization = header
   return config
-})
+}, error => { throw error }, { synchronous: true })
 
 function expireSession(sent: unknown) {
   if (!sent || location.pathname === '/login') return
