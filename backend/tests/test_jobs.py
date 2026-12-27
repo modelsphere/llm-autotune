@@ -708,7 +708,7 @@ async def _target_for_job(http, monkeypatch, *, track=False, **changes):
     from app.workspaces import targets
 
     client, factory, config_id = http
-    monkeypatch.setattr(route, "_locked", lambda *args: dict(_ONLY))
+    monkeypatch.setattr(route, "_locked", lambda *args: (dict(_ONLY), {}))
     doc = {
         "benchmark": dict(_ONLY), "objective": {"metric": "replay.uptime", "direction": "maximize"},
         "quality": [{"task": "bfcl", "floor": 0.75}], "redlines": [],

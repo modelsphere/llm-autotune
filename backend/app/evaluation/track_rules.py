@@ -1,11 +1,15 @@
 """Compile one track contract. Search inputs belong to the execution, never to a UI default."""
 
+import re
 from copy import deepcopy
 from itertools import product
 
 from llm_metric_schema import instance_names
 
-from app.evaluation.point_values import SWEEP, aliases, finite, ref_key
+from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS
+from app.evaluation.point_values import BFCL, SWEEP, aliases, finite, ref_key
+from app.evaluation.scenarios import GATE_FLAG
+from app.measures import is_measure_ref, problem_with
 from app.measures.capabilities import read_catalog
 
 
@@ -111,6 +115,67 @@ def metric_choices(raw, document):
                     }
                 )
     return result
+
+
+def unknown_target_metrics(catalog, modules, doc):
+    """Check manual rules only when every instance declares its capabilities."""
+    instances = catalog["instances"]
+    if any(i["capabilities"] is None for i in instances):
+        return []
+    params = {m["id"]: m.get("params_json") or {} for m in modules}
+    benchmark = {"modules": [
+        {"module_name": i["module_name"], "params": params[i["benchmark_module_id"]]}
+        for i in instances
+    ]}
+    names = set()
+    for choice in metric_choices(catalog, benchmark):
+        names.add(choice["key"])
+        names.update(choice["aliases"])
+        # derived() also exposes a selected window's deployment rates without dimensions.
+        ref = choice["ref"]
+        if ref["id"] in ("total_token_rate", "input_token_rate", "output_token_rate"):
+            names.add(f"{ref['instance']}/{ref['id']}")
+
+    # Reader also resolves legacy measure references, bare quality tasks and
+    # the per-level fields generated during point selection.
+    families = {i["instance"]: i["module_name"] for i in instances}
+
+    def supported(key):
+        if not isinstance(key, str) or key in names:
+            return True
+        if "." not in key and "/" not in key and (
+            f"opencompass/accuracy[{key}]" in names
+            or f"{key}.accuracy" in names
+            or key.startswith("accuracy[") and f"opencompass/{key}" in names
+        ):
+            return True
+        if is_measure_ref(key):
+            return problem_with(key, list(families.values())) is None
+        module, _, name = key.partition(".")
+        family = families.get(module)
+        if family and name == "reported_concurrency":
+            return True
+        if family == BFCL and name in BFCL_SCAN_METRIC_KEYS:
+            return True
+        if family == SWEEP and name == GATE_FLAG:
+            return True
+        level = re.fullmatch(r"c\d+\.(.+)", name)
+        if not level or family not in (BFCL, SWEEP):
+            return False
+        field = level[1]
+        return (
+            field == "valid"
+            or family == SWEEP and field == "meets_slo"
+            or f"{module}.{field}" in names
+        )
+
+    metrics = [("/objective/metric", doc["objective"]["metric"])]
+    metrics.extend((f"/redlines/{i}/metric", r["metric"])
+                   for i, r in enumerate(doc.get("redlines") or []))
+    if not doc.get("final_benchmark"):
+        metrics.extend((f"/quality/{i}/task", q["task"])
+                       for i, q in enumerate(doc.get("quality") or []))
+    return [(path, key) for path, key in metrics if not supported(key)]
 
 
 def metric_displays(choices, keys):

@@ -25,6 +25,7 @@ from app.evaluation.benchmark_pin import reference
 from app.evaluation.benchmark_spec import QUALITY_MODULE, SWEEP_MODULE, replay_module
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_document
 from app.evaluation.llmbench import LLMBenchClient
+from app.evaluation.track_rules import unknown_target_metrics
 from app.ledger import benchmarks as forms
 from app.measures.capabilities import (
     checked_metric_catalog,
@@ -52,6 +53,22 @@ def _receipt(held: dict) -> dict | None:
         return checked_metric_catalog(held)
     except ValueError as exc:
         raise ApiError(502, "invalid_catalog", "Invalid LLMBench metric catalog") from exc
+
+
+def check_target_metrics(held: dict | None, doc: dict, *, saved: bool = False) -> None:
+    """Use the already fetched receipt, never the native grading configuration."""
+    if not held or held.get("measurement_only") is not True or not held.get("sealed_digest"):
+        return
+    receipt = _receipt(held)
+    if not receipt:
+        return
+    unknown = unknown_target_metrics(receipt["metric_catalog"], held["modules"], doc)
+    if unknown:
+        problems = [{
+            "path": "/target/revision" if saved else path,
+            "message": f"{path}: this benchmark does not report {key!r}",
+        } for path, key in unknown]
+        raise ApiError(422, "invalid", problems[0]["message"], problems)
 
 
 def _out(held: dict[str, Any], client: LLMBenchClient, compiled: forms.Compiled | None = None):

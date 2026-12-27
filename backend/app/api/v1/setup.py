@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey
+from app.api.v1.benchmarks import check_target_metrics
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
@@ -227,6 +228,7 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
     if unknown:
         raise ApiError(422, "invalid", f"a target patch changes {', '.join(sorted(allowed))}",
                        [{"path": f"/{k}", "message": "not changeable"} for k in unknown])
+    held = None
     held_hash = None
     if isinstance(body.get("benchmark"), str):
         from app.evaluation.llmbench import LLMBenchClient
@@ -264,6 +266,7 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
         for key in ("final_benchmark", "validation_dataset"):
             if doc.get(key) is not None:
                 new[key] = doc[key]
+        check_target_metrics(held, new)
         accepted = list(doc.get("accepted_benchmark_hashes") or [])
         for h in new["accepted_benchmark_hashes"]:
             if h not in accepted:

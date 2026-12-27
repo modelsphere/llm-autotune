@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey
+from app.api.v1.benchmarks import check_target_metrics
 from app.api.v1.jobs import config_ref
 from app.api.v1.jobs import out as job_out
 from app.control.engines import references
@@ -412,6 +413,7 @@ async def create_target(body: dict[str, Any] = Body(...),
     try:
         document = target_book.document_from_input(body, (held or {}).get("config_hash") or "")
         document["benchmark"] = reference({**(held or {}), "slug": slug})
+        check_target_metrics(held, document)
     except target_book.TargetRefused as exc:
         raise _refused(exc) from exc
 

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey
+from app.api.v1.benchmarks import check_target_metrics
 from app.control.orchestrator import jobs as job_book
 from app.core.auth import Principal, get_principal, job_stop_denial
 from app.db.base import get_async_session
@@ -292,6 +293,7 @@ def _target_ref(body: dict) -> tuple[int, int, str | None] | None:
 
 def _job_rules(
     session: Session, body: dict, benchmark: dict, ref: tuple[int, int, str | None] | None,
+    held: dict,
 ) -> tuple[dict, dict]:
     """Bind one measurement to a saved revision. Never infer a track from a slug."""
     from sqlalchemy.exc import NoResultFound
@@ -317,9 +319,9 @@ def _job_rules(
         raise _target_error("/target/revision", "unknown target revision", 404) from None
     if doc.get("final_benchmark"):
         raise _target_error("/target", "use a workspace for separate search and final benchmarks")
-    held = doc.get("benchmark") or {}
+    expected = doc.get("benchmark") or {}
     fields = ("id", "benchmark_id", "benchmark_hash", "benchmark_digest", "measurement_only")
-    if not all(benchmark.get(k) and benchmark[k] == held.get(k) for k in fields):
+    if not all(benchmark.get(k) and benchmark[k] == expected.get(k) for k in fields):
         raise _target_error("/benchmark", "the target needs this exact sealed benchmark revision",
                             409)
     pin = {
@@ -346,6 +348,9 @@ def _job_rules(
         raise _target_error("/target/track_revision", "the track changed, refresh the target", 409)
     if doc.get("model_path") and body.get("model_path") != doc["model_path"]:
         raise _target_error("/model_path", "provide the model path for this target revision")
+    # Published targets can use aliases owned by their track contract.
+    if not target.track_id and not target.track:
+        check_target_metrics(held, doc, saved=True)
     return pin, placement
 
 
@@ -382,7 +387,7 @@ def _check_replay(
         raise _target_error("/target", "use a new Idempotency-Key for a different target", 409)
 
 
-def _locked(slug: str, grid: list[int] | None = None) -> dict:
+def _locked(slug: str, grid: list[int] | None = None) -> tuple[dict, dict]:
     """The benchmark must be one LLMBench holds, locked: a job measures on
     something that cannot change under it."""
     held = LLMBenchClient().get_benchmark(slug)
@@ -409,7 +414,8 @@ def _locked(slug: str, grid: list[int] | None = None) -> dict:
         except ValidationError:
             raise _target_error("/bfcl_sweep", "check the scan budget (47 hours max)") from None
         pin["bfcl_concurrency_grid"] = grid
-    return pin
+    # Only pin is stored. The full response is for local validation of a new job.
+    return pin, held
 
 
 @router.post("", status_code=202, summary="A one-off measurement outside any workspace")
@@ -455,7 +461,7 @@ async def create_job(
     again = await db.run_sync(_again)
     if again is not None:
         return await db.run_sync(lambda s: out(s, s.get(Job, again.id)))
-    locked = await anyio.to_thread.run_sync(_locked, slug, grid)
+    locked, held = await anyio.to_thread.run_sync(_locked, slug, grid)
 
     def _create(session: Session) -> int:
         # Another request can commit while we check the remote benchmark.
@@ -466,7 +472,7 @@ async def create_job(
             if existing is not None:
                 return existing.id
         config = _config_ref(session, body["config"])
-        pin, placement = _job_rules(session, body, locked, target)
+        pin, placement = _job_rules(session, body, locked, target, held)
         pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(
             session, body, config, placement,
         )
