@@ -192,7 +192,7 @@ def evaluate_track(
                 if b.get("role") == "redline" and key not in limits:
                     limits[key] = {s: b[s] for s in ("min", "max") if b.get(s) is not None}
         if family == SWEEP:
-            for key, rule in sweep_limits(params, defaults=structured).items():
+            for key, rule in sweep_limits(params, defaults=structured, recorded=True).items():
                 for side, bound in rule.items():
                     current = limits.setdefault(prefix + key, {})
                     if current.get(side) is not None and current[side] != bound:

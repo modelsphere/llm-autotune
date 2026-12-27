@@ -54,6 +54,61 @@ def test_sweep_auto_grid_peak_fixed_and_missing_confirmation():
         compile_measurement({"modules": [{"module_name": key, "params": params}]})
 
 
+@pytest.mark.parametrize("mode", ["grid", "auto"])
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize(("caps", "expected"), [
+    ({"slo_max_ttft_ms": 900}, 900),
+    ({"slo_max_ttft_p99_ms": 500}, 500),
+    ({"slo_max_ttft_p99_ms": 500, "slo_max_ttft_ms": 500}, 500),
+    # LLMBench serializes this default even when only the old cap was supplied.
+    ({"slo_max_ttft_p99_ms": 500, "slo_max_ttft_ms": 120000}, 500),
+    ({"slo_max_ttft_p99_ms": 900, "slo_max_ttft_ms": 500}, 900),
+])
+def test_recorded_sweep_uses_the_cap_llmbench_executed(mode, structured, caps, expected):
+    key = "perf_guidellm_sweep"
+    params = {"search_mode": mode, "slo_ttft_percentile": "p50", **caps}
+    report = {"module": key, "params": params}
+    raw = {}
+    if structured:
+        measured = {"version": 1, "points": [point(1, 1, 10), point(2, 8, 20)]}
+        if mode == "auto":
+            measured["points"][0]["phase"] = "probe"
+            measured["points"][1]["phase"] = "confirm"
+            measured["extension"] = {"final_confirmation_point_id": 2}
+        report["measurement"] = measured
+    else:
+        for c, rate in ((1, 10), (8, 20)):
+            raw[f"{key}.c{c}.ttft_p50_ms"] = 100 * c
+            raw[f"{key}.c{c}.total_tps_mean"] = rate
+            raw[f"{key}.c{c}.request_output_tps"] = 15
+        if mode == "auto":
+            raw[key + ".reported_concurrency"] = 8
+            raw[key + ".c8.confirmed"] = 1
+    before = copy.deepcopy((raw, report))
+    verdict = evaluate_track(raw, [report], 1, key + ".total_tpm", {})
+    assert (raw, report) == before
+    assert verdict["limits"][key + ".ttft_p50_ms"] == {"max": expected}
+    if mode == "auto":
+        assert verdict["selected"][key]["concurrency"] == 8
+        assert verdict["status"] == ("unqualified" if expected < 800 else "qualified")
+    else:
+        assert verdict["selected"][key]["concurrency"] == (1 if expected < 800 else 8)
+        assert verdict["status"] == "qualified"
+
+
+def test_conflicting_sweep_caps_still_reject_new_definitions_and_mismatched_rules():
+    key = "perf_guidellm_sweep"
+    params = {"search_mode": "grid", "slo_max_ttft_ms": 120000,
+              "slo_max_ttft_p99_ms": 500, "slo_ttft_percentile": "p50"}
+    with pytest.raises(ValueError, match="slo_max_ttft_p99_ms conflicts"):
+        compile_measurement({"modules": [{"module_name": key, "params": params}]})
+    report = {"module": key, "params": params,
+              "measurement": {"version": 1, "points": [point(1, 1, 10)]}}
+    verdict = evaluate_track({}, [report], 1, key + ".total_tpm", {},
+                             {key + ".ttft_p50_ms": {"max": 120000}})
+    assert verdict["status"] == "incomparable" and verdict["value"] is None
+
+
 def test_implicit_rate_units_missing_samples_and_late_replay():
     r = {
         "module": "replay",

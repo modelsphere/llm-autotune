@@ -13,13 +13,16 @@ from app.measures import is_measure_ref, problem_with
 from app.measures.capabilities import read_catalog
 
 
-def sweep_limits(params, *, defaults=False):
+def sweep_limits(params, *, defaults=False, recorded=False):
     if not defaults and not any(k.startswith("slo_") for k in params):
         return {}
     stat = params.get("slo_ttft_percentile", "p99")
     cap = params.get("slo_max_ttft_ms")
     old = params.get("slo_max_ttft_p99_ms")
-    if old is not None and cap is not None and old != cap:
+    # LLMBench saves both fields after filling defaults. For a recorded run,
+    # effective_max_ttft_ms() used the old cap at the configured percentile.
+    # Keep rejecting conflicting inputs when compiling a new definition.
+    if not recorded and old is not None and cap is not None and old != cap:
         raise ValueError("slo_max_ttft_p99_ms conflicts with slo_max_ttft_ms")
     cap = old if old is not None else cap if cap is not None else 120000
     speed = params.get("slo_min_request_output_tps", 10)
