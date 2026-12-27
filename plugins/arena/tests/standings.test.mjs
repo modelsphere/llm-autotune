@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { formatScore, tieCosts } from '../frontend/standings.ts'
+import { formatScore, showWorkspaceLink, tieCosts } from '../frontend/standings.ts'
+
+test('workspace links are for administrators and regular users viewing their own entry', () => {
+  const user = { role: 'user', username: 'alice' }
+  assert.ok(showWorkspaceLink('alice', user))
+  assert.equal(showWorkspaceLink('bob', user), false)
+  assert.ok(showWorkspaceLink('bob', { ...user, role: 'admin' }))
+  assert.equal(showWorkspaceLink('alice', { ...user, role: 'contestant' }), false)
+  assert.equal(showWorkspaceLink('alice', null), false)
+})
 
 const rules = {
   aggregator: 'weighted_mean',

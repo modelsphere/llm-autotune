@@ -57,13 +57,29 @@ const enrollRef = ref<{ reload: () => void } | null>(null)
 
 let requestId = 0
 const loadError = ref('')
-async function load() {
+async function load(liveOnly = false) {
   const current = slug.value
-  if (!current) return
+  if (!current || (liveOnly && acting.value)) return
   const id = ++requestId
   loading.value = true
   try {
     if (!auth.user) await auth.fetchMe()
+    if (liveOnly && tournament.value) {
+      // A manual refresh on the board or enrollment list should pick up new
+      // agent versions and the registration window without resetting a draft
+      // in Settings.
+      const [row, roster] = await Promise.all([
+        arenaApi.getTournament(current), arenaApi.listAgents(),
+      ])
+      if (id !== requestId || !tournament.value) return
+      tournament.value.status = row.status
+      tournament.value.enrollment_count = row.enrollment_count
+      tournament.value.track_count = row.track_count
+      tournament.value.tracks = row.tracks
+      agents.value = roster
+      loadError.value = ''
+      return
+    }
     const [tRow, hTracks, pList, aList, epList] = await Promise.all([
       arenaApi.getTournament(current),
       isAdmin.value ? arenaApi.listHubTracks().catch(() => [] as HubTrackSummary[]) : Promise.resolve([]),
@@ -92,8 +108,8 @@ watch(slug, () => {
   void load()
 }, { immediate: true })
 
-async function refreshAll() {
-  await load()
+async function refreshAll(liveOnly = false) {
+  await load(liveOnly)
   boardRef.value?.reload()
   enrollRef.value?.reload()
 }
@@ -137,7 +153,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
   }
   acting.value = true
   try {
-    if (slug.value !== current) return
+    if (slug.value !== current || loading.value) return
     const updated = await arenaApi.transitionTournament(current, action)
     if (slug.value !== current) return
     tournament.value = updated
@@ -159,7 +175,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
     <BackLink to="/arena" :label="t('arena.home.title')" />
 
     <el-alert v-if="loadError" type="error" :title="loadError" :closable="false">
-      <el-button size="small" :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+      <el-button size="small" :loading="loading" @click="load(!!tournament)">{{ t('common.refresh') }}</el-button>
     </el-alert>
     <el-skeleton v-if="loading && !tournament" :rows="6" animated class="mt" />
 
@@ -183,7 +199,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             v-if="['draft', 'paused', 'closed'].includes(tournament.status)"
             type="success"
             size="small"
-            :loading="acting"
+            :loading="acting" :disabled="loading"
             @click="lifecycle('open')"
           >
             {{ t('arena.tournament.open') }}
@@ -192,7 +208,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             v-if="tournament.status === 'open'"
             type="warning"
             size="small"
-            :loading="acting"
+            :loading="acting" :disabled="loading"
             @click="lifecycle('pause')"
           >
             {{ t('arena.tournament.pause') }}
@@ -200,7 +216,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
           <el-button
             v-if="['open', 'paused'].includes(tournament.status)"
             size="small"
-            :loading="acting"
+            :loading="acting" :disabled="loading"
             @click="lifecycle('close')"
           >
             {{ t('arena.tournament.close') }}
@@ -209,7 +225,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             type="danger"
             plain
             size="small"
-            :loading="acting"
+            :loading="acting" :disabled="loading"
             @click="lifecycle('archive')"
           >
             {{ t('arena.tournament.archive') }}
@@ -239,6 +255,8 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             :agents="agents"
             :is-admin="editable"
             :visible="activeTab === 'leaderboard'"
+            :context-busy="loading || !!loadError"
+            @refresh="load(true)"
           />
         </el-tab-pane>
 
@@ -259,7 +277,9 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             :agents="agents"
             :endpoints="endpoints"
             :is-admin="isAdmin"
-            @changed="refreshAll"
+            :context-busy="loading || !!loadError"
+            @refresh="load(true)"
+            @changed="refreshAll(true)"
           />
         </el-tab-pane>
 

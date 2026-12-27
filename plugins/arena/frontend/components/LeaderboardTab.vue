@@ -5,7 +5,7 @@ import { useRouter } from 'vue-router'
 import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi, arenaErrorCode } from '../api'
-import { formatScore, tieCosts } from '../standings'
+import { formatScore, showWorkspaceLink, tieCosts } from '../standings'
 import type {
   ArenaRun,
   ArenaTournament,
@@ -19,7 +19,9 @@ const props = defineProps<{
   agents: RegisteredAgent[]
   isAdmin: boolean
   visible: boolean
+  contextBusy: boolean
 }>()
+const emit = defineEmits<{ refresh: [] }>()
 
 const auth = useAuthStore()
 
@@ -287,7 +289,7 @@ defineExpose({ reload: load, cancelRun })
       </div>
       <div class="toolbar-right">
         <el-checkbox v-model="showArchived">{{ t('arena.leaderboard.includeArchived') }}</el-checkbox>
-        <el-button :loading="loading" @click="load()">{{ t('common.refresh') }}</el-button>
+        <el-button :loading="loading" @click="emit('refresh'); load()">{{ t('common.refresh') }}</el-button>
       </div>
     </div>
 
@@ -373,7 +375,7 @@ defineExpose({ reload: load, cancelRun })
                       <span class="secondary">{{ row.tracks[tr.slug].status }}</span>
                     </div>
                     <div v-if="row.tracks[tr.slug].run_id" class="small">
-                      Run #{{ row.tracks[tr.slug].run_id }}
+                      Arena Run #{{ row.tracks[tr.slug].run_id }}
                       <template v-if="row.tracks[tr.slug].final_config_id">
                         · Config #{{ row.tracks[tr.slug].final_config_id }}
                       </template>
@@ -415,7 +417,7 @@ defineExpose({ reload: load, cancelRun })
                     </div>
                     <div class="pop-actions">
                       <el-button
-                        v-if="row.tracks[tr.slug].workspace_id && auth.user?.role !== 'contestant'"
+                        v-if="row.tracks[tr.slug].workspace_id && showWorkspaceLink(row.owner, auth.user)"
                         size="small"
                         type="primary"
                         plain
@@ -428,7 +430,7 @@ defineExpose({ reload: load, cancelRun })
                         size="small"
                         type="success"
                         plain
-                        :disabled="acting != null || !!loadError"
+                        :disabled="contextBusy || acting != null || !!loadError"
                         @click="act(row.tracks[tr.slug], 'approveHandoff', row.agent, tr.slug)"
                       >
                         {{ t('arena.runs.approveHandoff') }}
@@ -438,7 +440,7 @@ defineExpose({ reload: load, cancelRun })
                         size="small"
                         type="danger"
                         plain
-                        :disabled="acting != null || !!loadError"
+                        :disabled="contextBusy || acting != null || !!loadError"
                         @click="act(row.tracks[tr.slug], 'cancel', row.agent, tr.slug)"
                       >
                         {{ t('arena.runs.cancel') }}
@@ -447,7 +449,7 @@ defineExpose({ reload: load, cancelRun })
                         v-if="isAdmin && row.status === 'active' && !['archived', 'closed'].includes(tournament.status)
                           && ['failed', 'cancelled', 'invalid'].includes(row.tracks[tr.slug].status)"
                         size="small"
-                        :disabled="acting != null || !!loadError"
+                        :disabled="contextBusy || acting != null || !!loadError"
                         @click="act(row.tracks[tr.slug], 'retry', row.agent, tr.slug)"
                       >
                         {{ t('arena.runs.retry') }}

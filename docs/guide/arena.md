@@ -21,6 +21,9 @@ Withdrawing stops pending and active runs. Existing results remain eligible
 for ranking. **Restore** can queue the remaining tracks when the tournament
 allows it.
 
+If a new version is missing, choose **Refresh** in **Enrolled Agents**. This
+updates the version list and checks whether registration is still open.
+
 ## Read the standings
 
 The score column follows the tournament formula. A value of 1.25× means a
@@ -41,10 +44,14 @@ has no configured rates. Sorting by efficiency preserves official ranks.
 ## Review a result
 
 Select a track cell for its run, configuration, objective and reference.
+The **Arena Run #** identifies one agent's evaluation on this track. Within
+the workspace each measurement attempt has its own **Run #** and logs.
 **Tuned** identifies the track revision used during tuning. **Scored**
 identifies the revision used for the current judgement. Check earlier
 judgements when a rule changed. For a failure, inspect the reason and, where
 available, open the [workspace](workspaces.md#check-progress) for the logs.
+Administrators and regular users viewing their own entries can open the
+workspace. Contestant accounts use the details shown on the leaderboard.
 
 If the tournament requires approval, an organizer can choose **Approve
 handoff**. Look for the **Hub Entry #** on the cell. If the connection drops,

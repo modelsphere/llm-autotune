@@ -1,5 +1,10 @@
 import type { LeaderboardRow, TournamentScoring } from './types'
 
+// The board identifies owners by username. The API enforces visibility by ID.
+export function showWorkspaceLink(owner: string, user?: { role: string; username: string } | null) {
+  return user?.role === 'admin' || (user?.role === 'user' && !!owner && owner === user.username)
+}
+
 const ratios = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false,
 })

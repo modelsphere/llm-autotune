@@ -15,10 +15,12 @@ const props = defineProps<{
   agents: RegisteredAgent[]
   endpoints: LlmEndpoint[]
   isAdmin: boolean
+  contextBusy: boolean
 }>()
 
 const emit = defineEmits<{
   changed: []
+  refresh: []
 }>()
 
 const { t } = useI18n()
@@ -30,6 +32,8 @@ function canManage(row: ArenaEnrollment | RegisteredAgent) {
 const loading = ref(false)
 const enrollments = ref<ArenaEnrollment[]>([])
 const loadError = ref('')
+const acting = ref(false)
+const unavailable = computed(() => props.contextBusy || !!loadError.value || loading.value || acting.value)
 let requestId = 0
 
 const showEnroll = ref(false)
@@ -91,8 +95,8 @@ function optionLabel(a: RegisteredAgent) {
 const { history, latest, busy: checkingNow, error: checkError, refresh } =
   useChecks(() => showEnroll.value ? selected.value : null)
 const starting = ref(false)
-const canEnroll = computed(() => props.tournament.status === 'open' && !loading.value &&
-  !loadError.value && !checkError.value && !checkingNow.value && !starting.value &&
+const canEnroll = computed(() => props.tournament.status === 'open' && !unavailable.value &&
+  !checkError.value && !checkingNow.value && !starting.value &&
   !!selected.value && pinned(selected.value) && !existing.value.has(enrollForm.agent_key) &&
   !!history.value?.verified)
 
@@ -150,7 +154,6 @@ async function submitEnroll() {
     }
     await arenaApi.enrollAgent(props.tournament.slug, body)
     showEnroll.value = false
-    await load()
     emit('changed')
     ElMessage.success(t('arena.enrollments.enrolled'))
   } catch (error) {
@@ -161,6 +164,8 @@ async function submitEnroll() {
 }
 
 async function actEnrollment(row: ArenaEnrollment, action: 'archive' | 'withdraw' | 'reinstate') {
+  if (unavailable.value) return
+  const slug = props.tournament.slug
   const confirmMsg =
     action === 'withdraw'
       ? t('arena.enrollments.withdrawConfirm', { agent: row.agent })
@@ -182,9 +187,11 @@ async function actEnrollment(row: ArenaEnrollment, action: 'archive' | 'withdraw
   } catch {
     return
   }
+  if (slug !== props.tournament.slug || unavailable.value || !enrollments.value.includes(row)) return
+  acting.value = true
   try {
-    await arenaApi.enrollmentAction(props.tournament.slug, row.id, action)
-    await load()
+    await arenaApi.enrollmentAction(slug, row.id, action)
+    if (slug !== props.tournament.slug) return
     emit('changed')
     ElMessage.success(
       action === 'withdraw'
@@ -195,6 +202,8 @@ async function actEnrollment(row: ArenaEnrollment, action: 'archive' | 'withdraw
     )
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.enrollments.actionFailed')))
+  } finally {
+    acting.value = false
   }
 }
 
@@ -220,11 +229,12 @@ defineExpose({ reload: load })
     <div class="head">
       <h3>{{ t('arena.enrollments.title') }} ({{ enrollments.length }})</h3>
       <div class="actions">
-        <el-button size="small" :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+        <el-button size="small" :loading="loading" :disabled="acting"
+          @click="emit('refresh'); load()">{{ t('common.refresh') }}</el-button>
         <el-button
           type="primary"
           size="small"
-          :disabled="tournament.status !== 'open' || !!loadError || loading"
+          :disabled="tournament.status !== 'open' || unavailable"
           @click="openEnroll"
         >
           {{ t('arena.enrollments.enroll') }}
@@ -253,15 +263,16 @@ defineExpose({ reload: load })
             {{ t('arena.agents.exportInstance') }}
           </el-button>
           <template v-if="tournament.status !== 'archived' && canManage(row) && row.status === 'active'">
-            <el-button size="small" @click="actEnrollment(row, 'archive')">
+            <el-button size="small" :disabled="unavailable" @click="actEnrollment(row, 'archive')">
               {{ t('arena.enrollments.archive') }}
             </el-button>
-            <el-button size="small" type="danger" plain @click="actEnrollment(row, 'withdraw')">
+            <el-button size="small" type="danger" plain :disabled="unavailable" @click="actEnrollment(row, 'withdraw')">
               {{ t('arena.enrollments.withdraw') }}
             </el-button>
           </template>
           <el-button
             v-else-if="canManage(row) && row.status === 'withdrawn' && !['closed', 'archived'].includes(tournament.status)"
+            :disabled="unavailable"
             size="small"
             type="success"
             plain
