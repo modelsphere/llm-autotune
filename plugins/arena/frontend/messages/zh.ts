@@ -181,6 +181,8 @@ export default {
       includeArchived: '历史版本',
       rank: '排名',
       rankHint: '显示赛事正式排名。按效率排序时，仅调整行的顺序。',
+      costOrder: '同分比较',
+      costOrderHint: '综合分相同时，从左至右依次比较已记录的成本，数值低者优先。费用为零也可能是因为端点未配置单价。',
       agent: 'Agent',
       platform: '平台',
       external: '外部运行',

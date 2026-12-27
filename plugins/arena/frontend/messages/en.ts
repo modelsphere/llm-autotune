@@ -181,6 +181,8 @@ export default {
       includeArchived: 'Past versions',
       rank: 'Rank',
       rankHint: 'Official tournament rank. Sorting by efficiency changes the order of rows only.',
+      costOrder: 'Tie-break',
+      costOrderHint: 'For equal scores, compare recorded costs from left to right. Lower wins. A zero dollar amount can mean the endpoint has no prices.',
       agent: 'Agent',
       platform: 'Platform',
       external: 'External',

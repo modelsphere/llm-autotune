@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi, arenaErrorCode } from '../api'
+import { formatScore, tieCosts } from '../standings'
 import type {
   ArenaRun,
   ArenaTournament,
@@ -107,15 +108,18 @@ function fmtGain(value: number | null, digits: number, unit = ''): string {
   return `${value > 0 ? '+' : ''}${display}%${unit}`
 }
 
-function fmtScore(val: number | null | undefined): string {
-  if (val == null) return '—'
-  const { normalizer, aggregator } = props.tournament.scoring
-  if (aggregator === 'points') return `${val} pts`
-  if (aggregator === 'pairwise_win_rate') return `${(val * 100).toFixed(1)}%`
-  if (normalizer === 'pct_gain') return fmtGain(val, 1)
-  if (normalizer === 'ratio_to_reference') return `${val.toFixed(2)}×`
-  return val.toFixed(3)
-}
+// Standings refresh independently. A tournament edit in another tab can change
+// both the units of the score and the order of cost comparisons mid-session.
+const scoring = computed(() => board.value?.scoring ?? props.tournament.scoring)
+const costs = computed(() => tieCosts(board.value?.rows ?? [], scoring.value))
+const units = computed(() => {
+  const slots = new Map(props.tournament.tracks?.map(slot => [slot.track_slug, slot]))
+  return new Map(board.value?.active_tracks.map(tr => {
+    const slot = slots.get(tr.slug)
+    const unit = slot && slot.pinned_revision_id === tr.pinned_revision_id ? slot.objective?.unit : ''
+    return [tr.slug, unit]
+  }))
+})
 
 function fmtCell(cell: LeaderboardTrackCell | undefined, rowStatus: string): string {
   if (!cell || cell.status === 'missing') {
@@ -183,7 +187,7 @@ function statusLabel(status: string): string {
 // Zero cost alone does not reveal the endpoint mode or whether rates were set.
 function fmtCost(usd: number | undefined): string {
   if (!usd || usd <= 0) return '—'
-  return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`
+  return `$${usd.toFixed(6)}`
 }
 
 const formula = computed(() => {
@@ -199,7 +203,8 @@ const formula = computed(() => {
     sota_gap_closed: t('arena.scoring.shortSotaGap'),
     track_rank: t('arena.scoring.shortTrackRank'),
   }
-  return `${aggMap[props.tournament.scoring.aggregator] ?? props.tournament.scoring.aggregator} · ${normMap[props.tournament.scoring.normalizer] ?? props.tournament.scoring.normalizer}`
+  const { aggregator, normalizer } = scoring.value
+  return `${aggMap[aggregator] ?? aggregator} · ${normMap[normalizer] ?? normalizer}`
 })
 
 function openWorkspace(wsId: string | null | undefined) {
@@ -229,12 +234,26 @@ async function act(cell: LeaderboardTrackCell, action: 'approveHandoff' | 'cance
     } else {
       await arenaApi.retryRun(slug, cell.run_id)
     }
-    await load()
+    if (slug === props.tournament.slug) await load()
   } catch (error) {
+    if (slug !== props.tournament.slug) return
     if (arenaErrorCode(error) === 'run_finishing') {
       ElMessage.info(t('arena.runs.finishing'))
       await load()
-    } else ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
+    } else {
+      // Approval may have committed before the connection dropped. Re-read its
+      // receipt without repeating the write.
+      if (action === 'approveHandoff') {
+        await load(true)
+        if (slug !== props.tournament.slug) return
+        if (!loadError.value && board.value?.rows.some(({ tracks }) =>
+          tracks[track]?.run_id === cell.run_id && tracks[track].hub_handoff_status === 'submitted')) {
+          ElMessage.success(t('arena.runs.handoffSubmitted'))
+          return
+        }
+      }
+      ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
+    }
   } finally {
     acting.value = null
   }
@@ -319,10 +338,14 @@ defineExpose({ reload: load, cancelRun })
                 </div>
               </th>
               <td class="col-metrics">
-                <strong>{{ fmtScore(row.score) }}</strong>
+                <strong>{{ formatScore(row.score, scoring) }}</strong>
                 <div class="secondary efficiencies">
                   <span>{{ fmtGain(row.efficiency.gain_per_gpu_hour, 2, '/GPU·h') }}</span>
                   <span>{{ fmtGain(row.efficiency.gain_per_usd, 2, '/$') }}</span>
+                </div>
+                <div v-if="costs.has(row.enrollment_id)" class="secondary">
+                  {{ t('arena.leaderboard.costOrder') }} · {{ costs.get(row.enrollment_id) }}
+                  <InfoHint>{{ t('arena.leaderboard.costOrderHint') }}</InfoHint>
                 </div>
               </td>
               <td v-for="tr in board?.active_tracks" :key="tr.slug" class="col-track"
@@ -349,9 +372,20 @@ defineExpose({ reload: load, cancelRun })
                       <span class="mono"><b>{{ tr.slug }}</b></span>
                       <span class="secondary">{{ row.tracks[tr.slug].status }}</span>
                     </div>
+                    <div v-if="row.tracks[tr.slug].run_id" class="small">
+                      Run #{{ row.tracks[tr.slug].run_id }}
+                      <template v-if="row.tracks[tr.slug].final_config_id">
+                        · Config #{{ row.tracks[tr.slug].final_config_id }}
+                      </template>
+                    </div>
+                    <div v-if="row.tracks[tr.slug].hub_entry_id" class="small">
+                      Hub Entry #{{ row.tracks[tr.slug].hub_entry_id }}
+                    </div>
                     <div v-if="(row.tracks[tr.slug].judged_objective ?? row.tracks[tr.slug].raw_objective) != null" class="small">
-                      {{ (row.tracks[tr.slug].judged_objective ?? row.tracks[tr.slug].raw_objective)?.toFixed(1) }}
-                      <span class="muted">/ ref {{ row.tracks[tr.slug].reference_value?.toFixed(1) ?? '—' }}</span>
+                      {{ row.tracks[tr.slug].judged_objective ?? row.tracks[tr.slug].raw_objective }}
+                      <span class="muted">/ {{ locale === 'zh' ? '参考' : 'ref' }}
+                        {{ row.tracks[tr.slug].reference_value ?? '—' }} {{ units.get(tr.slug) }}
+                      </span>
                     </div>
                     <div class="small">
                       {{ locale === 'zh' ? '调优' : 'Tuned' }} {{ row.tracks[tr.slug].pinned_revision_id?.slice(0, 8) || '—' }} ·
@@ -366,8 +400,8 @@ defineExpose({ reload: load, cancelRun })
                         {{ item.revision_id?.slice(0, 8) }} · {{ item.objective ?? '—' }} · {{ item.score ?? '—' }}
                       </div>
                     </details>
-                    <div v-if="row.tracks[tr.slug].gpu_hours" class="small muted mono">
-                      {{ row.tracks[tr.slug].gpu_hours?.toFixed(1) }} GPU-h
+                    <div v-if="row.tracks[tr.slug].gpu_hours != null" class="small muted mono">
+                      {{ row.tracks[tr.slug].gpu_hours }} GPU·h
                       <template v-if="row.tracks[tr.slug].llm_cost_usd">
                         · {{ fmtCost(row.tracks[tr.slug].llm_cost_usd) }}
                       </template>
