@@ -668,9 +668,18 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
     _event(session, ws, "confirmed", actor=actor, allocation=row.id)
 
 
+def _stop_grace(ws: Workspace) -> timedelta:
+    from app.core.auth import managed_evaluation
+
+    # A managed task loses its token and pod on stop. Only the worker can
+    # release its deployments, even if it was a user who cancelled the check.
+    if ws.stop_reason in ("agent", "deadline") or managed_evaluation(ws):
+        return timedelta(0)
+    return STOP_GRACE
+
+
 def request_stop(session: Session, ws: Workspace, *, by: str, reason: str) -> None:
-    """Stop the run. Before it runs, at once; running, the agent is told and
-    has STOP_GRACE to release what it started (none when it asked itself)."""
+    """Stop the run, allowing an active external agent time to release its jobs."""
     if ws.status in (WorkspaceStatus.STOPPED.value,):
         return
     if ws.status in (WorkspaceStatus.READY.value, WorkspaceStatus.WAITING.value,
@@ -681,7 +690,7 @@ def request_stop(session: Session, ws: Workspace, *, by: str, reason: str) -> No
     if ws.stop_requested_at is None:
         ws.stop_requested_at = now()
         ws.stop_reason = reason
-        grace = 0 if reason == "agent" else int(STOP_GRACE.total_seconds())
+        grace = int(_stop_grace(ws).total_seconds())
         notice(session, ws, {"stop": {"reason": reason, "grace_seconds": grace, "by": by}})
         _event(session, ws, "stop_requested", by=by, reason=reason)
     from app.core.auth import managed_evaluation
@@ -946,7 +955,7 @@ def _advance_one(session: Session, ws: Workspace) -> None:
         return
     # stopping: past the grace (or the deadline), what is left is cancelled.
     asked = as_utc(ws.stop_requested_at) or moment
-    grace = timedelta(0) if ws.stop_reason in ("agent", "deadline") else STOP_GRACE
+    grace = _stop_grace(ws)
     live = [j for j in _jobs(session, ws) if j.status not in JOB_TERMINAL]
     if live and moment >= asked + grace:
         for job in live:

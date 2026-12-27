@@ -15,7 +15,7 @@ from app.control.orchestrator.supervisor import Supervisor
 from app.control.recipe.legacy import from_fields
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Cluster, Node, NodeState, Pool, User, UserRole, Workspace
+from app.db.models import Cluster, Job, Node, NodeState, Pool, User, UserRole, Workspace
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from autotune_hub.public import (
@@ -1921,6 +1921,14 @@ async def test_cancel_cpu_check_owns_only_its_attempt_and_preserves_prior_accept
     secret = kube.objects["secret", f"agent-ws{wid}"]["stringData"]
     token = {"Authorization": "Bearer " + secret["token"]}
     assert (await c.post(cancel, headers=token)).status_code == 403
+    deploy = await c.post(
+        f"/api/v1/workspaces/{wid}/deployments", headers=token, json={"config": ws.search["start"]}
+    )
+    assert deploy.is_success, deploy.text
+    for _ in range(4):
+        sup.tick()
+    with stack["factory"]() as s:
+        assert s.get(Job, int(deploy.json()["id"])).status == "serving"
     with stack["factory"]() as worker:
         stale = worker.get(ArenaAgentCheck, running["id"])
         result = await c.post(cancel, headers=admin)
@@ -1931,6 +1939,9 @@ async def test_cancel_cpu_check_owns_only_its_attempt_and_preserves_prior_accept
     with stack["factory"]() as s:
         assert s.get(Workspace, wid).status == "stopping"
     sup.tick()
+    with stack["factory"]() as s:
+        # The token is revoked. No agent can use the ordinary five-minute grace.
+        assert s.get(Job, int(deploy.json()["id"])).cancel_requested_at is not None
     history = (await c.get(root + "/checks", headers=alice)).json()
     assert history["verified"]
     assert [r["status"] for r in history["items"]] == ["cancelled", "passed", "cancelled"]
