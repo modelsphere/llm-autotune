@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, type Cluster, type ResourcePool, type PoolPreflight } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
+import { preflightCapacityHint } from '../utils/capacityHints'
 
 const props = defineProps<{
   pools: ResourcePool[]
@@ -165,20 +166,27 @@ async function preflight() {
       <el-button type="primary" :disabled="!isAdmin || !valid" :loading="busy" @click="save">{{ t('common.save') }}</el-button>
     </template>
   </el-dialog>
-  <el-dialog :model-value="!!probe" :title="probe?.name" @close="probeId = null">
+  <el-dialog :model-value="!!probe" :title="probe?.name" width="min(94vw, 580px)" @close="probeId = null">
+    <el-input v-model="path" :placeholder="t('resources.pools.modelPathPlaceholder')" />
     <div class="members">
-      <el-input v-model="path" style="flex: 1" :placeholder="t('resources.pools.modelPathPlaceholder')" />
-      <el-input-number v-model="cards" :min="0" :aria-label="t('resources.gpuCount')" />
+      <span>{{ t('resources.gpuCount') }}</span>
+      <el-input-number v-model="cards" :min="0" :precision="0" :aria-label="t('resources.gpuCount')" />
       <el-button type="primary" :disabled="unavailable" :loading="checking" @click="preflight">{{ t('resources.pools.runPreflight') }}</el-button>
     </div>
+    <p v-if="probe" class="muted">
+      {{ t('resources.pools.' + preflightCapacityHint(probe.driver, cards, result)) }}
+    </p>
     <el-alert v-if="unavailable || checkError" type="warning" :closable="false"
       :title="unavailable ? t('resources.err.inventory') : checkError" />
     <template v-if="result">
       <el-alert :type="result.all_ok ? 'success' : 'warning'" :closable="false"
         :title="result.homogeneity_error || t(result.all_ok ? 'resources.pools.preflightOk' : 'resources.pools.preflightFailed')" />
-      <div v-for="node in result.nodes" :key="node.node">
+      <div v-for="node in result.nodes" :key="node.node" class="checks">
         <p><b>{{ node.node }}</b></p>
-        <p v-for="c in node.checks" :key="c.key">{{ c.key }} · {{ c.status }} · {{ c.detail }}</p>
+        <p v-for="c in node.checks" :key="c.key">
+          <template v-if="c.key === 'availability' && c.status === 'pass'">{{ t('resources.pools.acceptingWork') }}</template>
+          <template v-else>{{ c.key }} · {{ c.status }} · {{ c.detail }}</template>
+        </p>
       </div>
     </template>
   </el-dialog>
@@ -186,6 +194,7 @@ async function preflight() {
 
 <style scoped>
 .pool { margin-top: 14px; }
+.checks { overflow-wrap: anywhere; }
 .pool-row, .members { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .pool-row { justify-content: space-between; }
 .members { margin: 14px 0; font-size: 13px; }

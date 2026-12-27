@@ -20,7 +20,7 @@ import { useI18n } from '../i18n'
 import { useAuthStore } from '../stores/auth'
 import { usePoll } from '../utils/poll'
 import { nodePayload } from '../utils/nodeForm'
-import { relativeTime } from '../utils/time'
+import { absoluteTime, relativeTime } from '../utils/time'
 
 /** Adding, editing and probing clusters is for admins; the API refuses the
  *  rest with a 403, so the buttons are not offered to them at all. */
@@ -1015,9 +1015,10 @@ onMounted(() => {
         <span v-if="m.node_gpu_total != null && m.node_gpu_total !== m.gpu_count">
           {{ t('resources.nodeCapacity', { total: m.node_gpu_total, n: m.gpu_count }) }}
         </span>
-        <span v-if="m.driver === 'k8s' && !capacityWarning(m) && m.gpu_free != null" :title="t('resources.freeTip')
-          + (m.capacity_checked_at ? ` (${relativeTime(m.capacity_checked_at)})` : '')">
-          {{ t('resources.freeOnCluster', { n: m.gpu_free }) }}</span>
+        <span v-if="m.driver === 'k8s' && !capacityWarning(m)" :title="t('resources.freeTip')">
+          {{ m.gpu_free == null ? t('workspaces.freeUnknown') : t('resources.freeOnCluster', { n: m.gpu_free }) }}
+          <template v-if="m.capacity_checked_at"> · {{ absoluteTime(m.capacity_checked_at) }}</template>
+        </span>
         <span v-if="m.driver === 'k8s' && m.node_selector.startsWith('kubernetes.io/hostname=')">
           {{ t('resources.node') }} · {{ m.node_selector.slice('kubernetes.io/hostname='.length) }}
         </span>

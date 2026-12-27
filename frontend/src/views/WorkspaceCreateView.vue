@@ -2,7 +2,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { api, type ResourcePool } from '../api/client'
+import { api, type Machine, type ResourcePool } from '../api/client'
+import { nodeCapacityHint } from '../utils/capacityHints'
 import WorkspaceIdPicker from '../components/WorkspaceIdPicker.vue'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
@@ -53,6 +54,12 @@ const capacity = computed(() => workspaceFit(pools.value, {
   pool: poolId.value, nodes: selectedNodes.value, count: nodesCount.value,
   cards: cardsPerNode.value, group: nodesCount.value > 1 ? gangName.value.trim() : '',
 }))
+function nodeLabel(m: Machine) {
+  const hint = nodeCapacityHint(m)
+  return `${m.name} (${m.gpu_count} × ${m.gpu_type})` +
+    (hint ? ' · ' + t('workspaces.' + hint, { count: m.gpus_free }) : '')
+}
+
 const sameType = computed(() => new Set(pools.value.map(p => p.gpu_type)).size === 1)
 const warnings = ref<string[]>([])
 const draftBase = ref<Record<string, any> | null>(null)
@@ -375,9 +382,7 @@ onMounted(loadOptions)
               <el-select v-model="selectedNodes" multiple filterable clearable :disabled="!poolId"
                 :placeholder="t('workspaces.machinesPlaceholder')" style="width: 100%">
                 <el-option v-for="m in candidates" :key="m.id" :value="m.id"
-                  :label="m.name + ' (' + m.gpu_count + ' × ' + m.gpu_type + ')' +
-                    (m.ready === false ? ' · ' + t('workspaces.notReady')
-                      : m.gpus_free != null ? ' · ' + t('workspaces.freeCards', { count: m.gpus_free }) : '')" />
+                  :label="nodeLabel(m)" />
               </el-select>
             </el-form-item>
             <el-alert v-if="!loadingOptions && capacity === 'busy'" class="mb" type="warning"
