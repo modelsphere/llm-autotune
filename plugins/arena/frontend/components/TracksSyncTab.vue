@@ -6,6 +6,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, reactive, ref, watch } from 'vue'
 import {
   apiErrorText,
+  useAuthStore,
   useI18n,
 } from '@/plugins/api'
 import type { ArenaPool, ArenaPoolPreflight } from '../types'
@@ -26,6 +27,8 @@ const emit = defineEmits<{
 
 const { t, locale } = useI18n()
 const zh = computed(() => locale.value === 'zh')
+const auth = useAuthStore()
+const canPreflight = computed(() => auth.user?.role === 'admin' || auth.user?.role === 'user')
 
 function pinnedLabel(row: ArenaTrackSlot, key: string) {
   const item = row.metric_displays?.[key]
@@ -346,7 +349,7 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         </template>
       </el-table-column>
 
-      <el-table-column width="280" align="right">
+      <el-table-column v-if="canPreflight" :width="isAdmin ? 280 : 120" align="right">
         <template #default="{ row }">
           <el-button size="small" @click="runPreflight(row)">
             {{ t('arena.tracks.preflight') }}
