@@ -65,7 +65,7 @@ const { history: checksHistory, busy: checksBusy, error: checkError, refresh: re
   useChecks(() => checksOpen.value ? selectedAgent.value : null)
 watch(checksHistory, history => {
   if (history?.items.length && statuses.value) {
-    statuses.value[history.agent] = { status: history.items[0].status, verified: history.verified }
+    statuses.value[history.agent] = { status: history.items[0].status, phase: history.items[0].phase, verified: history.verified }
   }
 })
 
@@ -73,7 +73,7 @@ function checkLabel(a: RegisteredAgent) {
   if (!statuses.value) return t('arena.agents.statusUnknown')
   const state = statuses.value[agentKey(a)]
   if (!state) return t('arena.agents.unverified')
-  return t('arena.agents.' + state.status)
+  return t('arena.agents.' + (state.phase ?? state.status))
 }
 
 function canCheck(a: RegisteredAgent) {
@@ -298,7 +298,7 @@ function openChecks(a: RegisteredAgent) {
                   size="small"
                   :type="item.status === 'passed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning'"
                 >
-                  {{ t('arena.agents.' + item.status) }}
+                  {{ t('arena.agents.' + (item.phase ?? item.status)) }}
                 </el-tag>
                 <span class="muted small ml">#{{ item.id }}</span>
                 <span v-if="item.tournament_slug" class="muted small ml">{{ item.tournament_slug }}</span>

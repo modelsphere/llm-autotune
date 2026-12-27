@@ -532,6 +532,20 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
             assert workspace.grant["node_ids"] == [3]
         sm_config = workspace.search["start"]
         assert str(sm_config) != stack["cfg_base"]
+    history_path = "/api/v1/arena/agents/alice-opt/1.0/checks"
+    states_path = "/api/v1/arena/agents/checks"
+    with stack["factory"]() as s:
+        s.get(Workspace, sm_ws).status = "waiting"
+        s.commit()
+    history = (await c.get(history_path, headers=alice)).json()
+    assert history["items"][0]["phase"] == "waitingForNode"
+    states = (await c.get(states_path, headers=alice)).json()
+    assert states["items"]["alice-opt@1.0"]["phase"] == "waitingForNode"
+    with stack["factory"]() as s:
+        s.get(Workspace, sm_ws).status = "running"
+        s.commit()
+    history = (await c.get(history_path, headers=alice)).json()
+    assert history["items"][0]["phase"] == "waitingForAgent"
     sm_hdr = pod_token(sm_ws, 2)
     hb_r = await c.post(
         f"/api/v1/workspaces/{sm_ws}/agent/heartbeat",
@@ -539,6 +553,7 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
         json={"doing": "testing"},
     )
     assert hb_r.status_code == 200
+    assert "phase" not in (await c.get(history_path, headers=alice)).json()["items"][0]
     job_r = await c.post(
         f"/api/v1/workspaces/{sm_ws}/jobs",
         headers=sm_hdr,

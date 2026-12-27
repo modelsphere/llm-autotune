@@ -75,6 +75,16 @@ def _cancel_pending(session: Session, enrollment_id: int, actor: str) -> None:
 # -- Hosted agent verification ----------------------------------------------------
 
 
+def _check_phase():
+    # A running check owns a Workspace, but may still be waiting for placement.
+    return case(
+        (ArenaAgentCheck.status != AgentCheckStatus.RUNNING.value, None),
+        (Workspace.status == "waiting", "waitingForNode"),
+        ((Workspace.status == "running") & Workspace.last_heartbeat.is_(None), "waitingForAgent"),
+        (Workspace.status == "stopping", "finishing"),
+    )
+
+
 @router.get("/agents/checks", summary="Latest check and prior acceptance by hosted agent version")
 @contestant_access
 async def agent_check_statuses(
@@ -99,13 +109,16 @@ async def agent_check_statuses(
         latest = latest.where(AgentKindRow.owner_id == principal.user.id)
     grouped = latest.subquery()
     rows = await db.execute(
-        select(check.agent_kind, check.agent_version, check.status, grouped.c.passed)
+        select(check.agent_kind, check.agent_version, check.status, grouped.c.passed,
+               _check_phase())
         .join(grouped, grouped.c.latest == check.id)
+        .outerjoin(Workspace, Workspace.id == check.workspace_id)
     )
     return {
         "items": {
-            f"{kind}@{version}": {"status": status, "verified": bool(passed)}
-            for kind, version, status, passed in rows
+            f"{kind}@{version}": {"status": status, "verified": bool(passed),
+                                  **({"phase": phase} if phase else {})}
+            for kind, version, status, passed, phase in rows
         }
     }
 
@@ -208,8 +221,9 @@ async def list_agent_checks(
             raise ApiError(404, "not_found", "unknown agent")
         h.require_owner_or_admin(principal, agent.owner_id, f"agent {kind}@{version}")
         rows = list(
-            session.scalars(
-                select(ArenaAgentCheck)
+            session.execute(
+                select(ArenaAgentCheck, _check_phase())
+                .outerjoin(Workspace, Workspace.id == ArenaAgentCheck.workspace_id)
                 .where(
                     ArenaAgentCheck.agent_kind == kind,
                     ArenaAgentCheck.agent_version == version,
@@ -219,8 +233,9 @@ async def list_agent_checks(
         )
         return {
             "agent": f"{kind}@{version}",
-            "verified": any(r.status == AgentCheckStatus.PASSED.value for r in rows),
-            "items": [h.check_out(r) for r in rows],
+            "verified": any(r.status == AgentCheckStatus.PASSED.value for r, _ in rows),
+            "items": [{**h.check_out(r), **({"phase": phase} if phase else {})}
+                      for r, phase in rows],
         }
 
     return await db.run_sync(_list)

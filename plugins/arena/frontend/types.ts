@@ -356,6 +356,7 @@ export interface SmokeCheckStep {
 }
 
 export interface SmokeCheckItem {
+  phase?: 'waitingForNode' | 'waitingForAgent' | 'finishing'
   tournament_slug: string | null
   id: number
   agent_kind: string
@@ -370,6 +371,7 @@ export interface SmokeCheckItem {
 }
 
 export interface CheckStatus {
+  phase?: SmokeCheckItem['phase']
   status: SmokeCheckItem['status']
   verified: boolean
 }

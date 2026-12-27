@@ -303,7 +303,7 @@ defineExpose({ reload: load })
           <el-alert v-if="checkError" :title="checkError" type="error" :closable="false" />
           <template v-else-if="history">
             <el-tag :type="history.verified ? 'success' : latest?.status === 'failed' ? 'danger' : 'warning'">
-              {{ t('arena.agents.' + (latest?.status ?? 'unverified')) }}
+              {{ t('arena.agents.' + (latest?.phase ?? latest?.status ?? 'unverified')) }}
             </el-tag>
             <span v-if="history.verified && latest?.status !== 'passed'">{{ t('arena.agents.previousPass') }}</span>
             <p v-if="latest?.error">{{ latest.error }}</p>
