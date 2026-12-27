@@ -787,9 +787,39 @@ AGENT_KINDS = ("ask", "answer")
 NEEDS = {"steer": "steer", "query": "query", "review": "review", "ask": "ask"}
 
 
+def _message_fields(body: dict[str, Any]) -> dict[str, Any]:
+    annotations = body.get("annotations")
+    if annotations is not None and not isinstance(annotations, dict):
+        raise WorkspaceRefused("annotations must be an object",
+                               [{"path": "/annotations", "message": "expected an object"}])
+    if "blocking" in (annotations or {}):
+        raise WorkspaceRefused("set blocking on the question",
+                               [{"path": "/annotations/blocking", "message": "reserved"}])
+    return {
+        "kind": str(body.get("kind") or ""),
+        "text": str(body.get("text") or "").strip(),
+        "body": {"default": str(body["default"])} if body.get("default") else {},
+        "annotations": {
+            **(annotations or {}), **({"blocking": True} if body.get("blocking") else {}),
+        },
+    }
+
+
+def same_message(message: WorkspaceMessage, body: dict[str, Any]) -> bool:
+    """Compare an idempotent retry against the original, independent of read state."""
+    try:
+        fields = _message_fields(body)
+    except WorkspaceRefused:
+        return False
+    return str(message.in_reply_to) == str(body.get("in_reply_to")) and all(
+        getattr(message, name) == value for name, value in fields.items()
+    )
+
+
 def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bool,
                  body: dict[str, Any]) -> WorkspaceMessage:
-    kind = str(body.get("kind") or "")
+    fields = _message_fields(body)
+    kind = fields["kind"]
     if ws.hands_off and not from_agent and kind in ("steer", "review", "answer"):
         raise WorkspaceRefused(
             "this workspace runs hands-off; human steering messages are disabled",
@@ -808,7 +838,7 @@ def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bo
             f"agent kind {ws.agent.get('kind')} does not take {kind!r} messages",
             [{"path": "/kind", "message": "not declared by the agent kind"}],
             code="not_supported_by_agent")
-    text = str(body.get("text") or "").strip()
+    text = fields["text"]
     if not text:
         raise WorkspaceRefused("a message has text", [{"path": "/text", "message": "required"}])
     from app.workspaces import brief as brief_book
@@ -847,14 +877,16 @@ def post_message(session: Session, ws: Workspace, *, author: str, from_agent: bo
         if (asked.kind == "ask") == from_agent:
             raise WorkspaceRefused("answer the other side's question",
                                    [{"path": "/in_reply_to", "message": "your own question"}])
+        if asked.status != "open":
+            raise WorkspaceRefused("this question has already been answered",
+                                   [{"path": "/in_reply_to", "message": "already answered"}],
+                                   code="state_conflict", status=409)
         asked.status = "answered"
     row = WorkspaceMessage(
-        workspace_id=ws.id, author=author, to="user" if from_agent else "agent", kind=kind,
-        text=text, in_reply_to=asked.id if asked is not None else None,
+        workspace_id=ws.id, author=author, to="user" if from_agent else "agent",
+        in_reply_to=asked.id if asked is not None else None,
         status="open" if kind in ("ask", "query") else "",
-        body={"default": str(body["default"])} if body.get("default") else {},
-        annotations={**dict(body.get("annotations") or {}),
-                     **({"blocking": True} if blocking else {})}, created_at=now(),
+        created_at=now(), **fields,
     )
     session.add(row)
     session.flush()

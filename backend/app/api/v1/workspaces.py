@@ -453,8 +453,11 @@ async def get_target(target_id: int, revision: int | None = None,
 # -- workspaces ----------------------------------------------------------------------
 
 
-def _visible(session: Session, workspace_id: int, principal: Principal) -> Workspace:
-    ws = session.get(Workspace, workspace_id)
+def _visible(
+    session: Session, workspace_id: int, principal: Principal, *, for_update: bool = False,
+) -> Workspace:
+    ws = session.get(Workspace, workspace_id, with_for_update=for_update or None,
+                     populate_existing=for_update)
     allowed = ws is not None and (
         principal.for_workspace(workspace_id)
         or (not principal.is_agent and (ws.owner_id == principal.user.id
@@ -1247,13 +1250,21 @@ async def post_message(workspace_id: int, body: dict[str, Any] = Body(...),
                        db: AsyncSession = Depends(get_async_session),
                        principal: Principal = Depends(get_principal)):
     def _post(session: Session) -> int:
-        ws = _visible(session, workspace_id, principal)
+        # Serialize the retry lookup and the open -> answered transition. Two
+        # browser tabs can answer at once, or a client can retry before commit.
+        ws = _visible(session, workspace_id, principal, for_update=True)
         author = "agent" if principal.is_agent else principal.actor
         if idempotency_key:
+            if len(idempotency_key) > 128:
+                raise ApiError(422, "invalid", "Idempotency-Key exceeds 128 characters")
             again = session.scalars(select(WorkspaceMessage).where(
                 WorkspaceMessage.workspace_id == ws.id, WorkspaceMessage.author == author,
+                WorkspaceMessage.to == ("user" if principal.is_agent else "agent"),
                 WorkspaceMessage.idempotency_key == idempotency_key)).first()
             if again is not None:
+                if not core.same_message(again, body):
+                    raise ApiError(409, "state_conflict",
+                                   "this idempotency key already identifies a different message")
                 return again.id
         try:
             row = core.post_message(session, ws, author=author, from_agent=principal.is_agent,

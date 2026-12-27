@@ -47,6 +47,10 @@ async def test_the_thread_carries_steers_asks_and_answers_by_the_contract(stack)
     blocking = await http.post(msgs, json={"kind": "ask", "text": "tp=4?", "blocking": True,
                                            "default": "stay"}, headers=agent)
     assert blocking.json()["error"]["code"] == "blocking_not_allowed"
+    for invalid in ([1], {"blocking": True}):
+        bad = await http.post(msgs, json={"kind": "ask", "text": "tp=4?", "default": "stay",
+                                          "annotations": invalid}, headers=agent)
+        assert bad.status_code == 422
     no_default = await http.post(msgs, json={"kind": "ask", "text": "tp=4?"}, headers=agent)
     assert no_default.status_code == 422
     ask = (await http.post(msgs, json={"kind": "ask", "text": "Shall I try tp=4?",
@@ -58,9 +62,17 @@ async def test_the_thread_carries_steers_asks_and_answers_by_the_contract(stack)
     own = await http.post(msgs, json={"kind": "answer", "text": "yes", "in_reply_to": ask["id"]},
                           headers=agent)
     assert own.status_code == 422, "the agent does not answer its own question"
-    answer = await http.post(msgs, json={"kind": "answer", "text": "Yes, try it.",
-                                         "in_reply_to": ask["id"]})
+    body = {"kind": "answer", "text": "Yes, try it.", "in_reply_to": ask["id"]}
+    key = {"Idempotency-Key": "first-reply"}
+    answer = await http.post(msgs, json=body, headers=key)
     assert answer.status_code == 201 and answer.json()["in_reply_to"] == ask["id"]
+    again = await http.post(msgs, json=body, headers=key)
+    assert again.status_code == 201 and again.json()["id"] == answer.json()["id"]
+    for headers in (key, {}, {"Idempotency-Key": "second-tab"}):
+        conflict = await http.post(msgs, json={**body, "text": "Try it later."}, headers=headers)
+        assert conflict.status_code == 409 and conflict.json()["error"]["code"] == "state_conflict"
+    reused = await http.post(msgs, json={**body, "kind": "steer"}, headers=key)
+    assert reused.status_code == 409
     assert (await http.get(msgs, params={"open": True})).json()["items"] == []
 
     inbox = (await http.get(f"/workspaces/{wid}/agent/inbox", headers=agent)).json()["items"]
