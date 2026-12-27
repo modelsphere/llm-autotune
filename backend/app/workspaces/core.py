@@ -1337,13 +1337,19 @@ def final_measurement(session: Session, ws: Workspace) -> dict[str, Any] | None:
         WorkspaceResult.workspace_id == ws.id, WorkspaceResult.declared == "final",
         WorkspaceResult.final_check_status == "passed",
     ))
+    doc = None
     if row is None and ws.isolated and ws.hands_off:
+        # _follow_final_checks preserves the original accuracy[task] path for
+        # legacy quality tasks. Only accept those named in the execution pin.
+        doc = target_document(session, ws)
+        quality_paths = {f"accuracy[{q['task']}]" for q in doc.get("quality") or []}
         # Keep the last independently measured candidate rejected solely by metric limits.
         rejected = session.scalars(select(WorkspaceResult).where(
             WorkspaceResult.workspace_id == ws.id, WorkspaceResult.final_check_status == "failed",
         ).order_by(WorkspaceResult.final_check_job_id.desc()))
         row = next((r for r in rejected if r.final_check_problems and all(
-            p.get("path", "").startswith("/metrics/") for p in r.final_check_problems
+            p.get("path", "").startswith("/metrics/") or p.get("path") in quality_paths
+            for p in r.final_check_problems
         )), None)
     if row is None or not row.final_check_job_id:
         return None
@@ -1354,7 +1360,8 @@ def final_measurement(session: Session, ws: Workspace) -> dict[str, Any] | None:
     result = _measured(session, job)
     if not result:
         return None
-    doc = target_document(session, ws)
+    if doc is None:
+        doc = target_document(session, ws)
     reader = _reader(job, result)
     verdict = _judgement(doc, job, result)
     if verdict["status"] in ("failed","cancelled","incomparable"):
@@ -1364,6 +1371,7 @@ def final_measurement(session: Session, ws: Workspace) -> dict[str, Any] | None:
     if value is None and not (ws.isolated and ws.hands_off and verdict["rejected"]):
         return None
     return {
+        "workspace_result_id": row.id,
         "job_id": job.id, "result_id": result.id, "config_id": row.config_id,
         "reports": reader._reports or [], "cards": reader._cards,
         "benchmark_hash": (result.raw or {}).get("benchmark_config_hash") or result.benchmark_hash,

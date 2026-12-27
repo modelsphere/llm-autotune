@@ -15,7 +15,7 @@ from app.api import catalog_export as catalog_route
 from app.control.catalog_export import CatalogExport, CatalogFile
 from app.control.catalog_export import publish as publish_mod
 from app.core import platform_settings
-from app.db.models import Job, PlatformSetting, Target, TargetRevision, Workspace
+from app.db.models import Job, PlatformSetting, Target, TargetRevision, Workspace, WorkspaceResult
 from app.workspaces import core
 from tests.test_workspaces import _ticks, _workspace, stack  # noqa: F401
 
@@ -123,6 +123,18 @@ async def test_the_final_check_runs_the_final_benchmark_and_holds_quality(stack)
     checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
     assert checked["final_check"]["status"] == "failed"
     assert checked["final_check"]["problems"][0]["path"] == "accuracy[gpqa_diamond]"
+    with factory() as s:
+        ws = s.get(Workspace, int(wid))
+        assert core.final_measurement(s, ws) is None
+        ws.isolated = ws.hands_off = True
+        measurement = core.final_measurement(s, ws)
+        assert measurement["workspace_result_id"] == int(best["id"])
+        assert measurement["job_id"] == int(checked["final_check"]["job"])
+        row = s.get(WorkspaceResult, int(best["id"]))
+        assert not row.declared and row.final_check_status == "failed"
+        for path in ("accuracy[another_task]", ""):
+            row.final_check_problems = [*checked["final_check"]["problems"], {"path": path}]
+            assert core.final_measurement(s, ws) is None
 
 
 async def _final(http, sup, factory, configs):
