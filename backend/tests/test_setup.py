@@ -360,6 +360,30 @@ async def test_the_checks_answer_before_anything_is_saved(stack):  # noqa: F811
     assert r.json()["measurement"]["quality"] == [{"task": "gpqa_diamond", "floor": None}]
 
 
+async def test_dataset_retries_are_scoped_to_the_submitting_account(stack):  # noqa: F811
+    from app.core.auth import create_token
+    from app.db.models import User
+
+    http, _, factory, _ = stack
+    with factory.begin() as s:
+        other = User(id=2, username="alice", role="user", password_hash="x")
+        s.add(other)
+        token = create_token(other)
+        s.add(DatasetRecord(actor="admin", idempotency_key="legacy"))
+    body = {"synthetic": {"requests": 10}}
+    key = {"Idempotency-Key": "same"}
+    first = await http.post("/datasets", json=body, headers=key)
+    assert first.status_code == 202
+    assert (await http.post("/datasets", json=body, headers=key)).json()["id"] == first.json()["id"]
+    own = await http.post("/datasets", json=body,
+                          headers={**key, "Authorization": "Bearer " + token})
+    assert own.status_code == 202 and own.json()["id"] != first.json()["id"]
+    legacy = await http.post("/datasets", json=body, headers={"Idempotency-Key": "legacy"})
+    assert legacy.status_code == 409 and legacy.json()["error"]["code"] == "state_conflict"
+    invalid = await http.post("/datasets", json=body, headers={"Idempotency-Key": "a" * 129})
+    assert invalid.status_code == 422
+
+
 async def test_a_dataset_keeps_its_row_when_its_content_goes(stack):  # noqa: F811
     http, sup, factory, configs = stack
     endpoint = discovery.EndpointRef(SERVED, ADDRESS).id

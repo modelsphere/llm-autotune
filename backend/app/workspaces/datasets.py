@@ -25,6 +25,7 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.control.orchestrator.lifecycle import as_utc
@@ -84,19 +85,30 @@ def _number(settings: dict, key: str, default: float, path: str, *, low: float,
 
 
 def create(session: Session, body: dict[str, Any], *, actor: str,
+           submitted_by_id: int | None = None,
            idempotency_key: str | None = None) -> DatasetRecord:
     """A dataset row, and its build started where it needs one."""
     if idempotency_key:
-        found = session.scalars(select(DatasetRecord).where(
-            DatasetRecord.idempotency_key == idempotency_key)).first()
+        if submitted_by_id is None:
+            raise DatasetRefused("a dataset retry key needs a submitting account")
+        matches = select(DatasetRecord).where(DatasetRecord.idempotency_key == idempotency_key)
+        owned = matches.where(DatasetRecord.submitted_by_id == submitted_by_id)
+        found = session.scalar(owned)
         if found is not None:
             return found
+        if session.scalar(matches.where(DatasetRecord.submitted_by_id.is_(None),
+                                        DatasetRecord.actor == actor[:128])):
+            raise DatasetRefused(
+                "a previous dataset request has no verified owner; check it before retrying",
+                code="state_conflict", status=409,
+            )
     origin, settings = _one_origin(body)
     retention = body.get("retention_days")
     if retention is not None and (not isinstance(retention, int) or retention < 1):
         raise DatasetRefused("retention_days is a whole number of days, at least 1",
                              [{"path": "/retention_days", "message": "invalid"}])
     row = DatasetRecord(name=str(body.get("name") or "")[:128], actor=actor[:128],
+                        submitted_by_id=submitted_by_id,
                         retention_days=retention, idempotency_key=idempotency_key,
                         created_at=now())
     if origin == "online":
@@ -105,8 +117,22 @@ def create(session: Session, body: dict[str, Any], *, actor: str,
         _frozen(row, settings)
     else:
         _synthetic(row, settings)
-    session.add(row)
-    session.flush()
+    if idempotency_key:
+        # Reserve the request before triggering a remote build. The unique
+        # constraint arbitrates concurrent arrivals without locking the user
+        # or blocking unrelated submissions while LLMBench is responding.
+        try:
+            with session.begin_nested():
+                session.add(row)
+                session.flush()
+        except IntegrityError:
+            winner = session.scalar(owned)
+            if winner is None:
+                raise
+            return winner
+    else:
+        session.add(row)
+        session.flush()
     if origin == "online":
         _start_build(session, row)
     return row

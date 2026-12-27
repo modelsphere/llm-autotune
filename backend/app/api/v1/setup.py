@@ -20,13 +20,13 @@ from __future__ import annotations
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError
+from app.api.v1 import ApiError, IdempotencyKey
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
@@ -121,15 +121,17 @@ async def list_datasets(model: str = "", status: str = "",
 
 @router.post("/datasets", status_code=202, summary="S2: build a dataset and freeze it")
 async def create_dataset(body: dict[str, Any] = Body(...),
-                         idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                         idempotency_key: IdempotencyKey = None,
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
     _person(principal)
 
     def _create(session: Session) -> int:
         try:
-            return dataset_book.create(session, body, actor=principal.actor,
-                                       idempotency_key=idempotency_key).id
+            return dataset_book.create(
+                session, body, actor=principal.actor, submitted_by_id=principal.user.id,
+                idempotency_key=idempotency_key or None,
+            ).id
         except dataset_book.DatasetRefused as exc:
             raise _dataset_refused(exc) from exc
 

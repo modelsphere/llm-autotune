@@ -1144,6 +1144,13 @@ class DatasetRecord(Base):
     who made it and how long its content is kept."""
 
     __tablename__ = "workload_datasets"
+    __table_args__ = (
+        UniqueConstraint("submitted_by_id", "idempotency_key", name="uq_dataset_user_request"),
+    )
+
+    submitted_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", name="fk_dataset_submitter", ondelete="SET NULL")
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(128), default="")

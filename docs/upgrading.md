@@ -21,6 +21,20 @@ as `evidence.workspace`. A tournament requires Arena approval. Direct
 caller. An administrator can handle historical jobs without a recorded
 account. Public Hub entries and benchmark history remain readable.
 
+## Dataset retries in migration 060
+
+Migration `060_dataset_submitter` adds a nullable submitting account and a
+unique constraint on account and retry key. It preserves existing datasets
+and historical duplicate keys. For each new dataset, use a distinct
+`Idempotency-Key` (up to 128 characters). Retry the same request with the
+same account and key if the connection drops. Only the winning request
+starts the build. A retry matching an older, unowned dataset and actor
+returns HTTP 409. Check the existing record before starting a new build.
+
+Apply the schema before starting the new API. Drain old writers before
+relying on per-account retries. Downgrading below 060 drops the owner
+column and constraint. Keep a backup if those mappings must be restored.
+
 ## One-time migration for legacy resources and Hub tracks
 
 **Plan a maintenance window** if the AutoTune database still has `machines`
