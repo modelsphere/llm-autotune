@@ -24,6 +24,11 @@ import type {
 
 const BASE = '/v1/arena'
 
+export function arenaErrorCode(error: unknown) {
+  const response = (error as { response?: { data?: { error?: { code?: string } } } })?.response
+  return response?.data?.error?.code
+}
+
 export const arenaApi = {
   async importAgent(file: File) {
     const { data } = await api.post<{

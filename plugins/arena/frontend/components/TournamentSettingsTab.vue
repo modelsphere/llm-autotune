@@ -21,6 +21,7 @@ const emit = defineEmits<{
 
 const { t, locale } = useI18n()
 const saving = ref(false)
+const frozen = computed(() => props.tournament?.status === 'archived')
 
 const aggregatorLabels: Record<string, string> = {
   geometric_mean: 'arena.scoring.optGeoMean',
@@ -249,7 +250,7 @@ const trackOverrides = computed(() => {
 })
 
 async function save() {
-  if (!props.isAdmin || saving.value) return
+  if (!props.isAdmin || frozen.value || saving.value) return
   if (!totalCards.value || !form.max_gpus || !form.wall_clock_hours ||
       totalCards.value > form.max_gpus || budgetMinutes.value === 0) {
     ElMessage.error(t('arena.settings.invalidBudget'))
@@ -344,7 +345,7 @@ async function save() {
 
 <template>
   <el-form class="settings-tab" :class="{ creating: !tournament }"
-    :disabled="!isAdmin" novalidate @submit.prevent="save">
+    :disabled="!isAdmin || frozen" novalidate @submit.prevent="save">
     <section v-if="!tournament">
       <SettingsRow :label="t('arena.tournament.name')" :hint="t('arena.settings.nameHint')">
         <el-input v-model="form.name" placeholder="Open Inference" />
@@ -408,11 +409,11 @@ async function save() {
       <h3>{{ t('arena.settings.evaluation') }}</h3>
       <el-alert v-if="legacy" :closable="false" type="warning"
         :title="zh ? '此赛事仍按旧规则计分。' : 'Legacy scoring is active.'">
-        <el-button v-if="isAdmin" link type="primary" @click="startUpgrade">
+        <el-button v-if="isAdmin && !frozen" link type="primary" @click="startUpgrade">
           {{ zh ? '查看建议规则，保存前核对排名' : 'Review suggested rules and compare ranks on save' }}
         </el-button>
       </el-alert>
-      <el-button v-if="tournament && isAdmin" link type="primary" @click="showHistory">
+      <el-button v-if="tournament && isAdmin" link type="primary" :disabled="false" @click="showHistory">
         {{ zh ? '历史榜单' : 'Archived standings' }}
       </el-button>
       <SettingsRow :label="zh ? '赛道版本' : 'Track revisions'">
@@ -424,7 +425,7 @@ async function save() {
         </el-select>
       </SettingsRow>
       <SettingsRow :label="t('arena.scoring.aggregator')" :hint="t('arena.settings.aggregatorHint')">
-        <el-select v-if="isAdmin" v-model="form.aggregator" :disabled="legacy || !ratio">
+        <el-select v-if="isAdmin" v-model="form.aggregator" :disabled="frozen || legacy || !ratio">
           <el-option v-for="(label, value) in aggregatorLabels" :key="value" :label="t(label)" :value="value" />
         </el-select>
         <span v-else>{{ t(aggregatorLabels[form.aggregator]) }}</span>
@@ -449,26 +450,26 @@ async function save() {
       <section>
         <h3>{{ t('arena.settings.scoringTitle') }}</h3>
         <SettingsRow :label="t('arena.scoring.normalizer')" :hint="t('arena.settings.normalizerHint')">
-          <el-select v-if="isAdmin" v-model="form.normalizer" :disabled="legacy" @change="alignScoring">
+          <el-select v-if="isAdmin" v-model="form.normalizer" :disabled="frozen || legacy" @change="alignScoring">
             <el-option v-for="(label, value) in normalizerLabels" :key="value" :label="t(label)" :value="value" />
           </el-select>
           <span v-else>{{ t(normalizerLabels[form.normalizer]) }}</span>
         </SettingsRow>
         <SettingsRow :label="t('arena.scoring.failurePolicy')" :hint="t('arena.settings.failureHint')">
-          <el-select v-if="isAdmin" v-model="form.failure_policy" :disabled="legacy || zeroOnly">
+          <el-select v-if="isAdmin" v-model="form.failure_policy" :disabled="frozen || legacy || zeroOnly">
             <el-option v-for="(label, value) in failurePolicyLabels" :key="value" :label="t(label)" :value="value" />
           </el-select>
           <span v-else>{{ t(failurePolicyLabels[form.failure_policy] || 'arena.scoring.optExclude') }}</span>
         </SettingsRow>
         <SettingsRow :label="zh ? '同分时按成本排序' : 'Cost tie-breakers'"
           :hint="zh ? '按选择顺序比较，数值低者优先。仍相同则并列。' : 'Lower costs win in selection order. Remaining ties share a rank.'">
-          <el-select v-model="form.tie_breakers" multiple clearable :disabled="legacy">
+          <el-select v-model="form.tie_breakers" multiple clearable :disabled="!isAdmin || frozen || legacy">
             <el-option value="gpu_hours" :label="zh ? 'GPU 时长' : 'GPU hours'" />
             <el-option value="llm_cost_usd" :label="zh ? 'LLM 费用' : 'LLM cost'" />
           </el-select>
         </SettingsRow>
         <SettingsRow :label="t('arena.scoring.minCoverage')" :hint="t('arena.settings.coverageHint')">
-          <el-input-number v-if="isAdmin" v-model="coveragePct" :disabled="legacy" :min="0" :max="100" :step="5" />
+          <el-input-number v-if="isAdmin" v-model="coveragePct" :disabled="frozen || legacy" :min="0" :max="100" :step="5" />
           <span v-if="isAdmin" class="muted">%</span>
           <span v-else>{{ coveragePct }}%</span>
         </SettingsRow>
@@ -529,7 +530,7 @@ async function save() {
       </section>
     </details>
 
-    <div v-if="isAdmin" class="save-bar">
+    <div v-if="isAdmin && !frozen" class="save-bar">
       <el-button v-if="tournament" @click="syncFromProps(tournament)">{{ t('arena.settings.reset') }}</el-button>
       <el-button v-else @click="emit('cancel')">{{ t('common.cancel') }}</el-button>
       <el-button type="primary" :loading="saving" :disabled="!tournament && (!form.slug.trim() || !form.name.trim())"

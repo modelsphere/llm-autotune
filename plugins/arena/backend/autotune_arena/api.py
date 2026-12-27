@@ -13,6 +13,7 @@ from app.plugin_api import (
     User,
     UserRole,
     Workspace,
+    WorkspaceStatus,
     arena_settings,
     contestant_access,
     export_agent,
@@ -34,6 +35,7 @@ from sqlalchemy.orm import Session
 from autotune_arena import api_helpers as h
 from autotune_arena import api_tracks, scoring, sync
 from autotune_arena.models import (
+    TERMINAL_ARENA_RUN_STATES,
     AgentCheckStatus,
     ArenaAgentCheck,
     ArenaEnrollment,
@@ -50,11 +52,19 @@ router = APIRouter(prefix="/v1/arena", tags=["Arena"])
 router.include_router(api_tracks.router)
 
 
-def _tournament_or_404(session: Session, slug: str) -> ArenaTournament:
-    t = session.scalars(select(ArenaTournament).where(ArenaTournament.slug == slug)).first()
-    if t is None:
-        raise ApiError(404, "not_found", f"no tournament {slug!r}")
-    return t
+def _cancel_attempt(session: Session, run: ArenaRun, actor: str) -> bool:
+    if run.workspace_id:
+        ws = session.get(Workspace, run.workspace_id, with_for_update=True)
+        # Core finishes at the end of a tick. Arena collects that result at the
+        # start of the next tick, even if the owner withdraws in between.
+        if ws is not None:
+            if ws.status in (WorkspaceStatus.STOPPING.value, WorkspaceStatus.STOPPED.value):
+                return False
+            stop_workspace(session, ws, by=actor, reason="user")
+    run.status = ArenaRunStatus.CANCELLED.value
+    run.error = ""
+    run.finished_at = now()
+    return True
 
 
 def _cancel_pending(session: Session, enrollment_id: int, actor: str) -> None:
@@ -62,14 +72,9 @@ def _cancel_pending(session: Session, enrollment_id: int, actor: str) -> None:
         select(ArenaRun).where(
             ArenaRun.enrollment_id == enrollment_id,
             ArenaRun.status.in_([ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value]),
-        )
+        ).order_by(ArenaRun.id).with_for_update()
     ):
-        if run.workspace_id:
-            ws = session.get(Workspace, run.workspace_id)
-            if ws is not None:
-                stop_workspace(session, ws, by=actor, reason="user")
-        run.status = ArenaRunStatus.CANCELLED.value
-        run.finished_at = now()
+        _cancel_attempt(session, run, actor)
 
 
 # -- Hosted agent verification ----------------------------------------------------
@@ -169,7 +174,7 @@ async def trigger_agent_check(
             raise ApiError(429, "quota_exceeded", "another check is queued or running")
         if not tournament:
             raise ApiError(422, "invalid", "select a tournament for this check")
-        target = _tournament_or_404(session, tournament)
+        target = h.tournament_or_404(session, tournament)
         if target.status != TournamentStatus.OPEN.value and not (
             principal.user.role == UserRole.ADMIN.value
             and target.status == TournamentStatus.DRAFT.value
@@ -409,7 +414,7 @@ async def get_tournament(
     _: Principal = Depends(get_principal),
 ):
     return await db.run_sync(
-        lambda s: h.tournament_out(s, _tournament_or_404(s, slug), include_slots=True)
+        lambda s: h.tournament_out(s, h.tournament_or_404(s, slug), include_slots=True)
     )
 
 
@@ -421,8 +426,7 @@ async def update_tournament(
     principal: Principal = Depends(require_admin_principal),
 ):
     def _update(session: Session) -> int:
-        t = _tournament_or_404(session, slug)
-        session.refresh(t, with_for_update=True)
+        t = h.tournament_or_404(session, slug, write=True)
         h.validate_settings(body, t)
         if "name" in body and body["name"]:
             t.name = str(body["name"]).strip()[:128]
@@ -509,7 +513,26 @@ async def _transition_tournament(
     slug: str, target_status: str, db: AsyncSession, principal: Principal
 ) -> dict[str, Any]:
     def _do(session: Session) -> int:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
+        if target_status == TournamentStatus.ARCHIVED.value:
+            initializing = session.scalars(select(ArenaTrackSlot).where(
+                ArenaTrackSlot.tournament_id == t.id,
+                ArenaTrackSlot.status == TrackSlotStatus.INITIALIZING.value,
+            ).order_by(ArenaTrackSlot.id).with_for_update()).all()
+            unfinished = session.scalars(select(ArenaRun).where(
+                ArenaRun.tournament_id == t.id,
+                ArenaRun.status.not_in(TERMINAL_ARENA_RUN_STATES),
+            ).order_by(ArenaRun.id).with_for_update()).all()
+            if any(r.status != ArenaRunStatus.SCHEDULED.value or r.workspace_id
+                   for r in unfinished):
+                raise ApiError(409, "archive_pending",
+                               "Wait for results or cancel active runs before archiving.")
+            # An unfinished Hub reference belongs to the shared Track.
+            # Retire the local binding only. Hub may still finish independently.
+            for slot in initializing:
+                slot.status = TrackSlotStatus.RETIRED.value
+            for run in unfinished:
+                _cancel_attempt(session, run, principal.actor)
         t.status = target_status
         h.touch(t)
         record_event(
@@ -576,7 +599,7 @@ async def list_enrollments(
     principal: Principal = Depends(get_principal),
 ):
     def _list(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         q = (
             select(ArenaEnrollment)
             .where(ArenaEnrollment.tournament_id == t.id)
@@ -601,7 +624,7 @@ async def export_enrollment(slug: str, enrollment_id: int,
                             db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
     def _export(session: Session):
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         e = session.get(ArenaEnrollment, enrollment_id)
         if e is None or e.tournament_id != t.id:
             raise ApiError(404, "not_found", "no such enrollment")
@@ -636,7 +659,7 @@ async def enroll_agent(
         raise ApiError(422, "invalid", "agent_kind and agent_version are required")
 
     def _enroll(session: Session) -> tuple[int, int]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
         if t.status not in (TournamentStatus.OPEN.value, TournamentStatus.DRAFT.value):
             raise ApiError(409, "state_conflict", f"tournament is {t.status}; cannot enroll")
         ag = session.scalars(
@@ -752,7 +775,7 @@ async def act_enrollment(
         raise ApiError(404, "not_found", f"unknown enrollment action {action!r}")
 
     def _do(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
         enr = session.get(ArenaEnrollment, enrollment_id)
         if enr is None or enr.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no enrollment {enrollment_id} in {slug}")
@@ -827,7 +850,7 @@ async def list_runs(
     _: Principal = Depends(get_principal),
 ):
     def _list(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         slots = {
             s.id: s
             for s in session.scalars(
@@ -877,7 +900,7 @@ async def get_run(
     _: Principal = Depends(get_principal),
 ):
     def _get(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         r = session.get(ArenaRun, run_id)
         if r is None or r.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
@@ -902,20 +925,16 @@ async def cancel_run(
     principal: Principal = Depends(get_principal),
 ):
     def _cancel(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
-        r = session.get(ArenaRun, run_id)
+        t = h.tournament_or_404(session, slug, write=True)
+        r = session.get(ArenaRun, run_id, with_for_update=True)
         if r is None or r.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
         e = session.get(ArenaEnrollment, r.enrollment_id)
         h.require_owner_or_admin(principal, e.owner_id if e else None, f"run {run_id}")
         if r.status not in (ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value):
             raise ApiError(409, "state_conflict", "a finished attempt cannot be cancelled")
-        if r.workspace_id:
-            ws = session.get(Workspace, r.workspace_id)
-            if ws is not None:
-                stop_workspace(session, ws, by=principal.actor, reason="user")
-        r.status = ArenaRunStatus.CANCELLED.value
-        r.finished_at = now()
+        if not _cancel_attempt(session, r, principal.actor):
+            raise ApiError(409, "run_finishing", "The workspace is finishing. Refresh the board.")
         return h.run_out(r)
 
     out = await db.run_sync(_cancel)
@@ -933,7 +952,7 @@ async def retry_run(
     principal: Principal = Depends(require_admin_principal),
 ):
     def _retry(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
         old = session.get(ArenaRun, run_id)
         if old is None or old.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
@@ -993,7 +1012,7 @@ async def approve_hub_handoff(
     principal: Principal = Depends(require_admin_principal),
 ):
     def _prep(session: Session):
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
         r = session.get(ArenaRun, run_id)
         if not r or r.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
@@ -1147,7 +1166,7 @@ def _scoring_diff(session, t, requested):
 @router.get("/tournaments/{slug}/scoring/history")
 async def scoring_history(slug: str, db: AsyncSession = Depends(get_async_session),
                           _: Principal = Depends(require_admin_principal)):
-    return await db.run_sync(lambda s: {"items": _tournament_or_404(s, slug).scoring_history})
+    return await db.run_sync(lambda s: {"items": h.tournament_or_404(s, slug).scoring_history})
 
 
 @router.post("/tournaments/{slug}/scoring/preview")
@@ -1155,7 +1174,7 @@ async def preview_scoring(slug: str, body: dict[str, Any] = Body(...),
                           db: AsyncSession = Depends(get_async_session),
                           _: Principal = Depends(require_admin_principal)):
     return await db.run_sync(
-        lambda s: _scoring_diff(s, _tournament_or_404(s, slug), body.get("scoring"))
+        lambda s: _scoring_diff(s, h.tournament_or_404(s, slug), body.get("scoring"))
     )
 
 
@@ -1179,10 +1198,7 @@ async def apply_scoring(slug: str, body: dict[str, Any] = Body(...),
                         db: AsyncSession = Depends(get_async_session),
                         principal: Principal = Depends(require_admin_principal)):
     def publish(session):
-        t = session.scalar(select(ArenaTournament).where(
-            ArenaTournament.slug == slug).with_for_update())
-        if t is None:
-            raise ApiError(404, "not_found", "Unknown tournament")
+        t = h.tournament_or_404(session, slug, write=True)
         return _publish_scoring(session, t, body.get("scoring"), body.get("preview_id"), principal)
     data = await db.run_sync(publish)
     await db.commit()
@@ -1209,7 +1225,7 @@ async def get_leaderboard(
     if failure_policy:
         override["failure_policy"] = failure_policy
     def _rank(session):
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         # A leaderboard query supplies a partial view over the tournament rules.
         # Publication previews, in contrast, pass complete validated proposals.
         proposal = None
@@ -1272,7 +1288,7 @@ async def get_convergence(
     _: Principal = Depends(get_principal),
 ):
     def _series(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         slots = {
             s.id: s
             for s in session.scalars(

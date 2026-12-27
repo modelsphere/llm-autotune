@@ -4,8 +4,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
-import { arenaApi } from '../api'
+import { arenaApi, arenaErrorCode } from '../api'
 import type {
+  ArenaRun,
   ArenaTournament,
   LeaderboardResponse,
   LeaderboardTrackCell,
@@ -219,6 +220,7 @@ async function act(cell: LeaderboardTrackCell, action: 'approveHandoff' | 'cance
           { type: 'warning', confirmButtonText: title, cancelButtonText: t('common.cancel') })
       } catch { return }
     }
+    if (slug !== props.tournament.slug || !props.isAdmin) return
     if (action === 'approveHandoff') {
       await arenaApi.approveHandoff(slug, cell.run_id)
       ElMessage.success(t('arena.runs.handoffSubmitted'))
@@ -229,13 +231,20 @@ async function act(cell: LeaderboardTrackCell, action: 'approveHandoff' | 'cance
     }
     await load()
   } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
+    if (arenaErrorCode(error) === 'run_finishing') {
+      ElMessage.info(t('arena.runs.finishing'))
+      await load()
+    } else ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
   } finally {
     acting.value = null
   }
 }
 
-defineExpose({ reload: load })
+function cancelRun(run: ArenaRun) {
+  return act({ status: run.status, run_id: run.id }, 'cancel', run.agent, run.track_slug)
+}
+
+defineExpose({ reload: load, cancelRun })
 </script>
 
 <template>

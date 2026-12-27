@@ -62,8 +62,11 @@ export default {
       close: 'Close',
       archive: 'Archive',
       pauseConfirm: 'Pause tournament "{name}"? New runs will stop launching until reopened.',
-      closeConfirm: 'Close tournament "{name}" to new enrollments?',
-      archiveConfirm: 'Archive tournament "{name}"? The leaderboard will be frozen.',
+      closeConfirm: 'Close enrollment for "{name}" and hold queued runs until the tournament reopens? Active runs will continue.',
+      archiveConfirm: 'Archive "{name}"? This cancels queued runs, closes Hub approvals and permanently freezes the leaderboard. You cannot reopen the tournament.',
+      archivePending: 'Runs are active or awaiting results. Wait for them to finish or stop them, then try archiving again.',
+      archiveRetry: 'All runs have finished. You can archive the tournament now.',
+      frozen: 'This tournament is archived. Standings, enrollments and track settings are frozen.',
     },
     scoring: {
       changes: {
@@ -266,6 +269,7 @@ export default {
     },
     runs: {
       actionFailed: 'Action failed',
+      finishing: 'This run is finishing. Its result will appear after the next scheduler update.',
       openWorkspace: 'Open Workspace',
       handoffPending: 'Pending Hub handoff approval',
       handoffSubmitted: 'Submitted to Baseline Hub',

@@ -38,10 +38,33 @@ from autotune_arena.models import (
     ArenaTournament,
     ArenaTrackSlot,
     EnrollmentStatus,
+    TournamentStatus,
 )
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 PIN_SYNC_POLICIES = ("auto_rejudge", "manual")
+
+
+def tournament_or_404(session: Session, slug: str, *, write=False) -> ArenaTournament:
+    """Serialize board changes with archive before locking slots, runs or workspaces."""
+    stmt = select(ArenaTournament).where(ArenaTournament.slug == slug)
+    if write:
+        if session.get_bind().dialect.name == "sqlite":
+            # SQLite ignores FOR UPDATE. Take its writer lock before reading
+            # status so a concurrent archive cannot race an enrollment.
+            session.execute(
+                update(ArenaTournament).where(ArenaTournament.slug == slug)
+                .values(updated_at=ArenaTournament.updated_at)
+                .execution_options(synchronize_session=False)
+            )
+        # A Hub publish may have committed and released a previous lock in this request.
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    tournament = session.scalar(stmt)
+    if tournament is None:
+        raise ApiError(404, "not_found", f"no tournament {slug!r}")
+    if write and tournament.status == TournamentStatus.ARCHIVED.value:
+        raise ApiError(409, "tournament_archived", "An archived tournament is read-only")
+    return tournament
 
 
 def iso(dt) -> str | None:

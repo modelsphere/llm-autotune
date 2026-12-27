@@ -35,19 +35,11 @@ from sqlalchemy.orm import Session
 from autotune_arena import api_helpers as h
 from autotune_arena import scoring, sync
 from autotune_arena.models import (
-    ArenaTournament,
     ArenaTrackSlot,
     TrackSlotStatus,
 )
 
 router = APIRouter()
-
-
-def _tournament_or_404(session: Session, slug: str) -> ArenaTournament:
-    t = session.scalars(select(ArenaTournament).where(ArenaTournament.slug == slug)).first()
-    if t is None:
-        raise ApiError(404, "not_found", f"no tournament {slug!r}")
-    return t
 
 
 def _slot_or_404(session: Session, tournament_id: int, track_slug: str) -> ArenaTrackSlot:
@@ -115,6 +107,8 @@ async def add_track_to_tournament(
 ):
     # Path A: Tournament-native new Hub Track creation
     if isinstance(body.get("create_track"), dict):
+        # Reject an archived tournament before creating anything in the shared Hub.
+        await db.run_sync(h.tournament_or_404, slug, write=True)
         try:
             created = await create_track_for_arena(db, principal, body["create_track"])
         except HTTPException as exc:
@@ -131,7 +125,7 @@ async def add_track_to_tournament(
             )
 
     def _prepare(session: Session) -> tuple[int, bool, int | None]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
         track = find_track(session, track_slug)
         if track is None:
             raise ApiError(404, "not_found", f"no Hub track {track_slug!r}")
@@ -243,7 +237,7 @@ async def update_track_slot(
     principal: Principal = Depends(require_admin_principal),
 ):
     def _update(session: Session) -> int:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=True)
         slot = _slot_or_404(session, t.id, track_slug)
         if "weight" in body and body["weight"] is not None:
             w = scoring.weight(body["weight"])
@@ -309,7 +303,7 @@ async def sync_track_slot(
     principal: Principal = Depends(require_admin_principal),
 ):
     def _do(session: Session) -> dict[str, Any]:
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug, write=not dry_run)
         slot = _slot_or_404(session, t.id, track_slug)
         track = find_track(session, track_slug, lock=not dry_run)
         if track is None or track.id != slot.track_id:
@@ -346,7 +340,9 @@ async def edit_hub_track_from_tournament(
 ):
     """Publish a shared change; switching a breaking slot requires its own confirmation."""
     slot_id = await db.run_sync(
-        lambda s: _slot_or_404(s, _tournament_or_404(s, slug).id, track_slug).id
+        lambda s: _slot_or_404(
+            s, h.tournament_or_404(s, slug, write=not dry_run).id, track_slug
+        ).id
     )
     if "gate" in body and isinstance(body["gate"], dict) and "gate" not in body["gate"]:
         body["gate"] = {"gate": body["gate"]}
@@ -365,7 +361,7 @@ async def edit_hub_track_from_tournament(
     if not dry_run:
         def _sync(session):
             slot = session.get(ArenaTrackSlot, slot_id)
-            t = _tournament_or_404(session, slug)
+            t = h.tournament_or_404(session, slug, write=True)
             track = sync.slot_track(session, slot)
             preview = sync.preview_sync(session, t, slot, track)
             if preview["impact"] == "breaking" or preview["reference_required"] or (
@@ -391,7 +387,7 @@ async def preflight_track_slot(
     _: Principal = Depends(get_principal),
 ):
     def _load(session: Session):
-        t = _tournament_or_404(session, slug)
+        t = h.tournament_or_404(session, slug)
         slot = _slot_or_404(session, t.id, track_slug)
         track = find_track(session, track_slug)
         if track is None:

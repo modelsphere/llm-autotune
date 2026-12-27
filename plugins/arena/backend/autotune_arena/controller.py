@@ -40,7 +40,7 @@ from autotune_hub.public import (
     confirm_track_reference_sync,
     latest_measurement_for_submission,
 )
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from autotune_arena import api_helpers as h
@@ -466,9 +466,10 @@ def _reconcile_initializing_slots(session: Session) -> None:
     """Watch fresh Tracks measuring their initial reference baseline."""
     slots = list(
         session.scalars(
-            select(ArenaTrackSlot).where(
-                ArenaTrackSlot.status == TrackSlotStatus.INITIALIZING.value
-            )
+            select(ArenaTrackSlot).join(ArenaTournament).where(
+                ArenaTrackSlot.status == TrackSlotStatus.INITIALIZING.value,
+                ArenaTournament.status != TournamentStatus.ARCHIVED.value,
+            ).with_for_update(of=ArenaTournament, skip_locked=True)
         ).all()
     )
     for slot in slots:
@@ -557,6 +558,16 @@ def _reconcile_pins(session: Session) -> set[int]:
         try:
             with session.begin_nested():
                 _, revision, ref = sync.live_track_snapshot(session, track)
+                if ref and (not slot.target_id or revision != slot.pinned_revision_id):
+                    # Recheck under the same tournament lock as archival. Ordinary
+                    # read-only checks on unchanged pins do not need to take it.
+                    locked = session.scalar(select(ArenaTournament.id).where(
+                        ArenaTournament.id == tournament.id,
+                        ArenaTournament.status == TournamentStatus.OPEN.value,
+                    ).with_for_update(skip_locked=True))
+                    if locked is None:
+                        blocked.add(slot.id)
+                        continue
                 if revision == slot.pinned_revision_id:
                     if not slot.target_id and ref:
                         sync.pin_target(session, slot)  # upgrade a matching legacy slot
@@ -616,7 +627,11 @@ def _concurrency_ok(
     running_for_user = session.scalar(
         select(func.count(ArenaRun.id))
         .join(ArenaEnrollment, ArenaEnrollment.id == ArenaRun.enrollment_id)
+        # Older versions could archive with a running row. Once its workspace
+        # has stopped, the frozen record must not consume a live user slot.
+        .join(Workspace, Workspace.id == ArenaRun.workspace_id)
         .where(
+            Workspace.status != WorkspaceStatus.STOPPED.value,
             ArenaRun.status == ArenaRunStatus.RUNNING.value,
             ArenaEnrollment.owner_id == enrollment.owner_id,
         )
@@ -722,12 +737,24 @@ def _harvest_finished_run(
 
 def _reconcile_runs(session: Session) -> None:
     blocked = _reconcile_pins(session)
+    # A concurrent withdrawal or archive owns the tournament first. Skip it
+    # until the next tick, without blocking unrelated tournaments.
+    def attempts(status):
+        stmt = select(ArenaRun).join(ArenaTournament).where(
+            ArenaRun.status == status,
+            ArenaTournament.status != TournamentStatus.ARCHIVED.value,
+        )
+        if status == ArenaRunStatus.RUNNING.value:
+            # Leave ongoing work unlocked for withdrawal until it needs harvesting.
+            stmt = stmt.outerjoin(Workspace, Workspace.id == ArenaRun.workspace_id).where(
+                or_(Workspace.id.is_(None), Workspace.status == WorkspaceStatus.STOPPED.value)
+            )
+        return session.scalars(
+            stmt.order_by(ArenaRun.id).with_for_update(of=ArenaTournament, skip_locked=True)
+        ).all()
+
     # 1. Harvest finished running workspaces
-    for run in session.scalars(
-        select(ArenaRun)
-        .where(ArenaRun.status == ArenaRunStatus.RUNNING.value)
-        .order_by(ArenaRun.id)
-    ).all():
+    for run in attempts(ArenaRunStatus.RUNNING.value):
         ws = session.get(Workspace, run.workspace_id) if run.workspace_id else None
         if ws is None:
             run.status = ArenaRunStatus.FAILED.value
@@ -751,11 +778,7 @@ def _reconcile_runs(session: Session) -> None:
     # An unconfigured host must not reserve accelerators for an absent agent.
     hosting_ready = arena_hosting_ready(session)
     # 2. Launch scheduled HOSTED runs respecting schedule & concurrency caps
-    for run in session.scalars(
-        select(ArenaRun)
-        .where(ArenaRun.status == ArenaRunStatus.SCHEDULED.value)
-        .order_by(ArenaRun.id)
-    ).all():
+    for run in attempts(ArenaRunStatus.SCHEDULED.value):
         tournament = session.get(ArenaTournament, run.tournament_id)
         slot = session.get(ArenaTrackSlot, run.track_slot_id)
         enrollment = session.get(ArenaEnrollment, run.enrollment_id)

@@ -62,8 +62,11 @@ export default {
       close: '关闭报名',
       archive: '归档',
       pauseConfirm: '确认暂停 "{name}"？恢复前将不再启动新任务。',
-      closeConfirm: '确认关闭 "{name}" 的报名入口？',
-      archiveConfirm: '确认归档 "{name}"？归档后榜单将永久冻结。',
+      closeConfirm: '关闭“{name}”的报名入口并暂停派发排队任务？运行中的任务会继续，重新开启赛事后恢复派发。',
+      archiveConfirm: '归档“{name}”将取消排队任务、关闭 Hub 回流审批并永久冻结榜单。归档后无法重新开启，确认继续？',
+      archivePending: '尚有任务在运行或等待结果。请等待收尾或停止任务，再尝试归档。',
+      archiveRetry: '任务已全部结束，现在可以归档赛事。',
+      frozen: '赛事已归档，榜单、报名和赛道设置均已冻结。',
     },
     scoring: {
       changes: {
@@ -266,6 +269,7 @@ export default {
     },
     runs: {
       actionFailed: '操作失败',
+      finishing: '任务已结束或正在收尾，结果会在下一轮调度后显示。',
       openWorkspace: '打开 Workspace',
       handoffPending: '待审批回流 Hub',
       handoffSubmitted: '已回流 Baseline Hub',

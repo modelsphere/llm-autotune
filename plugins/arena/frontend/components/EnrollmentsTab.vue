@@ -252,7 +252,7 @@ defineExpose({ reload: load })
           <el-button v-if="canManage(row)" size="small" @click="download(row)">
             {{ t('arena.agents.exportInstance') }}
           </el-button>
-          <template v-if="canManage(row) && row.status === 'active'">
+          <template v-if="tournament.status !== 'archived' && canManage(row) && row.status === 'active'">
             <el-button size="small" @click="actEnrollment(row, 'archive')">
               {{ t('arena.enrollments.archive') }}
             </el-button>

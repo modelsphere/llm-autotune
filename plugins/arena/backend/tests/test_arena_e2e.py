@@ -699,6 +699,23 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
         sup.tick()
     stop2 = await c.post(f"/api/v1/workspaces/{ws_id}/stop", headers=ws_hdr)
     assert stop2.status_code == 202
+    tour = "/api/v1/arena/tournaments/spring-2026"
+    enrollment = f"{enroll_url}/{enr_r.json()['id']}"
+    if dual:
+        # Core is stopping, then stopped with a verified measurement. The Arena
+        # run still says running until the *following* supervisor tick.
+        for expected in ("stopping", "stopped"):
+            if expected == "stopped":
+                sup.tick()
+            with stack["factory"]() as s:
+                assert s.get(Workspace, ws_id).status == expected
+                assert s.get(ArenaRun, run_id).status == "running"
+            cancel = await c.post(f"{tour}/runs/{run_id}/cancel", headers=alice)
+            assert cancel.status_code == 409 and cancel.json()["error"]["code"] == "run_finishing"
+            archive = await c.post(tour + "/archive", headers=admin)
+            assert archive.status_code == 409
+            assert archive.json()["error"]["code"] == "archive_pending"
+        assert (await c.post(enrollment + "/withdraw", headers=alice)).is_success
     for _ in range(4):
         sup.tick()
 
@@ -806,13 +823,12 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
 
     # Withdrawal retains a proven score, but cannot start a retry or reopen a receipt.
     if dual:
-        withdrawn = await c.post(f"{enroll_url}/{enr_r.json()['id']}/withdraw", headers=alice)
-        assert withdrawn.status_code == 200
         assert (await c.post(attempts + "/retry", headers=admin)).status_code == 409
         assert (await c.post(attempts + "/approve-handoff", headers=admin)).status_code == 409
 
     board = (await c.get("/api/v1/arena/tournaments/spring-2026/leaderboard", headers=alice)).json()
     assert board["rows"][0]["agent"] == "alice-opt@1.0"
+    assert board["rows"][0]["status"] == ("withdrawn" if dual else "active")
     assert board["rows"][0]["rank"] == 1
     assert pytest.approx(board["rows"][0]["score"], abs=1e-4) == 1.2
 
@@ -822,6 +838,95 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
 
     conv = (await c.get("/api/v1/arena/tournaments/spring-2026/convergence", headers=alice)).json()
     assert len(conv["series"]["alice-opt@1.0"]) == 1
+
+    archived = await c.post(tour + "/archive", headers=admin)
+    assert archived.is_success and archived.json()["status"] == "archived"
+    for path, headers in [
+        (enrollment + "/withdraw", alice), (enrollment + "/archive", alice),
+        (enrollment + "/reinstate", alice), (enrollment + "/backfill", alice),
+        (attempts + "/retry", admin), (attempts + "/cancel", admin),
+        (attempts + "/approve-handoff", admin),
+    ]:
+        refusal = await c.post(path, headers=headers)
+        assert refusal.status_code == 409
+        assert refusal.json()["error"]["code"] == "tournament_archived"
+    assert (await c.get(export_url, headers=alice)).is_success
+    with stack["factory"].begin() as s:
+        tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+        tr.quality_floors = {"gpqa": 0.90}
+    sup.tick()
+    for path, expected in (("leaderboard", board), ("convergence", conv), ("matrix", matrix)):
+        assert (await c.get(tour + "/" + path, headers=alice)).json() == expected
+
+
+async def test_archive_cancels_only_unstarted_work_and_freezes_configuration(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    base = "/api/v1/arena/tournaments"
+    tour = base + "/final"
+    slot = tour + "/tracks/qwen-h100"
+    assert (await c.post(base, json={"slug": "final", "name": "Final"},
+                        headers=admin)).is_success
+    assert (await c.post(tour + "/tracks", headers=admin,
+                        json={"track_slug": "qwen-h100"})).is_success
+    assert (await c.post(tour + "/tracks", headers=admin, json={
+        "track_slug": "qwen-fresh", "allow_uninitialized": True,
+    })).is_success
+    assert (await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "1"))).is_success
+    with stack["factory"].begin() as s:
+        s.add(ArenaAgentCheck(agent_kind="demo", agent_version="1", status="passed"))
+    assert (await c.post(tour + "/open", headers=admin)).is_success
+    entrant = {"agent_kind": "demo", "agent_version": "1"}
+    enr = await c.post(tour + "/enrollments", headers=alice, json=entrant)
+    assert enr.json()["scheduled_runs"] == 1
+    assert (await c.post(tour + "/close", headers=admin)).is_success
+    assert (await c.post(tour + "/open", headers=admin)).is_success
+    plan = (await c.post(tour + "/scoring/preview", headers=admin, json={})).json()
+    response = await c.post(tour + "/archive", headers=admin)
+    assert response.is_success and response.json()["status"] == "archived"
+    assert {slot["track_slug"]: slot["status"] for slot in response.json()["tracks"]} == {
+        "qwen-h100": "active", "qwen-fresh": "retired",
+    }
+    for method, path, data in [
+        ("POST", "/open", {}), ("POST", "/pause", {}), ("POST", "/close", {}),
+        ("POST", "/enrollments", entrant), ("PATCH", "", {"budget": {"llm_tokens": 1}}),
+        ("POST", "/scoring/apply", {"preview_id": plan["preview_id"]}),
+        ("POST", "/tracks", {"create_track": {}}),
+        ("POST", "/tracks", {"track_slug": "qwen-h100"}),
+        ("PATCH", "/tracks/qwen-h100", {"status": "paused"}),
+        ("POST", "/tracks/qwen-h100/sync?dry_run=false", {}),
+        ("POST", "/tracks/qwen-h100/edit-track?dry_run=false", {}),
+    ]:
+        refusal = await c.request(method, tour + path, headers=admin, json=data)
+        assert refusal.status_code == 409, (path, refusal.text)
+        assert refusal.json()["error"]["code"] == "tournament_archived"
+    assert (await c.post(slot + "/sync", headers=admin)).is_success
+    stack["sup"].tick()
+    runs = (await c.get(tour + "/runs", headers=alice)).json()["items"]
+    assert len(runs) == 1 and runs[0]["status"] == "cancelled"
+    assert not runs[0]["workspace_id"] and runs[0]["finished_at"]
+    assert (await c.get(tour, headers=admin)).json() == response.json()
+
+
+async def test_archive_serializes_with_last_enrollment(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    base = "/api/v1/arena/tournaments"
+    tour = base + "/last"
+    assert (await c.post(base, json={"slug": "last", "name": "Last"}, headers=admin)).is_success
+    assert (await c.post(tour + "/open", headers=admin)).is_success
+    assert (await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "1"))).is_success
+    with stack["factory"].begin() as s:
+        s.add(ArenaAgentCheck(agent_kind="demo", agent_version="1", status="passed"))
+    archived, enrollment = await asyncio.gather(
+        c.post(tour + "/archive", headers=admin),
+        c.post(tour + "/enrollments", headers=alice,
+               json={"agent_kind": "demo", "agent_version": "1"}),
+    )
+    assert archived.is_success
+    assert enrollment.status_code in (201, 409)
+    # Either the last entrant was already included or the frozen event refused it.
+    count = int(enrollment.status_code == 201)
+    assert archived.json()["enrollment_count"] == count
+    assert (await c.get(tour, headers=admin)).json()["enrollment_count"] == count
 
 
 @pytest.mark.asyncio

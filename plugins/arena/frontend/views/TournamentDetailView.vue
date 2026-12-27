@@ -12,14 +12,13 @@ import {
   useI18n,
   type LlmEndpoint,
 } from '@/plugins/api'
-import type { ArenaPool } from '../types'
 
-import { arenaApi } from '../api'
+import { arenaApi, arenaErrorCode } from '../api'
 import EnrollmentsTab from '../components/EnrollmentsTab.vue'
 import LeaderboardTab from '../components/LeaderboardTab.vue'
 import TournamentSettingsTab from '../components/TournamentSettingsTab.vue'
 import TracksSyncTab from '../components/TracksSyncTab.vue'
-import type { ArenaTournament, HubTrackSummary, RegisteredAgent } from '../types'
+import type { ArenaPool, ArenaRun, ArenaTournament, HubTrackSummary, RegisteredAgent } from '../types'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -51,7 +50,9 @@ const pools = ref<ArenaPool[]>([])
 const agents = ref<RegisteredAgent[]>([])
 const endpoints = ref<LlmEndpoint[]>([])
 
-const boardRef = ref<{ reload: () => void } | null>(null)
+const boardRef = ref<InstanceType<typeof LeaderboardTab> | null>(null)
+const archiveBlocks = ref<ArenaRun[]>([])
+const editable = computed(() => isAdmin.value && tournament.value?.status !== 'archived')
 const enrollRef = ref<{ reload: () => void } | null>(null)
 
 let requestId = 0
@@ -86,6 +87,7 @@ async function load() {
 
 watch(slug, () => {
   tournament.value = null
+  archiveBlocks.value = []
   loadError.value = ''
   void load()
 }, { immediate: true })
@@ -99,6 +101,22 @@ async function refreshAll() {
 function onSettingsSaved(updated: ArenaTournament) {
   tournament.value = updated
   boardRef.value?.reload()
+}
+
+async function reviewPending(slugAtRequest: string) {
+  // A previous track revision can still be finishing outside the current board.
+  const rows = await arenaApi.listRuns(slugAtRequest, { status: 'running' }).catch(() => null)
+  if (slug.value !== slugAtRequest || !editable.value) return
+  archiveBlocks.value = rows ?? []
+  if (!rows) ElMessage.warning(t('arena.tournament.archivePending'))
+  else if (!rows.length) ElMessage.info(t('arena.tournament.archiveRetry'))
+  boardRef.value?.reload()
+}
+
+async function cancelPending(run: ArenaRun) {
+  const current = slug.value
+  await boardRef.value?.cancelRun(run)
+  if (slug.value === current) await reviewPending(current)
 }
 
 async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
@@ -123,9 +141,14 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
     const updated = await arenaApi.transitionTournament(current, action)
     if (slug.value !== current) return
     tournament.value = updated
+    archiveBlocks.value = []
+    boardRef.value?.reload()
     ElMessage.success(t('arena.tournament.statusUpdated'))
   } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.tournament.actionFailed')))
+    if (slug.value !== current) return
+    if (arenaErrorCode(error) === 'archive_pending') await reviewPending(current)
+    else if (arenaErrorCode(error) === 'tournament_archived') await refreshAll()
+    else ElMessage.error(apiErrorText(error, t('arena.tournament.actionFailed')))
   } finally {
     acting.value = false
   }
@@ -156,9 +179,9 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
           <p v-if="tournament.description" class="desc">{{ tournament.description }}</p>
         </div>
 
-        <div v-if="isAdmin" class="actions">
+        <div v-if="editable" class="actions">
           <el-button
-            v-if="['draft', 'paused'].includes(tournament.status)"
+            v-if="['draft', 'paused', 'closed'].includes(tournament.status)"
             type="success"
             size="small"
             :loading="acting"
@@ -184,7 +207,6 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             {{ t('arena.tournament.close') }}
           </el-button>
           <el-button
-            v-if="tournament.status !== 'archived'"
             type="danger"
             plain
             size="small"
@@ -196,13 +218,27 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
         </div>
       </div>
 
+      <el-alert v-if="tournament.status === 'archived'" type="info" :closable="false"
+        :title="t('arena.tournament.frozen')" />
+      <el-alert v-else-if="editable && archiveBlocks.length" type="warning"
+        :title="t('arena.tournament.archivePending')" @close="archiveBlocks = []">
+        <div v-for="run in archiveBlocks" :key="run.id" class="pending-run">
+          {{ run.agent }} · {{ run.track_slug }} · {{ run.pinned_revision_id?.slice(0, 8) }}
+          <RouterLink v-if="run.workspace_id" :to="`/workspaces/${run.workspace_id}`">
+            {{ t('arena.runs.openWorkspace') }}
+          </RouterLink>
+          <el-button size="small" plain type="danger" @click="cancelPending(run)">
+            {{ t('arena.runs.cancel') }}
+          </el-button>
+        </div>
+      </el-alert>
       <el-tabs v-model="activeTab" class="main-tabs">
         <el-tab-pane :label="t('arena.tabs.leaderboard')" name="leaderboard">
           <LeaderboardTab
             ref="boardRef"
             :tournament="tournament"
             :agents="agents"
-            :is-admin="isAdmin"
+            :is-admin="editable"
             :visible="activeTab === 'leaderboard'"
           />
         </el-tab-pane>
@@ -212,7 +248,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             :tournament="tournament"
             :hub-tracks="hubTracks"
             :pools="pools"
-            :is-admin="isAdmin"
+            :is-admin="editable"
             @changed="refreshAll"
           />
         </el-tab-pane>
@@ -273,6 +309,13 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
 .actions {
   display: flex;
   gap: 8px;
+}
+.pending-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 6px 0;
 }
 .main-tabs {
   margin-top: 4px;
