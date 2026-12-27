@@ -2,27 +2,24 @@
 
 # Runs and failures
 
-A **run** is one attempt at one candidate: the engine started with that
-config, health-checked, benchmarked and stopped. **Runs** in the top menu
-lists every run of every campaign, newest first. Filter it by status
-(*running* is every live state), campaign or owner. Click a row to open the
-run's details on its campaign's page.
+A **run** is one execution attempt. A job can have multiple runs after
+an infrastructure retry. **Runs** lists recent attempts, newest first.
+Select a row to inspect its status, configuration, results and logs.
+For a job, the displayed actor can be an agent or a service key.
 
-![The Runs page](images/runs-page.png)
+### Stopping work
 
-| column | means |
-|---|---|
-| **Campaign** | the campaign it belongs to |
-| **Status** | where it is in its life (below) |
-| **Failure** | for a failed run, what kind of failure (below) |
-| **Owner** | who owns its campaign |
-| **Container** | the name of its container or Kubernetes workload |
-| **Started**, **Took** | when it started, and how long it took |
+Check the job or campaign and the run ID in the confirmation dialog.
+Stopping a job's run cancels the **whole job**. The worker tears down the
+engine on its next tick. A Workspace may retain its allocation for further
+jobs. For a legacy campaign, stopping a run ends that attempt. Stopping the
+campaign can queue interrupted configurations again.
 
-**Stop** on a live run ends that run: on the worker's next tick its engine is
-removed and its GPUs released. The config is not tried again unless **Re-run
-failed configs** is pressed on the campaign. (**Stop** on the campaign differs:
-the configs it interrupts are queued again.)
+The owner or an administrator can stop an active attempt. A pending stop,
+a completed attempt or a managed evaluation disables **Stop**. Use the
+originating plugin for plugin jobs. Administrators can handle older jobs
+without a recorded owner. If your permissions change while this page is
+open, refresh the list before retrying.
 
 ## A run's life
 
@@ -31,7 +28,7 @@ the configs it interrupts are queued again.)
 | **pending** | placed, and waiting to start: for free GPUs, the cluster's node port or its image ([Waiting in line](running-campaigns.md#waiting-in-line)) |
 | **launching** | starting the engine: on Kubernetes, creating the pod and pulling the image |
 | **waiting ready** | the engine is loading the model; the platform waits until it answers |
-| **health check** | a short check that it answers requests correctly |
+| **health check** | the service answers a probe, warms up and runs any configured sanity questions. Reasoning models can spend several minutes here |
 | **benching** | LLMBench is sending the workload |
 | **serving** | (policy campaigns) the engine is up and held for the policy to use |
 | **succeeded** | measured; its score is on the leaderboard |

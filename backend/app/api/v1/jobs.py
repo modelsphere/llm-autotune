@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError
 from app.control.orchestrator import jobs as job_book
-from app.core.auth import Principal, get_principal
+from app.core.auth import Principal, get_principal, job_stop_denial
 from app.db.base import get_async_session
 from app.db.models import (
     ConfigRecord,
@@ -286,9 +286,15 @@ async def create_job(
     def _again(session: Session) -> Job | None:
         if not idempotency_key:
             return None
-        return session.scalars(select(Job).where(
+        match = select(Job).where(
+            Job.origin_kind == "api", Job.workspace_id.is_(None),
             Job.idempotency_key == idempotency_key, Job.created_by == principal.actor,
-        )).first()
+        )
+        existing = session.scalar(match.where(Job.submitted_by_id == principal.user.id))
+        if existing is None and session.scalar(match.where(Job.submitted_by_id.is_(None))):
+            raise ApiError(409, "state_conflict",
+                           "a previous submission has no verified owner; check it before retrying")
+        return existing
 
     again = await db.run_sync(_again)
     if again is not None:
@@ -305,7 +311,7 @@ async def create_job(
                 model_path=str(body.get("model_path") or ""),
                 share_machine=bool(body.get("share_machine", False)), max_minutes=minutes,
                 origin_kind="api", actor=principal.actor, annotations=annotations,
-                idempotency_key=idempotency_key,
+                idempotency_key=idempotency_key, submitted_by_id=principal.user.id,
             )
         except job_book.JobRefused as exc:
             raise ApiError(422, "invalid", str(exc)) from exc
@@ -408,17 +414,14 @@ async def cancel_job(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
-    from app.core.auth import managed_evaluation
-
     # An agent cancels only its own workspace's jobs, as it reads only those.
     await _job(db, job_id, principal)
 
     def _cancel(session: Session) -> None:
         job = session.get(Job, job_id)
-        if job.workspace_id and not principal.is_agent:
-            ws = session.get(Workspace, job.workspace_id)
-            if ws and managed_evaluation(ws):
-                raise ApiError(403, "forbidden", "managed evaluation is hands-off")
+        ws = session.get(Workspace, job.workspace_id) if job.workspace_id is not None else None
+        if reason := job_stop_denial(principal.user, job, ws):
+            raise ApiError(403, "forbidden", reason)
         job_book.cancel_job(session, job, actor=principal.actor)
 
     await db.run_sync(_cancel)

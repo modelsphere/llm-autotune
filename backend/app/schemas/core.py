@@ -358,8 +358,9 @@ class RunOut(BaseModel):
     waiting_reason: str = ""
     # The k8s node the run's pod landed on, once it did.
     node: str = ""
-    # The campaign's name and its owner's username. Filled by the runs list,
-    # which shows runs from every campaign; empty elsewhere.
+    # True only for a live run the caller may stop, without a pending stop.
+    can_stop: bool = False
+    # The campaign and owner, or the job's audit actor. Display only.
     campaign_name: str = ""
     owner_name: str = ""
 

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import apikeys
 from app.core.config import get_settings
 from app.db.base import get_async_session
-from app.db.models import ApiKey, User, UserRole, Workspace
+from app.db.models import ApiKey, Job, User, UserRole, Workspace
 from app.db.models import PolicySession as PolicySessionModel
 
 _audit = logging.getLogger("autotune.managed_access")
@@ -174,6 +174,23 @@ def contestant_access(endpoint):
 
 def managed_evaluation(ws: Workspace) -> bool:
     return bool(ws.isolated and ws.hands_off and (ws.agent or {}).get("hosting") == "hosted")
+
+
+def owner_or_admin(user: User, owner_id: int | None) -> bool:
+    return user.role == UserRole.ADMIN.value or (owner_id is not None and user.id == owner_id)
+
+
+def job_stop_denial(user: User, job: Job, ws: Workspace | None) -> str | None:
+    """Run stops and job cancellations both stop the job. Apply one policy."""
+    if job.workspace_id is not None:
+        if ws is None or ws.id != job.workspace_id or managed_evaluation(ws):
+            return "managed evaluation is hands-off"
+        owner_id = ws.owner_id
+    else:
+        owner_id = job.submitted_by_id
+    if not owner_or_admin(user, owner_id):
+        return "only the owner or an administrator can stop this job"
+    return None
 
 
 _W = "/api/v1/workspaces/{workspace_id}"

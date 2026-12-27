@@ -1,5 +1,19 @@
 # Upgrading
 
+## Run and job controls
+
+Core revision 059 records the submitting account for new one-off API jobs.
+Run stops and job cancellations check the account behind a browser session
+or API key. A Workspace job uses its Workspace owner. Managed evaluations
+stay hands-off for operators as well as participants.
+
+Historical one-off jobs have only an audit label. For a live legacy job,
+ask an administrator to cancel it. Use the originating plugin for plugin
+jobs. A retry with the same label and idempotency key as an unowned API
+job returns HTTP 409. Check the original job before submitting more work.
+Downgrading past 059 removes the recorded account identifiers. Re-upgrading
+leaves those jobs under administrator control.
+
 ## One-time migration for legacy resources and Hub tracks
 
 **Plan a maintenance window** if the AutoTune database still has `machines`

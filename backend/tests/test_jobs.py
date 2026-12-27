@@ -18,6 +18,7 @@ from app.db.base import Base
 from app.db.models import (
     Allocation,
     AllocationStatus,
+    ApiKey,
     ConfigRecord,
     Event,
     Job,
@@ -29,6 +30,7 @@ from app.db.models import (
     Run,
     RunStatus,
     User,
+    Workspace,
 )
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
@@ -464,3 +466,109 @@ async def test_the_runs_list_shows_job_runs_with_who_asked(http):
     assert rows[0]["owner_name"] == "alice" and rows[0]["job_id"] == job_id
     only = (await client.get("/api/runs", params={"job_id": job_id})).json()
     assert [r["id"] for r in only] == [78]
+
+
+@pytest.mark.parametrize("scope", ["standalone", "workspace", "managed", "legacy", "plugin"])
+async def test_run_stop_and_job_cancel_apply_the_same_authority(http, scope):
+    client, factory, config_id = http
+    async with factory() as session:
+        alice = User(id=2, username="alice", password_hash="x", role="user")
+        bob = User(id=3, username="bob", password_hash="x", role="user")
+        session.add_all([alice, bob])
+        await session.commit()
+        owner = {"Authorization": f"Bearer {create_token(alice)}"}
+        other = {"Authorization": f"Bearer {create_token(bob)}"}
+    body = {"config": str(config_id), "benchmark": "track-bench", "nodes": ["node-1"],
+            "annotations": {"owner_id": 3}}
+    made = await client.post("/api/v1/jobs", json=body, headers=owner)
+    assert made.status_code == 202, made.text
+    jid = int(made.json()["id"])
+    async with factory() as session:
+        job = await session.get(Job, jid)
+        if scope in {"workspace", "managed"}:
+            hosted = scope == "managed"
+            session.add(Workspace(id=10, owner_id=2, isolated=hosted, hands_off=hosted,
+                                  agent={"hosting": "hosted"}))
+            job.workspace_id = 10
+            job.created_by = "agent:workspace-10"
+        elif scope in {"legacy", "plugin"}:
+            job.submitted_by_id = None
+            job.origin_kind = "api" if scope == "legacy" else "hub_entry"
+        else:
+            # Audit labels and arbitrary annotations grant no authority.
+            job.created_by = "bob"
+        session.add(Run(id=9, job_id=jid, status=RunStatus.BENCHING.value))
+        await session.commit()
+
+    async def check_views(headers, allowed):
+        listing = await client.get("/api/runs", headers=headers)
+        detail = await client.get("/api/runs/9", headers=headers)
+        assert listing.json()[0]["can_stop"] is allowed
+        assert detail.json()["can_stop"] is allowed
+
+    path = f"/api/v1/jobs/{jid}/cancel"
+    stop = "/api/runs/9/stop"
+    # Check the writes independently of the UI.
+    assert (await client.post(stop, headers=other)).status_code == 403
+    assert (await client.post(path, headers=other)).status_code == 403
+    await check_views(other, False)
+    can_own = scope in {"standalone", "workspace"}
+    await check_views(owner, can_own)
+    await check_views({}, scope != "managed")
+    if not can_own:
+        assert (await client.post(stop, headers=owner)).status_code == 403
+        assert (await client.post(path, headers=owner)).status_code == 403
+    if scope == "managed":
+        assert (await client.post(stop)).status_code == 403
+        assert (await client.post(path)).status_code == 403
+    async with factory() as session:
+        assert not (await session.get(Job, jid)).cancel_requested_at
+        assert not await session.scalar(select(Event).where(Event.kind == "stop_requested"))
+    if scope != "managed":
+        headers = owner if can_own else {}
+        assert (await client.post(stop, headers=headers)).status_code == 200
+        await check_views(headers, False)
+        # A retry of a pending request must not queue another stop.
+        assert (await client.post(stop, headers=headers)).status_code == 200
+        async with factory() as session:
+            events = await session.scalars(select(Event).where(Event.kind == "stop_requested"))
+            assert len(events.all()) == 1
+        assert (await client.post(path, headers=headers)).status_code == 202
+
+
+async def test_key_names_are_audit_labels_not_submitter_ids(http):
+    from app.core import apikeys
+
+    client, factory, config_id = http
+    headers = []
+    async with factory() as session:
+        for uid in (2, 3):
+            user = User(id=uid, username=f"u{uid}", password_hash="x", role="user")
+            plaintext, prefix, digest = apikeys.mint()
+            session.add(user)
+            session.add(ApiKey(name="runner", prefix=prefix, key_hash=digest, owner_id=uid))
+            headers.append({"X-API-Key": plaintext, "Idempotency-Key": "shared"})
+        await session.commit()
+    body = {"config": str(config_id), "benchmark": "track-bench", "nodes": ["node-1"]}
+
+    async def submit(index):
+        made = await client.post("/api/v1/jobs", json=body, headers=headers[index])
+        assert made.status_code == 202, made.text
+        return made.json()["id"]
+
+    first = await submit(0)
+    second = await submit(1)
+    assert first != second
+    assert await submit(0) == first
+    cancel = f"/api/v1/jobs/{first}/cancel"
+    assert (await client.post(cancel, headers=headers[1])).status_code == 403
+    assert (await client.post(cancel, headers=headers[0])).status_code == 202
+
+    async with factory() as session:
+        old = await session.get(Job, int(first))
+        old.submitted_by_id = None
+        await session.commit()
+    # A retry from before migration cannot silently create another paid job.
+    reply = await client.post("/api/v1/jobs", json=body, headers=headers[0])
+    assert reply.status_code == 409
+    assert await submit(1) == second

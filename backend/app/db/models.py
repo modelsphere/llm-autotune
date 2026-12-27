@@ -1985,6 +1985,12 @@ class Job(Base):
     origin_kind: Mapped[str] = mapped_column(String(32), default="", server_default="")
     origin_ref: Mapped[str] = mapped_column(String(255), default="", server_default="")
     created_by: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    # Stable authority for one-off API submissions. Audit labels (including
+    # key names) are not unique. Workspace jobs use their workspace's owner.
+    submitted_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", name="fk_jobs_submitted_by_id_users", ondelete="SET NULL"),
+        nullable=True,
+    )
     annotations: Mapped[dict] = mapped_column(JsonCol, default=dict)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     cancel_requested_at: Mapped[datetime | None] = mapped_column(
