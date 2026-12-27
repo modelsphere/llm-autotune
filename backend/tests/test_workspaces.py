@@ -182,6 +182,10 @@ async def test_summary_can_rank_qualified_means_without_gain(
     assert summary["best"]["config"] == configs[winner]
     assert summary["best"]["gain"] is None
     assert not summary["best_declared"]
+    report = (await http.get(f"{path}/report")).text
+    assert "gain unavailable" in report
+    table = report.split("## Configs measured")[1].splitlines()
+    assert table[4].startswith(f"| {configs[winner]} |")
 
     # Explicit choice still takes precedence over the automatic leader.
     picked = rows[2 if winner == 1 else 1]
@@ -210,8 +214,24 @@ async def test_summary_never_compares_means_across_datasets_or_benchmarks(stack,
     assert best["config"] == configs[1] and best["mean"] == 12
     rows.pop(1)  # With no start and incompatible measurements, no overall leader.
     assert (await http.get(path)).json()["best"] is None
+    report_path = f"/workspaces/{ws['id']}/report"
+    report = (await http.get(report_path)).text
+    assert "different benchmarks" in report
+    assert "| validation | B |" in report and "| other | A |" in report
     rows.pop(0)
     assert (await http.get(path)).json()["best"]["mean"] == 12
+
+    rows[:] = [row(0, 100), row(1, 90)]
+    rows[0]["objective"]["gain"] = 0
+    rows[1]["objective"]["gain"] = -0.1
+    report = (await http.get(report_path)).text
+    assert report.index("+0.0% |") < report.index("-10.0% |")
+
+    for r in rows:
+        r["feasible"] = False
+    report = (await http.get(report_path)).text
+    assert "No configuration qualified" in report
+    assert "Nothing was measured" not in report
 
 
 async def test_the_main_flow_end_to_end(stack, monkeypatch):
