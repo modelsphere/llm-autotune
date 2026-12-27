@@ -3,9 +3,10 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Run } from '../api/client'
 import ListFilters from '../components/ListFilters.vue'
+import JobSummary from '../components/JobSummary.vue'
 import RunDrawer from '../components/RunDrawer.vue'
 import { useI18n } from '../i18n'
-import { useRunList } from '../utils/runList'
+import { useJobDetail, useRunList } from '../utils/runList'
 import { useQueryFilters } from '../utils/queryFilters'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { WAITING, WAITING_HINTS } from '../utils/waiting'
@@ -30,9 +31,6 @@ const scope = computed(() => [
   ...(selected.value.job ?? []).map(id => t('runs.job', { id })),
   ...(selected.value.campaign ?? []).map(id => t('runs.campaignN', { id })),
 ].join(' · '))
-function showJob(id: number) {
-  selected.value = { ...selected.value, job: [String(id)], campaign: [] }
-}
 function clearScope() {
   selected.value = { ...selected.value, job: [], campaign: [] }
 }
@@ -45,6 +43,11 @@ const filter = computed(() => {
   return params
 })
 const { runs, error, loading, load, canStop, stopping, stopRun } = useRunList(filter, true)
+const { job, error: jobError, load: loadJob } = useJobDetail(filter)
+function refresh() {
+  void load()
+  void loadJob()
+}
 
 // -- one run, in a drawer; ?run=<id> opens it, so a run can be linked to -----
 const openId = computed(() => {
@@ -100,8 +103,14 @@ function waitingHint(run: Run): string {
     <div class="filters-row">
       <el-tag v-if="scope" closable class="scope" @close="clearScope">{{ scope }}</el-tag>
       <ListFilters v-model="statusFilter" :fields="filterFields" class="grow" />
-      <el-button :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+      <el-button :loading="loading" @click="refresh">{{ t('common.refresh') }}</el-button>
     </div>
+    <el-alert v-if="jobError" class="job-context" :closable="false" type="warning"
+      :title="t('runs.jobLoadFailed')">
+      <span v-if="jobError !== t('runs.jobLoadFailed')">{{ jobError }}</span>
+      <el-button link type="primary" @click="loadJob">{{ t('common.retry') }}</el-button>
+    </el-alert>
+    <JobSummary v-else-if="job" :job="job" />
     <el-alert v-if="error" :closable="false" type="error" :title="error">
       <el-button size="small" :loading="loading" @click="load">{{ t('common.retry') }}</el-button>
     </el-alert>
@@ -110,8 +119,9 @@ function waitingHint(run: Run): string {
       <el-table-column prop="id" :label="t('common.id')" width="70" />
       <el-table-column :label="t('runs.of')" min-width="200">
         <template #default="{ row }">
-          <a v-if="row.job_id" href="#" class="nav-link" :title="t('runs.onlyThisJob')"
-            @click.stop.prevent="showJob(row.job_id)">{{ t('runs.job', { id: row.job_id }) }}</a>
+          <router-link v-if="row.job_id" class="nav-link" :title="t('runs.onlyThisJob')"
+            :to="{ path: '/runs', query: { ...route.query, job: row.job_id, campaign: undefined, run: undefined } }"
+            @click.stop>{{ t('runs.job', { id: row.job_id }) }}</router-link>
           <span v-else class="muted">{{ row.campaign_name || '—' }}</span>
         </template>
       </el-table-column>
@@ -157,7 +167,8 @@ function waitingHint(run: Run): string {
         </template>
       </el-table-column>
       <template #empty>
-        <span class="muted">{{ loading ? t('common.loading') : t('runs.noneMatch') }}</span>
+        <span class="muted">{{ loading ? t('common.loading') :
+          job?.runs?.length === 0 ? t('runs.noAttempts') : t('runs.noneMatch') }}</span>
       </template>
     </el-table>
     <el-pagination v-if="runs.length > PAGE" v-model:current-page="page" :page-size="PAGE"

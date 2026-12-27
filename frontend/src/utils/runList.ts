@@ -1,10 +1,70 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { onBeforeUnmount, onMounted, ref, watch, type ComputedRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type ComputedRef } from 'vue'
 import { api, type Run } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from './apiError'
 import { usePoll } from './poll'
 import { isLive } from './status'
+import type { WorkspaceJob } from './workspace'
+
+export interface JobDetail extends WorkspaceJob {
+  benchmark: string
+  workspace: string | null
+  pool?: string | null
+  nodes?: string[]
+  nodes_count: number
+  cards?: number | null
+  measurements?: {
+    id: string
+    module: string
+    partial: boolean
+    metrics: Record<string, number>
+  }[]
+}
+
+/** A queued job may have no runs or only failed attempts. Its own state
+ *  and measurements are authoritative, independent of the run status filter. */
+export function useJobDetail(filter: ComputedRef<URLSearchParams>) {
+  const { t } = useI18n()
+  const id = computed(() => {
+    const ids = filter.value.getAll('job_id')
+    if (ids.length === 1 && !filter.value.has('campaign_id') && /^[1-9]\d*$/.test(ids[0])) return ids[0]
+  })
+  const job = shallowRef<JobDetail>()
+  const error = ref('')
+  let current: AbortController | undefined
+  onBeforeUnmount(() => current?.abort())
+  async function load() {
+    current?.abort()
+    current = undefined
+    if (!id.value) return
+    const request = new AbortController()
+    current = request
+    try {
+      const { data } = await api.get<JobDetail>(`/v1/jobs/${id.value}`, { signal: request.signal })
+      if (request.signal.aborted) return
+      job.value = data
+      error.value = ''
+    } catch (e) {
+      if (request.signal.aborted) return
+      job.value = undefined
+      error.value = apiErrorText(e, t('runs.jobLoadFailed'))
+    } finally {
+      if (current === request) current = undefined
+    }
+  }
+  const poll = usePoll(() => {
+    if (!current && !['done', 'cancelled', 'failed'].includes(job.value?.status ?? '')) return load()
+  }, 10_000)
+  watch(id, value => {
+    job.value = undefined
+    error.value = ''
+    if (value) poll.start()
+    else poll.stop()
+    void load()
+  }, { immediate: true })
+  return { job, error, load }
+}
 
 /** Both the runs page and an embedded job list must invalidate the old
  *  selection before exposing actions on the new one. */

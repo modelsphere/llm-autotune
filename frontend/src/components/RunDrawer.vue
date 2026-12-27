@@ -202,17 +202,19 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
           <span v-if="run.failure_class" class="mono muted"> · {{ failureLabel(run.failure_class) }}</span>
         </div>
         <div v-if="run.job_id"><span class="muted">{{ t('runs.of') }}</span>
-          {{ t('runs.job', { id: run.job_id }) }}</div>
+          <router-link :to="{ path: '/runs', query: { job: run.job_id } }">
+            {{ t('runs.job', { id: run.job_id }) }}
+          </router-link></div>
         <div v-else-if="run.campaign_id"><span class="muted">{{ t('runs.of') }}</span>
           {{ run.campaign_name || t('runs.campaignN', { id: run.campaign_id }) }}</div>
         <div v-if="run.endpoint_url"><span class="muted">{{ t('runs.endpoint') }}</span>
           <span class="mono">{{ run.endpoint_url }}</span></div>
         <div v-if="run.container_name"><span class="muted">{{ t('runs.container') }}</span>
           <span class="mono">{{ run.container_name }}</span></div>
-        <div v-if="run.node"><span class="muted">{{ t('runs.node') }}</span>
-          <span class="mono">{{ run.node }}</span>
-          <span class="muted"> · {{ t('runs.cards', { n: run.gpu_indices?.length ?? 0 }) }}</span></div>
-        <div v-else-if="run.gpu_indices?.length"><span class="muted">{{ t('runs.gpus') }}</span>
+        <div v-if="run.node || run.node_id"><span class="muted">{{ t('runs.node') }}</span>
+          <span class="mono">{{ run.node || '#' + run.node_id }}</span>
+          <span v-if="run.gpu_indices?.length" class="muted"> · {{ t('runs.cards', { n: run.gpu_indices.length }) }}</span></div>
+        <div v-if="!run.node && run.gpu_indices?.length"><span class="muted">{{ t('runs.gpus') }}</span>
           <span class="mono">{{ run.gpu_indices.join(',') }}</span></div>
         <div><span class="muted">{{ t('runs.started') }}</span>
           <span :title="exactTime(run.started_at)">{{ relativeTime(run.started_at) }}</span>

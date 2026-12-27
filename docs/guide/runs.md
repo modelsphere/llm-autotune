@@ -14,6 +14,48 @@ attempts. **Refresh** updates the current list and its available actions.
 For job attempts, **Config** shows the stored recipe when there is no
 separate set of engine arguments.
 
+## Check one job
+
+To measure a single configuration outside a workspace, open `/api/docs`
+and find `POST /api/v1/jobs`. Supply a saved config ID, a locked benchmark
+and a pool or candidate nodes. Replace the sample values with those on
+your installation.
+
+```json
+{
+  "config": "27",
+  "benchmark": "track-bench",
+  "model_path": "/models/qwen",
+  "pool": "gpu-lab",
+  "nodes": ["box-1", "box-2"],
+  "nodes_count": 1
+}
+```
+
+Provide an `Idempotency-Key` when submitting. If the response is lost, retry
+the same request with the same key. Use a new key for a new measurement.
+For a returned job ID of 42, open `/runs?job=42` or select **Job #42** on
+a run. The summary above the attempts uses `GET /api/v1/jobs/42`.
+
+- **Queued** can appear before any run exists. **Queued for retry** means
+  the platform is already arranging another attempt. Check the job status
+  before submitting again, even if the newest run says **failed**.
+- **Failed** shows the job's reason and message when available. A job can
+  fail before launch, in which case there is no run log. For an engine
+  failure, open the latest attempt and inspect its captured log.
+- **Candidate nodes** restrict where the job can run. Two candidates for
+  a one-node job are alternatives. **GPUs requested in total** is the
+  configuration's total request across all nodes, when recorded. Open a
+  run to check the node and GPU indices recorded for that attempt.
+- Expand **Metrics** for the operating point reported by each module.
+  `output_tpm` is the total output tokens per minute. When present,
+  `output_tpm_per_gpu` already accounts for GPU count. **Partial results**
+  can change before the job finishes. For qualification and final checks
+  on workspace jobs, open the linked [workspace](workspaces.md).
+
+Run status filters narrow the attempts in the table. The summary continues
+to show the job's own status. Use **Refresh** to update both.
+
 ### Stopping work
 
 Check the job or campaign and the run ID in the confirmation dialog.
@@ -38,7 +80,7 @@ open, refresh the list before retrying.
 | **health check** | the service answers a probe, warms up and runs any configured sanity questions. Reasoning models can spend several minutes here |
 | **benching** | LLMBench is sending the workload |
 | **serving** | (policy campaigns) the engine is up and held for the policy to use |
-| **succeeded** | measured; its score is on the leaderboard |
+| **succeeded** | the attempt finished successfully. Check the job or workspace for the measurement outcome |
 | **failed** | something went wrong; **Failure** says what kind |
 | **stopped** | stopped by a user, a lease ending or the window closing |
 
@@ -87,23 +129,17 @@ Open the run's details:
 - **The top line**: its status, the kind of failure, how long it took, its
   GPUs, its endpoint and its LLMBench submission.
 - **The error** gives the platform's explanation.
-- **The score** it was ranked on, whether it held the redlines, and the
-  metrics the objective names. Its swept parameters are below; the full
-  config, the engine command, the launch command and every metric are folded
-  away underneath.
+- **Results** lists the checks and metrics recorded on this attempt.
+  Expand a metric count to inspect the recorded values.
 - **Captured log** has the engine's output, ending where it failed (for an
   active run, the log so far). **Download** saves it. If the engine crashed
-  and restarted, the log from before the restart comes first. A run with no
-  log says why, such as a run stopped before its engine was launched; the
-  campaign's **Logs ▸ Activity** shows what happened to it.
+  and restarted, the log from before the restart comes first.
 
 ![A run's details](images/campaign-run-drawer.png)
 
-A failure on every candidate is rarely caused by the configs; it is usually
-the image, the model path or the machines, and the campaign's
-[pre-flight checks](running-campaigns.md#pre-flight-checks)
-usually identify it. Fix it, then press **Re-run *N* failed configs** on the
-campaign. See also [Troubleshooting](troubleshooting.md).
+If multiple configurations fail, check the image, model path and
+[resource pool](machines.md#check-a-pool-before-tuning) before submitting
+another job. See also [Troubleshooting](troubleshooting.md).
 
 ---
 
