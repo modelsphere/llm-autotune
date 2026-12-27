@@ -5,13 +5,16 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkspaceResults from '../components/WorkspaceResults.vue'
 import WorkspaceJobs from '../components/WorkspaceJobs.vue'
 import WorkspaceConfigDrawer from '../components/WorkspaceConfigDrawer.vue'
+import WorkspaceExternalToken from '../components/WorkspaceExternalToken.vue'
+import { useAuthStore } from '../stores/auth'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
 import {
-  messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
+  canIssueWorkspaceToken, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
+  workspacePlacement, workspaceUsage,
   type WorkspaceEvent, type WorkspaceJob,
 } from '../utils/workspace'
 
@@ -39,6 +42,7 @@ interface MessageItem {
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const { t } = useI18n()
 
 // App keys router-view by path, so late actions stay bound to this workspace.
@@ -397,6 +401,8 @@ onBeforeUnmount(() => currentRead?.abort())
         <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
           {{ [workspace.agent.kind, workspace.agent.version].filter(Boolean).join('@') }} · {{ workspace.agent.hosting }}
         </el-tag>
+        <WorkspaceExternalToken v-if="workspace && canIssueWorkspaceToken(workspace, auth.user?.username)"
+          :workspace-id="workspaceId" />
         <el-tag v-if="workspace?.isolated" size="small" type="warning">
           {{ t('workspaces.isolated') }}
         </el-tag>

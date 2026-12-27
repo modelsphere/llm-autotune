@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
-  messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceRecipe, workspaceUsage,
+  canIssueWorkspaceToken, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
+  workspacePlacement, workspaceRecipe, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -48,6 +49,17 @@ test('only a queued job with visible earlier attempts is identified as a retry',
   assert.equal(jobStatusKey({ status: 'queued', runs: ['17'] }), 'requeued')
   assert.equal(jobStatusKey({ status: 'failed', runs: ['17'] }), 'failed')
   assert.equal(jobStatusKey({ status: 'new_stage', runs: ['17'] }), 'new_stage')
+})
+
+test('only an external workspace owner can manually issue a token before stopping', () => {
+  const ws = { agent: { hosting: 'external' }, owner: 'alice', status: 'running' }
+  assert.equal(canIssueWorkspaceToken(ws, 'alice'), true)
+  assert.equal(canIssueWorkspaceToken(ws, 'admin'), false)
+  assert.equal(canIssueWorkspaceToken({}, undefined), false)
+  for (const patch of [{ agent: { hosting: 'hosted' } }, { status: 'stopped' },
+    { status: 'stopping' }, { isolated: true, hands_off: true }]) {
+    assert.equal(canIssueWorkspaceToken({ ...ws, ...patch }, 'alice'), false)
+  }
 })
 
 test('a pending answer cannot become a steering message when its question closes', () => {

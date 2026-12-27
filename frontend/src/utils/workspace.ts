@@ -80,6 +80,14 @@ export function invalidParam(agent: AgentKind, params: Record<string, Scalar>): 
 
 export interface TrackTarget { track: string; track_id?: number; track_revision?: string }
 
+export function canIssueWorkspaceToken(workspace: {
+  owner?: string; status?: string; agent?: { hosting?: string }; isolated?: boolean; hands_off?: boolean
+}, username?: string) {
+  return !!username && workspace.owner === username && workspace.agent?.hosting === 'external' &&
+    !(workspace.isolated && workspace.hands_off) &&
+    ['draft', 'ready', 'waiting', 'running', 'paused'].includes(workspace.status ?? '')
+}
+
 export interface WorkspaceEvent {
   id: string
   subject?: { type: string; id: string }
