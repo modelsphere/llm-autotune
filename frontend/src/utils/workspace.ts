@@ -116,6 +116,27 @@ interface WorkspaceGrant {
   used?: { llm_tokens?: number; llm_cost_usd?: number }
 }
 
+export interface WorkspaceAllocation {
+  status: 'waiting' | 'held' | 'released'
+  pool_id?: number | null
+  cards?: Record<string, number[]>
+  blockers?: Record<string, string>
+}
+
+export function workspacePlacement(allocation?: WorkspaceAllocation | null) {
+  // The scheduler retains the last card map after release and blockers after
+  // a successful grant. Only the current allocation state tells us which apply.
+  const status = allocation?.status
+  return {
+    status,
+    pool: status === 'held' ? allocation?.pool_id : null,
+    assigned: status === 'held' ? Object.entries(allocation?.cards ?? {}).map(
+      ([node, cards]) => ({ node, count: cards.length }),
+    ) : [],
+    blockers: status === 'waiting' ? Object.entries(allocation?.blockers ?? {}) : [],
+  }
+}
+
 const usd = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', maximumFractionDigits: 8,
 })

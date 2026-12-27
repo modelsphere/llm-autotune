@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, paramDefaults,
-  workspaceEvents, workspaceUsage,
+  workspaceEvents, workspacePlacement, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -53,6 +53,22 @@ test('a failed page cannot advance the last displayed event cursor', async () =>
     return { items: [{ id: '20' }], next_cursor: '20' }
   }
   await assert.rejects(workspaceEvents(page, '17'), /try again/)
+})
+
+test('allocation lifecycle never shows historical blockers or released cards as current', () => {
+  const waiting = { status: 'waiting', blockers: { alpha: 'busy', beta: 'GPU type changed' } }
+  assert.deepEqual(workspacePlacement(waiting).blockers, Object.entries(waiting.blockers))
+  const held = { ...waiting, status: 'held', pool_id: 2, cards: { alpha: [0, 1], gamma: [2, 3] } }
+  assert.deepEqual(workspacePlacement(held), {
+    status: 'held', pool: 2, blockers: [],
+    assigned: [{ node: 'alpha', count: 2 }, { node: 'gamma', count: 2 }],
+  })
+  assert.deepEqual(workspacePlacement({ ...held, status: 'released' }), {
+    status: 'released', pool: null, blockers: [], assigned: [],
+  })
+  assert.deepEqual(workspacePlacement({ status: 'held', cards: { cpu: [] } }).assigned,
+    [{ node: 'cpu', count: 0 }])
+  assert.equal(workspacePlacement(null).status, undefined)
 })
 
 test('handoffs survive track rename and ignore reused slugs, other evidence and failed retries', () => {

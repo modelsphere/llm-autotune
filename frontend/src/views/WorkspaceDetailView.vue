@@ -7,7 +7,8 @@ import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
-import { workspaceEvents, workspaceUsage, type WorkspaceEvent } from '../utils/workspace'
+import { absoluteTime, exactTime } from '../utils/time'
+import { workspaceEvents, workspacePlacement, workspaceUsage, type WorkspaceEvent } from '../utils/workspace'
 
 interface ArtifactMeta {
   name: string
@@ -42,6 +43,7 @@ const acting = ref(false)
 const workspace = ref<Record<string, any> | null>(null)
 const error = ref('')
 const usage = computed(() => workspaceUsage(workspace.value))
+const placement = computed(() => workspacePlacement(workspace.value?.allocation))
 
 // Artifacts
 const artifacts = ref<ArtifactMeta[]>([])
@@ -187,7 +189,7 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
         ? t('workspaces.confirmPrompt')
         : action === 'stop'
           ? t('workspaces.stopPrompt')
-          : `${t('workspaces.pause')}?`
+          : t('workspaces.pausePrompt')
     const titleKey =
       action === 'confirm'
         ? t('workspaces.confirm')
@@ -195,7 +197,9 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
           ? t('workspaces.stop')
           : t('workspaces.pause')
     try {
-      await ElMessageBox.confirm(promptKey, titleKey, { type: 'warning' })
+      await ElMessageBox.confirm(promptKey, titleKey, {
+        type: 'warning', confirmButtonText: titleKey, cancelButtonText: t('common.cancel'),
+      })
     } catch {
       return
     }
@@ -313,9 +317,6 @@ onBeforeUnmount(() => currentRead?.abort())
         <el-tag v-if="workspace?.hands_off" size="small" type="danger" effect="plain">
           {{ t('workspaces.handsOff') }}
         </el-tag>
-        <el-tag v-if="workspace?.grant?.pool" size="small" type="success" effect="plain">
-          pool: {{ workspace.grant.pool }}
-        </el-tag>
         <el-tag v-if="workspace?.grant?.used?.gpu_hours" size="small" effect="plain">
           {{ Number(workspace.grant.used.gpu_hours).toFixed(2) }} GPU-h
         </el-tag>
@@ -390,9 +391,18 @@ onBeforeUnmount(() => currentRead?.abort())
       <span v-if="workspace.status === 'running' && workspace.agent?.doing && !workspace.agent.stalled">
         {{ workspace.agent.doing }}
       </span>
-      <span v-if="workspace.queue">{{ t('workspaces.queue') }} {{ workspace.queue.position || '—' }} · {{ workspace.queue.reason }}</span>
       <span v-if="workspace.grant?.nodes_count">
-        {{ workspace.grant.nodes_count }} × {{ workspace.grant.cards_per_node }} GPU · {{ workspace.grant.hours }} h
+        {{ t('workspaces.sectionGrant') }} ·
+        <template v-if="workspace.grant.cards_per_node === 0">CPU</template>
+        <template v-else>{{ workspace.grant.nodes_count }} × {{ workspace.grant.cards_per_node }} GPU</template>
+        · {{ workspace.grant.hours }} h
+      </span>
+      <span v-if="workspace.grant?.pool">{{ t('workspaces.pool') }} · {{ workspace.grant.pool }}</span>
+      <span v-else-if="workspace.grant?.candidate_pool_ids?.length && placement.status !== 'held'">
+        {{ t('workspaces.candidatePools') }} · #{{ workspace.grant.candidate_pool_ids.join(', #') }}
+      </span>
+      <span v-if="workspace.grant?.nodes?.length">
+        {{ t('workspaces.candidates') }} · {{ workspace.grant.nodes.join(', ') }}
       </span>
       <el-tag v-if="usage.tokens" effect="plain">{{ t('workspaces.llmTokens') }} · {{ usage.tokens }}</el-tag>
       <el-tag v-if="usage.cost" effect="plain">{{ t('workspaces.llmCost') }} · {{ usage.cost }}</el-tag>
@@ -401,6 +411,27 @@ onBeforeUnmount(() => currentRead?.abort())
         <pre class="inline-pre">{{ JSON.stringify(workspace.agent.params, null, 2) }}</pre>
       </details>
     </div>
+    <div v-if="placement.status === 'waiting'" class="allocation waiting">
+      <strong>{{ t('workspaces.allocating') }}</strong>
+      <span v-if="workspace?.queue?.position">{{ t('workspaces.queue') }} {{ workspace.queue.position }}</span>
+      <span v-if="workspace?.queue?.reason">{{ workspace.queue.reason }}</span>
+      <ul v-if="placement.blockers.length">
+        <li v-for="[node, reason] in placement.blockers" :key="node"><b>{{ node }}</b> · {{ reason }}</li>
+      </ul>
+    </div>
+    <div v-else-if="placement.status === 'held'" class="allocation">
+      <strong>{{ t('workspaces.allocated') }}</strong>
+      <span v-if="placement.pool && !workspace?.grant?.pool">{{ t('workspaces.pool') }} #{{ placement.pool }}</span>
+      <span v-for="item in placement.assigned" :key="item.node">
+        {{ item.node }} · {{ item.count ? item.count + ' GPU' : 'CPU' }}
+      </span>
+      <span v-if="workspace?.grant?.deadline" :title="exactTime(workspace.grant.deadline)">
+        {{ t('workspaces.deadline') }} · {{ absoluteTime(workspace.grant.deadline) }}
+      </span>
+    </div>
+    <el-tag v-else-if="placement.status === 'released'" type="info">
+      {{ t('workspaces.released') }}
+    </el-tag>
     <el-tabs v-model="tab">
       <el-tab-pane :label="t('workspaces.results')" name="results">
         <WorkspaceResults v-if="workspace && workspace.target && tab === 'results' && !error"
@@ -517,6 +548,18 @@ onBeforeUnmount(() => currentRead?.abort())
   flex-wrap: wrap;
 }
 .run-info { margin: 12px 0; font-size: 14px; }
+.allocation {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 14px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.allocation.waiting { background: var(--el-color-warning-light-9); }
+.allocation ul { flex-basis: 100%; margin: 0; padding-left: 18px; line-height: 1.6; }
 .run-info summary { cursor: pointer; }
 .left,
 .right,
