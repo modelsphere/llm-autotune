@@ -88,7 +88,7 @@ function logout() {
   <el-container>
     <el-header v-if="auth.isAuthenticated" class="topbar">
       <span class="brand">LLM AutoTune</span>
-      <el-menu mode="horizontal" :default-active="activeMenu" :ellipsis="false" router
+      <el-menu mode="horizontal" :default-active="activeMenu" router
         class="nav-menu">
         <template v-for="item in topNav" :key="item.path">
           <el-sub-menu v-if="item.children?.length" :index="'group:' + item.path"
@@ -112,7 +112,6 @@ function logout() {
           </el-menu-item>
         </el-sub-menu>
       </el-menu>
-      <span class="spacer" />
       <!-- Two languages, so a segmented control rather than a dropdown: the
            choice is visible and one click away, not hidden behind a menu. -->
       <el-radio-group :model-value="locale" size="small" class="lang"
@@ -124,8 +123,8 @@ function logout() {
       <!-- API keys moved in here from the main nav: it is an account-level
            credential, not one of the working pages, and the top row is for the
            things people move between all day. -->
-      <el-dropdown ref="userMenu" trigger="click" @command="onCommand">
-        <span class="user-trigger">
+      <el-dropdown ref="userMenu" trigger="click" placement="bottom-end" @command="onCommand">
+        <span class="user-trigger" :aria-label="auth.user?.username">
           <span class="avatar">{{ initial }}</span>
           <span class="who">{{ auth.user?.username ?? '' }}</span>
           <span class="caret">▾</span>
@@ -139,7 +138,7 @@ function logout() {
                  inline because the menu is teleported out of this component,
                  where scoped selectors no longer reach it. -->
             <el-dropdown-item disabled>
-              <span style="font-size: 12px">
+              <span style="font-size: 12px; max-width: calc(100vw - 60px); overflow-wrap: anywhere; white-space: normal">
                 {{ t('nav.signedInAs') }} <b>{{ auth.user?.username ?? '' }}</b>
                 <el-tag v-if="auth.user?.role" size="small" effect="plain"
                   style="margin-left: 6px">{{ auth.user.role }}</el-tag>
@@ -196,8 +195,8 @@ function logout() {
 .nav-menu {
   --el-menu-horizontal-height: 55px;
   --el-menu-item-font-size: 14px;
-}
-.nav-menu {
+  min-width: 0;
+  flex: 1;
   border-bottom: none;
 }
 /* Element's sub-menu title only colours itself when the menu is OPEN, so a
@@ -207,8 +206,20 @@ function logout() {
   color: var(--el-menu-active-color);
   border-bottom: 2px solid var(--el-menu-active-color);
 }
-.spacer {
-  flex: 1;
+@media (max-width: 760px) {
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    gap: 0 10px;
+    padding: 8px 12px 0;
+  }
+  .brand { margin-right: auto; font-size: 14px; }
+  .nav-menu {
+    order: 1;
+    flex-basis: 100%;
+    --el-menu-horizontal-height: 44px;
+  }
+  .user-trigger .who { display: none; }
 }
 .nav-progress {
   position: fixed;
@@ -234,6 +245,7 @@ function logout() {
   to { left: 100%; }
 }
 .lang {
+  flex-shrink: 0;
   margin-right: 4px;
 }
 .user-trigger {
