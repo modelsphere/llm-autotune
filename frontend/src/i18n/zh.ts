@@ -1561,6 +1561,8 @@ const zh: typeof en = {
     returnConfirm: 'Config #{config} 来自 {track} 的调优版本 {revision}。Hub 将按该赛道当前发布的版本重新测量，计分规则可能已变更。确认回传？',
     returnToHub: '回传到 Hub',
     retryReturn: '重试回传',
+    returnRefused: 'Hub 拒绝了此次回传，请检查赛道与账号权限。',
+    returnUnconfirmed: '尚未确认回传结果。重试前请刷新，检查是否已有 Hub 条目。',
     entryRevision: '回传时的赛道版本',
     hubRecheck: 'Hub 的复测状态和计分以该条目为准。',
     needAgent: '请选择 Agent 和具体版本。',

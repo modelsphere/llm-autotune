@@ -1576,6 +1576,8 @@ export default {
     returnConfirm: 'Config #{config} was tuned on revision {revision} of {track}. Hub will measure it again on the currently published revision, which may have different scoring rules. Send this config?',
     returnToHub: 'Send to Hub',
     retryReturn: 'Retry hand-off',
+    returnRefused: 'Hub refused this hand-off. Check the track and your account.',
+    returnUnconfirmed: 'The hand-off could not be confirmed. Refresh to check for a Hub entry before retrying.',
     entryRevision: 'Track revision at hand-off',
     hubRecheck: 'See the Hub entry for the remeasurement and score.',
     needAgent: 'Choose an agent and version.',

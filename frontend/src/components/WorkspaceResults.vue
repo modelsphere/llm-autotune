@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
+import { apiErrorText } from '../utils/apiError'
 import {
   findHandoff, handoffKey, isFinal,
   type Handoff, type Problem, type TrackTarget, type WorkspaceResult,
@@ -40,11 +41,6 @@ function problems(items?: Problem[]) {
   return items?.map(p => [p.path, p.message].filter(Boolean).join(' · ')).join(' / ')
 }
 
-function explain(err: any) {
-  const e = err?.response?.data?.error
-  return [e?.message || err?.message || String(err), problems(e?.problems)].filter(Boolean).join(' · ')
-}
-
 let request = 0
 async function load() {
   if (sending.value) return
@@ -67,10 +63,12 @@ async function load() {
         history.push(...response.data.items)
         cursor = response.data.next_cursor
       } while (cursor)
+      const previous = sent.value?.id
       handoffs.value = history
+      if (sent.value?.id !== previous) handoffError.value = ''
     }
-  } catch (err: any) {
-    if (current === request) error.value = explain(err)
+  } catch (err) {
+    if (current === request) error.value = apiErrorText(err, t('common.loadFailed'))
   } finally {
     if (current === request) loading.value = false
   }
@@ -87,7 +85,9 @@ async function send() {
   try {
     await ElMessageBox.confirm(t('workspaces.returnConfirm', {
       config: row.config.id, track: track.track, revision: track.track_revision ?? '—',
-    }), t('workspaces.returnToHub'), { type: 'warning' })
+    }), t('workspaces.returnToHub'), {
+      type: 'warning', confirmButtonText: t('workspaces.returnToHub'), cancelButtonText: t('common.cancel'),
+    })
   } catch {
     sending.value = false
     return
@@ -99,12 +99,24 @@ async function send() {
       evidence: { workspace: { id, result: row.id } },
       to: { track: { slug: track.track, track_id: track.track_id } },
     }, { headers: { 'Idempotency-Key': key } })
-    handoffs.value.unshift(data)
+    if (data?.id && data.status && data.evidence?.workspace && data.to?.track &&
+        findHandoff([data], id, row.id, track)) {
+      handoffs.value.unshift(data)
+      return
+    }
   } catch (err: any) {
-    handoffError.value = explain(err)
+    const status = err?.response?.status
+    if (status && status !== 408 && status < 500) {
+      handoffError.value = apiErrorText(err, t('workspaces.returnRefused'))
+      return
+    }
   } finally {
     sending.value = false
   }
+  // A timeout or incomplete receipt can follow a successful POST. Reconcile
+  // with the server once without issuing another measurement.
+  handoffError.value = t('workspaces.returnUnconfirmed')
+  await load()
 }
 
 watch(() => props.workspace, load, { immediate: true })
@@ -144,8 +156,8 @@ watch(() => props.workspace, load, { immediate: true })
           <el-button type="primary" :disabled="loading || !!error" :loading="sending" @click="send">
             {{ t(sent ? 'workspaces.retryReturn' : 'workspaces.returnToHub') }}
           </el-button>
-          <p v-if="sent" class="error">{{ problems(sent.problems) || sent.status }}</p>
           <p v-if="handoffError" class="error">{{ handoffError }}</p>
+          <p v-else-if="sent" class="error">{{ problems(sent.problems) || sent.status }}</p>
         </div>
       </template>
     </div>
