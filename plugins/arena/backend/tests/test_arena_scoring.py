@@ -374,3 +374,19 @@ def test_ignored_attempt_exposes_retry_without_altering_rank_or_cost(status):
     assert cell["run_id"] == 40 and cell["status"] == status
     assert cell["error"] == attempt.invalidated_reason
     assert row["coverage"] == 0.5 and row["usage"]["gpu_hours"] == 10
+
+
+@pytest.mark.parametrize("status", ["scheduled", "running", "cancelled", "invalid", "missing"])
+def test_waiting_for_evidence_cannot_outscore_a_provisional_result(status):
+    t, slots, enrs, runs = _fixture()
+    runs[0].raw_objective = 90
+    runs[2].status = status
+    attempts = runs[:1] if status == "missing" else [runs[0], runs[2]]
+    partial, waiting = rank_tournament(t, slots, enrs[:2], attempts)["rows"]
+    assert partial["agent_kind"] == "alpha" and partial["score"] == 1.0
+    assert waiting["completed_tracks"] == 0 and waiting["score"] is None
+    assert waiting["geo_mean_ratio"] is None and waiting["efficiency"]["gain_pct"] is None
+    assert waiting["rank"] is None and partial["rank"] is None
+    t.scoring_version = 1
+    historical = rank_tournament(t, slots, enrs[:2], attempts)["rows"]
+    assert all(row["score"] == 1.0 for row in historical)

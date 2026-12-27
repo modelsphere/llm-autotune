@@ -477,7 +477,11 @@ def rank_tournament(
         if provisional and not include_provisional:
             continue
 
-        if agg_kind == "weighted_mean":
+        # A floor can fill gaps in a partial result, but a queued agent has
+        # no measured score. Keep historical v1 boards reproducible.
+        if not done and not legacy:
+            score = None
+        elif agg_kind == "weighted_mean":
             score = _weighted_mean(w_scores)
         elif agg_kind == "points":
             score = round(pts, 4) if done else None
@@ -486,7 +490,7 @@ def rank_tournament(
         else:
             score = _weighted_geo(w_scores, legacy=legacy)
 
-        geo_ratio = _weighted_geo(w_ratios, legacy=legacy)
+        geo_ratio = _weighted_geo(w_ratios, legacy=legacy) if done or legacy else None
         gain_pct = ((geo_ratio - 1.0) * 100.0) if geo_ratio is not None else None
         rows.append(
             {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
@@ -31,7 +31,16 @@ const showArchived = ref(false)
 
 const loadError = ref('')
 let requestId = 0
+let refresh: ReturnType<typeof setTimeout> | undefined
+function stopRefresh() {
+  clearTimeout(refresh)
+  requestId++
+  loading.value = false
+}
+onBeforeUnmount(stopRefresh)
+
 async function load(background = false) {
+  clearTimeout(refresh)
   const id = ++requestId
   loading.value = !background
   try {
@@ -45,20 +54,27 @@ async function load(background = false) {
   } catch (error) {
     if (id === requestId) loadError.value = apiErrorText(error, t('arena.leaderboard.loadFailed'))
   } finally {
-    if (id === requestId) loading.value = false
+    if (id === requestId) {
+      loading.value = false
+      // Keep trying after a transient read failure, even on an initially empty board.
+      const active = board.value?.rows.some(row => Object.values(row.tracks)
+        .some(cell => cell.status === 'scheduled' || cell.status === 'running'))
+      if (props.visible && (props.tournament.status === 'open' || active || loadError.value)) {
+        refresh = setTimeout(() => { void load(true) }, 15000)
+      }
+    }
   }
 }
 
-watch([showArchived, () => props.tournament.slug, () => props.visible], () => {
-  if (props.visible) void load()
-}, { immediate: true })
-
-watch([board, () => props.visible], ([data, visible], _, cleanup) => {
-  if (!visible || !data?.rows.some(row => Object.values(row.tracks)
-    .some(cell => cell.status === 'scheduled' || cell.status === 'running'))) return
-  const timer = setTimeout(() => { void load(true) }, 15000)
-  cleanup(() => clearTimeout(timer))
-})
+watch([showArchived, () => props.tournament.slug, () => props.visible, () => props.tournament.status],
+  ([archived, slug, visible], [previousArchived, previousSlug]) => {
+    stopRefresh()
+    if (slug !== previousSlug || archived !== previousArchived) {
+      board.value = null
+      loadError.value = ''
+    }
+    if (visible) void load()
+  }, { immediate: true })
 
 const hostingMap = computed(() => {
   const m = new Map<string, string>()
@@ -285,8 +301,11 @@ defineExpose({ reload: load })
                     · {{ t('arena.leaderboard.external') }}
                   </template>
                   <template v-if="row.status !== 'active'"> · {{ statusLabel(row.status) }}</template>
-                  <template v-else-if="row.provisional">
+                  <template v-if="row.provisional">
                     · {{ t('arena.leaderboard.provisional') }} {{ row.completed_tracks }}/{{ row.total_tracks }}
+                  </template>
+                  <template v-else-if="row.feasible_tracks === 0">
+                    · {{ t('arena.leaderboard.noQualifiedTrack') }}
                   </template>
                 </div>
               </th>

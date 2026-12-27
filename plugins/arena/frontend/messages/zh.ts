@@ -185,6 +185,7 @@ export default {
       metricsHint: '综合分采用{formula}。效率分别表示每 GPU·h 和每美元 LLM 费用带来的性能提升，按加权几何平均加速比计算。各赛道共用色标，显示相对基线的变化。提升越大，底色越接近青绿。下降越多，红色越深。色标两端取当前榜单的最大降幅和最大提升。赛道第一名加粗。',
       cancelled: '已取消',
       invalid: '已失效',
+      noQualifiedTrack: '没有合格赛道，暂无名次',
       provisional: '未完赛',
       queued: '排队中',
       running: '运行中',

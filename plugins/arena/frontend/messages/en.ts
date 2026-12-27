@@ -185,6 +185,7 @@ export default {
       metricsHint: 'Overall score uses {formula}. Efficiency is the gain from weighted geometric mean speedup per GPU-hour or per dollar of LLM spend. All tracks share a scale relative to baseline. Gains range from pale amber to teal and losses deepen in red. The largest gain and loss on the current board set the limits. Track winners are bold.',
       cancelled: 'Cancelled',
       invalid: 'Invalid',
+      noQualifiedTrack: 'Unranked, no qualifying track',
       provisional: 'Provisional',
       queued: 'Queued',
       running: 'Running',
