@@ -376,11 +376,11 @@ async def test_retry_that_started_while_the_first_job_was_pinning(http, monkeypa
     resume = threading.Event()
     original = route._locked
 
-    def slow_pin(slug):
+    def slow_pin(slug, grid=None):
         if not pinning.is_set():
             loop.call_soon_threadsafe(pinning.set)
             assert resume.wait(10)
-        return original(slug)
+        return original(slug, grid)
 
     monkeypatch.setattr(route, "_locked", slow_pin)
     first = asyncio.create_task(client.post("/api/v1/jobs", json=body, headers=headers))
@@ -708,7 +708,7 @@ async def _target_for_job(http, monkeypatch, *, track=False, **changes):
     from app.workspaces import targets
 
     client, factory, config_id = http
-    monkeypatch.setattr(route, "_locked", lambda _: dict(_ONLY))
+    monkeypatch.setattr(route, "_locked", lambda *args: dict(_ONLY))
     doc = {
         "benchmark": dict(_ONLY), "objective": {"metric": "replay.uptime", "direction": "maximize"},
         "quality": [{"task": "bfcl", "floor": 0.75}], "redlines": [],
@@ -759,7 +759,7 @@ async def test_measurement_job_pins_the_requested_revision_and_never_rebinds(htt
         "quality": [{"task": "bfcl", "floor": 0.75}],
     }
     assert "/private/default" not in posted.text and "model" not in pin
-    monkeypatch.setattr(route, "_locked", lambda _: pytest.fail("replayed a pinned request"))
+    monkeypatch.setattr(route, "_locked", lambda *args: pytest.fail("replayed a pinned request"))
     retry = await client.post("/api/v1/jobs", json=body, headers=headers)
     assert retry.json()["id"] == job["id"] and retry.json()["benchmark_pin"] == pin
     body["target"]["revision"] = 2
@@ -911,3 +911,82 @@ async def test_target_bound_job_does_not_lose_its_rules_when_track_changes(http,
     assert retry.json()["id"] == made.json()["id"]
     assert retry.json()["benchmark_pin"]["track_revision"] == "rev-a"
     assert (await client.post("/api/v1/jobs", json=body)).status_code == 409
+
+
+@pytest.mark.parametrize("managed", [True, False])
+async def test_scan_freezes_the_grid_and_rejects_changed_retries(http, monkeypatch, managed):
+    from app.evaluation.benchmark_pin import expected_params
+
+    client, factory, cid = http
+    if managed:
+        original = route._locked
+        body = await _target_for_job(http, monkeypatch)
+        monkeypatch.setattr(route, "_locked", original)
+    else:
+        body = {"config": cid, "benchmark": "managed", "pool_id": 1}
+
+    held = {
+        "is_locked": True, "id": _ONLY["benchmark_id"], "measurement_only": managed,
+        "config_hash": _ONLY["benchmark_hash"], "sealed_digest": _ONLY["benchmark_digest"],
+        "modules": [{"module_name": "bfcl_v4", "params_json": {
+            "max_seconds": 86000, "max_total_seconds": 3600, "irrelevant": "private-data",
+        }}],
+    }
+    monkeypatch.setattr(FakeLLMBench, "get_benchmark", lambda self, slug: held)
+    body["bfcl_sweep"] = {"min": 1, "max": 8, "points": 5}
+    key = {"Idempotency-Key": "same-grid"}
+    result = await client.post("/api/v1/jobs", json=body, headers=key)
+    assert result.status_code == 202, result.text
+    pin = result.json()["benchmark_pin"]
+    assert expected_params(pin)["bfcl_concurrency_grid"] == [1, 3, 5, 6, 8]
+    assert "private-data" not in result.text
+    assert ("evaluation" in pin) == managed
+    held.clear()
+    retry = await client.post("/api/v1/jobs", json=body, headers=key)
+    assert retry.json()["id"] == result.json()["id"]
+    for changed in [{"min": 1, "max": 9}, None]:
+        body["bfcl_sweep"] = changed
+        conflict = await client.post("/api/v1/jobs", json=body, headers=key)
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["problems"][0]["path"] == "/bfcl_sweep"
+    async with factory() as session:
+        assert len((await session.scalars(select(Job))).all()) == 1
+
+
+@pytest.mark.parametrize(("extra", "path"), [
+    ({"bfcl_sweep": {"min": 1, "max": 8}}, "/bfcl_sweep"),
+    ({"bfcl_sweep": {"min": True, "max": 8}}, "/bfcl_sweep/min"),
+    ({"bfcl_sweep": {"min": 1, "max": 2}}, "/bfcl_sweep"),
+    ({"bfcl_sweep": {"min": 1, "max": 129}}, "/bfcl_sweep/max"),
+    ({"bfcl_concurrency_grid": [1, 2]}, "/bfcl_concurrency_grid"),
+    ({"concurrency_grid": [1, 2]}, "/concurrency_grid"),
+    ({"extra_params": {"bfcl_concurrency_grid": [1, 2]}}, "/extra_params"),
+])
+async def test_unsupported_or_invalid_scans_never_queue(http, extra, path):
+    client, factory, cid = http
+    body = {"config": cid, "benchmark": "track-bench", "pool_id": 1, **extra}
+    result = await client.post("/api/v1/jobs", json=body)
+    assert result.status_code == 422
+    assert result.json()["error"]["problems"][0]["path"] == path
+    async with factory() as session:
+        assert await session.scalar(select(Job)) is None
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_scan_checks_budget_and_modules_before_placement(http, monkeypatch, mixed):
+    client, factory, cid = http
+    modules = [{"module_name": "bfcl_v4", "params_json": {"max_seconds": 86400}}]
+    if mixed:
+        modules[0]["params_json"] = {}
+        modules.append({"module_name": "quality"})
+    monkeypatch.setattr(FakeLLMBench, "get_benchmark", lambda self, slug: {
+        "is_locked": True, "modules": modules,
+    })
+    result = await client.post("/api/v1/jobs", json={
+        "config": cid, "benchmark": "track-bench", "pool_id": 1,
+        "bfcl_sweep": {"min": 1, "max": 8, "points": 2},
+    })
+    assert result.status_code == 422
+    assert result.json()["error"]["problems"][0]["path"] == "/bfcl_sweep"
+    async with factory() as session:
+        assert await session.scalar(select(Job)) is None

@@ -13,6 +13,7 @@ from typing import Any
 import anyio
 from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import PlainTextResponse
+from pydantic import ValidationError
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -37,6 +38,7 @@ from app.db.models import (
     Workspace,
 )
 from app.evaluation.benchmark_pin import evaluation_rules_missing, reference, rule_pin
+from app.evaluation.bfcl_sweep import BFCLSweepPlan
 from app.evaluation.llmbench import LLMBenchClient, module_reports
 from app.ledger import refs
 from app.measures import measures_of
@@ -331,8 +333,8 @@ def _job_rules(
 
         try:
             binding = targets.track_binding(session, target.track)
-        except (targets.TargetRefused, WorkspaceRefused):
-            binding = None
+        except (targets.TargetRefused, WorkspaceRefused) as exc:
+            raise _target_error("/target/revision", str(exc), 409) from None
         if (not binding or not binding.get("revision_id") or not binding.get("placement")
                 or binding.get("target_id") != tid
                 or binding.get("target_revision") != revision
@@ -347,9 +349,31 @@ def _job_rules(
     return pin, placement
 
 
-def _check_replay(job: Job, slug: str, ref: tuple[int, int, str | None] | None) -> None:
+def _scan_grid(body: dict) -> list[int] | None:
+    """Use the same submission-time plan as Hub. Never accept arbitrary LLMBench extras."""
+    for field in ("bfcl_concurrency_grid", "concurrency_grid", "extra_params"):
+        if field in body:
+            raise _target_error(f"/{field}", "use bfcl_sweep with min, max and points")
+    if body.get("bfcl_sweep") is None:
+        return None
+    try:
+        return BFCLSweepPlan.model_validate(body["bfcl_sweep"]).resolved()
+    except ValidationError as exc:
+        error = exc.errors(include_input=False)[0]
+        loc = error["loc"]
+        path = "/bfcl_sweep"
+        if loc and loc[0] in BFCLSweepPlan.model_fields:
+            path += f"/{loc[0]}"
+        raise _target_error(path, error["msg"]) from None
+
+
+def _check_replay(
+    job: Job, slug: str, ref: tuple[int, int, str | None] | None, grid: list[int] | None,
+) -> None:
     """A retry reads its frozen rules even after the publication has moved on."""
     pin = job.benchmark_pin or {}
+    if grid != pin.get("bfcl_concurrency_grid"):
+        raise _target_error("/bfcl_sweep", "use a new Idempotency-Key for a different grid", 409)
     if ref is None and not pin.get("target_id"):
         return
     if (not ref or slug != job.benchmark_slug
@@ -358,7 +382,7 @@ def _check_replay(job: Job, slug: str, ref: tuple[int, int, str | None] | None) 
         raise _target_error("/target", "use a new Idempotency-Key for a different target", 409)
 
 
-def _locked(slug: str) -> dict:
+def _locked(slug: str, grid: list[int] | None = None) -> dict:
     """The benchmark must be one LLMBench holds, locked: a job measures on
     something that cannot change under it."""
     held = LLMBenchClient().get_benchmark(slug)
@@ -370,7 +394,22 @@ def _locked(slug: str) -> dict:
             409, "conflict", f"benchmark {slug} is not locked; POST /benchmarks locks it",
             [{"path": "/benchmark", "message": "not locked"}],
         )
-    return reference({**held, "slug": slug})
+    pin = reference({**held, "slug": slug})
+    if grid is not None:
+        from app.evaluation.benchmark_spec import BFCL_MODULE, BFCLSpec
+
+        modules = held.get("modules") or []
+        if [m.get("module_name") for m in modules] != [BFCL_MODULE]:
+            raise _target_error("/bfcl_sweep", "a scan requires a standalone BFCL benchmark")
+        # Only validate the budget affected by the override. Module parameters stay in LLMBench.
+        params = modules[0].get("params_json") or {}
+        limits = {k: params[k] for k in ("max_seconds", "max_total_seconds") if k in params}
+        try:
+            BFCLSpec(concurrency_grid=grid, **limits)
+        except ValidationError:
+            raise _target_error("/bfcl_sweep", "check the scan budget (47 hours max)") from None
+        pin["bfcl_concurrency_grid"] = grid
+    return pin
 
 
 @router.post("", status_code=202, summary="A one-off measurement outside any workspace")
@@ -388,6 +427,7 @@ async def create_job(
                        [{"path": f"/{k}", "message": "required"} for k in missing])
     slug = str(body["benchmark"])
     target = _target_ref(body)
+    grid = _scan_grid(body)
     minutes = body.get("max_minutes", DEFAULT_MINUTES)
     if type(minutes) is not int or minutes <= 0:
         raise ApiError(422, "invalid", "max_minutes is a positive number of minutes",
@@ -409,13 +449,13 @@ async def create_job(
             raise ApiError(409, "state_conflict",
                            "a previous submission has no verified owner; check it before retrying")
         if existing is not None:
-            _check_replay(existing, slug, target)
+            _check_replay(existing, slug, target, grid)
         return existing
 
     again = await db.run_sync(_again)
     if again is not None:
         return await db.run_sync(lambda s: out(s, s.get(Job, again.id)))
-    locked = await anyio.to_thread.run_sync(_locked, slug)
+    locked = await anyio.to_thread.run_sync(_locked, slug, grid)
 
     def _create(session: Session) -> int:
         # Another request can commit while we check the remote benchmark.

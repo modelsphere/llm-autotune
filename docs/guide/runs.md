@@ -47,12 +47,14 @@ For example, a Track may publish these values.
 }
 ```
 
-Copy `target_id`, `target_revision` and `current_revision_id` from the
-current Track into `id`, `revision` and `track_revision` respectively.
-Including the Track revision lets the server reject an outdated page.
-A standalone target only needs its positive integer ID and revision from
-`GET /api/v1/targets/{id}`. Use the target's exact locked benchmark and
-model path. Respect its GPU type and any Track pool or node restrictions.
+From `GET /api/v1/hub/tracks/{slug}`, copy `target.id`, `target.revision`
+and `current_revision_id` into the request's `target.id`, `target.revision`
+and `target.track_revision`. The last field guards against a stale page.
+Copy `target.benchmark.id` and `target.model_path` to `benchmark` and
+`model_path`. A standalone target only needs its positive integer ID and
+revision from `GET /api/v1/targets/{id}`. Use its exact locked benchmark
+and the model path saved when creating it. Keep a copy of that path because
+the public target response omits it. Respect its GPU type and any Track pool or node restrictions.
 Use a [workspace](workspaces.md) when search and final checks use
 different benchmarks.
 
@@ -62,6 +64,13 @@ or revision. On HTTP 409 refresh the publication and check the benchmark
 and idempotency key. A retry of the original request returns its original
 rules. To correct the target on a previous submission, use a new key.
 A legacy job with `evaluation_rules_missing` needs a new submission.
+
+For a standalone BFCL benchmark, optionally supply
+`"bfcl_sweep": {"min": 1, "max": 8, "points": 5}`. This freezes the
+concurrencies `[1, 3, 5, 6, 8]` for this submission. Omit the field or
+pass `null` to keep the benchmark defaults. Inspect
+`benchmark_pin.bfcl_concurrency_grid` for an override. Use a new key
+when changing it. The job API rejects raw grid fields and `extra_params`.
 
 The queued job's `benchmark_pin` records the accepted benchmark hash and,
 for managed measurements, the target revision and rules. The top-level
