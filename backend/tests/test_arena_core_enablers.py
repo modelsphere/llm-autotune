@@ -785,6 +785,155 @@ async def test_cluster_pool_node_containment_live_move_and_pp_gangs(env):
     assert list(ws_pp_state["allocation"]["cards"].keys()) == ["pp-n1", "pp-n2"]
 
 
+async def _priced_task(env, tokens):
+    from datetime import UTC, datetime, timedelta
+
+    from app.workspaces import core
+
+    endpoint = await env["client"].post("/api/llm-endpoints", headers=env["admin"], json={
+        "name": "arena", "base_url": "https://example.test/v1", "model": "approved",
+        "api_key": "private-upstream", "input_price_per_1m": 2.5, "cached_input_price_per_1m": 0.25,
+        "output_price_per_1m": 10.0,
+    })
+    assert endpoint.is_success, endpoint.text
+    with env["factory"]() as s:
+        ws = Workspace(
+            status="running", owner_id=2, owner="alice", isolated=True, hands_off=True,
+            deadline=datetime.now(UTC) + timedelta(minutes=10),
+            agent={"hosting": "hosted", "llm": {"endpoint": endpoint.json()["id"]}},
+            grant={"llm": {"tokens": tokens}},
+        )
+        s.add(ws)
+        s.flush()
+        wid = ws.id
+        token = core.issue_token(s, ws)
+        s.commit()
+    return wid, token
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "read-error", "timeout", "bad-body", "missing", "cancel", "send-error",
+    "write-error", "connect-error", "cancel-complete", "close-error", "exact", "over",
+])
+async def test_managed_json_settlement(env, monkeypatch, fault, caplog):
+    """Once HTTP 200 is accepted, settle exactly once, even on a broken connection."""
+    from datetime import UTC, datetime, timedelta
+
+    import anyio
+    from sqlalchemy import select
+
+    from app.api.arena_gateway import app as gateway
+    from app.db.models import ApiKey
+    from app.workspaces import core
+
+    limit = {"exact": 15, "over": 14}.get(fault, 40)
+    wid, token = await _priced_task(env, limit)
+    raw = (b'{"usage":{"prompt_tokens":10,"completion_tokens":5,'
+           b'"prompt_tokens_details":{"cached_tokens":4}}}')
+    closed, writes, sent = [], [], []
+    record_usage = llm_proxy._record_usage_sync
+
+    def record(session, workspace_id, target, usage):
+        writes.append(usage.total)
+        return record_usage(session, workspace_id, target, usage)
+
+    class Upstream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if fault == "missing":
+                yield b'{"choices":[]}'
+                return
+            yield raw[:10]
+            if fault == "read-error":
+                raise httpx.ReadError("private-upstream")
+            if fault == "timeout":
+                raise httpx.ReadTimeout("private-upstream")
+            if fault == "bad-body":
+                return
+            if fault == "cancel":
+                cancel.cancel()
+                await anyio.sleep_forever()
+            yield raw[10:]
+            if fault == "cancel-complete":
+                cancel.cancel()
+                await anyio.sleep_forever()
+
+        async def aclose(self):
+            await anyio.sleep(0)
+            closed.append("response")
+            if fault == "close-error":
+                raise httpx.CloseError("private-upstream")
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self):
+            await anyio.sleep(0)
+            closed.append("client")
+
+    def handler(request):
+        if fault == "write-error":
+            raise httpx.WriteError("private-upstream")
+        if fault == "connect-error":
+            raise httpx.ConnectError("private-upstream")
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=Upstream())
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: Transport(handler))
+    monkeypatch.setattr(llm_proxy, "_record_usage_sync", record)
+    monkeypatch.setitem(gateway.dependency_overrides, get_async_session,
+                        app.dependency_overrides[get_async_session])
+    scope = {
+        "type": "http", "method": "POST", "path": "/api/v1/llm-proxy/chat/completions",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "scheme": "https", "query_string": b"", "server": ("gateway.test", 443),
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b'{"messages":[],"stream":false}'}
+
+    async def send(message):
+        sent.append(message)
+        if fault == "send-error" and message["type"] == "http.response.body":
+            raise OSError("downstream disconnected")
+
+    with anyio.fail_after(5), anyio.CancelScope() as cancel:
+        if fault == "send-error":
+            with pytest.raises(OSError, match="downstream disconnected"):
+                await gateway(scope, receive, send)
+        else:
+            await gateway(scope, receive, send)
+
+    assert "private-upstream" not in caplog.text
+    assert "private-upstream" not in repr(sent)
+    assert env["async_pool"].checkedout() == 0
+    accepted = fault not in ("write-error", "connect-error")
+    assert closed == (["response", "client"] if accepted else ["client"])
+    replied = fault in ("ok", "send-error", "exact", "over")
+    if fault in ("cancel", "cancel-complete"):
+        assert cancel.cancelled_caught
+    else:
+        assert sent[0]["status"] == (200 if replied else 502)
+    with env["factory"]() as s:
+        ws = s.get(Workspace, wid)
+        revoked = s.scalar(select(ApiKey.revoked_at).where(ApiKey.workspace_id == wid))
+        assert ws.llm_proxy_until.replace(tzinfo=UTC) <= datetime.now(UTC) + timedelta(seconds=1)
+        if replied or fault in ("cancel-complete", "close-error"):
+            if replied:
+                assert sent[1]["body"] == raw
+            assert writes == [15] and core.total_llm_tokens(ws) == 15
+            assert ws.llm_cost_usd == pytest.approx(0.000066)
+            if limit <= 15:
+                assert (ws.status, ws.stop_reason) == ("stopping", "budget")
+                assert revoked is not None
+            else:
+                assert ws.status == "running" and revoked is None
+        elif accepted:
+            assert writes == [0] and core.total_llm_tokens(ws) == 0
+            assert (ws.status, ws.stop_reason) == ("stopping", "missing_llm_usage")
+            assert revoked is not None
+        else:
+            assert writes == [] and core.total_llm_tokens(ws) == 0
+            assert ws.status == "running" and revoked is None
+
+
 @pytest.mark.parametrize("disconnect", [
     "none", "done", "sending", "before-usage", "after-usage", "send-error", "external",
     "malformed", "read-error", "close-error",
@@ -799,25 +948,7 @@ async def test_managed_stream_disconnect(env, monkeypatch, disconnect, caplog):
     from app.api.arena_gateway import app as gateway
     from app.workspaces import core
 
-    endpoint = await env["client"].post("/api/llm-endpoints", headers=env["admin"], json={
-        "name": "arena", "base_url": "https://example.test/v1", "model": "approved",
-        "api_key": "private-upstream", "input_price_per_1m": 2.5, "cached_input_price_per_1m": 0.25,
-        "output_price_per_1m": 10.0,
-    })
-    assert endpoint.is_success, endpoint.text
-    with env["factory"]() as s:
-        ws = Workspace(
-            status="running", owner_id=2, owner="alice", isolated=True, hands_off=True,
-            deadline=datetime.now(UTC) + timedelta(minutes=10),
-            agent={"hosting": "hosted", "llm": {"endpoint": endpoint.json()["id"]}},
-            grant={"llm": {"tokens": 15 if disconnect == "done" else 40}},
-        )
-        s.add(ws)
-        s.flush()
-        wid = ws.id
-        token = core.issue_token(s, ws)
-        s.commit()
-
+    wid, token = await _priced_task(env, 15 if disconnect == "done" else 40)
     disconnected = anyio.Event()
     closed = []
     malformed = b'data: {"usage":{"prompt_tokens":"invalid"}}\n\n'

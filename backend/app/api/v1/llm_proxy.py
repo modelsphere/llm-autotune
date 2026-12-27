@@ -116,6 +116,13 @@ def _extract_usage_dict(obj: dict[str, Any]) -> TokenUsage | None:
     return None
 
 
+def _json_usage(raw: bytes | bytearray) -> TokenUsage:
+    try:
+        return _extract_usage_dict(json.loads(raw)) or TokenUsage()
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return TokenUsage()
+
+
 def _parse_usage(u: dict[str, Any], *, provider: str) -> TokenUsage | None:
     if not isinstance(u, dict):
         return None
@@ -486,21 +493,31 @@ async def proxy_llm(
     is_sse = "text/event-stream" in content_type
 
     if not is_sse:
-        raw = await upstream_resp.aread()
-        if upstream_resp.status_code == 200:
+        if principal.managed:
+            # A 200 has already been accepted. HTTPX may fail while reading
+            # or closing the response. Keep the received bytes so a complete
+            # usage record survives either cancellation or a late close error.
+            buffered = bytearray()
             try:
-                parsed = json.loads(raw)
-                usage = _extract_usage_dict(parsed)
-                if usage is not None and usage.total > 0:
-                    await db.run_sync(lambda s: _record_usage_sync(s, workspace_id, target, usage))
+                async for chunk in upstream_resp.aiter_bytes():
+                    buffered.extend(chunk)
+            except (httpx.HTTPError, OSError):
+                raise HTTPException(502, "inference response interrupted") from None
+            finally:
+                # Commit once, before sending a response or releasing the slot.
+                # A partial or unmetered reply stops the managed workspace.
+                usage = _json_usage(buffered)
+                with anyio.CancelScope(shield=True):
+                    await db.run_sync(_record_usage_sync, workspace_id, target, usage)
                     await db.commit()
-                elif principal.managed:
-                    raise ValueError("missing usage")
-            except (ValueError, TypeError):
-                if principal.managed:
-                    await db.run_sync(_record_usage_sync, workspace_id, target, TokenUsage())
-                    await db.commit()
-                    raise HTTPException(502, "missing inference usage") from None
+            if usage.total <= 0:
+                raise HTTPException(502, "missing inference usage")
+            raw = bytes(buffered)
+        else:
+            raw = await upstream_resp.aread()
+            if upstream_resp.status_code == 200 and (usage := _json_usage(raw)).total > 0:
+                await db.run_sync(_record_usage_sync, workspace_id, target, usage)
+                await db.commit()
         return Response(
             content=raw,
             status_code=upstream_resp.status_code,
