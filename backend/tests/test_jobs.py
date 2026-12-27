@@ -426,6 +426,7 @@ async def test_a_job_log_is_its_latest_run_unless_one_is_named(http, monkeypatch
     ({"nodes": ["nowhere"]}, 404, "/nodes"),
     ({"config": "999"}, 404, None),
     ({"max_minutes": 0}, 422, "/max_minutes"),
+    ({"max_minutes": True}, 422, "/max_minutes"),
 ])
 async def test_a_job_is_refused_with_what_is_wrong(http, change, status, path):
     client, _, config_id = http
@@ -435,6 +436,93 @@ async def test_a_job_is_refused_with_what_is_wrong(http, change, status, path):
     error = refused.json()["error"]
     if path:
         assert error["problems"][0]["path"] == path
+
+
+@pytest.mark.parametrize("shape, field", [
+    ({"cards_per_node": 1, "max_gpus": 1}, "max_gpus"),
+    ({"max_gpus": 3}, "max_gpus"),
+    ({"cards_per_node": 2}, "cards_per_node"),
+    ({"cards_per_node": 8}, "cards_per_node"),
+    ({"cards_per_run": 1}, "cards_per_run"),
+    ({"cards_per_node": 4, "cards_per_run": 1}, "cards_per_run"),
+    ({"min_cards": 1}, "min_cards"),
+    ({"cards": 1}, "cards"),
+    ({"cards": True}, "cards"),
+    ({"nodes_count": 3}, "nodes_count"),
+])
+async def test_one_off_job_cannot_silently_override_its_config_or_budget(http, shape, field):
+    client, factory, config_id = http
+    body = {"config": config_id, "benchmark": "track-bench", "pool": "lab", **shape}
+    response = await client.post("/api/v1/jobs", json=body)
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["problems"][0]["path"] == f"/{field}"
+    async with factory() as session:
+        assert await session.scalar(select(Job)) is None
+
+
+@pytest.mark.parametrize("limit", [None, 2])
+async def test_refuse_pins_that_can_never_fit_but_queue_behind_other_users(http, limit):
+    client, factory, config_id = http
+    async with factory() as session:
+        big = await session.get(Node, 1)
+        big.state, big.gpu_free = NodeState.RESERVED.value, 0
+        small = Node(id=2, name="small", host="two", pool=big.pool, gpu_count=8 if limit else 2,
+                     node_gpu_max=limit or 0, state=NodeState.AVAILABLE.value)
+        session.add(small)
+        await session.commit()
+    body = {"config": config_id, "benchmark": "track-bench", "pool_id": 1, "max_gpus": 6}
+    headers = {"Idempotency-Key": "same-attempt"}
+    rejected = await client.post("/api/v1/jobs", json={**body, "node_ids": [2]}, headers=headers)
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["error"]["problems"][0]["path"] == "/nodes"
+    made = await client.post("/api/v1/jobs", json={**body, "node_ids": [2, 1]}, headers=headers)
+    assert made.status_code == 202, made.text
+    job = made.json()
+    assert job["status"] == "queued" and job["cards"] == 4 and job["nodes_count"] == 1
+    assert job["pinned_node_ids"] == [2, 1]
+    assert (await client.get("/api/v1/jobs/" + job["id"])).json()["cards"] == 4
+    assert [j["cards"] for j in (await client.get("/api/v1/jobs")).json()["items"]] == [4]
+
+
+async def test_gang_job_uses_the_total_config_width_divided_between_nodes(http):
+    client, factory, config_id = http
+    async with factory() as session:
+        first = await session.get(Node, 1)
+        first.gpu_count = 2
+        session.add(Node(id=2, name="second", host="two", pool=first.pool, gpu_count=2))
+        await session.commit()
+    body = {"config": config_id, "benchmark": "track-bench", "pool": "lab"}
+    one = await client.post("/api/v1/jobs", json=body)
+    assert one.status_code == 422
+    assert one.json()["error"]["problems"][0]["path"] == "/pool"
+    two = {**body, "nodes_count": 2, "cards_per_node": 2, "max_gpus": 5}
+    missing = await client.post("/api/v1/jobs", json={**two, "gang_name": "other"})
+    assert missing.status_code == 422
+    assert missing.json()["error"]["problems"][0]["path"] == "/gang_name"
+    made = await client.post("/api/v1/jobs", json=two)
+    assert made.status_code == 202, made.text
+    assert made.json()["cards"] == 4 and made.json()["nodes_count"] == 2
+
+
+async def test_incompatible_legacy_recipe_can_be_read_but_not_enqueued(http):
+    client, factory, config_id = http
+    body = {"config": config_id, "benchmark": "track-bench", "pool": "lab"}
+    made = await client.post("/api/v1/jobs", json=body)
+    assert made.status_code == 202
+    job_id = made.json()["id"]
+    await client.post(f"/api/v1/jobs/{job_id}/cancel")
+    async with factory() as db:
+        record = await db.get(ConfigRecord, config_id)
+        record.recipe = {"values": "unsupported legacy layout"}
+        await db.commit()
+    historical = await client.get(f"/api/v1/jobs/{job_id}")
+    assert historical.status_code == 200 and historical.json()["cards"] is None
+    for ref in (config_id, {"id": config_id}, {"config_hash": record.config_hash},
+                {"from": config_id}):
+        refused = await client.post("/api/v1/jobs", json={**body, "config": ref})
+        assert refused.status_code == 422 and "unsupported legacy layout" not in refused.text
+        path = "/config/from" if ref == {"from": config_id} else "/config"
+        assert refused.json()["error"]["problems"][0]["path"] == path
 
 
 def test_a_job_reads_its_measurements_by_module():

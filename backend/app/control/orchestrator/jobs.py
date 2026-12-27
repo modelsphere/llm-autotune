@@ -262,9 +262,14 @@ def config_of(run: Run) -> dict[str, Any]:
     return {}
 
 
+def requested_cards(config: ConfigRecord) -> int:
+    """Total GPU request in the saved recipe, independent of live availability."""
+    return shape(Recipe.model_validate(config.recipe or {})).total_gpus
+
+
 def cards_of(job: Job) -> int:
-    """Cards one launch of the job's config claims, all nodes together."""
-    return max(1, shape(Recipe.model_validate(job.config.recipe or {})).total_gpus)
+    """Scheduling width, including the single slot for a cardless recipe."""
+    return max(1, requested_cards(job.config))
 
 
 def shares(session: Session, run: Run) -> bool:

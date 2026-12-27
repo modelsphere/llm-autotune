@@ -468,6 +468,57 @@ def placement_shape(raw: dict[str, Any], *, default_cards: int = 1) -> Placement
 
 
 
+def job_shape(raw: dict[str, Any], cards: int) -> PlacementShape:
+    """A one-off job launches its saved config. Limits cannot resize that config."""
+    requested = placement_shape(raw, default_cards=cards)
+    count = requested.nodes_count
+
+    def refuse(field: str, reason: str) -> None:
+        raise PlacementRefused(reason, [{"path": f"/{field}", "message": reason}])
+
+    if requested.max_gpus is not None and cards > requested.max_gpus:
+        refuse("max_gpus", f"the config needs {cards} GPUs, exceeding max_gpus "
+                           f"({requested.max_gpus})")
+    if cards % count or (not cards and count > 1):
+        refuse("nodes_count", f"cannot split {cards} GPUs evenly across {count} nodes")
+    per_node = cards // count
+    for field in ("cards_per_node", "min_cards", "cards_per_run", "cards"):
+        number = raw.get(field)
+        if number is None:
+            continue
+        expected = cards if field == "cards" else per_node
+        if type(number) is not int or number != expected:
+            refuse(field, f"the config needs {cards} GPUs on {count} node(s), "
+                           f"so {field} must be {expected}")
+    return PlacementShape(count, per_node, requested.max_gpus, requested.gang_name)
+
+
+def cpu_node(node: Node) -> bool:
+    """Whether a standalone job uses the node's CPU-only launch path."""
+    return node.gpu_type == "CPU" and node.gpu_count == 0 and (
+        node.driver == "ssh_docker" or not node.pool.cluster.gpu_resource
+    )
+
+
+def check_job_capacity(nodes: list[Node], shape: PlacementShape, *, pinned: bool) -> None:
+    """Validate the registered topology. Busy, away and reserved machines may return."""
+    count = shape.nodes_count
+    field = "nodes" if pinned else "pool"
+    width = max(1, shape.cards_per_node)
+    fitting = [n for n in nodes if (count == 1 and cpu_node(n))
+               or not capacity_problem(n, width, live=False)]
+    if placement_groups(fitting, nodes_count=count, gang_name=shape.gang_name):
+        return
+    if len(nodes) < count and nodes:
+        field = "nodes_count"
+    elif shape.gang_name and len(fitting) >= count:
+        field = "gang_name"
+    message = f"no registered node group fits {count} node(s) with {width} cards each"
+    if shape.gang_name:
+        message += f" in gang {shape.gang_name!r}"
+    raise PlacementRefused(message, [{"path": f"/{field}", "message": message}])
+
+
 def capacity_problem(node: Node, cards: int, *, live: bool = True) -> str:
     """A reported zero or failed capacity probe is never unlimited capacity."""
     if cards <= 0:

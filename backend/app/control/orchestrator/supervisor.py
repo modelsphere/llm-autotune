@@ -1028,14 +1028,14 @@ class Supervisor:
         busy = set() if busy is None else busy
         if job.status != JobStatus.QUEUED.value or job.cancel_requested_at is not None:
             return False
+        from app.control import pools as pool_book
+
         plan = job_book.plan_for(job)
         world = job_book.cards_of(job)
         if int(job.nodes_count or 1) > 1 or job.gang_name:
             return self._place_job_gang(session, job, plan, world, blocked, busy)
         for node in self._job_nodes(session, job):
-            cpu = node.gpu_type == "CPU" and node.gpu_count == 0 and (
-                node.driver == "ssh_docker" or not node.pool.cluster.gpu_resource
-            )
+            cpu = pool_book.cpu_node(node)
             problem = self._can_place(node, 0 if cpu else world, {"cpu_only": cpu})
             if problem:
                 job.annotations = {**(job.annotations or {}), "placement_blocker": problem}

@@ -118,6 +118,11 @@ def out(session: Session, job: Job, known: list | None = None, *,
             "reason": job.failure_class,
             "message": job.error,
         }
+    try:
+        requested = job_book.requested_cards(job.config)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        # History may predate the current recipe schema.
+        requested = None
     steps = job.steps or {}
     pool = session.get(Pool, job.pool_id) if job.pool_id else None
     pinned_ids = list(job.node_ids or []) or [-1]
@@ -139,6 +144,7 @@ def out(session: Session, job: Job, known: list | None = None, *,
         "nodes": pinned_names,
         "pinned_node_ids": list(job.node_ids or []),
         "nodes_count": int(job.nodes_count or 1),
+        "cards": requested,
         "gang_name": job.gang_name or "",
         "deployment": str(job.deployment_id) if job.deployment_id else None,
         "method": job.method,
@@ -223,7 +229,7 @@ _config_ref = config_ref
 
 
 def _resolve_job_placement(
-    session: Session, body: dict[str, Any]
+    session: Session, body: dict[str, Any], config: ConfigRecord
 ) -> tuple[int, list[int], int, str]:
     from app.control import pools as pool_book
 
@@ -232,18 +238,22 @@ def _resolve_job_placement(
     if not isinstance(node_refs, list):
         raise ApiError(422, "invalid", "nodes must be a list")
     try:
-        nodes_count = pool_book.placement_shape(body).nodes_count
-    except pool_book.PlacementRefused as exc:
-        raise ApiError(422, "invalid", str(exc), exc.problems) from exc
-    gang_name = str(body.get("gang_name") or "").strip()
+        cards = job_book.requested_cards(config)
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise ApiError(422, "invalid", "cannot determine this config's GPU request",
+                       [{"path": "/config", "message": "check the saved recipe"}]) from exc
     try:
+        shape = pool_book.job_shape(body, cards)
         pool, nodes = pool_book.resolve_placement(
             session, pool_ref=pool_ref, node_refs=node_refs
         )
+        assert pool is not None
+        pool_book.check_job_capacity(
+            nodes or pool_book.pool_nodes(session, pool.id), shape, pinned=bool(nodes),
+        )
     except pool_book.PlacementRefused as exc:
         raise ApiError(exc.status, exc.code, str(exc), exc.problems) from exc
-    assert pool is not None
-    return pool.id, [n.id for n in nodes], nodes_count, gang_name
+    return pool.id, [n.id for n in nodes], shape.nodes_count, shape.gang_name
 
 
 def _locked(slug: str) -> dict:
@@ -276,7 +286,7 @@ async def create_job(
                        [{"path": f"/{k}", "message": "required"} for k in missing])
     slug = str(body["benchmark"])
     minutes = body.get("max_minutes", DEFAULT_MINUTES)
-    if not isinstance(minutes, int) or minutes <= 0:
+    if type(minutes) is not int or minutes <= 0:
         raise ApiError(422, "invalid", "max_minutes is a positive number of minutes",
                        [{"path": "/max_minutes", "message": "expected a positive integer"}])
     annotations = body.get("annotations") or {}
@@ -311,7 +321,7 @@ async def create_job(
             if existing is not None:
                 return existing.id
         config = _config_ref(session, body["config"])
-        pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(session, body)
+        pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(session, body, config)
         try:
             job = job_book.create_job(
                 session, config=config, benchmark_slug=slug, benchmark_pin=pin, pool_id=pool_id,
