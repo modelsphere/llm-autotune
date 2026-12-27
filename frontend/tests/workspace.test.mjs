@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, paramDefaults, workspaceUsage,
+  activeAgents, agentKey, findHandoff, handoffKey, invalidParam, isFinal, paramDefaults,
+  workspaceEvents, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -26,6 +27,32 @@ test('an entry requires a declared final and successful remeasurement', () => {
   assert.equal(isFinal({ declared: 'best', final_check: { status: 'passed' } }), false)
   assert.equal(isFinal({ declared: 'final', final_check: { status: 'running' } }), false)
   assert.equal(isFinal({ declared: 'final', final_check: { status: 'passed' } }), true)
+})
+
+test('long workspace histories include the last decision and refresh only newer events', async () => {
+  const source = Array.from({ length: 1203 }, (_, n) => ({ id: String(n + 1) }))
+  const cursors = []
+  const read = async after => {
+    cursors.push(after)
+    const start = Number(after ?? 0)
+    const items = source.slice(start, start + 1000)
+    return { items, next_cursor: source.length > start + 1000 ? items.at(-1).id : null }
+  }
+  const initial = await workspaceEvents(read)
+  assert.deepEqual(cursors, [undefined, '1000'])
+  assert.deepEqual(initial, [...source].reverse())
+  source.push({ id: '1204', kind: 'agent.final' })
+  assert.deepEqual(await workspaceEvents(read, initial[0].id), [source.at(-1)])
+  assert.deepEqual(await workspaceEvents(read, '1204'), [])
+  assert.deepEqual(cursors.slice(2), ['1203', '1204'])
+})
+
+test('a failed page cannot advance the last displayed event cursor', async () => {
+  const page = async after => {
+    if (after === '20') throw new Error('try again')
+    return { items: [{ id: '20' }], next_cursor: '20' }
+  }
+  await assert.rejects(workspaceEvents(page, '17'), /try again/)
 })
 
 test('handoffs survive track rename and ignore reused slugs, other evidence and failed retries', () => {

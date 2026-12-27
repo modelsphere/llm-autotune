@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkspaceResults from '../components/WorkspaceResults.vue'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
-import { workspaceUsage } from '../utils/workspace'
+import { apiErrorText } from '../utils/apiError'
+import { usePoll } from '../utils/poll'
+import { workspaceEvents, workspaceUsage, type WorkspaceEvent } from '../utils/workspace'
 
 interface ArtifactMeta {
   name: string
@@ -25,14 +27,6 @@ interface MessageItem {
   status?: string
   blocking?: boolean
   default?: string
-}
-
-interface EventItem {
-  id: string
-  at?: string
-  kind?: string
-  actor?: string
-  data?: Record<string, unknown>
 }
 
 const route = useRoute()
@@ -76,10 +70,12 @@ const sending = ref(false)
 // Logs & Events
 const logsText = ref('')
 const logsError = ref('')
-const events = ref<EventItem[]>([])
+const events = shallowRef<WorkspaceEvent[]>([])
+const eventCount = ref(200)
+const visibleEvents = computed(() => events.value.slice(0, eventCount.value))
 
 const autoRefresh = ref(true)
-let timer: number | null = null
+let currentRead: AbortController | undefined
 
 const selectedMeta = computed(() => artifacts.value.find((a) => a.name === selectedName.value) ?? null)
 const isHtml = computed(() => (selectedMeta.value?.content_type ?? '').toLowerCase().startsWith('text/html'))
@@ -90,38 +86,17 @@ function encodeArtifactPath(name: string): string {
   return name.split('/').map(encodeURIComponent).join('/')
 }
 
-async function loadWorkspace() {
-  loading.value = true
-  error.value = ''
-  try {
-    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}`)
-    workspace.value = data
-  } catch (err: any) {
-    error.value = err?.response?.data?.error?.message || err?.message || String(err)
-  } finally {
-    loading.value = false
-  }
-}
-
-async function loadArtifacts(forceBody = false) {
-  try {
-    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/artifacts`)
-    const list: ArtifactMeta[] = Array.isArray(data?.items) ? data.items : []
-    artifacts.value = list
-    if (!selectedName.value || !list.some((a) => a.name === selectedName.value)) {
-      const preferred = list.find((a) => a.name === 'transcript.html') ?? list[0]
-      selectedName.value = preferred?.name ?? ''
-      // The selection watcher loads the initial body.
-      return
-    }
-    if (selectedName.value) {
-      const meta = list.find((a) => a.name === selectedName.value)
-      if (forceBody || !meta || meta.sha256 !== lastSha.value) {
-        await loadArtifactBody(selectedName.value, meta?.sha256 ?? '')
-      }
-    }
-  } catch (err: any) {
-    error.value = err?.response?.data?.error?.message || err?.message || String(err)
+async function loadArtifacts(signal: AbortSignal) {
+  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/artifacts`, { signal })
+  const list: ArtifactMeta[] = Array.isArray(data?.items) ? data.items : []
+  artifacts.value = list
+  const meta = selectedMeta.value
+  if (!meta) {
+    // The selection watcher loads the initial body.
+    const preferred = list.find((a) => a.name === 'transcript.html') ?? list[0]
+    selectedName.value = preferred?.name ?? ''
+  } else if (meta.sha256 !== lastSha.value) {
+    await loadArtifactBody(meta.name, meta.sha256)
   }
 }
 
@@ -143,12 +118,12 @@ async function loadArtifactBody(name: string, sha = '') {
   }
 }
 
-async function loadMessages() {
+async function loadMessages(signal: AbortSignal) {
   const all: MessageItem[] = []
   let after: string | undefined
   do {
     const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/messages`,
-      { params: { after, limit: 500 } })
+      { params: { after, limit: 500 }, signal })
     all.push(...data.items)
     after = data.next_cursor
   } while (after)
@@ -170,13 +145,13 @@ async function sendMessage() {
     ElMessage.success(t('workspaces.sent'))
     await refreshCurrentTab()
   } catch (err: any) {
-    ElMessage.error(err?.response?.data?.error?.message || err?.message || String(err))
+    ElMessage.error(apiErrorText(err, err?.message || t('common.loadFailed')))
   } finally {
     sending.value = false
   }
 }
 
-async function loadLogs() {
+async function loadLogs(signal: AbortSignal) {
   logsError.value = ''
   if (!isHosted.value) {
     logsText.value = ''
@@ -187,19 +162,22 @@ async function loadLogs() {
     const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/agent/logs`, {
       params: { tail: 500 },
       responseType: 'text',
+      signal,
     })
     logsText.value = typeof data === 'string' ? data : ''
   } catch (err: any) {
-    logsError.value = err?.response?.data?.error?.message || err?.message || String(err)
+    if (!signal.aborted) logsError.value = apiErrorText(err, err?.message || t('common.loadFailed'))
   }
 }
 
-async function loadEvents() {
-  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/events`, {
-    params: { limit: 200 },
-  })
-  const items: EventItem[] = Array.isArray(data?.items) ? data.items : []
-  events.value = [...items].reverse()
+async function loadEvents(signal: AbortSignal) {
+  const batch = await workspaceEvents(async after => {
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/events`, {
+      params: { after, limit: 1000 }, signal,
+    })
+    return data
+  }, events.value[0]?.id)
+  if (batch.length && !signal.aborted) events.value = batch.concat(events.value)
 }
 
 async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
@@ -232,22 +210,30 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
     if (action === 'confirm' && e?.problems?.some((p: any) => p.path?.startsWith('/messages/'))) {
       tab.value = 'messages'
     }
-    ElMessage.error(e?.message || err?.message || String(err))
+    ElMessage.error(apiErrorText(err, err?.message || t('common.loadFailed')))
   } finally {
     acting.value = false
   }
 }
 
 async function refreshCurrentTab() {
-  await loadWorkspace()
-  if (error.value) return
+  currentRead?.abort()
+  currentRead = new AbortController()
+  const { signal } = currentRead
+  loading.value = true
   try {
-    if (tab.value === 'artifacts') await loadArtifacts()
-    else if (tab.value === 'messages') await loadMessages()
-    else if (tab.value === 'logs') await loadLogs()
-    else if (tab.value === 'events') await loadEvents()
-  } catch (err: any) {
-    error.value = err?.response?.data?.error?.message || err?.message || String(err)
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}`, { signal })
+    if (signal.aborted) return
+    workspace.value = data
+    error.value = ''
+    if (tab.value === 'artifacts') await loadArtifacts(signal)
+    else if (tab.value === 'messages') await loadMessages(signal)
+    else if (tab.value === 'logs') await loadLogs(signal)
+    else if (tab.value === 'events') await loadEvents(signal)
+  } catch (err) {
+    if (!signal.aborted) error.value = apiErrorText(err, t('common.loadFailed'))
+  } finally {
+    if (!signal.aborted) loading.value = false
   }
 }
 
@@ -286,18 +272,17 @@ watch(tab, () => {
   refreshCurrentTab()
 })
 
+const poll = usePoll(() => {
+  if (autoRefresh.value && (isActive.value || error.value) && !loading.value && !acting.value && !sending.value) {
+    return refreshCurrentTab()
+  }
+}, 15_000)
+
 onMounted(() => {
   void refreshCurrentTab()
-  timer = window.setInterval(() => {
-    if (autoRefresh.value && isActive.value && !loading.value && !acting.value && !sending.value) {
-      refreshCurrentTab()
-    }
-  }, 15_000)
+  poll.start()
 })
-
-onBeforeUnmount(() => {
-  if (timer !== null) window.clearInterval(timer)
-})
+onBeforeUnmount(() => currentRead?.abort())
 </script>
 
 <template>
@@ -377,7 +362,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <el-alert v-if="error" :title="error" type="error" show-icon class="mb" />
+    <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon class="mb" />
     <el-alert
       v-if="workspace?.agent?.pod?.error"
       :title="`${t('workspaces.podError')}: ${workspace.agent.pod.error}`"
@@ -499,7 +484,8 @@ onBeforeUnmount(() => {
       </el-tab-pane>
 
       <el-tab-pane :label="t('workspaces.events')" name="events">
-        <el-table :data="events" style="width: 100%">
+        <el-table :data="visibleEvents" row-key="id" style="width: 100%"
+          v-loading="loading && !events.length">
           <el-table-column prop="id" label="ID" width="80" />
           <el-table-column prop="kind" :label="t('workspaces.kind')" width="200" />
           <el-table-column prop="actor" :label="t('workspaces.from')" width="120" />
@@ -510,6 +496,9 @@ onBeforeUnmount(() => {
           </el-table-column>
           <el-table-column prop="at" :label="t('workspaces.time')" width="180" />
         </el-table>
+        <el-button v-if="eventCount < events.length" @click="eventCount += 200">
+          {{ t('workspaces.olderEvents') }}
+        </el-button>
       </el-tab-pane>
     </el-tabs>
   </div>

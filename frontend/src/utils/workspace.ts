@@ -48,6 +48,30 @@ export function invalidParam(agent: AgentKind, params: Record<string, Scalar>): 
 }
 
 export interface TrackTarget { track: string; track_id?: number; track_revision?: string }
+
+export interface WorkspaceEvent {
+  id: string
+  at?: string
+  kind?: string
+  actor?: string
+  data?: Record<string, unknown>
+}
+
+// The server pages forward from the oldest event, including events for jobs.
+// Publish a complete batch at once so a failed intermediate page is retryable.
+export async function workspaceEvents(
+  read: (after?: string) => Promise<{ items: WorkspaceEvent[]; next_cursor?: string | null }>,
+  after?: string,
+) {
+  const items: WorkspaceEvent[] = []
+  do {
+    const page = await read(after)
+    items.push(...page.items)
+    after = page.next_cursor ?? undefined
+  } while (after)
+  return items.reverse()
+}
+
 export interface WorkspaceResult {
   id: string
   config: { id: string }

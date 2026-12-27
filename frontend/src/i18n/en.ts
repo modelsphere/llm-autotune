@@ -1536,6 +1536,7 @@ export default {
     noLogs: 'No logs yet.',
     externalNoLogs: 'External agents keep their own logs.',
     events: 'Events',
+    olderEvents: 'Show older events',
     newTitle: 'New workspace',
     sectionTarget: 'Target & search',
     sectionGrant: 'Grant',

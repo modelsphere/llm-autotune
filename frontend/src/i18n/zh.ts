@@ -1521,6 +1521,7 @@ const zh: typeof en = {
     noLogs: '暂无日志。',
     externalNoLogs: '外部 agent 自行保存日志。',
     events: '事件',
+    olderEvents: '显示更早的事件',
     newTitle: '新建 Workspace',
     sectionTarget: '目标与搜索',
     sectionGrant: '资源额度',
