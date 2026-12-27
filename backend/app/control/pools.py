@@ -873,6 +873,7 @@ def preflight_pool(
     nodes_count: int = 1,
     gang_name: str = "",
     max_gpus: int | None = None,
+    allow_busy: bool = False,
 ) -> dict[str, Any]:
     """Run preconditions across every candidate node in a pool (or node pin):
     strict homogeneity check, availability/lease health, card capacity, model
@@ -913,9 +914,17 @@ def preflight_pool(
                            "detail": "multi-node launch requires an SSH pool"})
 
         if min_cards > 0:
-            problem = capacity_problem(n, min_cards)
+            # A draft may queue for a healthy Kubernetes node that currently
+            # lacks free cards. Keep unknown capacity and failed probes blocking.
+            check_size_only = (
+                allow_busy and n.driver == "k8s" and not n.capacity_issue
+                and n.gpu_free is not None and n.gpu_free >= 0
+            )
+            problem = capacity_problem(n, min_cards, live=not check_size_only)
+            detail = (f"fits {min_cards} cards, availability checked at allocation"
+                      if check_size_only else f"{min_cards} cards available")
             checks.append({"key": "capacity", "status": "fail" if problem else "pass",
-                           "detail": problem or f"{min_cards} cards available"})
+                           "detail": problem or detail})
 
         if model_path:
             try:

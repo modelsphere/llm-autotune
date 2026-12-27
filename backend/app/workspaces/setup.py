@@ -11,7 +11,7 @@ writing its output into the draft (platform.md, Setup):
                        checks on them.
     lock           S4  the search benchmark and the final check's, locked on
                        LLMBench; the target made from them.
-    preflight      S5  the grant's machines exist, hold the cards, are ours.
+    preflight      S5  the grant fits the registered topology and capacity.
 
 The worker runs `advance` every tick. When every step is done the workspace
 is `ready` (Brief comes next). A failed step stops the steps after it; its
@@ -366,6 +366,7 @@ def _preflight(session: Session, ws: Workspace, step: dict[str, Any]) -> None:
     check = pool_book.preflight_pool(
         candidates, min_cards=cards_needed, nodes_count=nodes_count,
         gang_name=grant.get("gang_name", ""), max_gpus=grant.get("max_gpus"),
+        allow_busy=True,
     )
     problems = []
     if not check["ok"]:
@@ -378,7 +379,9 @@ def _preflight(session: Session, ws: Workspace, step: dict[str, Any]) -> None:
     if problems:
         _fail(step, "the grant's pool/nodes are not ready", problems)
     else:
-        step.update(status=DONE, notes=["weights and image presence are checked at launch"])
+        step.update(status=DONE, notes=[
+            "free cards are checked at allocation, weights and images at launch",
+        ])
 
 
 def advance(session: Session) -> list[Workspace]:

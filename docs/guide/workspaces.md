@@ -48,6 +48,11 @@ version, use a regular account with permission to import agents.
    an SSH Docker pool. For a pool with explicit groups, include every node of
    a matching group in your selection or leave the node list empty.
    If all suitable nodes are busy, you can still queue the workspace.
+   This also applies when importing a start command or creating a target.
+   Setup checks the node size, pool quota and topology. On Kubernetes the
+   free card count is a snapshot. The scheduler refreshes it before allocation.
+   If Setup reports missing capacity or a failed probe, ask an operator to
+   refresh the node and retry the failed step.
    **Max active deployments** limits concurrent deployments. **LLM tokens (M)**
    sets the workspace budget in millions of tokens, so `0.1` means 100,000 tokens.
    To try at most two new configurations over the whole workspace, enter `2`
