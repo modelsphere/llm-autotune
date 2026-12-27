@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 from datetime import datetime, timedelta
 from typing import Any
@@ -253,6 +254,57 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
 # -- making one -----------------------------------------------------------------
 
 
+def _grant_error(key: str, message: str) -> WorkspaceRefused:
+    return WorkspaceRefused(message, [{"path": "/grant/" + key, "message": message}])
+
+
+def _placement_keys(raw: dict[str, Any]) -> None:
+    # A legacy pin or size must never silently turn into a default allocation.
+    for key in ("machine", "machines", "machine_id", "machine_ids", "pinned_machine_id",
+                "pinned_machine_ids"):
+        if key in raw:
+            raise _grant_error(key, "use a pool and candidate nodes instead of a machine pin")
+    for key in ("llm_tokens", "llm_cost_usd"):
+        if key in raw:
+            raise _grant_error(key, "set LLM limits in grant.llm.tokens or grant.llm.cost_usd")
+    if "cards" in raw:
+        raise _grant_error("cards", "use cards_per_node and nodes_count instead of cards")
+    for names in (("pool", "pool_id"), ("nodes", "node_ids", "pinned_node_ids"),
+                  ("cards_per_node", "min_cards", "cards_per_run")):
+        supplied = [key for key in names if key in raw]
+        if len(supplied) > 1:
+            raise _grant_error(supplied[1], "specify only one of " + ", ".join(names))
+
+
+def _finite_number(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _llm_grant(llm: Any) -> dict[str, Any]:
+    if llm is None:
+        return {}
+    if not isinstance(llm, dict):
+        raise _grant_error("llm", "expected an object with tokens or cost_usd")
+    out: dict[str, Any] = {}
+    for key, value in llm.items():
+        if key not in ("tokens", "cost_usd"):
+            raise _grant_error(f"llm/{key}", "unknown LLM budget field, use tokens or cost_usd")
+        if value is None:
+            continue
+        if key == "tokens":
+            if type(value) is not int or value < 0:
+                raise _grant_error("llm/tokens", "expected a nonnegative integer")
+            out[key] = value
+        else:
+            if not _finite_number(value) or value < 0:
+                raise _grant_error("llm/cost_usd", "expected a finite nonnegative number")
+            out[key] = float(value)
+    return out
+
+
 def _constrain_grant(session, raw, binding):
     """A caller may narrow a track's live placement but never discard its pins."""
     from app.control import pools
@@ -260,9 +312,7 @@ def _constrain_grant(session, raw, binding):
     if not isinstance(raw, dict):
         return raw
     pin = binding.get("placement") or {}
-    for names in (("pool", "pool_id"), ("nodes", "node_ids", "pinned_node_ids")):
-        if len([k for k in names if raw.get(k) is not None]) > 1:
-            raise WorkspaceRefused("specify only one of " + ", ".join(names))
+    _placement_keys(raw)
     pool = raw.get("pool_id") or raw.get("pool")
     nodes = raw.get("node_ids") or raw.get("nodes") or raw.get("pinned_node_ids")
     if raw.get("candidate_pool_ids"):
@@ -285,7 +335,9 @@ def _constrain_grant(session, raw, binding):
     if resolved:
         if resolved.gpu_type != pin["gpu_type"]:
             raise WorkspaceRefused("pool does not match the track card type")
-        return {**raw, "pool": resolved.id, "nodes": [n.id for n in allowed]}
+        aliases = ("pool_id", "node_ids", "pinned_node_ids")
+        clean = {k: v for k, v in raw.items() if k not in aliases}
+        return {**clean, "pool": resolved.id, "nodes": [n.id for n in allowed]}
     from app.db.models import Pool
 
     ids = list(session.scalars(select(Pool.id).where(Pool.gpu_type == pin["gpu_type"])
@@ -298,30 +350,26 @@ def _grant(raw: Any, session: Session | None = None) -> dict[str, Any]:
         raise WorkspaceRefused("a workspace needs a grant",
                                [{"path": "/grant", "message": "required"}])
     hours = raw.get("hours")
-    if not isinstance(hours, (int, float)) or hours <= 0:
+    if not _finite_number(hours) or hours <= 0:
         raise WorkspaceRefused("the grant needs hours",
                                [{"path": "/grant/hours", "message": "expected a positive number"}])
+    # Allocation.minutes is a signed SQL integer. Fail before creating the workspace.
+    if hours * 60 >= 2**31:
+        raise _grant_error("hours", "duration exceeds the allocation minute limit")
     limit = raw.get("max_candidates")
     if limit is not None and (type(limit) is not int or limit < 0):
         raise WorkspaceRefused(
             "max_candidates is a nonnegative whole number",
             [{"path": "/grant/max_candidates", "message": "expected an integer >= 0"}],
         )
-    llm = raw.get("llm") or {}
-    llm_out: dict[str, Any] = {}
-    if llm.get("tokens") is not None:
-        llm_out["tokens"] = int(llm["tokens"])
-    if llm.get("cost_usd") is not None:
-        llm_out["cost_usd"] = float(llm["cost_usd"])
+    llm_out = _llm_grant(raw.get("llm"))
+    _placement_keys(raw)
 
     # Unified Cluster -> Pool -> Node grant:
     # {pool, nodes?: [...], nodes_count?: 1, cards_per_node: K, gang_name?: "", hours, llm}
     from app.control import pools as pool_book
 
     pool_ref = raw.get("pool") if raw.get("pool") is not None else raw.get("pool_id")
-    if any(k in raw for k in ("machine", "machines", "machine_ids", "pinned_machine_id")):
-        raise WorkspaceRefused("use a pool and candidate nodes",
-                               [{"path": "/grant", "message": "obsolete machine pin"}])
     node_refs = raw.get("nodes") or raw.get("node_ids") or raw.get("pinned_node_ids") or []
     if not isinstance(node_refs, list):
         raise WorkspaceRefused("nodes must be a list")
@@ -630,6 +678,11 @@ def confirm(session: Session, ws: Workspace, *, actor: str,
     if ws.status != WorkspaceStatus.READY.value:
         raise WorkspaceRefused(f"workspace is {ws.status}, not ready", code="state_conflict",
                                status=409)
+    for key, value in (body or {}).items():
+        if key != "plan" or not isinstance(value, str) or ws.hands_off:
+            message = ("omit the confirmation body for a hands-off workspace" if ws.hands_off
+                       else "confirmation only accepts a plan string, not workspace changes")
+            raise WorkspaceRefused(message, [{"path": f"/{key}", "message": message}])
     from app.control import pools as pool_book
 
     grant = ws.grant

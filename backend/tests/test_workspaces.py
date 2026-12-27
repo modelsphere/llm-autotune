@@ -244,6 +244,54 @@ async def test_candidate_limit_requires_a_nonnegative_integer(stack, value):
     assert denied.value.problems[0]["path"] == "/grant/max_candidates"
 
 
+@pytest.mark.parametrize(("patch", "path"), [
+    ({"cards": [{"type": "H100", "count": 8}]}, "cards"),
+    ({"cards": 8, "cards_per_node": 1}, "cards"),
+    ({"machine_id": 1}, "machine_id"),
+    ({"pool_id": 1}, "pool_id"),
+    ({"node_ids": [1], "nodes": ["node-1"]}, "node_ids"),
+    ({"cards_per_node": 2, "cards_per_run": 3}, "cards_per_run"),
+    ({"hours": True}, "hours"),
+    ({"hours": 1e306}, "hours"),
+    ({"llm_tokens": 120}, "llm_tokens"),
+    ({"hours": float("inf")}, "hours"),
+    ({"llm": [5]}, "llm"),
+    ({"llm": {"tokens": -1}}, "llm/tokens"),
+    ({"llm": {"tokens": 2.5}}, "llm/tokens"),
+    ({"llm": {"cost_usd": "20"}}, "llm/cost_usd"),
+    ({"llm": {"cost_usd": float("nan")}}, "llm/cost_usd"),
+    ({"llm": {"token": 4000}}, "llm/token"),
+])
+async def test_grant_never_silently_changes_gpu_or_budget_requests(stack, patch, path):
+    _, _, factory, _ = stack
+    with factory() as db, pytest.raises(core.WorkspaceRefused) as denied:
+        core._grant({"pool": "test", "hours": 1, **patch}, db)
+    assert denied.value.problems[0]["path"] == f"/grant/{path}"
+
+
+async def test_confirmation_rejects_edits_it_cannot_apply_before_enqueue(stack):
+    http, _, factory, configs = stack
+    ws = await _workspace(http, configs)
+    path = f"/workspaces/{ws['id']}"
+    legacy = await http.post("/workspaces", json={
+        "name": "older-client", "agent": {"kind": "minimal"},
+        "target": {"id": ws["target"]["id"]}, "search": {"start": {"config": configs[0]}},
+        "grant": {"pool": "test", "hours": 1, "cards": [{"type": "H100", "count": 8}]},
+    })
+    assert legacy.status_code == 422
+    assert legacy.json()["error"]["problems"][0]["path"] == "/grant/cards"
+    for body in ({"patch": {"grant": {"cards_per_node": 1}}}, {"plan": ["new"]}):
+        refused = await http.post(path + "/confirm", json=body)
+        assert refused.status_code == 422
+        assert refused.json()["error"]["problems"][0]["path"] == "/" + next(iter(body))
+        assert (await http.get(path)).json()["status"] == "ready"
+    with factory() as db:
+        assert not db.scalar(select(Allocation))
+    valid = await http.post(path + "/confirm", json={"plan": "Keep the original limits."})
+    assert valid.json()["status"] == "waiting"
+    assert valid.json()["grant"]["cards_per_node"] == 4
+
+
 async def _capped(stack, limit):
     http, sup, _, configs = stack
     ws = await _workspace(http, configs, max_candidates=limit)
