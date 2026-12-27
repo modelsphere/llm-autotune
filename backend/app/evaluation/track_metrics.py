@@ -9,7 +9,7 @@ from copy import deepcopy
 from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS
 from app.evaluation.point_values import BFCL, SWEEP, derived, finite, points_for, ref_key
 from app.evaluation.track_rules import compile_limits, sweep_limits
-from app.measures import Reader
+from app.measures import Reader, RefError, is_measure_ref, main_scenario, parse
 from app.measures.adapters import OPENCOMPASS_TASKS
 
 
@@ -41,7 +41,21 @@ def metric_value(reader: Reader, key: str) -> float | None:
     return None
 
 
-def _get(reader, key, rule=None):
+def _get(reader, key, rule=None, *, selected=None):
+    # Keep exact typed readings and explicit :cN / :peak queries intact. An
+    # implicit legacy measure must follow the judgement, not the diagnostic
+    # adapter's independent choice of an operating point.
+    if selected and is_measure_ref(key) and not ("/" in key and key in reader.metrics):
+        try:
+            ref = parse(key)
+        except RefError:
+            ref = None
+        if ref and ref.point is None:
+            scenario = main_scenario(reader.scenarios, ref.scenario)
+            if scenario and scenario.family == SWEEP and scenario.key in selected:
+                level = selected[scenario.key]["concurrency"]
+                value = scenario.points.get(f"c{level}", {}).get(ref.key)
+                return value if finite(value) else None
     value = reader.metrics.get(key)
     if finite(value):
         module, _, task = key.partition(".")
@@ -252,13 +266,13 @@ def evaluate_track(
     for key, rule in limits.items():
         if any(key.startswith((m + ".", m + "/")) for m in indexed if m in failures):
             continue
-        n = _get(reader, key, rule)
+        n = _get(reader, key, rule, selected=selected)
         checked[key] = n
         if msg := _miss(n, rule):
             if n is None:
                 missing.append(key)
             failures[key] = f"{key} {msg}"
-    value = _get(reader, objective) if objective else None
+    value = _get(reader, objective, selected=selected) if objective else None
     for report in reports:
         if report.get("measurement") is None:
             continue
