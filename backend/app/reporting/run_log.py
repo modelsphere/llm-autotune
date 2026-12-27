@@ -58,30 +58,23 @@ async def _cluster_refusal(session: AsyncSession, run: Run) -> str:
 
 
 def _why_no_log(run: Run, waiting: str = "") -> str:
-    """What an empty log means, so it does not read as a platform fault. The
-    campaign's activity log (GET /campaigns/{id}/activity) has the steps either
-    way."""
+    """Point to the evidence for this attempt, including jobs without a campaign."""
     if run.kind == RunKind.EXTERNAL.value:
-        return (
-            "(This run benchmarked an engine that another run serves, so it has no "
-            "container of its own. The engine's log is under that run.)"
-        )
-    if not run.launch_command:
-        return (
-            f"(No engine log: run {run.id} ended before its engine was launched. "
-            "The campaign's Activity log shows what happened.)"
-        )
+        owner = f"run #{run.launch_run_id}" if run.launch_run_id else "the serving deployment"
+        return f"(This run measured an existing endpoint. Check {owner} for engine logs.)"
     if waiting and run.waiting_since is not None:
         # Still queued when it ended: the engine never ran, so it never logged.
         return (
-            f"(No engine log: run {run.id} ended before the cluster started its engine. "
+            f"(Run {run.id} ended before the cluster started its engine. "
             f"{waiting})"
         )
-    return (
-        f"(No engine log was captured for run {run.id}: the engine printed nothing before "
-        "it ended, or its container was already gone. The campaign's Activity log shows "
-        "what happened.)"
-    )
+    if run.job_id is not None:
+        hint = f"Review job #{run.job_id} in Runs. For a workspace job, also check Events."
+    else:
+        hint = "Check the run details and the other runs in this campaign."
+    if not run.launch_command:
+        return f"(Run {run.id} ended before its engine was launched. {hint})"
+    return f"(No engine log was captured for run {run.id}. {hint})"
 
 
 def _live_log(node: Node, container_name: str) -> str:
