@@ -9,9 +9,11 @@ export async function guardSession(
   auth: ReturnType<typeof useAuthStore>,
 ) {
   if (auth.isAuthenticated && !auth.user) {
+    const token = auth.token
     try {
       await auth.fetchMe()
     } catch {
+      if (token !== auth.token) return false
       auth.logout()
     }
   }

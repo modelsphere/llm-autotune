@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { api } from '../api/client'
+import { api, TOKEN_KEY } from '../api/client'
 
 interface User {
   id: number
@@ -9,7 +9,7 @@ interface User {
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
-    token: localStorage.getItem('autotune_token') as string | null,
+    token: localStorage.getItem(TOKEN_KEY),
     user: null as User | null,
   }),
   getters: {
@@ -31,13 +31,13 @@ export const useAuthStore = defineStore('auth', {
       this.user = data
     },
     setToken(token: string) {
+      localStorage.setItem(TOKEN_KEY, token)
       this.token = token
-      localStorage.setItem('autotune_token', token)
     },
     logout() {
+      if (localStorage.getItem(TOKEN_KEY) === this.token) localStorage.removeItem(TOKEN_KEY)
       this.token = null
       this.user = null
-      localStorage.removeItem('autotune_token')
     },
   },
 })

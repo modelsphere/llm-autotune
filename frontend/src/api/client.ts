@@ -2,23 +2,53 @@ import axios from 'axios'
 
 export const api = axios.create({ baseURL: '/api' })
 
+export const TOKEN_KEY = 'autotune_token'
+let session: { readonly token: string | null } | undefined
+
+/** A tab's forms and permissions belong to the account that opened them. */
+export function bindSession(state: { readonly token: string | null }) {
+  session = state
+  function check() {
+    if (state.token !== localStorage.getItem(TOKEN_KEY)) location.reload()
+  }
+  window.addEventListener('storage', event => {
+    if (event.key === TOKEN_KEY || event.key === null) check()
+  })
+  window.addEventListener('pageshow', check)
+}
+
+function authorization() {
+  const token = localStorage.getItem(TOKEN_KEY)
+  // The storage event may still be queued. Never send an old form as a new account.
+  if (session && token !== session.token) throw new axios.CanceledError('Session changed')
+  return token ? `Bearer ${token}` : undefined
+}
+
+function checkResponse(sent: unknown) {
+  if (sent !== authorization()) throw new axios.CanceledError('Session changed')
+}
+
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('autotune_token')
-  if (token) config.headers.Authorization = `Bearer ${token}`
+  const header = authorization()
+  if (header) config.headers.Authorization = header
   return config
 })
 
-function expireSession() {
-  if (location.pathname === '/login') return
-  localStorage.removeItem('autotune_token')
+function expireSession(sent: unknown) {
+  if (!sent || location.pathname === '/login') return
+  checkResponse(sent)
+  localStorage.removeItem(TOKEN_KEY)
   const wanted = location.pathname + location.search + location.hash
-  location.href = '/login?redirect=' + encodeURIComponent(wanted)
+  location.replace('/login?redirect=' + encodeURIComponent(wanted))
 }
 
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    checkResponse(response.config.headers.Authorization)
+    return response
+  },
   (error) => {
-    if (error.response?.status === 401) expireSession()
+    if (error.response?.status === 401) expireSession(error.config?.headers?.Authorization)
     return Promise.reject(error)
   },
 )
@@ -29,8 +59,8 @@ api.interceptors.response.use(
 export async function postLines(
   url: string, onEvent: (event: any) => void, signal?: AbortSignal, body?: unknown,
 ): Promise<void> {
-  const token = localStorage.getItem('autotune_token')
-  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+  const header = authorization()
+  const headers: Record<string, string> = header ? { Authorization: header } : {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch(`/api${url}`, {
     method: 'POST',
@@ -39,7 +69,7 @@ export async function postLines(
     signal,
   })
   if (!response.ok || !response.body) {
-    if (response.status === 401) expireSession()
+    if (response.status === 401) expireSession(header)
     let detail = `${response.status} ${response.statusText}`
     try {
       const body = await response.json()
@@ -51,6 +81,7 @@ export async function postLines(
   let pending = ''
   for (;;) {
     const { value, done } = await reader.read()
+    checkResponse(header)
     if (done) break
     pending += value
     const lines = pending.split('\n')

@@ -2,8 +2,12 @@
 
 # Account, users and API keys
 
-The user menu (top right) has **Account** and **API keys**; the language
-switch next to it changes the interface between English and Chinese.
+Open **Account** from the user menu at the top right. Product users and
+admins can also manage **API keys** there.
+
+Tabs in the same browser profile share a login. Save drafts before switching
+accounts. Signing out or changing accounts reloads the other tabs and clears
+their open forms.
 
 ![The user menu](images/user-menu.png)
 
@@ -12,19 +16,20 @@ switch next to it changes the interface between English and Chinese.
 The install creates one user, `admin`, with the printed password. Other
 accounts are created in one of two ways:
 
-- **Create account** on the sign-in page, for anyone who can reach the UI. New
-  accounts are ordinary users. An install can turn this off
+- **Create account** on the sign-in page, if enabled. New accounts are
+  ordinary users by default. Arena installations can restrict new signups
+  to contestants. An install can turn signup off
   (`allowSignup: false`, [After installing](../after-installing.md#users)).
 - **Add user** on the **Account** page, by an admin: a username, an initial
   password and a role.
 
 Roles:
 
-- **Admins** can also add and edit GPU clusters, register their nodes, see
-  and revoke every user's API keys, and manage users. These controls are
-  hidden from other users.
-- **Users** can do everything else: lease machines, create search spaces and
-  objectives, create and run campaigns, and create their own API keys.
+- **Admins** manage clusters, pools, node leases, users and API keys.
+- **Users** can manage their workspaces, inspect resource pools, run pool
+  preflight checks, set up replay datasets and create their own API keys.
+- **Contestants** can manage their account and enter [Arena](arena.md)
+  tournaments. They see a restricted menu.
 
 The **Users** list at the bottom of the **Account** page (admins only) adds
 users and changes roles. The last admin cannot be demoted.
@@ -57,7 +62,7 @@ platform's address.
 Send the key in the `X-API-Key` header:
 
 ```bash
-curl http://localhost:8080/api/campaigns -H "X-API-Key: $KEY"
+curl http://localhost:8080/api/v1/pools -H "X-API-Key: $KEY"
 ```
 
 The list shows your keys: name, prefix, and when each was last used. Admins
