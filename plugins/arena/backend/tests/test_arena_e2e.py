@@ -592,9 +592,14 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
     # Scheduling and pod credentials are controlled by the platform.
     enroll_url = "/api/v1/arena/tournaments/spring-2026/enrollments"
     ident = {"agent_kind": "alice-opt", "agent_version": "1.0"}
-    for bad in ({"depth": 5}, {"depth": False}, {"undeclared": "x"}):
+    for bad in ({"depth": 5}, {"depth": False}, {"undeclared": "x"}, None, []):
         invalid = await c.post(enroll_url, headers=alice, json={**ident, "params": bad})
         assert invalid.status_code == 422
+    for bad in ({"byo_llm_endpoint_id": 1}, {"supersede_previous": "false"}):
+        invalid = await c.post(enroll_url, headers=admin, json={**ident, **bad})
+        assert invalid.status_code == 422
+    statuses = await c.get("/api/v1/arena/agents/checks", headers=alice)
+    assert statuses.json()["items"]["alice-opt@1.0"] == {"status": "passed", "verified": True}
     enr_r = await c.post(
         enroll_url,
         headers=alice,
@@ -611,7 +616,8 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
     kube.policies = []
     sup.tick()
     with stack["factory"]() as s:
-        assert not s.scalar(select(ArenaRun)).workspace_id
+        waiting = s.scalar(select(ArenaRun))
+        assert not waiting.workspace_id and "isolated Arena hosting" in waiting.error
     kube.policies = good
     for _ in range(3):
         sup.tick()
@@ -694,6 +700,7 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
         assert denied.status_code == 409
         board = (await c.get(f"{tour}/leaderboard", headers=alice)).json()
         assert board["rows"][0]["rank"] is None
+        assert board["rows"][0]["tracks"]["qwen-h100"]["failures"]["ttft_ms@p50"]
         return
     assert run_data["feasible"] is True
     assert run_data["raw_objective"] == 120.0
@@ -726,6 +733,7 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
     assert handoff_r.status_code == 200, handoff_r.text
     assert handoff_r.json()["hub_handoff_status"] == "submitted"
     assert handoff_r.json()["outcome"]["entry"] is not None
+    assert (await c.post(attempts + "/approve-handoff", headers=admin)).status_code == 409
 
     board = (await c.get("/api/v1/arena/tournaments/spring-2026/leaderboard", headers=alice)).json()
     assert board["rows"][0]["agent"] == "alice-opt@1.0"
@@ -947,6 +955,13 @@ async def test_fresh_track_auto_init_and_pin_sync_evolution(stack):
     assert ri.status_code == 200, ri.text
     assert ri.json()["status"] == "active"
     assert ri.json()["scheduled_runs"] >= 1
+
+    url = "/api/v1/arena/tournaments/evo-open"
+    enrollment = f"{url}/enrollments/{enr2_id}"
+    assert (await c.post(enrollment + "/withdraw", headers=admin)).is_success
+    assert (await c.post(enrollment + "/backfill", headers=admin)).status_code == 409
+    assert (await c.post(url + "/close", headers=admin)).is_success
+    assert (await c.post(enrollment + "/reinstate", headers=admin)).status_code == 409
 
 
 @pytest.mark.asyncio
@@ -1391,6 +1406,9 @@ async def test_slot_preflight_and_run_use_the_same_gpu_limit_and_candidates(stac
     track_url = url + "/tracks/qwen-h100"
     for patch in (
         {"nodes": ["h100-2"]},
+        {"budget_override": {"llm_mode": "byo"}},
+        {"budget_override": {"llm_endpoint_id": 3}},
+        {"budget_override": []},
         {"budget_override": {"max_gpus": 9}},
         {"budget_override": {"gpu_hours": 0.01}},
         {"budget_override": {"cards_per_node": 5}},
@@ -1662,3 +1680,55 @@ def test_track_labels_use_pinned_capabilities_and_allow_historical_snapshots():
     catalog["version"] = 999
     assert _pinned_metric_displays(snap) == {}
     assert _pinned_metric_displays({}) == {}
+
+
+@pytest.mark.asyncio
+async def test_only_executable_settings_can_be_written_and_old_values_remain_visible(stack):
+    from autotune_arena.controller import _schedule_allows_launch
+    from autotune_arena.models import ArenaTournament
+
+    c, admin = stack["client"], stack["admin"]
+    url = "/api/v1/arena/tournaments"
+    data = {"name": "Manual tournament", "slug": "manual"}
+    assert (await c.post(url, headers=admin, json=data)).is_success
+    tour = url + "/manual"
+    for patch in (
+        {"budget": []}, {"rules": False}, {"schedule": "immediate"},
+        {"budget": {"llm_mode": "unknown"}}, {"budget": {"llm_tokens": 0}},
+        {"rules": {"allowed_levers": [1]}}, {"rules": {"allow_custom_images": True}},
+        {"rules": {"hub_handoff": "auto"}}, {"rules": {"dataset_mode": "train"}},
+        {"rules": {"hands_off": False}}, {"schedule": {"window_cron": "* * * * *"}},
+        {"schedule": {"window_duration_hours": 1}}, {"schedule": {"mode": "night"}},
+        {"schedule": {"window_open": "false"}}, {"schedule": {"wave_open": 0}},
+        {"schedule": {"max_concurrent_runs": 0}}, {"schedule": {"max_concurrent_runs": 1.5}},
+        {"schedule": {"max_concurrent_per_agent": True}}, {"pin_sync_policy": "auto_all"},
+    ):
+        bad = await c.post(url, headers=admin, json={**data, "slug": "other", **patch})
+        assert bad.status_code == 422, (patch, bad.text)
+        bad = await c.patch(tour, headers=admin, json=patch)
+        assert bad.status_code == 422, (patch, bad.text)
+
+    assert (await c.post(tour + "/open", headers=admin)).is_success
+    for mode in ("window", "wave"):
+        for enabled in (False, True):
+            schedule = {"mode": mode, mode + "_open": enabled}
+            result = await c.patch(tour, headers=admin, json={"schedule": schedule})
+            assert result.is_success
+            with stack["factory"]() as session:
+                assert _schedule_allows_launch(session.scalar(select(ArenaTournament))) is enabled
+
+    with stack["factory"]() as session:
+        old = session.scalar(select(ArenaTournament))
+        old.schedule = {"mode": "window", "window_cron": "0 22 * * *", "window_open": False}
+        old.rules = {"hub_handoff": "auto", "allow_custom_images": True}
+        old.pin_sync_policy = "auto_all"
+        session.commit()
+    config = (await c.get(tour, headers=admin)).json()
+    updated = await c.patch(tour, headers=admin, json={
+        "rules": config["rules"], "schedule": {**config["schedule"], "window_open": True},
+        "pin_sync_policy": config["pin_sync_policy"],
+    })
+    assert updated.is_success, updated.text
+    assert updated.json()["schedule"]["window_cron"] == "0 22 * * *"
+    assert updated.json()["rules"]["hub_handoff"] == "auto"
+    assert updated.json()["pin_sync_policy"] == "auto_all"

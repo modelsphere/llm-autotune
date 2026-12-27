@@ -195,6 +195,7 @@ export interface ArenaRun {
 }
 
 export interface LeaderboardTrackCell {
+  failures?: Record<string, string>
   pinned_revision_id?: string
   scoring_revision_id?: string
   measured_ratio?: number | null
@@ -331,6 +332,10 @@ export interface RegistrationQuota {
 }
 
 export interface RegisteredAgent {
+  pod?: { containers?: { image: string }[] }
+  params_schema?: { properties?: Record<string, {
+    type?: string; default?: string | number | boolean; minimum?: number; maximum?: number
+  }> }
   kind: string
   version: string
   contract: string
@@ -362,6 +367,11 @@ export interface SmokeCheckItem {
   triggered_by: string
   created_at: string | null
   finished_at: string | null
+}
+
+export interface CheckStatus {
+  status: SmokeCheckItem['status']
+  verified: boolean
 }
 
 export interface SmokeCheckHistory {

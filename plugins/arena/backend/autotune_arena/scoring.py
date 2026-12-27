@@ -210,8 +210,6 @@ def _latest_valid_runs(
 ) -> dict[tuple[int, int], ArenaRun]:
     chosen: dict[tuple[int, int], ArenaRun] = {}
     for run in sorted(runs, key=lambda r: r.id):
-        if run.status in (ArenaRunStatus.INVALID.value, ArenaRunStatus.CANCELLED.value):
-            continue
         slot = slots_by_id.get(run.track_slot_id)
         if slot is None:
             continue
@@ -221,7 +219,14 @@ def _latest_valid_runs(
             and (run.scoring_revision_id or run.pinned_revision_id) != slot.pinned_revision_id
         ):
             continue
-        chosen[(run.enrollment_id, run.track_slot_id)] = run
+        key = (run.enrollment_id, run.track_slot_id)
+        # Preserve a retry target without hiding a valid result from an earlier attempt.
+        if run.status in (ArenaRunStatus.INVALID.value, ArenaRunStatus.CANCELLED.value):
+            if key in chosen and chosen[key].status not in (
+                ArenaRunStatus.INVALID.value, ArenaRunStatus.CANCELLED.value,
+            ):
+                continue
+        chosen[key] = run
     return chosen
 
 
@@ -373,7 +378,9 @@ def rank_tournament(
                     w_scores.append((no_gain, w))
                 w_ratios.append((1.0 if legacy or fail_pol == "clamp_1x" else 0.0, w))
                 continue
-            u = dict(run.usage or {})
+            # Cancelled and invalid attempts have the same scoring and cost as a missing run.
+            ignored = run.status in (ArenaRunStatus.INVALID.value, ArenaRunStatus.CANCELLED.value)
+            u = {} if ignored else dict(run.usage or {})
             gpu_h += float(u.get("gpu_hours") or 0.0)
             wall_h += float(u.get("wall_clock_hours") or 0.0)
             llm_toks += int(
@@ -388,7 +395,8 @@ def rank_tournament(
                     "status": run.status,
                     "run_id": run.id,
                     "workspace_id": str(run.workspace_id) if run.workspace_id else None,
-                    "error": run.error or "",
+                    "error": run.error or run.invalidated_reason or "",
+                    "pinned_revision_id": run.pinned_revision_id or None,
                 }
                 no_gain = normalize_single(
                     None,
@@ -443,6 +451,7 @@ def rank_tournament(
                 "pinned_revision_id": run.pinned_revision_id or None,
                 "scoring_revision_id": run.scoring_revision_id or run.pinned_revision_id or None,
                 "measured_ratio": comparison(_score_value(run), ref, d)["ratio"] if ok else None,
+                "failures": (run.judgement or {}).get("failures") or {},
                 "judgement_history": list(run.judgement_history or []),
                 "floor_applied": fail_pol == "clamp_1x" and (
                     not ok or (comparison(_score_value(run), ref, d)["ratio"] or 0) < 1

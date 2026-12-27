@@ -41,7 +41,7 @@ from autotune_arena.models import (
 )
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
-PIN_SYNC_POLICIES = ("auto_rejudge", "auto_all", "manual")
+PIN_SYNC_POLICIES = ("auto_rejudge", "manual")
 
 
 def iso(dt) -> str | None:
@@ -165,6 +165,63 @@ def default_schedule(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         "max_concurrent_runs": int(s.get("max_concurrent_runs") or 4),
         "max_concurrent_per_agent": int(s.get("max_concurrent_per_agent") or 2),
     }
+
+
+def _invalid(path: str, message: str) -> None:
+    raise ApiError(422, "invalid", f"{path} {message}", [{"path": path, "message": message}])
+
+
+def _check_keys(path: str, values: Any, supported: set[str]) -> None:
+    if not isinstance(values, dict):
+        _invalid(path, "must be an object")
+    for key in values.keys() - supported:
+        _invalid(f"{path}/{key}", "is not supported")
+
+
+def slot_budget_override(raw: Any) -> dict[str, Any]:
+    # The controller resolves endpoints per enrollment, never per slot.
+    _check_keys("/budget_override", raw, set(default_budget()) - {"llm_mode", "llm_endpoint_id"})
+    return raw
+
+
+def validate_settings(body: dict[str, Any], previous: ArenaTournament | None = None) -> None:
+    """Validate explicit writes only. Stored legacy settings remain readable and editable."""
+    budget = body.get("budget", {})
+    rules = body.get("rules", {})
+    schedule = body.get("schedule", {})
+    _check_keys("/budget", budget, set(default_budget()))
+    _check_keys("/rules", rules, set(default_rules()))
+    _check_keys("/schedule", schedule, set(default_schedule()))
+
+    if "allowed_levers" in rules and not isinstance(rules["allowed_levers"], dict):
+        _invalid("/rules/allowed_levers", "must be an object")
+    for key in ("max_concurrent_runs", "max_concurrent_per_agent"):
+        if key in schedule and (type(schedule[key]) is not int or schedule[key] < 1):
+            _invalid(f"/schedule/{key}", "must be a positive integer")
+    for key in ("window_open", "wave_open"):
+        if key in schedule and type(schedule[key]) is not bool:
+            _invalid(f"/schedule/{key}", "must be a boolean")
+    for section, key, choices in (
+        ("budget", "llm_mode", ("fixed", "byo")),
+        ("rules", "dataset_mode", ("validation",)),
+        ("rules", "hands_off", (True,)),
+        ("rules", "allow_custom_images", (False,)),
+        ("rules", "hub_handoff", ("off", "approve")),
+        ("schedule", "mode", ("immediate", "window", "wave")),
+        ("schedule", "window_cron", ("",)),
+        ("schedule", "window_duration_hours", (None,)),
+    ):
+        if key not in body.get(section, {}):
+            continue
+        value = body[section][key]
+        old = getattr(previous, section, None) or {}
+        if key in old and type(value) is type(old[key]) and value == old[key]:
+            continue
+        if not any(type(value) is type(option) and value == option for option in choices):
+            _invalid(f"/{section}/{key}", f"must be one of {choices}")
+    policy = body.get("pin_sync_policy", "auto_rejudge")
+    if policy not in PIN_SYNC_POLICIES and not (previous and previous.pin_sync_policy == policy):
+        _invalid("/pin_sync_policy", f"must be one of {PIN_SYNC_POLICIES}")
 
 
 validate_scoring = scoring.validate_scoring

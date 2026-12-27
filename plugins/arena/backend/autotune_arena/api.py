@@ -27,7 +27,7 @@ from app.plugin_api import (
 )
 from autotune_hub.public import handoff_to_track
 from fastapi import APIRouter, Body, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -73,6 +73,41 @@ def _cancel_pending(session: Session, enrollment_id: int, actor: str) -> None:
 
 
 # -- Hosted agent verification ----------------------------------------------------
+
+
+@router.get("/agents/checks", summary="Latest check and prior acceptance by hosted agent version")
+@contestant_access
+async def agent_check_statuses(
+    db: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    # Keep history and diagnostics behind the version-specific owner check.
+    check = ArenaAgentCheck
+    latest = (
+        select(
+            func.max(check.id).label("latest"),
+            func.max(case((check.status == "passed", check.id), else_=0)).label("passed"),
+        )
+        .join(
+            AgentKindRow,
+            (AgentKindRow.kind == check.agent_kind) & (AgentKindRow.version == check.agent_version),
+        )
+        .where(AgentKindRow.hosting == "hosted")
+        .group_by(check.agent_kind, check.agent_version)
+    )
+    if principal.user.role != UserRole.ADMIN.value:
+        latest = latest.where(AgentKindRow.owner_id == principal.user.id)
+    grouped = latest.subquery()
+    rows = await db.execute(
+        select(check.agent_kind, check.agent_version, check.status, grouped.c.passed)
+        .join(grouped, grouped.c.latest == check.id)
+    )
+    return {
+        "items": {
+            f"{kind}@{version}": {"status": status, "verified": bool(passed)}
+            for kind, version, status, passed in rows
+        }
+    }
 
 
 @router.post(
@@ -230,11 +265,8 @@ async def create_tournament(
         raise ApiError(
             422, "invalid", "name is required", [{"path": "/name", "message": "required"}]
         )
-    pin_policy = str(body.get("pin_sync_policy") or "auto_rejudge")
-    if pin_policy not in h.PIN_SYNC_POLICIES:
-        raise ApiError(
-            422, "invalid", f"pin_sync_policy must be one of {', '.join(h.PIN_SYNC_POLICIES)}"
-        )
+    h.validate_settings(body)
+    pin_policy = body.get("pin_sync_policy", "auto_rejudge")
     sc_cfg = h.validate_scoring(body.get("scoring"))
     budget = h.default_budget(body.get("budget"))
     rules = h.default_rules(body.get("rules"))
@@ -313,6 +345,7 @@ async def update_tournament(
     def _update(session: Session) -> int:
         t = _tournament_or_404(session, slug)
         session.refresh(t, with_for_update=True)
+        h.validate_settings(body, t)
         if "name" in body and body["name"]:
             t.name = str(body["name"]).strip()[:128]
         if "description" in body and body["description"] is not None:
@@ -345,11 +378,8 @@ async def update_tournament(
             ):
                 raise ApiError(409, "preview_required", "Review the ranking change before applying")
             t.scoring = cfg
-        if "pin_sync_policy" in body and body["pin_sync_policy"] is not None:
-            pol = str(body["pin_sync_policy"])
-            if pol not in h.PIN_SYNC_POLICIES:
-                raise ApiError(422, "invalid", "unknown pin_sync_policy")
-            t.pin_sync_policy = pol
+        if "pin_sync_policy" in body:
+            t.pin_sync_policy = body["pin_sync_policy"]
         if any(k in body for k in ("pool_id", "pool", "pinned_node_ids", "nodes")):
             pool_ref = (
                 body.get("pool_id")
@@ -567,6 +597,8 @@ async def enroll_agent(
             raise ApiError(409, "conflict", f"{kind}@{version} is already enrolled in {slug}")
 
         supersedes_id = None
+        if type(body.get("supersede_previous", True)) is not bool:
+            raise ApiError(422, "invalid", "supersede_previous must be a boolean")
         if body.get("supersede_previous", True):
             prev = session.scalars(
                 select(ArenaEnrollment)
@@ -579,6 +611,9 @@ async def enroll_agent(
                 .limit(1)
             ).first()
             if prev is not None:
+                h.require_owner_or_admin(principal, prev.owner_id, "previous enrollment")
+                if body.get("supersedes_id", prev.id) != prev.id:
+                    raise ApiError(409, "state_conflict", "the previous version has changed")
                 _cancel_pending(session, prev.id, principal.actor)
                 prev.status = EnrollmentStatus.SUPERSEDED.value
                 h.touch(prev)
@@ -588,8 +623,11 @@ async def enroll_agent(
         byo_ep = body.get("byo_llm_endpoint_id")
         if byo_ep is not None and principal.user.role != UserRole.ADMIN.value:
             raise ApiError(403, "forbidden", "only administrators can bind a platform endpoint")
-        if byo_ep is not None and session.get(LlmEndpoint, int(byo_ep)) is None:
-            raise ApiError(422, "invalid", f"no LLM endpoint {byo_ep}")
+        if byo_ep is not None:
+            if (t.budget or {}).get("llm_mode") != "byo":
+                raise ApiError(422, "invalid", "the tournament has a fixed LLM endpoint")
+            if type(byo_ep) is not int or byo_ep < 1 or session.get(LlmEndpoint, byo_ep) is None:
+                raise ApiError(422, "invalid", "choose a valid LLM endpoint")
 
         enr = ArenaEnrollment(
             tournament_id=t.id,
@@ -598,7 +636,7 @@ async def enroll_agent(
             owner_id=ag.owner_id or principal.user.id,
             owner=ag.owner or principal.user.username,
             params=params,
-            byo_llm_endpoint_id=int(byo_ep) if byo_ep is not None else None,
+            byo_llm_endpoint_id=byo_ep,
             status=EnrollmentStatus.ACTIVE.value,
             supersedes_id=supersedes_id,
             enrolled_at=now(),
@@ -648,11 +686,11 @@ async def act_enrollment(
             h.touch(enr)
             _cancel_pending(session, enr.id, principal.actor)
             return h.enrollment_out(enr)
+        if action in ("reinstate", "backfill") and t.status in (
+            TournamentStatus.CLOSED.value, TournamentStatus.ARCHIVED.value,
+        ):
+            raise ApiError(409, "state_conflict", f"cannot {action} in a {t.status} tournament")
         if action == "reinstate":
-            if t.status == TournamentStatus.ARCHIVED.value:
-                raise ApiError(
-                    409, "state_conflict", "cannot reinstate enrollment in an archived tournament"
-                )
             if enr.status != EnrollmentStatus.WITHDRAWN.value:
                 raise ApiError(
                     409, "state_conflict", "only withdrawn enrollments can be reinstated"
@@ -685,6 +723,8 @@ async def act_enrollment(
             enr.status = EnrollmentStatus.ARCHIVED.value
             h.touch(enr)
             return h.enrollment_out(enr)
+        if enr.status != EnrollmentStatus.ACTIVE.value:
+            raise ApiError(409, "state_conflict", "only active enrollments can backfill")
         created = sync.schedule_backfill_for_enrollment(
             session, t, enr, trigger_reason="manual_backfill"
         )
@@ -874,8 +914,12 @@ async def approve_hub_handoff(
 ):
     def _prep(session: Session):
         t = _tournament_or_404(session, slug)
-        r = session.get(ArenaRun, run_id)
-        if r is None or r.tournament_id != t.id:
+        r = session.scalar(
+            select(ArenaRun)
+            .where(ArenaRun.tournament_id == t.id, ArenaRun.id == run_id)
+            .with_for_update()
+        )
+        if r is None:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
         if (
             r.status != ArenaRunStatus.COMPLETED.value

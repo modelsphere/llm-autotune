@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { apiErrorText, InfoHint, useI18n } from '@/plugins/api'
+import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi } from '../api'
 import type {
@@ -16,11 +16,10 @@ const props = defineProps<{
   tournament: ArenaTournament
   agents: RegisteredAgent[]
   isAdmin: boolean
+  visible: boolean
 }>()
 
-const emit = defineEmits<{
-  changed: []
-}>()
+const auth = useAuthStore()
 
 const { t, locale } = useI18n()
 const router = useRouter()
@@ -30,22 +29,36 @@ const board = ref<LeaderboardResponse | null>(null)
 const sortBy = ref<'score' | 'gain_per_gpu_hour' | 'gain_per_usd'>('score')
 const showArchived = ref(false)
 
-async function load() {
-  loading.value = true
+const loadError = ref('')
+let requestId = 0
+async function load(background = false) {
+  const id = ++requestId
+  loading.value = !background
   try {
-    board.value = await arenaApi.getLeaderboard(props.tournament.slug, {
+    const data = await arenaApi.getLeaderboard(props.tournament.slug, {
       include_provisional: true,
       include_archived: showArchived.value,
     })
+    if (id !== requestId) return
+    board.value = data
+    loadError.value = ''
   } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.leaderboard.loadFailed')))
+    if (id === requestId) loadError.value = apiErrorText(error, t('arena.leaderboard.loadFailed'))
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
-onMounted(load)
-watch(() => [showArchived.value, props.tournament.slug], load)
+watch([showArchived, () => props.tournament.slug, () => props.visible], () => {
+  if (props.visible) void load()
+}, { immediate: true })
+
+watch([board, () => props.visible], ([data, visible], _, cleanup) => {
+  if (!visible || !data?.rows.some(row => Object.values(row.tracks)
+    .some(cell => cell.status === 'scheduled' || cell.status === 'running'))) return
+  const timer = setTimeout(() => { void load(true) }, 15000)
+  cleanup(() => clearTimeout(timer))
+})
 
 const hostingMap = computed(() => {
   const m = new Map<string, string>()
@@ -95,7 +108,8 @@ function fmtCell(cell: LeaderboardTrackCell | undefined, rowStatus: string): str
   if (cell.status === 'running') return t('arena.leaderboard.running')
   if (cell.status === 'cancelled') return t('arena.leaderboard.cancelled')
   if (cell.status === 'invalid') return t('arena.leaderboard.invalid')
-  if (cell.status === 'failed' || !cell.feasible) return t('arena.leaderboard.failQual')
+  if (cell.status === 'failed') return t('arena.leaderboard.executionFailed')
+  if (!cell.feasible) return t('arena.leaderboard.failQual')
   const ratio = cell.measured_ratio ?? cell.ratio
   if (ratio != null) return fmtGain((ratio - 1) * 100, 1)
   return cell.normalized_score != null ? cell.normalized_score.toFixed(2) : '—'
@@ -175,55 +189,33 @@ function openWorkspace(wsId: string | null | undefined) {
   if (wsId) router.push(`/workspaces/${wsId}`)
 }
 
-async function approveHandoff(cell: LeaderboardTrackCell, agent: string, trackSlug: string) {
-  if (!cell.run_id) return
+const acting = ref<number | null>(null)
+async function act(cell: LeaderboardTrackCell, action: 'approveHandoff' | 'cancel' | 'retry',
+  agent: string, track: string) {
+  if (!cell.run_id || acting.value) return
+  const slug = props.tournament.slug
+  acting.value = cell.run_id
   try {
-    await ElMessageBox.confirm(
-      t('arena.runs.approveHandoffConfirm', { agent, track: trackSlug }),
-      t('arena.runs.approveHandoff'),
-      { type: 'warning', confirmButtonText: t('arena.runs.approveHandoff'), cancelButtonText: t('common.cancel') },
-    )
-  } catch {
-    return
-  }
-  try {
-    await arenaApi.approveHandoff(props.tournament.slug, cell.run_id)
+    if (action !== 'retry') {
+      const title = t('arena.runs.' + action)
+      try {
+        await ElMessageBox.confirm(t('arena.runs.' + action + 'Confirm', { agent, track }), title,
+          { type: 'warning', confirmButtonText: title, cancelButtonText: t('common.cancel') })
+      } catch { return }
+    }
+    if (action === 'approveHandoff') {
+      await arenaApi.approveHandoff(slug, cell.run_id)
+      ElMessage.success(t('arena.runs.handoffSubmitted'))
+    } else if (action === 'cancel') {
+      await arenaApi.cancelRun(slug, cell.run_id)
+    } else {
+      await arenaApi.retryRun(slug, cell.run_id)
+    }
     await load()
-    emit('changed')
-    ElMessage.success(t('arena.runs.handoffSubmitted'))
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
-  }
-}
-
-async function cancelCell(cell: LeaderboardTrackCell, agent: string, trackSlug: string) {
-  if (!cell.run_id) return
-  try {
-    await ElMessageBox.confirm(
-      t('arena.runs.cancelConfirm', { agent, track: trackSlug }),
-      t('arena.runs.cancel'),
-      { type: 'warning', confirmButtonText: t('arena.runs.cancel'), cancelButtonText: t('common.cancel') },
-    )
-  } catch {
-    return
-  }
-  try {
-    await arenaApi.cancelRun(props.tournament.slug, cell.run_id)
-    await load()
-    emit('changed')
-  } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
-  }
-}
-
-async function retryCell(cell: LeaderboardTrackCell) {
-  if (!cell.run_id) return
-  try {
-    await arenaApi.retryRun(props.tournament.slug, cell.run_id)
-    await load()
-    emit('changed')
-  } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.runs.actionFailed')))
+  } finally {
+    acting.value = null
   }
 }
 
@@ -251,12 +243,13 @@ defineExpose({ reload: load })
       </div>
       <div class="toolbar-right">
         <el-checkbox v-model="showArchived">{{ t('arena.leaderboard.includeArchived') }}</el-checkbox>
-        <el-button :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+        <el-button :loading="loading" @click="load()">{{ t('common.refresh') }}</el-button>
       </div>
     </div>
 
+    <el-alert v-if="loadError" type="error" :title="loadError" :closable="false" />
     <div v-loading="loading" class="board-card">
-      <el-empty v-if="!loading && !displayRows.length" :description="t('arena.leaderboard.empty')" />
+      <el-empty v-if="!loading && !loadError && !displayRows.length" :description="t('arena.leaderboard.empty')" />
       <div v-else class="table-scroll">
         <table class="matrix" :aria-label="t('arena.tabs.leaderboard')">
           <thead>
@@ -351,12 +344,16 @@ defineExpose({ reload: load })
                         · {{ fmtCost(row.tracks[tr.slug].llm_cost_usd) }}
                       </template>
                     </div>
-                    <div v-if="row.tracks[tr.slug].error" class="bad small">
+                    <div v-for="(reason, key) in row.tracks[tr.slug].failures" :key="key" class="bad small">
+                      {{ key }} · {{ reason }}
+                    </div>
+                    <div v-if="row.tracks[tr.slug].error" class="small"
+                      :class="row.tracks[tr.slug].status === 'scheduled' ? 'muted' : 'bad'">
                       {{ row.tracks[tr.slug].error }}
                     </div>
                     <div class="pop-actions">
                       <el-button
-                        v-if="row.tracks[tr.slug].workspace_id"
+                        v-if="row.tracks[tr.slug].workspace_id && auth.user?.role !== 'contestant'"
                         size="small"
                         type="primary"
                         plain
@@ -369,7 +366,8 @@ defineExpose({ reload: load })
                         size="small"
                         type="success"
                         plain
-                        @click="approveHandoff(row.tracks[tr.slug], row.agent, tr.slug)"
+                        :disabled="acting != null || !!loadError"
+                        @click="act(row.tracks[tr.slug], 'approveHandoff', row.agent, tr.slug)"
                       >
                         {{ t('arena.runs.approveHandoff') }}
                       </el-button>
@@ -378,14 +376,17 @@ defineExpose({ reload: load })
                         size="small"
                         type="danger"
                         plain
-                        @click="cancelCell(row.tracks[tr.slug], row.agent, tr.slug)"
+                        :disabled="acting != null || !!loadError"
+                        @click="act(row.tracks[tr.slug], 'cancel', row.agent, tr.slug)"
                       >
                         {{ t('arena.runs.cancel') }}
                       </el-button>
                       <el-button
-                        v-if="isAdmin && ['failed', 'cancelled'].includes(row.tracks[tr.slug].status)"
+                        v-if="isAdmin && row.status === 'active' && !['archived', 'closed'].includes(tournament.status)
+                          && ['failed', 'cancelled', 'invalid'].includes(row.tracks[tr.slug].status)"
                         size="small"
-                        @click="retryCell(row.tracks[tr.slug])"
+                        :disabled="acting != null || !!loadError"
+                        @click="act(row.tracks[tr.slug], 'retry', row.agent, tr.slug)"
                       >
                         {{ t('arena.runs.retry') }}
                       </el-button>
@@ -552,6 +553,7 @@ defineExpose({ reload: load })
   .heat-legend { order: 1; margin: 0; }
 }
 .cell-pop {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 6px;

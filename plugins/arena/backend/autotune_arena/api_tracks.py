@@ -188,7 +188,7 @@ async def add_track_to_tournament(
                 or (ref.get("config_id") if ref else None)
                 or (baseline_cfg.id if baseline_cfg else None)
             ),
-            budget_override=dict(body.get("budget_override") or {}),
+            budget_override=h.slot_budget_override(body.get("budget_override", {})),
             pool_id=pool_id,
             pinned_node_ids=pinned_node_ids,
             init_margin_points=float(body.get("init_margin_points", 2.0)),
@@ -257,8 +257,8 @@ async def update_track_slot(
             ):
                 raise ApiError(422, "invalid", "status must be active|paused|retired")
             slot.status = st
-        if "budget_override" in body and isinstance(body["budget_override"], dict):
-            slot.budget_override = dict(body["budget_override"])
+        if "budget_override" in body:
+            slot.budget_override = h.slot_budget_override(body["budget_override"])
         if any(k in body for k in ("pool_id", "pool", "pinned_node_ids", "nodes")):
             pool_ref = (
                 body.get("pool_id")

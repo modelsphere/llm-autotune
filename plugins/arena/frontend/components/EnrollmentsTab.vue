@@ -2,10 +2,11 @@
 /** Enrolled Agents management tab (enroll, archive, withdraw with mandatory
  *  confirmations). Workspace results live in the unified Leaderboard tab. */
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiErrorText, useAuthStore, useI18n, type LlmEndpoint } from '@/plugins/api'
 
 import { arenaApi } from '../api'
+import { agentKey, checking, images, pinned, useChecks } from '../checks'
 import type { ArenaEnrollment, ArenaTournament, RegisteredAgent } from '../types'
 
 const props = defineProps<{
@@ -27,6 +28,8 @@ function canManage(row: ArenaEnrollment | RegisteredAgent) {
 
 const loading = ref(false)
 const enrollments = ref<ArenaEnrollment[]>([])
+const loadError = ref('')
+let requestId = 0
 
 const showEnroll = ref(false)
 const enrollBusy = ref(false)
@@ -38,13 +41,17 @@ const enrollForm = reactive({
 })
 
 async function load() {
+  const id = ++requestId
   loading.value = true
   try {
-    enrollments.value = await arenaApi.listEnrollments(props.tournament.slug)
+    const rows = await arenaApi.listEnrollments(props.tournament.slug)
+    if (requestId !== id) return
+    enrollments.value = rows
+    loadError.value = ''
   } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.enrollments.loadFailed')))
+    if (requestId === id) loadError.value = apiErrorText(error, t('arena.enrollments.loadFailed'))
   } finally {
-    loading.value = false
+    if (requestId === id) loading.value = false
   }
 }
 
@@ -62,21 +69,77 @@ async function download(row: ArenaEnrollment) {
   }
 }
 
-watch(() => enrollForm.agent_key, () => { enrollForm.params = '' })
+const candidates = computed(() => props.agents.filter(a =>
+  canManage(a) && a.hosting === 'hosted' && a.status === 'active'))
+const existing = computed(() => new Map(enrollments.value.map(e => [e.agent, e])))
+const selected = computed(() => candidates.value.find(a => agentKey(a) === enrollForm.agent_key))
+const previous = computed(() => [...enrollments.value].reverse().find(e =>
+  e.status === 'active' && e.agent_kind === selected.value?.kind))
+const canReplace = computed(() => !!previous.value && canManage(previous.value))
+const params = computed(() => selected.value?.params_schema?.properties ?? {})
+const defaults = computed(() => JSON.stringify(Object.fromEntries(
+  Object.entries(params.value).filter(([, p]) => p.default !== undefined).map(([k, p]) => [k, p.default]),
+), null, 2))
+
+function optionLabel(a: RegisteredAgent) {
+  const entry = existing.value.get(agentKey(a))
+  const reason = entry ? statusLabel(entry.status) : !pinned(a) ? t('arena.enrollments.unpinned') : ''
+  return agentKey(a) + (reason ? ' · ' + reason : '')
+}
+
+const { history, latest, busy: checkingNow, error: checkError, refresh } =
+  useChecks(() => showEnroll.value ? selected.value : null)
+const starting = ref(false)
+const canEnroll = computed(() => props.tournament.status === 'open' && !loading.value &&
+  !loadError.value && !checkError.value && !checkingNow.value && !starting.value &&
+  !!selected.value && pinned(selected.value) && !existing.value.has(enrollForm.agent_key) &&
+  !!history.value?.verified)
+
+function openEnroll() {
+  enrollForm.agent_key = ''
+  showEnroll.value = true
+}
+
+watch(() => enrollForm.agent_key, () => {
+  enrollForm.params = ''
+  enrollForm.byo_llm_endpoint_id = null
+  enrollForm.supersede_previous = true
+})
+
+async function checkSelected() {
+  const a = selected.value
+  if (!a || starting.value || checking(latest.value?.status)) return
+  starting.value = true
+  try {
+    await arenaApi.triggerSmokeCheck(a.kind, a.version, props.tournament.slug)
+    if (a === selected.value) refresh()
+    ElMessage.success(t('arena.agents.checkTriggered'))
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, t('arena.agents.checkFailed')))
+  } finally {
+    starting.value = false
+  }
+}
 
 async function submitEnroll() {
-  const [kind, version] = enrollForm.agent_key.split('@')
-  if (!kind || !version) return
+  if (!canEnroll.value || enrollBusy.value || !selected.value) return
+  const { kind, version } = selected.value
   enrollBusy.value = true
   try {
     const body: Record<string, unknown> = {
       agent_kind: kind,
       agent_version: version,
-      supersede_previous: enrollForm.supersede_previous,
+      supersede_previous: canReplace.value && enrollForm.supersede_previous,
+      supersedes_id: canReplace.value && enrollForm.supersede_previous ? previous.value?.id : undefined,
     }
     if (enrollForm.params.trim()) {
       try {
-        body.params = JSON.parse(enrollForm.params)
+        const parsed = JSON.parse(enrollForm.params)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+            Object.keys(parsed).some(k => !Object.prototype.hasOwnProperty.call(params.value, k))) {
+          return ElMessage.error(t('arena.agents.invalidParams'))
+        }
+        body.params = parsed
       } catch {
         return ElMessage.error(t('arena.agents.invalidParams'))
       }
@@ -160,14 +223,15 @@ defineExpose({ reload: load })
         <el-button
           type="primary"
           size="small"
-          :disabled="tournament.status !== 'open'"
-          @click="showEnroll = true"
+          :disabled="tournament.status !== 'open' || !!loadError || loading"
+          @click="openEnroll"
         >
           {{ t('arena.enrollments.enroll') }}
         </el-button>
       </div>
     </div>
 
+    <el-alert v-if="loadError" type="error" :title="loadError" :closable="false" />
     <el-table v-loading="loading" :data="enrollments" :empty-text="t('arena.enrollments.empty')">
       <el-table-column prop="agent" :label="t('arena.leaderboard.agent')" min-width="200">
         <template #default="{ row }">
@@ -196,7 +260,7 @@ defineExpose({ reload: load })
             </el-button>
           </template>
           <el-button
-            v-else-if="canManage(row) && row.status === 'withdrawn' && tournament.status !== 'archived'"
+            v-else-if="canManage(row) && row.status === 'withdrawn' && !['closed', 'archived'].includes(tournament.status)"
             size="small"
             type="success"
             plain
@@ -208,25 +272,59 @@ defineExpose({ reload: load })
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="showEnroll" :title="t('arena.enrollments.enrollTitle')" width="480px">
+    <el-dialog v-model="showEnroll" :title="t('arena.enrollments.enrollTitle')" width="min(540px, 95vw)">
       <el-form label-position="top" @submit.prevent="submitEnroll">
         <el-form-item :label="t('arena.leaderboard.agent')">
+          <RouterLink to="/arena/agents">{{ t('arena.agents.title') }}</RouterLink>
+          <span v-if="!candidates.length">{{ t('arena.enrollments.noCandidates') }}</span>
           <el-select
+            v-else
             v-model="enrollForm.agent_key"
             filterable
             style="width: 100%"
             :placeholder="t('arena.enrollments.selectAgent')"
           >
             <el-option
-              v-for="a in agents.filter((a) => canManage(a) && a.hosting === 'hosted' && a.status === 'active')"
-              :key="`${a.kind}@${a.version}`"
-              :label="`${a.kind}@${a.version} (${a.hosting})`"
-              :value="`${a.kind}@${a.version}`"
+              v-for="a in candidates"
+              :key="agentKey(a)"
+              :disabled="existing.has(agentKey(a)) || !pinned(a)"
+              :label="optionLabel(a)"
+              :value="agentKey(a)"
             />
           </el-select>
+          <span v-if="candidates.length && !candidates.some(a => !existing.has(agentKey(a)) && pinned(a))"
+            class="muted">{{ t('arena.enrollments.noAvailable') }}</span>
         </el-form-item>
-        <el-form-item :label="t('arena.agents.params')">
-          <el-input v-model="enrollForm.params" type="textarea" :rows="3" placeholder="{}" />
+        <section v-if="selected" class="verification">
+          <details>
+            <summary>{{ t('arena.agents.image') }} ({{ images(selected).length }})</summary>
+            <p v-for="(image, i) in images(selected)" :key="i" class="mono">{{ image }}</p>
+          </details>
+          <el-alert v-if="checkError" :title="checkError" type="error" :closable="false" />
+          <template v-else-if="history">
+            <el-tag :type="history.verified ? 'success' : latest?.status === 'failed' ? 'danger' : 'warning'">
+              {{ t('arena.agents.' + (latest?.status ?? 'unverified')) }}
+            </el-tag>
+            <span v-if="history.verified && latest?.status !== 'passed'">{{ t('arena.agents.previousPass') }}</span>
+            <p v-if="latest?.error">{{ latest.error }}</p>
+            <p v-for="step in latest?.checks.filter(s => !s.ok)" :key="step.name">{{ step.name }} · {{ step.detail }}</p>
+            <template v-if="!history.verified && !checking(latest?.status)">
+              <p>{{ t('arena.agents.checkInfo') }}</p>
+              <el-button :loading="starting" :disabled="checkingNow || tournament.status !== 'open'" @click="checkSelected">
+                {{ t('arena.agents.runCheck') }}
+              </el-button>
+            </template>
+          </template>
+          <el-button link type="primary" :loading="checkingNow" @click="refresh">{{ t('common.refresh') }}</el-button>
+        </section>
+        <el-form-item v-if="Object.keys(params).length" :label="t('arena.agents.params')">
+          <div class="params">
+            <div v-for="(p, name) in params" :key="name" class="mono">
+              {{ name }} · {{ p.type }} {{ p.minimum != null ? '≥ ' + p.minimum : '' }}
+              {{ p.maximum != null ? '≤ ' + p.maximum : '' }}
+            </div>
+            <el-input v-model="enrollForm.params" type="textarea" :rows="3" :placeholder="defaults" />
+          </div>
         </el-form-item>
         <el-form-item
           v-if="isAdmin && tournament.budget.llm_mode === 'byo'"
@@ -241,10 +339,12 @@ defineExpose({ reload: load })
             />
           </el-select>
         </el-form-item>
-        <el-form-item>
+        <el-form-item v-if="canReplace && previous">
           <el-checkbox v-model="enrollForm.supersede_previous">
-            {{ t('arena.enrollments.supersedePrevious') }}
+            {{ t('arena.enrollments.supersedePrevious', { agent: previous.agent }) }}
           </el-checkbox>
+          <el-alert v-if="enrollForm.supersede_previous" type="warning" :closable="false"
+            :title="t('arena.enrollments.replaceWarning')" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -252,7 +352,7 @@ defineExpose({ reload: load })
         <el-button
           type="primary"
           :loading="enrollBusy"
-          :disabled="!enrollForm.agent_key"
+          :disabled="!canEnroll"
           @click="submitEnroll"
         >
           {{ t('arena.enrollments.enroll') }}
@@ -263,6 +363,10 @@ defineExpose({ reload: load })
 </template>
 
 <style scoped>
+.verification { margin-bottom: 16px; overflow-wrap: anywhere; }
+.verification details { margin-bottom: 12px; }
+.verification summary { cursor: pointer; }
+.params { width: 100%; }
 .head {
   display: flex;
   justify-content: space-between;

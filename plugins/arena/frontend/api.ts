@@ -6,6 +6,7 @@ import type { ArenaPool, ArenaPoolPreflight } from './types'
 
 import type {
   ArenaEnrollment,
+  CheckStatus,
   ArenaRun,
   ArenaTournament,
   ArenaTrackSlot,
@@ -241,6 +242,10 @@ export const arenaApi = {
       null, { params: { tournament } },
     )
     return data
+  },
+  async checkStatuses() {
+    const { data } = await api.get<{ items: Record<string, CheckStatus> }>(`${BASE}/agents/checks`)
+    return data.items
   },
   async getSmokeChecks(kind: string, version: string): Promise<SmokeCheckHistory> {
     const { data } = await api.get<SmokeCheckHistory>(

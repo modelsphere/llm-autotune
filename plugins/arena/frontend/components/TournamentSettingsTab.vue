@@ -74,11 +74,10 @@ const form = reactive({
   llm_cost_usd: 10 as number | null,
   // Schedule & Rules
   schedule_mode: 'immediate' as 'immediate' | 'window' | 'wave',
-  window_cron: '',
+  window_open: false,
+  wave_open: false,
   max_concurrent_runs: undefined as number | undefined,
   max_concurrent_per_agent: undefined as number | undefined,
-  hands_off: true,
-  allow_custom_images: false,
   hub_handoff: 'approve' as 'off' | 'approve' | 'auto',
 })
 
@@ -90,7 +89,7 @@ const zeroOnly = computed(() => ['sota_gap_closed', 'track_rank'].includes(form.
 function syncFromProps(row: ArenaTournament) {
   upgrading.value = false
   form.tie_breakers = [...row.scoring.tie_breakers]
-  form.pin_sync_policy = row.pin_sync_policy === 'manual' ? 'manual' : 'auto_rejudge'
+  form.pin_sync_policy = row.pin_sync_policy
 
   form.name = row.name
   form.description = row.description || ''
@@ -110,11 +109,10 @@ function syncFromProps(row: ArenaTournament) {
   form.llm_tokens = row.budget.llm_tokens
   form.llm_cost_usd = row.budget.llm_cost_usd
   form.schedule_mode = row.schedule.mode
-  form.window_cron = row.schedule.window_cron || ''
+  form.window_open = row.schedule.window_open
+  form.wave_open = row.schedule.wave_open
   form.max_concurrent_runs = row.schedule.max_concurrent_runs
   form.max_concurrent_per_agent = row.schedule.max_concurrent_per_agent
-  form.hands_off = row.rules.hands_off
-  form.allow_custom_images = row.rules.allow_custom_images
   form.hub_handoff = row.rules.hub_handoff
 }
 
@@ -141,6 +139,20 @@ function alignScoring() {
   if (!ratio.value) form.aggregator = 'weighted_mean'
   if (zeroOnly.value) form.failure_policy = 'zero'
 }
+
+const manualOpen = computed({
+  get: () => form.schedule_mode === 'window' ? form.window_open : form.wave_open,
+  set: (value: boolean) => {
+    if (form.schedule_mode === 'window') form.window_open = value
+    else form.wave_open = value
+  },
+})
+const legacySchedule = computed(() => {
+  const schedule = props.tournament?.schedule
+  if (!schedule) return ''
+  return [schedule.window_cron, schedule.window_duration_hours != null
+    ? schedule.window_duration_hours + ' h' : ''].filter(Boolean).join(' · ')
+})
 
 const history = ref<Awaited<ReturnType<typeof arenaApi.scoringHistory>>>([])
 const historyOpen = ref(false)
@@ -238,11 +250,16 @@ const trackOverrides = computed(() => {
 
 async function save() {
   if (!props.isAdmin || saving.value) return
-  if (totalCards.value > form.max_gpus || budgetMinutes.value === 0) {
+  if (!totalCards.value || !form.max_gpus || !form.wall_clock_hours ||
+      totalCards.value > form.max_gpus || budgetMinutes.value === 0) {
     ElMessage.error(t('arena.settings.invalidBudget'))
     return
   }
   const row = props.tournament
+  if (row && (!form.max_concurrent_runs || !form.max_concurrent_per_agent)) {
+    ElMessage.error(t('arena.settings.requiredLimits'))
+    return
+  }
   if (row) {
     try {
       await ElMessageBox.confirm(
@@ -295,19 +312,18 @@ async function save() {
         wall_clock_hours: form.wall_clock_hours,
         gpu_hours: form.gpu_hours ?? null,
         llm_mode: form.llm_mode,
-        llm_endpoint_id: form.llm_mode === 'fixed' ? form.llm_endpoint_id ?? null : null,
+        llm_endpoint_id: form.llm_endpoint_id ?? null,
         llm_tokens: form.llm_tokens ?? null,
         llm_cost_usd: form.llm_cost_usd ?? null,
       },
       schedule: {
         mode: form.schedule_mode,
-        window_cron: form.window_cron.trim(),
+        ...(form.schedule_mode === 'window' ? { window_open: form.window_open } : {}),
+        ...(form.schedule_mode === 'wave' ? { wave_open: form.wave_open } : {}),
         max_concurrent_runs: form.max_concurrent_runs,
         max_concurrent_per_agent: form.max_concurrent_per_agent,
       },
       rules: {
-        hands_off: form.hands_off,
-        allow_custom_images: form.allow_custom_images,
         hub_handoff: form.hub_handoff,
       },
     }
@@ -401,6 +417,8 @@ async function save() {
       </el-button>
       <SettingsRow :label="zh ? '赛道版本' : 'Track revisions'">
         <el-select v-model="form.pin_sync_policy">
+          <el-option v-if="tournament?.pin_sync_policy === 'auto_all'" value="auto_all" disabled
+            :label="t('arena.settings.legacySync')" />
           <el-option value="manual" :label="zh ? '手动切换' : 'Manual'" />
           <el-option value="auto_rejudge" :label="zh ? '自动跟进兼容变更' : 'Follow compatible changes'" />
         </el-select>
@@ -459,7 +477,7 @@ async function save() {
       <section>
         <h3>{{ t('arena.settings.budgetTitle') }}</h3>
         <SettingsRow :label="t('arena.tournament.gpuHours')" :hint="t('arena.settings.gpuHoursHint')">
-          <el-input-number v-if="isAdmin" v-model="form.gpu_hours" :min="0" :max="2000" :step="1"
+          <el-input-number v-if="isAdmin" v-model="form.gpu_hours" :min="0.01" :max="2000" :step="1"
             :placeholder="t('arena.tournament.llmUnlimited')" />
           <span v-else>{{ form.gpu_hours || t('arena.settings.noBudget') }}</span>
         </SettingsRow>
@@ -471,35 +489,43 @@ async function save() {
         <h3>{{ t('arena.settings.scheduleRulesTitle') }}</h3>
         <SettingsRow :label="t('arena.tournament.scheduleMode')" :hint="t('arena.settings.scheduleHint')">
           <el-select v-if="isAdmin" v-model="form.schedule_mode">
-            <el-option v-for="(label, value) in scheduleModeLabels" :key="value" :label="t(label)" :value="value" />
+            <el-option v-if="tournament?.schedule.mode === 'window'" value="window"
+              :label="t(scheduleModeLabels.window)" />
+            <el-option v-for="value in ['immediate', 'wave']" :key="value"
+              :label="t(scheduleModeLabels[value])" :value="value" />
           </el-select>
           <span v-else>{{ t(scheduleModeLabels[form.schedule_mode]) }}</span>
         </SettingsRow>
-        <SettingsRow v-if="form.schedule_mode === 'window'" :label="t('arena.settings.windowCron')"
-          :hint="t('arena.settings.windowHint')">
-          <el-input v-if="isAdmin" v-model="form.window_cron" class="mono" placeholder="0 22 * * *" />
-          <span v-else>{{ form.window_cron || t('arena.settings.noSelection') }}</span>
+        <SettingsRow v-if="form.schedule_mode !== 'immediate'" :label="t('arena.settings.allowLaunch')"
+          :hint="t('arena.settings.manualHint')">
+          <el-switch v-if="isAdmin" v-model="manualOpen" :aria-label="t('arena.settings.allowLaunch')" />
+          <span>{{ t(manualOpen ? 'arena.settings.enabled' : 'arena.settings.disabled') }}</span>
         </SettingsRow>
+        <el-alert v-if="legacySchedule" type="warning" :closable="false"
+          :title="t('arena.settings.legacySchedule', { value: legacySchedule })" />
         <SettingsRow :label="t('arena.settings.maxConcurrent')" :hint="t('arena.settings.concurrentHint')">
           <el-input-number v-if="isAdmin" v-model="form.max_concurrent_runs" :min="1" :max="100" :precision="0"
-            :placeholder="t('arena.settings.inherit')" />
+            :placeholder="t(tournament ? 'arena.settings.requiredLimits' : 'arena.settings.inherit')" />
           <span v-else>{{ form.max_concurrent_runs }}</span>
         </SettingsRow>
         <SettingsRow :label="t('arena.settings.maxPerAgent')" :hint="t('arena.settings.perAgentHint')">
           <el-input-number v-if="isAdmin" v-model="form.max_concurrent_per_agent" :min="1" :max="50" :precision="0"
-            :placeholder="t('arena.settings.inherit')" />
+            :placeholder="t(tournament ? 'arena.settings.requiredLimits' : 'arena.settings.inherit')" />
           <span v-else>{{ form.max_concurrent_per_agent }}</span>
         </SettingsRow>
         <SettingsRow :label="t('arena.tournament.hubHandoff')" :hint="t('arena.settings.handoffHint')">
           <el-select v-if="isAdmin" v-model="form.hub_handoff">
-            <el-option v-for="(label, value) in hubHandoffLabels" :key="value" :label="t(label)" :value="value" />
+            <el-option v-if="tournament?.rules.hub_handoff === 'auto'" value="auto" disabled
+              :label="t(hubHandoffLabels.auto)" />
+            <el-option v-for="value in ['off', 'approve']" :key="value"
+              :label="t(hubHandoffLabels[value])" :value="value" />
           </el-select>
           <span v-else>{{ t(hubHandoffLabels[form.hub_handoff]) }}</span>
         </SettingsRow>
-        <SettingsRow :label="t('arena.settings.allowCustomImages')" :hint="t('arena.settings.imagesHint')">
-          <el-switch v-if="isAdmin" v-model="form.allow_custom_images" />
-          <span v-else>{{ t(form.allow_custom_images ? 'arena.settings.enabled' : 'arena.settings.disabled') }}</span>
-        </SettingsRow>
+        <el-alert v-if="tournament?.rules.allow_custom_images" type="warning" :closable="false"
+          :title="t('arena.settings.legacyImages')" />
+        <el-alert v-if="tournament && tournament.rules.dataset_mode !== 'validation'" type="warning"
+          :closable="false" :title="t('arena.settings.legacyDataset')" />
       </section>
     </details>
 

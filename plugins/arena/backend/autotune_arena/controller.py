@@ -677,9 +677,7 @@ def _harvest_finished_run(
         handoff_mode = str((tournament.rules or {}).get("hub_handoff") or "off")
         if not run.feasible:
             run.hub_handoff_status = "skipped"
-        elif handoff_mode == "approve":
-            run.hub_handoff_status = "pending_approval"
-        elif handoff_mode == "auto":
+        elif handoff_mode in ("approve", "auto"):
             run.hub_handoff_status = "pending_approval"
         else:
             run.hub_handoff_status = "skipped"
@@ -744,8 +742,7 @@ def _reconcile_runs(session: Session) -> None:
                     run.hub_handoff_status = "skipped"
 
     # An unconfigured host must not reserve accelerators for an absent agent.
-    if not arena_hosting_ready(session):
-        return
+    hosting_ready = arena_hosting_ready(session)
     # 2. Launch scheduled HOSTED runs respecting schedule & concurrency caps
     for run in session.scalars(
         select(ArenaRun)
@@ -764,8 +761,15 @@ def _reconcile_runs(session: Session) -> None:
         if slot.id in blocked:
             run.error = "Track benchmark unavailable at the pinned revision. Sync required."
             continue
-        run.error = ""
         if not _schedule_allows_launch(tournament):
+            run.error = (
+                f"Tournament is {tournament.status}"
+                if tournament.status != TournamentStatus.OPEN.value
+                else "Waiting for an administrator to open the launch gate"
+            )
+            continue
+        if not hosting_ready:
+            run.error = "Waiting for isolated Arena hosting"
             continue
         kind_row = _agent_kind_row(session, enrollment.agent_kind, enrollment.agent_version)
         if kind_row is None or not h.pinned_hosted(kind_row):
@@ -774,7 +778,9 @@ def _reconcile_runs(session: Session) -> None:
             run.finished_at = now()
             continue
         if not _concurrency_ok(session, tournament, enrollment):
+            run.error = "Waiting for a free concurrency slot"
             continue
+        run.error = ""
         try:
             with session.begin_nested():
                 launch_arena_workspace(session, tournament, slot, enrollment, run)

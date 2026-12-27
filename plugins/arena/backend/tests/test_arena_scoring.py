@@ -356,3 +356,21 @@ def test_unknown_legacy_options_remain_reviewable_and_unproven_runs_do_not_move_
     assert next(r for r in old["rows"] if r["enrollment_id"] == 1)["completed_tracks"] == 2
     assert next(r for r in new["rows"] if r["enrollment_id"] == 1)["completed_tracks"] == 1
     assert t.scoring_version == 1
+
+
+@pytest.mark.parametrize("status", ["cancelled", "invalid"])
+def test_ignored_attempt_exposes_retry_without_altering_rank_or_cost(status):
+    t, slots, enrs, runs = _fixture()
+    attempt = ArenaRun(
+        id=40, tournament_id=1, enrollment_id=1, track_slot_id=2,
+        status=status, pinned_revision_id="rev-b",
+        invalidated_reason="revision mismatch" if status == "invalid" else "",
+        usage={"gpu_hours": 500},
+    )
+    board = rank_tournament(t, slots, enrs, runs)
+    assert rank_tournament(t, slots, enrs, [*runs, attempt]) == board
+    row = rank_tournament(t, slots, enrs[:1], [runs[0], attempt])["rows"][0]
+    cell = row["tracks"]["track-b"]
+    assert cell["run_id"] == 40 and cell["status"] == status
+    assert cell["error"] == attempt.invalidated_reason
+    assert row["coverage"] == 0.5 and row["usage"]["gpu_hours"] == 10

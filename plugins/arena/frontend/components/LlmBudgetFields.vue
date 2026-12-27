@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { InfoHint, SettingsRow, useI18n, type LlmEndpoint } from '@/plugins/api'
+import { SettingsRow, useI18n, type LlmEndpoint } from '@/plugins/api'
 
 const props = defineProps<{
   endpoint?: LlmEndpoint
@@ -26,16 +26,16 @@ const warning = computed(() => {
 
 <template>
   <SettingsRow :label="t('arena.tournament.llmTokens')" :hint="t('arena.settings.tokensHint')">
-    <el-input-number v-if="!readonly" v-model="tokens" :min="0" :step="100000" :precision="0"
+    <el-input-number v-if="!readonly" v-model="tokens" :min="1" :step="100000" :precision="0"
       :placeholder="t('arena.tournament.llmUnlimited')" />
     <span v-else>{{ tokens?.toLocaleString(locale) ?? t('arena.tournament.llmUnlimited') }}</span>
   </SettingsRow>
   <SettingsRow :label="t('arena.tournament.llmCostUsd')" :hint="t('arena.settings.costHint')">
-    <el-input-number v-if="!readonly" v-model="cost" :min="0" :step="1" :precision="2"
+    <el-input-number v-if="!readonly" v-model="cost" :min="0.01" :step="1"
       :placeholder="t('arena.tournament.llmUnlimited')" />
     <span v-else>{{ cost ?? t('arena.tournament.llmUnlimited') }}</span>
     <span v-if="warning" role="status" class="budget-warning">
-      {{ t('arena.settings.checkRates') }}<InfoHint>{{ warning }}</InfoHint>
+      {{ warning }}
     </span>
   </SettingsRow>
 </template>

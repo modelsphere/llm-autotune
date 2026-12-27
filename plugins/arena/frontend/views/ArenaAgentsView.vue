@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiErrorText, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi } from '../api'
 import RegisterAgentDialog from '../components/RegisterAgentDialog.vue'
-import type { ArenaTournament, RegisteredAgent, RegistrationQuota, SmokeCheckHistory } from '../types'
+import { agentKey, checking, images, pinned, useChecks } from '../checks'
+import type { ArenaTournament, RegisteredAgent, RegistrationQuota, CheckStatus } from '../types'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -14,7 +15,7 @@ const router = useRouter()
 
 const loading = ref(false)
 const agents = ref<RegisteredAgent[]>([])
-const verifiedMap = reactive<Record<string, boolean | null>>({})
+const statuses = ref<Record<string, CheckStatus> | null>(null)
 const quota = ref<RegistrationQuota>()
 const usedNames = computed(() => Object.keys(quota.value?.versions_by_kind ?? {}).length)
 const exhausted = computed(() => {
@@ -57,13 +58,27 @@ async function download(row: RegisteredAgent) {
 }
 
 const checksOpen = ref(false)
-const checksBusy = ref(false)
-const checksHistory = ref<SmokeCheckHistory | null>(null)
 const selectedAgent = ref<RegisteredAgent | null>(null)
 const triggerBusy = reactive<Record<string, boolean>>({})
 
-function agentKey(a: RegisteredAgent): string {
-  return `${a.kind}@${a.version}`
+const { history: checksHistory, busy: checksBusy, error: checkError, refresh: refreshChecks } =
+  useChecks(() => checksOpen.value ? selectedAgent.value : null)
+watch(checksHistory, history => {
+  if (history?.items.length && statuses.value) {
+    statuses.value[history.agent] = { status: history.items[0].status, verified: history.verified }
+  }
+})
+
+function checkLabel(a: RegisteredAgent) {
+  if (!statuses.value) return t('arena.agents.statusUnknown')
+  const state = statuses.value[agentKey(a)]
+  if (!state) return t('arena.agents.unverified')
+  return t('arena.agents.' + state.status)
+}
+
+function canCheck(a: RegisteredAgent) {
+  return a.status === 'active' && pinned(a) && !agents.value.some(other =>
+    other.owner_id === a.owner_id && checking(statuses.value?.[agentKey(other)]?.status))
 }
 
 async function load() {
@@ -76,17 +91,8 @@ async function load() {
     agents.value = registry.items.filter(
       (a) => a.hosting === 'hosted' && (!mine || a.owner_id === auth.user?.id),
     )
-    await Promise.all(
-      agents.value.map(async (a) => {
-        const key = agentKey(a)
-        try {
-          const hist = await arenaApi.getSmokeChecks(a.kind, a.version)
-          verifiedMap[key] = hist.verified
-        } catch {
-          verifiedMap[key] = null
-        }
-      }),
-    )
+    statuses.value = null
+    statuses.value = await arenaApi.checkStatuses()
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.agents.loadFailed')))
   } finally {
@@ -127,7 +133,8 @@ async function triggerCheck() {
     await arenaApi.triggerSmokeCheck(a.kind, a.version, tournamentSlug.value)
     chooseTournament.value = false
     ElMessage.success(t('arena.agents.checkTriggered'))
-    await openChecks(a)
+    if (checksOpen.value) refreshChecks()
+    else openChecks(a)
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.agents.checkFailed')))
   } finally {
@@ -135,18 +142,9 @@ async function triggerCheck() {
   }
 }
 
-async function openChecks(a: RegisteredAgent) {
+function openChecks(a: RegisteredAgent) {
   selectedAgent.value = a
   checksOpen.value = true
-  checksBusy.value = true
-  try {
-    checksHistory.value = await arenaApi.getSmokeChecks(a.kind, a.version)
-    verifiedMap[agentKey(a)] = checksHistory.value.verified
-  } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.agents.checkFailed')))
-  } finally {
-    checksBusy.value = false
-  }
 }
 </script>
 
@@ -201,22 +199,20 @@ async function openChecks(a: RegisteredAgent) {
 
       <el-table-column :label="t('arena.agents.image')" min-width="220" show-overflow-tooltip>
         <template #default="{ row }">
-          <span class="mono small">{{ row.image || '—' }}</span>
+          <div v-for="(image, index) in images(row)" :key="index" class="mono small">{{ image }}</div>
+          <div v-if="!pinned(row)" class="bad small">{{ t('arena.agents.digestRequired') }}</div>
         </template>
       </el-table-column>
 
       <el-table-column :label="t('arena.agents.verified')" width="130">
         <template #default="{ row }">
-          <el-tag
-            v-if="verifiedMap[agentKey(row)] === true"
-            size="small"
-            type="success"
-          >
-            {{ t('arena.agents.passed') }}
+          <el-tag v-if="row.status !== 'active'" size="small" type="info">{{ row.status }}</el-tag>
+          <el-tag v-else size="small" :type="statuses?.[agentKey(row)]?.verified ? 'success'
+            : statuses?.[agentKey(row)]?.status === 'failed' ? 'danger' : 'info'">
+            {{ checkLabel(row) }}
           </el-tag>
-          <el-tag v-else size="small" type="info" effect="plain">
-            {{ t('arena.agents.unverified') }}
-          </el-tag>
+          <div v-if="statuses?.[agentKey(row)]?.verified && statuses?.[agentKey(row)]?.status !== 'passed'"
+            class="small">{{ t('arena.agents.previousPass') }}</div>
         </template>
       </el-table-column>
 
@@ -232,6 +228,7 @@ async function openChecks(a: RegisteredAgent) {
             size="small"
             type="primary"
             plain
+            :disabled="!canCheck(row)"
             :loading="triggerBusy[agentKey(row)]"
             @click="chooseCheck(row)"
           >
@@ -269,8 +266,10 @@ async function openChecks(a: RegisteredAgent) {
     <el-drawer
       v-model="checksOpen"
       :title="selectedAgent ? `${selectedAgent.kind}@${selectedAgent.version} · ${t('arena.agents.checks')}` : ''"
-      size="520px"
+      size="min(520px, 96vw)"
     >
+      <el-alert v-if="checkError" type="error" :title="checkError" :closable="false" />
+      <el-button size="small" :loading="checksBusy" @click="refreshChecks">{{ t('common.refresh') }}</el-button>
       <el-skeleton v-if="checksBusy && !checksHistory" :rows="4" animated />
       <template v-else-if="checksHistory">
         <div class="drawer-top">
@@ -281,6 +280,7 @@ async function openChecks(a: RegisteredAgent) {
             v-if="selectedAgent"
             size="small"
             type="primary"
+            :disabled="!canCheck(selectedAgent)"
             :loading="triggerBusy[agentKey(selectedAgent)]"
             @click="chooseCheck(selectedAgent)"
           >
@@ -298,7 +298,7 @@ async function openChecks(a: RegisteredAgent) {
                   size="small"
                   :type="item.status === 'passed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning'"
                 >
-                  {{ item.status }}
+                  {{ t('arena.agents.' + item.status) }}
                 </el-tag>
                 <span class="muted small ml">#{{ item.id }}</span>
                 <span v-if="item.tournament_slug" class="muted small ml">{{ item.tournament_slug }}</span>

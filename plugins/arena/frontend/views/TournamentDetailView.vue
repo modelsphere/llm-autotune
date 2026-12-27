@@ -3,7 +3,7 @@
  *  Leaderboard (unified with matrix), Tracks (Pin & Sync), Enrolled Agents,
  *  and Settings (scoring, budget, pool, schedule, rules). */
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   apiErrorText,
@@ -54,32 +54,41 @@ const endpoints = ref<LlmEndpoint[]>([])
 const boardRef = ref<{ reload: () => void } | null>(null)
 const enrollRef = ref<{ reload: () => void } | null>(null)
 
+let requestId = 0
+const loadError = ref('')
 async function load() {
-  if (!slug.value) return
+  const current = slug.value
+  if (!current) return
+  const id = ++requestId
   loading.value = true
   try {
     if (!auth.user) await auth.fetchMe()
     const [tRow, hTracks, pList, aList, epList] = await Promise.all([
-      arenaApi.getTournament(slug.value),
+      arenaApi.getTournament(current),
       isAdmin.value ? arenaApi.listHubTracks().catch(() => [] as HubTrackSummary[]) : Promise.resolve([]),
       isAdmin.value ? arenaApi.listPools().catch(() => [] as ArenaPool[]) : Promise.resolve([]),
-      arenaApi.listAgents().catch(() => [] as RegisteredAgent[]),
+      arenaApi.listAgents().catch(() => null),
       isAdmin.value ? arenaApi.listLlmEndpoints().catch(() => [] as LlmEndpoint[]) : Promise.resolve([]),
     ])
+    if (id !== requestId) return
+    loadError.value = aList == null ? t('arena.agents.loadFailed') : ''
     tournament.value = tRow
     hubTracks.value = hTracks
     pools.value = pList
-    agents.value = aList
+    agents.value = aList ?? []
     endpoints.value = epList
   } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.tournament.loadFailed')))
+    if (id === requestId) loadError.value = apiErrorText(error, t('arena.tournament.loadFailed'))
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
-onMounted(load)
-watch(slug, load)
+watch(slug, () => {
+  tournament.value = null
+  loadError.value = ''
+  void load()
+}, { immediate: true })
 
 async function refreshAll() {
   await load()
@@ -94,6 +103,7 @@ function onSettingsSaved(updated: ArenaTournament) {
 
 async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
   if (!tournament.value) return
+  const current = tournament.value.slug
   if (action !== 'open') {
     const title = t(`arena.tournament.${action}`)
     const msg = t(`arena.tournament.${action}Confirm`, { name: tournament.value.name })
@@ -109,7 +119,10 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
   }
   acting.value = true
   try {
-    tournament.value = await arenaApi.transitionTournament(tournament.value.slug, action)
+    if (slug.value !== current) return
+    const updated = await arenaApi.transitionTournament(current, action)
+    if (slug.value !== current) return
+    tournament.value = updated
     ElMessage.success(t('arena.tournament.statusUpdated'))
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('arena.tournament.actionFailed')))
@@ -123,6 +136,9 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
   <div class="page">
     <BackLink to="/arena" :label="t('arena.home.title')" />
 
+    <el-alert v-if="loadError" type="error" :title="loadError" :closable="false">
+      <el-button size="small" :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+    </el-alert>
     <el-skeleton v-if="loading && !tournament" :rows="6" animated class="mt" />
 
     <template v-else-if="tournament">
@@ -187,7 +203,7 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             :tournament="tournament"
             :agents="agents"
             :is-admin="isAdmin"
-            @changed="refreshAll"
+            :visible="activeTab === 'leaderboard'"
           />
         </el-tab-pane>
 
