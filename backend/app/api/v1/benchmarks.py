@@ -55,6 +55,27 @@ def _receipt(held: dict) -> dict | None:
         raise ApiError(502, "invalid_catalog", "Invalid LLMBench metric catalog") from exc
 
 
+def check_target_thresholds(body: dict) -> None:
+    """Check manual target writes before normalization discards Campaign offsets."""
+    objective = body.get("objective")
+    nested = objective.get("redlines") if isinstance(objective, dict) else None
+    for path, rows, correction in (
+        ("redlines", body.get("redlines"), "an absolute minimum or maximum in redlines[].value"),
+        ("objective/redlines", nested, "an absolute limit in top-level redlines[].value"),
+        ("quality", body.get("quality"), "an absolute minimum in quality[].floor"),
+    ):
+        if not isinstance(rows, list):
+            continue
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            for key in ("relative_to", "factor"):
+                if row.get(key) is not None:
+                    message = f"Targets do not support relative thresholds. Set {correction}."
+                    raise ApiError(422, "invalid", message,
+                                   [{"path": f"/{path}/{i}/{key}", "message": message}])
+
+
 def check_target_metrics(held: dict | None, doc: dict, *, saved: bool = False) -> None:
     """Use the already fetched receipt, never the native grading configuration."""
     if not held or held.get("measurement_only") is not True or not held.get("sealed_digest"):

@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey
-from app.api.v1.benchmarks import check_target_metrics
+from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
 from app.api.v1.jobs import config_ref
 from app.api.v1.jobs import out as job_out
 from app.control.engines import references
@@ -400,6 +400,7 @@ async def create_target(body: dict[str, Any] = Body(...),
                         db: AsyncSession = Depends(get_async_session),
                         principal: Principal = Depends(get_principal)):
     _person(principal)
+    check_target_thresholds(body)
     slug = body.get("benchmark")
     held = None
     if isinstance(slug, str) and slug:

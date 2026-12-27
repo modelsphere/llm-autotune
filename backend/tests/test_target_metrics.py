@@ -5,7 +5,7 @@ from llm_metric_schema import MetricCatalog, registry
 from sqlalchemy import select
 
 from app.api.v1 import jobs
-from app.db.models import Job, Target
+from app.db.models import Job, Target, TargetRevision
 from app.evaluation.llmbench import LLMBenchClient
 from tests.test_jobs import FakeLLMBench, _target_for_job, http  # noqa: F401
 
@@ -74,6 +74,62 @@ async def test_refuse_unknown_metric_before_creating_a_target(http, sealed, chan
     assert sealed[1] == ["managed"]
     async with factory() as session:
         assert await session.scalar(select(Target)) is None
+
+
+ACCURACY = {"metric": "bfcl_v4/accuracy[overall]", "op": ">=", "value": 0.8}
+OFFSET = {**ACCURACY, "relative_to": "production", "value": -0.05}
+
+
+@pytest.mark.parametrize(("change", "path", "field"), [
+    ({"redlines": [ACCURACY, OFFSET]}, "/redlines/1/relative_to", "value"),
+    ({"redlines": [{**ACCURACY, "factor": 0.95}]}, "/redlines/0/factor", "value"),
+    ({"objective": {"metric": TARGET["objective"], "redlines": [OFFSET]}},
+     "/objective/redlines/0/relative_to", "value"),
+    ({"quality": [{"task": "gpqa_diamond", "relative_to": "production", "floor": -0.05}]},
+     "/quality/0/relative_to", "floor"),
+    ({"quality": [{"task": "gpqa_diamond", "factor": 0}]}, "/quality/0/factor", "floor"),
+])
+async def test_relative_thresholds_cannot_be_silently_dropped(
+    http, sealed, change, path, field,  # noqa: F811
+):
+    client, factory, _ = http
+    url = "/api/v1/targets"
+    create = await client.post(url, json={**TARGET, **change})
+    assert create.status_code == 422, create.text
+    async with factory() as session:
+        assert await session.scalar(select(Target)) is None
+    made = await client.post(url, json=TARGET)
+    assert made.status_code == 201, made.text
+    url += "/" + made.json()["id"]
+    patch = await client.patch(url, json=change)
+    for response in (create, patch):
+        assert response.status_code == 422, response.text
+        error = response.json()["error"]
+        assert error["code"] == "invalid" and "absolute" in error["message"]
+        assert error["problems"][0]["path"] == path
+        assert field in error["problems"][0]["message"]
+    assert (await client.get(url)).json()["revision"] == 1
+
+
+async def test_absolute_target_limits_and_history_remain_readable(http, sealed):  # noqa: F811
+    client, factory, _ = http
+    created = await client.post("/api/v1/targets", json=TARGET)
+    url = "/api/v1/targets/" + created.json()["id"]
+    async with factory() as session:
+        rev = await session.scalar(select(TargetRevision))
+        rev.document = {**rev.document, "redlines": [OFFSET]}
+        await session.commit()
+    assert (await client.get(url)).json()["redlines"] == [OFFSET]
+    # Updating something else must not turn the inherited offset into an absolute floor.
+    assert (await client.patch(url, json={"images": ["v2"]})).status_code == 422
+    absolute = [{**ACCURACY, "relative_to": None, "factor": None},
+                {"metric": "bfcl_v4.first_token_p99_ms", "op": "<=", "value": 500}]
+    quality = [{"task": "gpqa_diamond", "floor": 0.6}]
+    changed = await client.patch(url, json={"redlines": absolute, "quality": quality})
+    assert changed.status_code == 200 and changed.json()["revision"] == 2
+    assert changed.json()["quality"] == quality
+    assert [(r["op"], r["value"]) for r in changed.json()["redlines"]] == [(">=", 0.8), ("<=", 500)]
+    assert (await client.get(url + "?revision=1")).json()["redlines"] == [OFFSET]
 
 
 async def test_legacy_target_is_rechecked_before_a_new_job_only(http, sealed):  # noqa: F811

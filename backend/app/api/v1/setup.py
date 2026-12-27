@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey
-from app.api.v1.benchmarks import check_target_metrics
+from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
@@ -256,6 +256,7 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
                   "quality": body.get("quality", doc.get("quality")),
                   "checkpoints": body.get("checkpoints", doc.get("checkpoints")),
                   "images": body.get("images", [i.get("tag") for i in doc.get("images") or []])}
+        check_target_thresholds(merged)
         try:
             new = target_book.document_from_input(
                 merged, held_hash if held_hash is not None else doc["benchmark"]["benchmark_hash"])
