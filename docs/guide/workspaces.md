@@ -6,6 +6,32 @@ A workspace gives one agent a target, a starting configuration and a resource
 budget. The agent chooses configurations to try. Each measurement is a **job**.
 A job can have several **runs** if the system retries an interrupted attempt.
 
+## Choose a hosted TuningAgent
+
+If the desired version is already active, [start a workspace](#start-a-workspace)
+and verify the agent name, version and owner. To register a new interactive
+version, use a regular account with permission to import agents.
+
+1. Check the installation with your administrator. The agent pod needs a
+   Kubernetes cluster, persistent storage and a reachable AutoTune URL
+   ending in `/api/v1` in the hosting configuration. Check **Agent Hosting →
+   Default LLM endpoint** for a streaming, tool-capable model that reports
+   usage. The GPU pool selected below runs your measurements separately.
+2. Copy the [two-container manifest](../../agents/multi-container-v2.yaml).
+   Set a name you own and a version. Replace both example images with the
+   approved runtime and sandbox digests from the same build. Leave the
+   credential bindings intact. The [offline validator](../../agents/validate_agent.py)
+   checks the file without pulling either image.
+3. From **New workspace → Manage agents**, choose **Import YAML / JSON**.
+   If the registry UI is unavailable, the [manifest guide](../../agents/README.zh.md)
+   describes importing the raw document through `POST /api/v1/agents/import`.
+   Ordinary tuning can start without enrolling in a tournament.
+4. Return to the workspace form and choose **Refresh**. Select the exact
+   hosted version. The form starts from the registered parameter defaults.
+   To reproduce an instance, enter its imported values and check the request
+   preview. The two-container example sets `llm_max_tokens` to 8,192 for
+   that instance. The registered default is 4,096 per response.
+
 ## Start a workspace
 
 1. Open **Workspaces → New workspace**. Enter a published Baseline Hub track
@@ -22,6 +48,9 @@ A job can have several **runs** if the system retries an interrupted attempt.
    an SSH Docker pool. For a pool with explicit groups, include every node of
    a matching group in your selection or leave the node list empty.
    If all suitable nodes are busy, you can still queue the workspace.
+   **Max deployments** limits live deployments. A measurement can use
+   several cards. **LLM tokens (M)** sets the workspace budget in millions
+   of tokens, so `0.1` means 100,000 tokens.
 3. Select an active agent version and check its parameters. For an external
    agent, arrange to run it yourself and connect it with a workspace token.
 4. Review the request. If you edit the JSON directly, the form locks and only
@@ -35,6 +64,19 @@ A job can have several **runs** if the system retries an interrupted attempt.
    before **Confirm & Start**. Auto-refresh keeps your local edits. They are
    sent only when you confirm, so copy them before leaving or reloading the page.
    If the agent submits a different plan, review the latest one before starting.
+
+For a metered hosted agent, only the owner can request a plan. The request
+starts a 15-minute window for model calls while the plan is being drafted.
+Calls count against the same token and cost limits as tuning. The platform
+also checks a 128,000-token ceiling for planning. These checks run before
+each request, so the last response can take the total above a limit.
+
+Requesting the same plan again keeps the original window and usage. The
+agent waits once it submits the plan. If the planning window or its extra
+token limit runs out first, choose **Confirm & Start** to skip review
+while the workspace has budget left, or **Stop** to cancel. If the whole
+workspace budget is exhausted, stop and create a new workspace with a
+sufficient budget. Refresh the page to check the current state.
 
 A job in **Health check** is still validating the inference service. It may
 be answering sanity questions after the engine starts. The time next to this
@@ -118,6 +160,12 @@ When the connection drops during delivery, retry the unchanged draft in the
 same tab. The server can recognize the earlier request and return the original
 message. Check the thread before rewriting a message or reloading the page.
 
+In a running interactive TuningAgent workspace, choose `query` for a
+read-only question or `steer` to direct the next trials. Both can spend
+model tokens. After the agent explicitly requests final verification, it
+waits for user direction once the check completes or fails. A new `steer`
+can resume tuning and spend GPU time.
+
 **Pause** cancels measurements in progress, including a final check, and
 releases resources. **Resume** queues a new allocation for the remaining
 time. The agent must request any interrupted final check again. In a managed
@@ -141,10 +189,21 @@ different, unchecked `best` gets its own verification.
 
 ## Read the outcome
 
-**Results** separates search statistics from the final check. An agent must
-declare a final configuration and pass its verification before the workspace
-has an official result. Click the **Job #** on the final check for the
-underlying attempts. A successful run alone does not establish qualification.
+**Results** separates search statistics from the final check. The platform
+can also schedule verification of a declared best near the deadline. Look
+for **Final check passed** and click the final **Job #** to check the independent
+measurement. A successful run alone does not establish qualification.
+
+For interactive TuningAgent, check **Artifacts & Transcript** for
+`report.md`. Wait for any final check you want to keep to finish. Choose
+**Stop** to release the allocation when you are done and check for
+**Resources released**. The owner can still inspect results and send an
+eligible configuration to Hub after stopping.
+
+To retire an agent version from new workspaces, its owner or an administrator
+can send `{"status":"archived"}` to `PATCH /api/v1/agents/{kind}/{version}`.
+Existing workspaces retain their version. Stop each active workspace
+separately if you need to release its resources.
 
 In an ordinary workspace, choose **Config #** in the header for the starting
 recipe or in **Results** for a measured recipe. Check the configuration hash
