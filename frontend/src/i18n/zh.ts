@@ -293,6 +293,7 @@ const zh: typeof en = {
     capturedLog: '捕获的日志',
     logWhileLive: 'run 仍在运行：日志随输出持续更新。',
     logEmpty: '还没有捕获到日志。',
+    logFailed: '无法读取最新日志，请刷新重试。',
     loadFailed: '无法加载这个 run。',
     yes: '是',
     no: '否',

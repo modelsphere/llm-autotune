@@ -24,3 +24,10 @@ test('FastAPI detail and network fallbacks still work', () => {
   assert.equal(message({ error: { problems: [{}], code: 'invalid' } }), 'Action failed')
   assert.equal(apiErrorText(new Error('offline'), 'Please retry'), 'Please retry')
 })
+
+test('text-mode log requests recognize JSON refusals and never echo raw response bodies', () => {
+  assert.equal(message(JSON.stringify({ error: { message: 'Worker unavailable' } })), 'Worker unavailable')
+  assert.equal(message('{"detail":"Permission denied"}'), 'Permission denied')
+  assert.equal(message('<html>upstream error</html>'), 'Action failed')
+  assert.equal(message('not JSON'), 'Action failed')
+})

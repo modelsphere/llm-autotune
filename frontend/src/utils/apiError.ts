@@ -6,7 +6,12 @@
  *  shapes; the fallback covers network failures with no response at all.
  */
 export function apiErrorText(error: unknown, fallback: string): string {
-  const data = (error as any)?.response?.data
+  let data = (error as any)?.response?.data
+  // Log downloads request text even when the server returns a JSON refusal.
+  // Never show the raw body of a proxy error or an arbitrary text response.
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data) } catch { return fallback }
+  }
   // /api/v1 returns the refusal and any field-level guidance under error.
   // Display only those public fields, never the submitted value or raw details.
   const refusal = data?.error

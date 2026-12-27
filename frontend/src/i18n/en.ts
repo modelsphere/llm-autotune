@@ -302,6 +302,7 @@ export default {
     capturedLog: 'Captured log',
     logWhileLive: 'Run still live: the log follows it as it grows.',
     logEmpty: 'No log captured yet.',
+    logFailed: 'Could not read the latest log. Refresh to try again.',
     loadFailed: 'Could not load this run.',
     yes: 'yes',
     no: 'no',
