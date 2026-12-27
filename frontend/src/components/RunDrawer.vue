@@ -145,6 +145,8 @@ function downloadLog() {
 // -- how it was launched, each view copyable as-is ----------------------------
 const serveCommand = computed(() =>
   launch.value?.rendered.serve_command || run.value?.serve_command || '')
+const fullConfig = computed(() =>
+  !!run.value?.job_id && !Object.keys(launch.value?.config.engine_args ?? {}).length)
 const engineArgsJson = computed(() => {
   const args = launch.value?.config.engine_args
   return JSON.stringify(args && Object.keys(args).length ? args : run.value?.config ?? {}, null, 2)
@@ -171,7 +173,7 @@ const weights = computed(() => launch.value?.config.model_path || run.value?.mod
 const tabs = computed(() => [
   ...(serveCommand.value ? [{ name: 'serve', label: t('runs.serveTab') }] : []),
   { name: 'applied', label: t('runs.appliedTab') },
-  { name: 'args', label: t('runs.engineArgsTab') },
+  { name: 'args', label: t(fullConfig.value ? 'runs.config' : 'runs.engineArgsTab') },
   ...(launchYaml.value ? [{ name: 'yaml', label: t('runs.launchConfigTab') }] : []),
 ])
 
@@ -275,7 +277,7 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
           <template v-else-if="tab.name === 'args'">
             <div class="tab-head">
               <span class="muted tiny">{{ t('runs.engineArgsNote') }}</span>
-              <CopyButton :value="engineArgsJson" :label="t('runs.engineArgsCopied')" />
+              <CopyButton :value="engineArgsJson" :label="t(fullConfig ? 'runs.launchConfigCopied' : 'runs.engineArgsCopied')" />
             </div>
             <pre class="mono block">{{ engineArgsJson }}</pre>
           </template>

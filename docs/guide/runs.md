@@ -7,6 +7,13 @@ an infrastructure retry. **Runs** lists recent attempts, newest first.
 Select a row to inspect its status, configuration, results and logs.
 For a job, the displayed actor can be an agent or a service key.
 
+Open a **Job #** link to filter by job. Older campaign links open the
+matching attempts here, including the run drawer when a run is specified.
+Remove the scope tag or choose **Runs** in the menu to return to all recent
+attempts. **Refresh** updates the current list and its available actions.
+For job attempts, **Config** shows the stored recipe when there is no
+separate set of engine arguments.
+
 ### Stopping work
 
 Check the job or campaign and the run ID in the confirmation dialog.

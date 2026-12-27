@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Run } from '../api/client'
 import ListFilters from '../components/ListFilters.vue'
@@ -26,13 +26,10 @@ const statusFilter = computed({
   get: () => ({ status: selected.value.status ?? [] }),
   set: (v: Record<string, string[]>) => { selected.value = { ...selected.value, status: v.status ?? [] } },
 })
-const scope = computed(() => {
-  const job = selected.value.job?.[0]
-  if (job) return { key: 'job', label: t('runs.job', { id: job }) }
-  const campaign = selected.value.campaign?.[0]
-  if (campaign) return { key: 'campaign', label: t('runs.campaignN', { id: campaign }) }
-  return null
-})
+const scope = computed(() => [
+  ...(selected.value.job ?? []).map(id => t('runs.job', { id })),
+  ...(selected.value.campaign ?? []).map(id => t('runs.campaignN', { id })),
+].join(' · '))
 function showJob(id: number) {
   selected.value = { ...selected.value, job: [String(id)], campaign: [] }
 }
@@ -50,32 +47,27 @@ const filter = computed(() => {
 const { runs, error, loading, load, canStop, stopping, stopRun } = useRunList(filter, true)
 
 // -- one run, in a drawer; ?run=<id> opens it, so a run can be linked to -----
-const openId = ref<number | null>(null)
-const drawerOpen = ref(false)
-function queryRun(): number | null {
+const openId = computed(() => {
   const id = Number(route.query.run)
-  return Number.isInteger(id) && id > 0 ? id : null
-}
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+})
+const drawerOpen = computed({
+  get: () => openId.value != null,
+  set(show) {
+    if (!show && openId.value != null) void router.replace({ query: { ...route.query, run: undefined } })
+  },
+})
 function openRun(run: Pick<Run, 'id'>) {
-  openId.value = run.id
-  drawerOpen.value = true
-  if (queryRun() !== run.id) void router.replace({ query: { ...route.query, run: String(run.id) } })
+  void router.replace({ query: { ...route.query, run: String(run.id) } })
 }
-watch(drawerOpen, (isOpen) => {
-  if (isOpen || queryRun() == null) return
-  const { run: _closed, ...rest } = route.query
-  void router.replace({ query: rest })
-})
-watch(() => route.query.run, () => {
-  const id = queryRun()
-  if (id != null && (id !== openId.value || !drawerOpen.value)) openRun({ id })
-})
-
-watch(filter, () => { page.value = 1 })
 
 /** A page at a time: 200 rows in one table was a page you scroll for a minute. */
 const PAGE = 50
 const page = ref(1)
+watch(filter, () => { page.value = 1 })
+watch(() => runs.value.length, count => {
+  page.value = Math.min(page.value, Math.max(1, Math.ceil(count / PAGE)))
+})
 const pageRows = computed(() => runs.value.slice((page.value - 1) * PAGE, page.value * PAGE))
 
 const STATUSES = ['live', 'succeeded', 'failed', 'killed']
@@ -99,18 +91,15 @@ function waitingHint(run: Run): string {
   return run.waiting_reason ? `${hint} ${run.waiting_reason}` : hint
 }
 
-onMounted(() => {
-  const linked = queryRun()
-  if (linked != null) openRun({ id: linked })
-})
 </script>
 
 <template>
   <div class="page">
     <h1 class="page-title">{{ t('runs.title') }}</h1>
     <div class="filters-row">
-      <el-tag v-if="scope" closable class="scope" @close="clearScope">{{ scope.label }}</el-tag>
+      <el-tag v-if="scope" closable class="scope" @close="clearScope">{{ scope }}</el-tag>
       <ListFilters v-model="statusFilter" :fields="filterFields" class="grow" />
+      <el-button :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
     </div>
     <el-alert v-if="error" :closable="false" type="error" :title="error">
       <el-button size="small" :loading="loading" @click="load">{{ t('common.retry') }}</el-button>
