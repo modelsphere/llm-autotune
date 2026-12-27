@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n, type Locale } from './i18n'
 import { pluginNav, type NavItem } from './plugins'
@@ -39,25 +39,6 @@ const topNav = computed(() => navOf('top').filter((item) => !contestant.value ||
 /** A sub-menu does not light up from its child being active the way a
  *  top-level item does, so the Library is marked active by hand. */
 const inLibrary = computed(() => libraryNav.some((n) => n.path === activeMenu.value))
-
-/** The store only learned who you are at login, so a reload left `user` null
- *  and the menu had no name to show. Fetch it whenever there is a token and no
- *  user — on start, and again after logging back in. A token the server no
- *  longer accepts is a session that has ended, so say so rather than sitting
- *  there with a broken menu. */
-async function ensureUser() {
-  if (!auth.isAuthenticated || auth.user) return
-  try {
-    await auth.fetchMe()
-    if (contestant.value && route.path !== '/account' && !route.path.startsWith('/arena') &&
-        router.resolve('/arena').matched.length) await router.replace('/arena')
-  } catch {
-    auth.logout()
-    router.push('/login')
-  }
-}
-onMounted(ensureUser)
-watch(() => auth.token, ensureUser)
 
 const initial = computed(() => (auth.user?.username ?? '?').charAt(0).toUpperCase())
 

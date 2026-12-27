@@ -8,13 +8,17 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+function expireSession() {
+  if (location.pathname === '/login') return
+  localStorage.removeItem('autotune_token')
+  const wanted = location.pathname + location.search + location.hash
+  location.href = '/login?redirect=' + encodeURIComponent(wanted)
+}
+
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401 && location.pathname !== '/login') {
-      localStorage.removeItem('autotune_token')
-      location.href = '/login'
-    }
+    if (error.response?.status === 401) expireSession()
     return Promise.reject(error)
   },
 )
@@ -35,10 +39,7 @@ export async function postLines(
     signal,
   })
   if (!response.ok || !response.body) {
-    if (response.status === 401 && location.pathname !== '/login') {
-      localStorage.removeItem('autotune_token')
-      location.href = '/login'
-    }
+    if (response.status === 401) expireSession()
     let detail = `${response.status} ${response.statusText}`
     try {
       const body = await response.json()

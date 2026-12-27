@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { createRouter, createWebHistory, type RouteLocationNormalized } from 'vue-router'
 import { pluginRoutes } from '../plugins'
 import { useAuthStore } from '../stores/auth'
+import { guardSession } from './session'
 
 export const AGENT_REPORTS = import.meta.env.VITE_AGENT_REPORTS === '1'
 
@@ -48,20 +49,6 @@ export const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
-  const auth = useAuthStore()
-  // Keep the page they were after: links into the app arrive from outside
-  // (a benchmark submission pointing back at its run), and dropping the path
-  // at the login door strands them on the runs list.
-  if (to.path !== '/login' && !auth.isAuthenticated) {
-    return { path: '/login', query: { redirect: to.fullPath } }
-  }
-  if (auth.user?.role === 'contestant' && to.path !== '/account' &&
-      !to.path.startsWith('/arena') && router.resolve('/arena').matched.length) return '/arena'
-  if (to.path === '/login' && auth.isAuthenticated) return '/runs'
-
-})
-
 // -- feedback while a page is on its way -------------------------------------
 // Every page is a lazily loaded chunk. On a slow network a click on the nav
 // used to look like it did nothing until that chunk arrived; this flag drives
@@ -73,6 +60,7 @@ router.beforeEach(() => {
   window.clearTimeout(navTimer)
   navTimer = window.setTimeout(() => (navigating.value = true), 120)
 })
+router.beforeEach(to => guardSession(router, to, useAuthStore()))
 function navDone() {
   window.clearTimeout(navTimer)
   navigating.value = false
