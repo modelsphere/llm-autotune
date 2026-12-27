@@ -8,12 +8,25 @@ is a ready-made agent for Claude Code; [perf-report-prompt.md](../perf-report-pr
 is the prompt to start it with.
 
 **Off by default.** Set `AUTOTUNE_AGENT_API_ENABLED=true` to serve these
-routes, and build the frontend with `VITE_AGENT_REPORTS=1` to show the Reports
-pages; otherwise both answer 404.
+routes. Build the frontend with `VITE_AGENT_REPORTS=1` to enable the Reports
+pages. Reading reports in the UI requires both settings.
 
 A report compares one **baseline** run against N **attempts**: runs the
 platform launched and measured, whether a policy proposed them or the
 campaign's search space did.
+
+## Reading and downloading saved reports
+
+Sign in and open **Reports**. A saved report shows the comparison captured
+when the agent wrote it. Select a title to read it and switch languages when
+translations are available. If the list or a report fails to load, choose
+**Try again**. If the service confirms the report is missing, check the
+link or return to **All reports**.
+
+**Export HTML** downloads an interactive file with the available languages.
+**Download source (.zip)** includes the Markdown and comparison data. If the
+HTML renderer is unavailable, you can still download the source. In that
+case the ZIP omits the rendered page and renderer.
 
 ---
 

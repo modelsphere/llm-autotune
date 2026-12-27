@@ -18,6 +18,7 @@ After [installing AutoTune](../install.md), choose the path that fits your role.
 | [Workspaces](workspaces.md) | **Workspaces** for targets, resource grants, results, messages and events |
 | [Arena](arena.md) | **Arena → Agent Registry** and **Arena → Tournaments** |
 | [Runs and failures](runs.md) | **Runs** for individual attempts, logs and launch configuration |
+| [Saved reports](../api/agent-api.md#reading-and-downloading-saved-reports) | **Reports** for comparisons and downloads, when enabled |
 | [Machines and GPU clusters](machines.md) | **Resources** for cluster and node setup |
 | [Datasets](datasets.md) | **Datasets** for replay samples |
 | [Account and API keys](account.md) | The user menu |
