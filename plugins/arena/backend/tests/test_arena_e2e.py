@@ -890,7 +890,16 @@ async def test_archive_cancels_only_unstarted_work_and_freezes_configuration(sta
     entrant = {"agent_kind": "demo", "agent_version": "1"}
     enr = await c.post(tour + "/enrollments", headers=alice, json=entrant)
     assert enr.json()["scheduled_runs"] == 1
-    assert (await c.post(tour + "/close", headers=admin)).is_success
+    entry = f"{tour}/enrollments/{enr.json()['id']}"
+    for action, state, backfill in (("pause", "paused", 200), ("close", "closed", 409)):
+        assert (await c.post(tour + "/" + action, headers=admin)).is_success
+        refused = await c.post(tour + "/enrollments", headers=alice, json=entrant)
+        assert refused.status_code == 409 and state in refused.json()["error"]["message"]
+        assert (await c.post(entry + "/backfill", headers=alice)).status_code == backfill
+        stack["sup"].tick()
+        pending, = (await c.get(tour + "/runs", headers=alice)).json()["items"]
+        assert pending["status"] == "scheduled" and not pending["workspace_id"]
+        assert state in pending["error"]
     assert (await c.post(tour + "/open", headers=admin)).is_success
     plan = (await c.post(tour + "/scoring/preview", headers=admin, json={})).json()
     response = await c.post(tour + "/archive", headers=admin)

@@ -142,7 +142,6 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
     if (slug.value !== current) return
     tournament.value = updated
     archiveBlocks.value = []
-    boardRef.value?.reload()
     ElMessage.success(t('arena.tournament.statusUpdated'))
   } catch (error) {
     if (slug.value !== current) return
