@@ -2,21 +2,11 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { api } from '../api/client'
+import { api, type ResourcePool } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar } from '../utils/workspace'
-
-interface NodeOption {
-  id: number
-  pool_id: number
-  pool_name: string
-  name: string
-  gpu_type?: string
-  gpu_count: number
-  node_gpu_max?: number
-  ready?: boolean
-}
+import { workspaceFit, workspacePools, type PlacementPin } from '../utils/workspaceGrant'
 
 const route = useRoute()
 const router = useRouter()
@@ -36,7 +26,7 @@ const poolId = ref<number>()
 const nodesCount = ref(1)
 const maxGpus = ref<number>()
 const gangName = ref('')
-const pin = ref<{pool_id: number | null, node_ids: number[], gpu_type: string}>()
+const pin = ref<PlacementPin>()
 const cardsPerNode = ref(1)
 const hours = ref(4)
 const maxDeployments = ref(2)
@@ -48,16 +38,17 @@ const canManageAgents = router.getRoutes().some(r => r.path === '/arena/agents')
 // Reference lists & track prefill
 const agents = ref<AgentKind[]>([])
 const selectedAgent = computed(() => agents.value.find(a => agentKey(a) === agentSelection.value))
-const nodes = ref<NodeOption[]>([])
+const inventory = ref<ResourcePool[]>([])
 const loadingOptions = ref(true)
 const agentError = ref('')
 const nodeError = ref('')
-const eligible = computed(() => nodes.value.filter(n =>
-  (!pin.value?.gpu_type || pin.value.gpu_type === n.gpu_type)
-  && (!pin.value?.pool_id || pin.value.pool_id === n.pool_id)
-  && (!pin.value?.node_ids.length || pin.value.node_ids.includes(n.id))))
-const pools = computed(() => [...new Map(eligible.value.map(n => [n.pool_id, n])).values()])
-const candidates = computed(() => eligible.value.filter(n => n.pool_id === poolId.value))
+const pools = computed(() => workspacePools(inventory.value, pin.value))
+const selectedPool = computed(() => pools.value.find(pool => pool.pool_id === poolId.value))
+const candidates = computed(() => selectedPool.value?.nodes ?? [])
+const capacity = computed(() => workspaceFit(pools.value, {
+  pool: poolId.value, nodes: selectedNodes.value, count: nodesCount.value,
+  cards: cardsPerNode.value, group: nodesCount.value > 1 ? gangName.value.trim() : '',
+}))
 const sameType = computed(() => new Set(pools.value.map(p => p.gpu_type)).size === 1)
 const warnings = ref<string[]>([])
 const draftBase = ref<Record<string, any> | null>(null)
@@ -115,21 +106,16 @@ const formError = computed(() => {
   if (!selectedAgent.value) return t('workspaces.needAgent')
   const invalid = invalidParam(selectedAgent.value, params.value)
   if (invalid) return t('workspaces.paramError', { key: invalid })
-  if (!eligible.value.length) return t('workspaces.noNodes')
+  if (!pools.value.length) return t('workspaces.noNodes')
   if (!poolId.value && !sameType.value) return t('workspaces.choosePool')
   if (![nodesCount.value, cardsPerNode.value, maxDeployments.value].every(n => Number.isSafeInteger(n) && n > 0)
     || !Number.isFinite(hours.value) || hours.value <= 0
-    || (llmTokensM.value !== '' && !(payload.value.grant.llm?.tokens && payload.value.grant.llm.tokens > 0))
+    || (llmTokensM.value !== '' && (!Number.isSafeInteger(payload.value.grant.llm?.tokens)
+      || (payload.value.grant.llm?.tokens ?? 0) < 1))
     || (maxGpus.value != null && maxGpus.value < nodesCount.value * cardsPerNode.value)) {
     return t('workspaces.invalidGrant')
   }
-  const scope = poolId.value ? candidates.value : eligible.value
-  const fitting = scope.filter(node =>
-    (!selectedNodes.value.length || selectedNodes.value.includes(node.id))
-    && Math.min(node.gpu_count, node.node_gpu_max || Infinity) >= cardsPerNode.value)
-  if (!pools.value.some(p => fitting.filter(n => n.pool_id === p.pool_id).length >= nodesCount.value)) {
-    return t('workspaces.noCapacity')
-  }
+  if (capacity.value !== 'ready' && capacity.value !== 'busy') return t('workspaces.' + capacity.value)
   return ''
 })
 
@@ -210,12 +196,12 @@ async function loadOptions() {
         }
       })
       .catch(err => { agents.value = []; agentError.value = explain(err) }),
-    api.get('/v1/nodes')
+    api.get<{ items: ResourcePool[] }>('/v1/pools')
       .then(({ data }) => {
-        nodes.value = data.items ?? data
+        inventory.value = data.items
         if (!poolId.value && pools.value.length === 1) poolId.value = pools.value[0].pool_id
       })
-      .catch(err => { nodes.value = []; nodeError.value = explain(err) }),
+      .catch(err => { inventory.value = []; nodeError.value = explain(err) }),
   ])
   loadingOptions.value = false
 }
@@ -337,16 +323,20 @@ onMounted(loadOptions)
                 :clearable="sameType" :placeholder="sameType ? t('workspaces.selectPool') : t('workspaces.choosePool')"
                 @change="selectedNodes = []; gangName = ''">
                 <el-option v-for="p in pools" :key="p.pool_id" :value="p.pool_id"
-                  :label="p.pool_name + ' · ' + p.gpu_type" />
+                  :label="[p.cluster_name, p.name, p.gpu_type].filter(Boolean).join(' · ')" />
               </el-select>
             </el-form-item>
             <el-form-item :label="t('workspaces.candidates')">
               <el-select v-model="selectedNodes" multiple filterable clearable :disabled="!poolId"
                 :placeholder="t('workspaces.machinesPlaceholder')" style="width: 100%">
                 <el-option v-for="m in candidates" :key="m.id" :value="m.id"
-                  :label="m.name + ' (' + m.gpu_count + ' × ' + m.gpu_type + ')' + (m.ready === false ? ' · ' + t('workspaces.notReady') : '')" />
+                  :label="m.name + ' (' + m.gpu_count + ' × ' + m.gpu_type + ')' +
+                    (m.ready === false ? ' · ' + t('workspaces.notReady')
+                      : m.gpus_free != null ? ' · ' + t('workspaces.freeCards', { count: m.gpus_free }) : '')" />
               </el-select>
             </el-form-item>
+            <el-alert v-if="!loadingOptions && capacity === 'busy'" class="mb" type="warning"
+              :closable="false" :title="t('workspaces.busyPool')" />
             <div class="row">
               <el-form-item :label="t('workspaces.nodesCount')" class="num">
                 <el-input-number v-model="nodesCount" :min="1" :precision="0" />
@@ -354,8 +344,11 @@ onMounted(loadOptions)
               <el-form-item :label="t('workspaces.maxGpus')" class="num">
                 <el-input-number v-model="maxGpus" :min="1" :precision="0" />
               </el-form-item>
-              <el-form-item v-if="nodesCount > 1 && poolId" :label="t('workspaces.gangName')">
-                <el-input v-model="gangName" clearable />
+              <el-form-item v-if="nodesCount > 1 && (selectedPool?.gang_groups.length || gangName)" :label="t('workspaces.gangName')">
+                <el-select v-model="gangName" filterable clearable value-on-clear="">
+                  <el-option v-for="group in selectedPool?.gang_groups" :key="group.name"
+                    :value="group.name" :label="group.name + ' · ' + group.nodes.join(', ')" />
+                </el-select>
               </el-form-item>
               <el-form-item :label="t('workspaces.cardsPerNode')" class="num">
                 <el-input v-model.number="cardsPerNode" type="number" min="1" max="64" step="1" />

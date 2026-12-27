@@ -13,7 +13,10 @@ A job can have several **runs** if the system retries an interrupted attempt.
    config. For an independent target, enter its target ID and start config ID.
 2. In **Grant**, choose the node count, GPUs per node and time limit. Selecting
    candidate nodes restricts where the scheduler can place the job. All
-   requested nodes must fit in one eligible pool.
+   requested nodes must fit in one eligible GPU pool. Multi-node jobs require
+   an SSH Docker pool. For a pool with explicit groups, include every node of
+   a matching group in your selection or leave the node list empty.
+   If all suitable nodes are busy, you can still queue the workspace.
 3. Select an active agent version and check its parameters. For an external
    agent, arrange to run it yourself and connect it with a workspace token.
 4. Review the request. If you edit the JSON directly, the form locks and only
@@ -22,7 +25,14 @@ A job can have several **runs** if the system retries an interrupted attempt.
    startup, open **Messages**, reply to it, then confirm again.
 
 If the track changed during setup, reload it and review the new revision,
-start config and eligible nodes before creating the workspace.
+start config and eligible nodes before creating the workspace. Use **Refresh**
+to retry loading agents or pools without leaving the form.
+
+If the connection drops during creation, retry the unchanged request in the
+same tab. This reuses the original request key. A lost confirmation response
+triggers a status check. If that check fails too, use **Refresh** before
+retrying **Confirm & Start**. A workspace in `waiting` has already queued its
+allocation.
 
 ## Check progress
 

@@ -89,6 +89,8 @@ export interface Machine {
   state: 'away' | 'available' | 'reserved'
   notes: string
   gpus_busy: number
+  /** Free after accounting for active runs and held allocations. */
+  gpus_free?: number
   node_count: number
   node_gpu_max: number
   gpu_free: number | null
