@@ -1,0 +1,72 @@
+[User guide](README.md) › **Workspaces**
+
+# Tune a model in a workspace
+
+A workspace gives one agent a target, a starting configuration and a resource
+budget. The agent chooses configurations to try. Each measurement is a **job**.
+A job can have several **runs** if the system retries an interrupted attempt.
+
+## Start a workspace
+
+1. Open **Workspaces → New workspace**. Enter a published Baseline Hub track
+   slug and choose **Load track**. Verify the tuning revision and starting
+   config. For an independent target, enter its target ID and start config ID.
+2. In **Grant**, choose the node count, GPUs per node and time limit. Selecting
+   candidate nodes restricts where the scheduler can place the job. All
+   requested nodes must fit in one eligible pool.
+3. Select an active agent version and check its parameters. For an external
+   agent, arrange to run it yourself and connect it with a workspace token.
+4. Review the request. If you edit the JSON directly, the form locks and only
+   the JSON is submitted. Rebuilding from the form discards manual edits.
+5. Create the workspace and choose **Confirm & Start**. If a question blocks
+   startup, open **Messages**, reply to it, then confirm again.
+
+If the track changed during setup, reload it and review the new revision,
+start config and eligible nodes before creating the workspace.
+
+## Check progress
+
+| What you see | What to check |
+|---|---|
+| **Waiting for resources** | Look for a queue position or a reason next to each blocked node. A busy node can become available. A missing model or incompatible label needs attention. |
+| **Allocated** | Check the assigned nodes, GPU counts and deadline. Search and final checks share this allocation. |
+| Heartbeat warning | The first heartbeat may still be missing, or an agent that was connected may have stopped responding. Check **Agent Logs** for hosted agents. External agents keep their own logs. |
+| **Queued for retry** | A previous attempt ended. The scheduler has queued another attempt for the same job. |
+| Failed job | Open **Measurement jobs** and inspect its failure reason. Select a **Run #** to see its logs, launch configuration and checks. |
+| **Resources released** | The workspace no longer holds those GPUs. Its historical runs remain available. |
+
+Open **Events** for the latest decisions and lifecycle changes. A job number
+opens its measurement history. Close the job filter to see all measurements.
+The list excludes deployment jobs. If a read fails, refresh after the service
+recovers. A log read error can occur even when the engine produced output.
+
+## Talk to the agent
+
+Open questions appear first in **Messages**. Use **Reply** on a question to
+keep your answer attached to it. If someone already answered, the draft
+stays in the composer. To send a separate message, close the reply tag and
+choose the intended message type.
+
+When the connection drops during delivery, retry the unchanged draft in the
+same tab. The server can recognize the earlier request and return the original
+message. Check the thread before rewriting a message or reloading the page.
+
+**Pause** cancels measurements in progress, including a final check, and
+releases resources. **Resume** queues a new allocation for the remaining
+time. The agent must request any interrupted final check again. In a managed
+Arena workspace, the tournament controls the lifecycle and disables human
+steering.
+
+## Read the outcome
+
+**Results** separates search statistics from the final check. An agent must
+declare a final configuration and pass its verification before the workspace
+has an official result. Click the **Job #** on the final check for the
+underlying attempts. A successful run alone does not establish qualification.
+
+For an independent workspace created from a Hub track, choose **Send to Hub**
+after verification. Hub remeasures the configuration on the currently
+published revision. Compare **Tuning revision** and **Track revision at
+hand-off** if the track has changed. The Hub entry records the new
+measurement and score. For tournament evaluations, follow the
+[Arena handoff](arena.md#review-a-result) instead.
