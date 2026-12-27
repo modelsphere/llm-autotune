@@ -1606,6 +1606,8 @@ export default {
     released: 'Resources released',
     results: 'Results',
     officialResult: 'Final check passed',
+    configUnavailable: 'Could not load the recipe for this configuration.',
+    configFiles: 'This recipe requires mounted files. The YAML omits their contents. Reuse the config ID on this installation to keep the files.',
     jobs: 'Measurement jobs',
     noJobs: 'No measurements have been requested yet.',
     noJob: 'This job is missing from the measurement list. This list excludes deployments.',

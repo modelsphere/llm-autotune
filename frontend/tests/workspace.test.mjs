@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
-  messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
+  messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceRecipe, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -27,6 +27,19 @@ test('an entry requires a declared final and successful remeasurement', () => {
   assert.equal(isFinal({ declared: 'best', final_check: { status: 'passed' } }), false)
   assert.equal(isFinal({ declared: 'final', final_check: { status: 'running' } }), false)
   assert.equal(isFinal({ declared: 'final', final_check: { status: 'passed' } }), true)
+})
+
+test('download only the selected recipe, keeping inputs and digest separate from file fingerprints', () => {
+  const config = { id: '9', actor: 'alice', measurements: [{ run: 3 }], document: {
+    engine: 'sglang', chart: { name: 'sglang', version: '>=0.8' },
+    values: { model: { gpus: '2' }, extraArgs: ['--tp=2'] },
+    inputs: [{ path: 'model.name' }], image: { digest: 'sha256:abc' },
+    files: [{ path: '/opt/table', sha256: 'abc' }],
+  } }
+  const { engine, chart, values, inputs } = config.document
+  assert.deepEqual(workspaceRecipe(config, '9'), { engine, chart, values, inputs, image_digest: 'sha256:abc' })
+  assert.equal(workspaceRecipe(config, '8'), undefined)
+  assert.equal(workspaceRecipe({ id: '9', document: { ...config.document, files: null } }, '9'), undefined)
 })
 
 test('only a queued job with visible earlier attempts is identified as a retry', () => {

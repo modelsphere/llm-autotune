@@ -12,7 +12,7 @@ const props = defineProps<{
   workspace: Record<string, any>
   managed: boolean
 }>()
-const emit = defineEmits<{ showJob: [id: string] }>()
+const emit = defineEmits<{ showJob: [id: string]; showConfig: [id: string] }>()
 const { t } = useI18n()
 const rows = ref<WorkspaceResult[]>([])
 const handoffs = ref<Handoff[]>([])
@@ -115,7 +115,11 @@ watch(() => props.workspace, load, { immediate: true })
     <el-alert v-if="error" type="error" :closable="false" :title="error" />
     <div v-if="final" class="official">
       <div>
-        <strong>{{ t('workspaces.officialResult') }} · Config #{{ final.config.id }}</strong>
+        <strong>{{ t('workspaces.officialResult') }} · </strong>
+        <strong v-if="managed">Config #{{ final.config.id }}</strong>
+        <el-button v-else class="config-link" type="primary" link @click="emit('showConfig', final.config.id)">
+          Config #{{ final.config.id }}
+        </el-button>
         <div class="value">
           {{ format(final.final_check?.value) }} {{ workspace.target?.objective?.unit }}
           <small v-if="final.final_check?.gain != null">{{ format(final.final_check.gain, true) }}</small>
@@ -149,7 +153,9 @@ watch(() => props.workspace, load, { immediate: true })
     <el-table v-if="rows.length" :data="rows" row-key="id" style="width: 100%">
       <el-table-column label="Config" width="140">
         <template #default="{ row }">
-          #{{ row.config.id }} <el-tag v-if="row.declared" size="small">{{ row.declared }}</el-tag>
+          <span v-if="managed">#{{ row.config.id }}</span>
+          <el-button v-else type="primary" link @click="emit('showConfig', row.config.id)">#{{ row.config.id }}</el-button>
+          <el-tag v-if="row.declared" size="small">{{ row.declared }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column prop="dataset" :label="t('workspaces.searchDataset')" min-width="130" />

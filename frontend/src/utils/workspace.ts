@@ -149,6 +149,32 @@ export interface WorkspaceResult {
   objective?: { mean: number; gain?: number }
   final_check?: { status: string; job: string; value?: number; gain?: number; problems: Problem[] }
 }
+
+export interface WorkspaceConfig {
+  id: string
+  config_hash: string
+  document: {
+    engine: string
+    chart: Record<string, string>
+    values: Record<string, unknown>
+    image: { digest: string }
+    inputs: unknown[]
+    files: { path: string; sha256: string; size: number }[]
+  }
+}
+
+// The ledger adds display and measurement fields. Preserve the recipe digest
+// when copying to Hub, and keep file fingerprints out of the recipe.
+export function workspaceRecipe(config: WorkspaceConfig, id: string) {
+  const doc = config?.document
+  if (config?.id !== id || !doc?.engine || !doc.chart || !doc.values ||
+    !doc.image || !Array.isArray(doc.inputs) || !Array.isArray(doc.files)) return
+  return {
+    engine: doc.engine, chart: doc.chart, values: doc.values,
+    image_digest: doc.image.digest, inputs: doc.inputs,
+  }
+}
+
 export interface Problem { path?: string; message?: string }
 export interface Handoff {
   id: string

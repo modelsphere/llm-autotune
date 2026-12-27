@@ -4,13 +4,14 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkspaceResults from '../components/WorkspaceResults.vue'
 import WorkspaceJobs from '../components/WorkspaceJobs.vue'
+import WorkspaceConfigDrawer from '../components/WorkspaceConfigDrawer.vue'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
 import {
-  messageDraft, messageThread, workspaceEvents, workspacePlacement, workspaceUsage,
+  messageDraft, messageThread, validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
   type WorkspaceEvent, type WorkspaceJob,
 } from '../utils/workspace'
 
@@ -54,6 +55,12 @@ const usage = computed(() => workspaceUsage(workspace.value))
 const placement = computed(() => workspacePlacement(workspace.value?.allocation))
 const jobs = shallowRef<WorkspaceJob[]>([])
 const jobFocus = ref('')
+const configId = ref('')
+const startId = computed(() => {
+  const start = workspace.value?.search?.start
+  const id = String(start?.config ?? start ?? '')
+  return validWorkspaceId(id) ? id : ''
+})
 
 function showJob(id: string) {
   jobFocus.value = id
@@ -382,7 +389,10 @@ onBeforeUnmount(() => currentRead?.abort())
           · {{ workspace.target.objective.name || workspace.target.objective.metric }}
           {{ workspace.target.objective.unit }}
           <code v-if="workspace.target.objective.ref">{{ workspace.target.objective.metric }}</code>
-          <template v-if="workspace.search?.start"> · Config #{{ workspace.search.start.config ?? workspace.search.start }}</template>
+          <template v-if="startId"> ·
+            <span v-if="managed">Config #{{ startId }}</span>
+            <el-button v-else type="primary" link @click="configId = startId">Config #{{ startId }}</el-button>
+          </template>
         </span>
         <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
           {{ [workspace.agent.kind, workspace.agent.version].filter(Boolean).join('@') }} · {{ workspace.agent.hosting }}
@@ -513,10 +523,11 @@ onBeforeUnmount(() => currentRead?.abort())
     <el-tag v-else-if="placement.status === 'released'" type="info">
       {{ t('workspaces.released') }}
     </el-tag>
+    <WorkspaceConfigDrawer v-model="configId" />
     <el-tabs v-model="tab">
       <el-tab-pane :label="t('workspaces.results')" name="results">
         <WorkspaceResults v-if="workspace && workspace.target && tab === 'results' && !error"
-          :workspace="workspace" :managed="managed" @show-job="showJob" />
+          :workspace="workspace" :managed="managed" @show-job="showJob" @show-config="configId = $event" />
       </el-tab-pane>
       <el-tab-pane :label="t('workspaces.jobs')" name="jobs">
         <WorkspaceJobs v-if="tab === 'jobs'" v-model:focus="jobFocus"

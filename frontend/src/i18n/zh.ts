@@ -1591,6 +1591,8 @@ const zh: typeof en = {
     released: '资源已释放',
     results: '调优结果',
     officialResult: '正式复测通过',
+    configUnavailable: '无法读取此配置的 Recipe。',
+    configFiles: '此配置需要挂载文件，YAML 不包含文件内容。在当前平台复用 Config ID 可保留这些文件。',
     jobs: '测量任务',
     noJobs: '尚未提交测量任务。',
     noJob: '找不到该测量任务。此处仅显示测量任务，不含部署。',
