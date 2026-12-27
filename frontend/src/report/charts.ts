@@ -352,7 +352,7 @@ export function bfclChart(doc: Comparison, lang: Lang, labels: Map<number, strin
       grid: [{ left: '9%', right: '55%', top: 100, bottom: 60 },
         { left: '61%', right: '5%', top: 100, bottom: 60 }],
       xAxis: [0, 1].map((i) => ({ type: 'value', name: tr(lang, 'bfclConcurrency'), gridIndex: i, minInterval: 1 })),
-      yAxis: [{ type: 'value', name: 'TPM', gridIndex: 0 },
+      yAxis: [{ type: 'value', name: tr(lang, 'totalTpm'), gridIndex: 0 },
         { type: 'value', name: tr(lang, 'accuracy'), min: 0, max: 100, gridIndex: 1 }],
       series: runs.flatMap((r, i) => ['total_tpm', 'accuracy'].map((metric, axis) => ({
         type: 'line', name: labels.get(r.run_id) ?? r.label,

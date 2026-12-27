@@ -290,8 +290,12 @@ Resolutions, from coarse to fine:
   level, `peak`) and every key it can report. A measure means the same in
   every module, so prefer it when writing about a number: a replay's
   `output_tps_mean` is one request's speed, a sweep's is the whole level's.
-  A sweep's operating point is its highest-throughput level that met its SLO,
-  which can differ from the level LLMBench reported.
+  Read `operating_rule` for the rule used by that view.
+- `scenarios[].best_level` supplies the comparison chart and its deltas.
+  Older reports can use a different chart point from the module's recorded
+  `scenarios[].metrics.reported_concurrency`. A chart point alone cannot
+  establish selection or qualification. See [job results](../guide/runs.md)
+  for the selection policy and qualification receipt.
 - `metrics` is the flat dict exactly as stored (`module.level.metric`), for
   agents that already know a key.
 - `raw` is the LLMBench payload, untouched, behind a link rather than inline

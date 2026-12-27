@@ -220,8 +220,12 @@ export function renderReport(root: HTMLElement, input: ReportInput): () => void 
           el.insertAdjacentHTML('beforeend', caption(title, reading))
         if (type === 'summary') {
           figure(() => summaryChart(doc, lang, labels, names))
-          captionAfter(tr(lang, 'figSummary', { n: ++figures, hw: hardwareText(doc) }),
-            tr(lang, 'figSummaryRead'))
+          const scenarios = doc.baseline.results.scenarios
+          if (scenarios.length && scenarios.every((s) => s.kind === 'bfcl'))
+            captionAfter('BFCL V4', tr(lang, 'bfclNote'))
+          else
+            captionAfter(tr(lang, 'figSummary', { n: ++figures, hw: hardwareText(doc) }),
+              tr(lang, 'figSummaryRead'))
         } else if (type === 'bfcl') {
           figure(() => bfclChart(doc, lang, labels, params.scenario))
           captionAfter('BFCL V4', tr(lang, 'bfclNote'))

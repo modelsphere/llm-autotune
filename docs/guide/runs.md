@@ -86,6 +86,20 @@ module that recorded one. A concurrency can occur at more than one point.
 If `qualification` is absent, for example on older jobs without a matching
 receipt, do not infer a pass from completion.
 
+| Workload | How the module's concurrency is selected |
+| --- | --- |
+| GuideLLM grid with `slo_best` (default), BFCL grid | Among valid points meeting the module's limits, take the highest total TPM. Lower concurrency wins a tie. |
+| GuideLLM grid with `fixed` | Use only `fixed_level`. |
+| GuideLLM grid with `peak` | Take the highest total TPM before checking the limits. |
+| GuideLLM `auto` | Use only the final confirmation point. Search probes cannot substitute for it. |
+| Fixed BFCL | Measure at the configured number of simultaneous cases. |
+
+Ranking reads the configured metric **at the selected point**. For example,
+if two eligible points have total TPM of 9,600 and 7,200 and output TPM of
+3,000 and 6,000, the grid selects the first point. A target of output TPM
+then reads 3,000. The other point's higher output TPM does not change the
+selection. Check the recorded qualification for the entire job separately.
+
 The saved configuration sets the total GPU request. For example, a four-GPU
 configuration on one node needs one candidate with at least four GPUs. Two
 two-GPU candidates cannot satisfy that request. When using a supported
