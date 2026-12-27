@@ -79,6 +79,93 @@ async def test_the_platform_runs_the_final_check_before_the_deadline(stack):  # 
     assert "| Config | Runs |" in report and "final_check_passed" in report
 
 
+async def test_failed_best_requires_explicit_retry_during_reserve(stack, monkeypatch):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent, best = await _measured_best(http, sup, factory, configs)
+    path = f"/workspaces/{wid}/results/{best['id']}"
+    await http.post(path + "/declare", headers=agent, json={"as": "best"})
+    with factory() as s:
+        ws = s.get(Workspace, int(wid))
+        ws.deadline = core.now() + timedelta(minutes=15)
+        s.commit()
+
+    poll = sup.bench.poll
+
+    def slow(ref):
+        result = poll(ref)
+        result.metrics["perf_guidellm_sweep.ttft_p99_ms"] = 700.0
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sup.bench, "poll", slow)
+        _ticks(sup, 12)
+    failed = (await http.get(path, headers=agent)).json()["final_check"]
+    assert failed["status"] == "failed"
+    with factory() as s:
+        assert len(s.scalars(select(Job).where(Job.final.is_(True))).all()) == 1
+
+    # Recovering an agent can replay its best; it must not spend another job.
+    await http.post(path + "/declare", headers=agent, json={"as": "best"})
+    _ticks(sup, 2)
+    assert (await http.get(path, headers=agent)).json()["final_check"] == failed
+
+    retry = await http.post(path + "/declare", headers=agent, json={"as": "final"})
+    assert retry.json()["final_check"]["job"] != failed["job"]
+    _ticks(sup, 8)
+    checked = (await http.get(path, headers=agent)).json()
+    assert checked["declared"] == "final" and checked["final_check"]["status"] == "passed"
+
+
+async def test_new_best_still_checked_after_failure_and_worker_recovery(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent, best = await _measured_best(http, sup, factory, configs)
+    path = f"/workspaces/{wid}/results"
+    with factory() as s:
+        s.get(Workspace, int(wid)).deadline = core.now() + timedelta(minutes=15)
+        s.commit()
+    await http.post(f"{path}/{best['id']}/declare", headers=agent, json={"as": "best"})
+    _ticks(sup, 1)
+    failed_job = (await http.get(f"{path}/{best['id']}")).json()["final_check"]["job"]
+    await http.post(f"/jobs/{failed_job}/cancel")
+    _ticks(sup, 4)
+    rows = (await http.get(path, headers=agent)).json()["items"]
+    old = next(r for r in rows if r["id"] == best["id"])
+    assert old["final_check"]["status"] == "failed"
+    other = next(r for r in rows if r["config"]["id"] == configs[0])
+    await http.post(f"{path}/{other['id']}/declare", headers=agent, json={"as": "best"})
+    _ticks(sup, 2)
+    # Infrastructure retries belong to the same final job.
+    sup.driver._gone.add(sup.driver.launched[-1])
+    _ticks(sup, 12)
+    verified = (await http.get(f"{path}/{other['id']}")).json()
+    assert verified["declared"] == "final"
+    with factory() as s:
+        jobs = s.scalars(select(Job).where(Job.final.is_(True)).order_by(Job.id)).all()
+        assert len(jobs) == 2 and jobs[-1].attempts == 2
+        assert jobs[-1].id == int(verified["final_check"]["job"])
+        assert jobs[-1].config_id == int(configs[0])
+
+
+async def test_deadline_closes_a_running_reserved_check(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent, best = await _measured_best(http, sup, factory, configs)
+    path = f"/workspaces/{wid}/results/{best['id']}"
+    await http.post(path + "/declare", headers=agent, json={"as": "best"})
+    with factory() as s:
+        s.get(Workspace, int(wid)).deadline = core.now() + timedelta(minutes=10)
+        s.commit()
+    _ticks(sup, 1)
+    check = (await http.get(path)).json()["final_check"]
+    assert check["status"] == "running"
+    with factory() as s:
+        s.get(Workspace, int(wid)).deadline = core.now() - timedelta(seconds=1)
+        s.commit()
+    _ticks(sup, 8)
+    assert (await http.get(f"/workspaces/{wid}")).json()["outcome"] == "deadline"
+    ended = (await http.get(path)).json()["final_check"]
+    assert ended["job"] == check["job"] and ended["status"] == "failed"
+
+
 async def test_without_a_declared_best_the_run_ends_without_a_final(stack):  # noqa: F811
     http, sup, factory, configs = stack
     wid, agent, best = await _measured_best(http, sup, factory, configs)

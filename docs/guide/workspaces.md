@@ -94,7 +94,11 @@ fresh key for an intentional repeat, even with an identical configuration.
 
 If the response to a final declaration was lost, read the result first. A repeat
 for the same running check or the current verified final returns that check.
-Declaring a failed result again starts a fresh check and consumes budget.
+Declaring a failed result as `final` again starts a fresh check and consumes
+budget. When the platform reserves time to verify your `best`, it can retry
+infrastructure interruptions within the same job. A terminal failure remains
+visible until you explicitly request another check. During the reserve, a
+different, unchecked `best` gets its own verification.
 
 ## Read the outcome
 

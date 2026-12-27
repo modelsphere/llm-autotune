@@ -594,6 +594,12 @@ async def test_held_out_search_datasets_keep_the_validation_dataset_out(
         assert problem["path"] == "accuracy[gpqa_diamond]"
         reason = "not reported" if quality_score is None else "below its floor"
         assert reason in problem["message"]
+        assert checked["annotations"]["final_check"]["result_id"]
+        retry = (await http.post(f"/workspaces/{wid}/results/{best['id']}/declare",
+                                 headers=agent, json={"as": "final"})).json()
+        assert retry["final_check"]["status"] == "running"
+        assert retry["final_check"]["start_job"] != check["start_job"]
+        assert "final_check" not in retry["annotations"]
         return
     assert check["status"] == "passed" and check["start_job"], check
     assert isinstance(check["gain"], float)

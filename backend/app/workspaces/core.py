@@ -225,6 +225,10 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
                 "result": None, "text": "no declared best: the run ends without a final result "
                                         "unless you declare one before the deadline"}})
         return
+    # Retries for interrupted infrastructure run inside the same job. A
+    # terminal failure is evidence the agent must see before spending more.
+    if best.final_check_status == "failed":
+        return
     # A best declared after the reserve began is checked at once: late, but a
     # final result the check may still finish in time for.
     notice(session, ws, {"final_check_due": {
@@ -1596,6 +1600,9 @@ def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
         row.final_check_start_job_id = add_job(
             session, ws, start, actor=actor, final=True,
             annotations={"final_check": f"start, for result {row.id}"}).id
+    # Previous held-out comparisons belong to the old pair of jobs.
+    if "final_check" in (row.annotations or {}):
+        row.annotations = {k: v for k, v in row.annotations.items() if k != "final_check"}
     row.final_check_status = "running"
     row.final_check_problems = []
     _event(session, ws, "final_check_started", result=row.id, job=job.id, actor=actor)
