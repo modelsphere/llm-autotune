@@ -85,6 +85,23 @@ async def test_draft_uses_one_model_and_grant_until_the_plan_is_submitted(drafti
     assert len(calls) == 1
 
 
+async def test_review_keeps_the_plan_visible_if_the_last_answer_exhausted_the_budget(drafting):
+    http, factory, wid, path, owner, token, _ = drafting
+    with factory() as session:
+        ws = session.get(Workspace, wid)
+        ws.grant = {**ws.grant, "llm": {"tokens": 120}}
+        session.commit()
+    assert (await http.post(CHAT, json=PROMPT, headers=token)).status_code == 200
+    response = await http.put(path + "/brief", json={"plan": "measure once"}, headers=token)
+    assert response.status_code == 200
+    plan = (await http.get(path + "/brief", headers=owner)).json()
+    assert plan["status"] == "waiting_for_user"
+    assert plan["plan"] == "measure once"
+    assert plan["inference"]["status"] == "budget_exhausted"
+    assert (await http.post(path + "/confirm", headers=owner)).status_code == 409
+    assert (await http.get(path, headers=owner)).json()["allocation"] is None
+
+
 @pytest.mark.parametrize("reason", ["expired", "token_limit", "budget_exhausted", "cost"])
 async def test_repeated_request_never_extends_planning_limits(drafting, reason):
     http, factory, wid, path, owner, token, calls = drafting

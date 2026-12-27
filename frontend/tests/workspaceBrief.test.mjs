@@ -57,4 +57,5 @@ test('a planning limit allows a direct start, exhausting the whole budget preven
     assert.equal(planLimit({ ...stalled, ...submitted }), undefined)
   }
   assert.equal(planIssue(make('budget_exhausted')), 'planBudget')
+  assert.equal(planIssue({ ...submitted, inference: { status: 'budget_exhausted' } }), 'planBudget')
 })

@@ -3,8 +3,8 @@ export interface WorkspaceBrief {
   status: string
   inference?: {
     status: 'available' | 'expired' | 'token_limit' | 'budget_exhausted' | 'unauthorized'
-    tokens_used: number
-    token_limit: number
+    tokens_used?: number
+    token_limit?: number
     expires_at?: string | null
   }
   plan: string
@@ -40,7 +40,7 @@ export function updatePlan(brief: WorkspaceBrief, plan: string): PlanEdit | unde
 
 export function planIssue(brief: WorkspaceBrief | null, edit?: PlanEdit) {
   if (!brief) return
-  if (brief.status === 'drafting' && brief.inference?.status === 'budget_exhausted') {
+  if (brief.inference?.status === 'budget_exhausted') {
     return 'planBudget'
   }
   if (edit && edit.source !== briefRevision(brief)) return 'planChanged'

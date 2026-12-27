@@ -140,6 +140,11 @@ def blocking_open(session: Session, ws) -> list[WorkspaceMessage]:
     return [m for m in open_questions(session, ws) if (m.annotations or {}).get("blocking")]
 
 
+def _out_of_budget(ws) -> bool:
+    metered = (ws.agent.get("llm") or {}).get("metered")
+    return bool(in_brief(ws) and metered and llm_budget_error(ws))
+
+
 def out(session: Session, ws) -> dict[str, Any]:
     from app.workspaces import setup
 
@@ -151,6 +156,10 @@ def out(session: Session, ws) -> dict[str, Any]:
         q["blocking"] = bool((m.annotations or {}).get("blocking"))
         questions.append(q)
     planning = inference(ws)
+    # The last answer may use the remaining budget before the plan is submitted.
+    # Review stays available, but the owner cannot request cards with that grant.
+    if not planning and _out_of_budget(ws):
+        planning = {"status": "budget_exhausted"}
     return {
         **({"inference": planning} if planning else {}),
         "status": brief.get("status") or ("confirmed" if ws.status not in (
@@ -166,7 +175,7 @@ def out(session: Session, ws) -> dict[str, Any]:
 def confirm(session: Session, ws, body: dict[str, Any], *, actor: str) -> None:
     """Before the allocation is asked for: no blocking question open; the
     plan as the user edited it, and the levers it settles, kept."""
-    if in_brief(ws) and (ws.agent.get("llm") or {}).get("metered") and llm_budget_error(ws):
+    if _out_of_budget(ws):
         raise WorkspaceRefused("planning exhausted the workspace LLM budget",
                                code="budget_exceeded", status=409)
     blocking = blocking_open(session, ws)
