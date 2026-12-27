@@ -37,7 +37,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autotune_hub.api.tracks import _track_or_404
-from autotune_hub.api.tuning_agent_link import console_link
+from autotune_hub.api.tuning_agent_link import browser_base, console_link
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission
 
 router = APIRouter(prefix="/v1/hub", tags=["Hub plugin"])
@@ -90,6 +90,10 @@ async def track_workspace(
                             "search.start")
         else:
             body["search"] = {"start": {"config": str(config_id)}}
+            if reference.gpu_count > 0 and reference.machine_count > 0:
+                body["grant"] = {
+                    "cards_per_node": reference.gpu_count, "nodes_count": reference.machine_count,
+                }
         if reference.files:
             warnings.append("the reference entry mounts files ("
                             + ", ".join(sorted(reference.files))
@@ -109,4 +113,8 @@ async def track_workspace(
 @router.get("/tuning-agent", summary="The TuningAgent console this install points at")
 async def tuning_agent(_: Principal = Depends(get_principal)) -> dict[str, str]:
     """Empty when the install names no console; a page shows no link then."""
-    return console_link()
+    links = console_link()
+    ui = browser_base("AUTOTUNE_PUBLIC_UI_URL")
+    if ui:
+        links["native_workspace"] = f"{ui}/workspaces/new?track={{slug}}"
+    return links

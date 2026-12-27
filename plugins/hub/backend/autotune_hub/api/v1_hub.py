@@ -39,6 +39,7 @@ from autotune_hub.api import submissions as submissions_api
 from autotune_hub.api import templates as templates_api
 from autotune_hub.api import tracks as tracks_api
 from autotune_hub.api.tracks import _rank_rules, _track_or_404, enter_track
+from autotune_hub.api.tuning_agent_link import browser_base
 from autotune_hub.models import (
     BaselineMeasurement,
     BaselineSubmission,
@@ -1062,8 +1063,19 @@ async def handoff_to_track(session: AsyncSession, principal, config, evidence: d
         files=dict(config.files or {}),
     )
     try:
-        out = await enter_track(slug, entry, principal, session, source=source)
+        track = await _track_or_404(session, slug)
+        if "track_id" in settings and str(settings["track_id"]) != str(track.id):
+            raise ValueError("the destination no longer matches this track; reload the workspace")
+        out = await enter_track(track.slug, entry, principal, session, source=source, commit=False)
     except HTTPException as exc:
         raise ValueError(str(exc.detail)) from exc
-    return {"entry": str(out.id), "track": slug,
-            "url": f"/api/v1/hub/tracks/{slug}/entries/{out.id}"}
+    receipt = await session.get(BaselineSubmission, out.id)
+    result = {
+        "entry": str(out.id), "track": track.slug, "track_id": track.id,
+        "track_revision": receipt.benchmark_pin["track_revision"],
+        "url": f"/api/v1/hub/tracks/{track.slug}/entries/{out.id}",
+    }
+    site = browser_base("AUTOTUNE_HUB_PUBLIC_URL")
+    if site:
+        result["entry_url"] = f"{site}/baseline-hub/{out.id}"
+    return result

@@ -3,6 +3,7 @@ submit an entry, follow its job, read the board — with nothing else."""
 
 from __future__ import annotations
 
+import pytest
 from app.plugin_api import ConfigRecord, create_job
 from sqlalchemy import select
 
@@ -383,3 +384,32 @@ async def test_track_target_document_matches_core_target_contract(stack):  # noq
     assert r.status_code == 200
     assert r.json()["allow_custom_image"] is False
     assert "allow_custom_image" not in r.json()["target"]
+
+
+async def test_handoff_tracks_the_receiver_and_rolls_back_with_approval(
+    stack, monkeypatch,  # noqa: F811
+):
+    from app.plugin_api import Principal, User
+
+    from autotune_hub.api.v1_hub import handoff_to_track
+    from autotune_hub.models import TrackAddress
+
+    http, factory, _ = stack
+    track = await _open_track(http)
+    cid = await _known_config(http)
+    monkeypatch.setenv("AUTOTUNE_HUB_PUBLIC_URL", "https://hub.test/site/")
+    async with factory() as session:
+        session.add(TrackAddress(slug="old-address", track_id=track["id"]))
+        await session.flush()
+        principal = Principal(user=await session.get(User, 1), actor="admin")
+        config = await session.get(ConfigRecord, int(cid))
+        dest = {"slug": "old-address", "track_id": track["id"]}
+        with pytest.raises(ValueError, match="destination"):
+            await handoff_to_track(session, principal, config, {}, {**dest, "track_id": -1})
+        receipt = await handoff_to_track(session, principal, config, {}, dest)
+        assert receipt["track"] == "qwen-a100" and receipt["track_id"] == track["id"]
+        assert receipt["track_revision"] == track["current_revision_id"]
+        assert receipt["entry_url"] == f"https://hub.test/site/baseline-hub/{receipt['entry']}"
+        await session.rollback()
+    async with factory() as session:
+        assert await session.get(BaselineSubmission, int(receipt["entry"])) is None

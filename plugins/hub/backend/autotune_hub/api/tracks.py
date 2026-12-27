@@ -1924,6 +1924,7 @@ async def enter_track(
     session: AsyncSession,
     *,
     source: dict[str, Any] | None = None,
+    commit: bool = True,
 ):
     """An entry, from a person or from the platform: a measured run entered as
     it ran, a TuningAgent result. `source` records where it came from."""
@@ -2014,8 +2015,12 @@ async def enter_track(
         sync, track, older_than=hub_weights.RECENT))
     await session.flush()
     await session.run_sync(lambda sync: hub_configs.link_entry(sync, sub))
-    await session.commit()
-    await session.refresh(sub)
+    if commit:
+        await session.commit()
+        await session.refresh(sub)
+    else:
+        # Handoff and approval own the transaction covering the receipt and its entry.
+        await session.flush()
     return _out(sub, track_slug=track.slug, warnings=entry.warnings)
 
 

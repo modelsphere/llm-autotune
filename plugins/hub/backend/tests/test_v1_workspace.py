@@ -80,6 +80,7 @@ async def test_the_draft_is_a_body_the_workspace_api_takes(stack):  # noqa: F811
     assert body["workspace"] == {
         "target": {"track": "qwen-a100", "track_revision": revision},
         "search": {"start": {"config": str(config_id)}},
+        "grant": {"cards_per_node": 2, "nodes_count": 1},
     }
     assert body["warnings"] == []
     agent = {"kind": "test", "version": "1", "hosting": "external", "contract": "1"}
@@ -176,6 +177,7 @@ async def test_an_unknown_track_is_a_v1_error(stack):  # noqa: F811
 
 async def test_the_console_link_is_on_v1_too(stack, monkeypatch):  # noqa: F811
     http, _, _ = stack
+    monkeypatch.delenv("AUTOTUNE_PUBLIC_UI_URL", raising=False)
     monkeypatch.setenv(tuning_agent_link.ENV, "http://ta.example:32581/ ")
     assert (await http.get("/api/v1/hub/tuning-agent")).json() == {
         "url": "http://ta.example:32581",
@@ -191,3 +193,14 @@ async def test_the_draft_needs_a_signed_in_caller(stack):  # noqa: F811
     await _open_track(http)
     r = await http.get(WORKSPACE, headers={"Authorization": ""})
     assert r.status_code == 401
+
+
+async def test_native_link_respects_the_browser_base(stack, monkeypatch):  # noqa: F811
+    http, _, _ = stack
+    for bad in ("javascript:alert(1)", "//server", "https://user@server", "http://host?q=x",
+                "http://[", "http://host:invalid", "https://site/a#anchor"):
+        monkeypatch.setenv("AUTOTUNE_PUBLIC_UI_URL", bad)
+        assert "native_workspace" not in (await http.get("/api/v1/hub/tuning-agent")).json()
+    monkeypatch.setenv("AUTOTUNE_PUBLIC_UI_URL", "https://ui.example/app/")
+    links = (await http.get("/api/v1/hub/tuning-agent")).json()
+    assert links["native_workspace"] == "https://ui.example/app/workspaces/new?track={slug}"
