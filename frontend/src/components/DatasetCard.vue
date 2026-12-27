@@ -19,10 +19,12 @@ const props = defineProps<{
   dataset: ReplayDataset
   /** Its recent collections, newest first; null while they load. */
   builds: DatasetBuildState[] | null
+  buildError?: string
+  disabled: boolean
   collector: boolean
   llmbenchUrl: string
 }>()
-const emit = defineEmits<{ collect: []; edit: []; remove: []; llmbench: [] }>()
+const emit = defineEmits<{ collect: []; edit: []; remove: []; llmbench: []; retry: [] }>()
 
 const { t } = useI18n()
 const d = computed(() => props.dataset)
@@ -136,15 +138,15 @@ function onCommand(command: string) {
         </div>
       </div>
       <div class="actions">
-        <el-button size="small" :icon="Refresh" :disabled="inFlight || !collector"
+        <el-button size="small" :icon="Refresh" :disabled="disabled || inFlight || !collector"
           @click="emit('collect')">{{ t('datasets.card.collectNow') }}</el-button>
-        <el-button v-if="d.can_edit" size="small" @click="emit('edit')">{{ t('datasets.card.edit') }}</el-button>
+        <el-button v-if="d.can_edit" size="small" :disabled="disabled" @click="emit('edit')">{{ t('datasets.card.edit') }}</el-button>
         <el-dropdown v-if="d.can_edit || llmbenchUrl" trigger="click" @command="onCommand">
           <el-button size="small" class="icon-btn" :aria-label="t('datasets.card.more')"><el-icon><MoreFilled /></el-icon></el-button>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item v-if="llmbenchUrl" command="llmbench">{{ t('datasets.card.openOnLlmbench') }}</el-dropdown-item>
-              <el-dropdown-item v-if="d.can_edit" command="delete" divided>
+              <el-dropdown-item v-if="d.can_edit" command="delete" :disabled="disabled" divided>
                 <span class="danger">{{ t('datasets.card.delete') }}</span></el-dropdown-item>
             </el-dropdown-menu>
           </template>
@@ -230,7 +232,11 @@ function onCommand(command: string) {
         </div>
         <div v-else-if="untilNext && !inFlight" class="sub">{{ untilNext }}</div>
         <div class="cell-label strip-label">{{ t('datasets.card.recent') }}</div>
-        <div v-if="history.length" class="strip">
+        <div v-if="buildError" class="tiny danger" role="alert">
+          {{ buildError }}
+          <el-button link type="primary" @click="emit('retry')">{{ t('common.retry') }}</el-button>
+        </div>
+        <div v-else-if="history.length" class="strip">
           <span v-for="b in history" :key="b.id" class="tick" :class="`b-${b.status}`" :title="b.tip">
             <span :style="{ height: `${b.height * 100}%` }" />
           </span>

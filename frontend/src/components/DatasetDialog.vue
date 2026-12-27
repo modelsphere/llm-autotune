@@ -16,16 +16,17 @@ import { computed, ref, watch } from 'vue'
 import { api, type ReplayDataset, type ReplayDatasetForm } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
+import { useDatasetValues } from '../utils/datasetValues'
 import InfoHint from './InfoHint.vue'
 
 const props = defineProps<{
   /** The dataset to change; none = a new one. */
   dataset?: ReplayDataset | null
+  unavailable?: boolean
 }>()
 const open = defineModel<boolean>({ required: true })
 const emit = defineEmits<{ saved: [name: string] }>()
 
-interface Seen { value: string; count: number }
 interface Check { matched: number; hours: number; error?: string | null }
 
 const { t } = useI18n()
@@ -51,13 +52,27 @@ function blank(): ReplayDatasetForm {
 const form = ref<ReplayDatasetForm>(blank())
 const advanced = ref<string[]>([])
 const busy = ref(false)
-/** The install's VictoriaLogs address; empty = this form asks for one. */
-const defaultStore = ref<string | null>(null)
-const models = ref<Seen[]>([])
-const nodes = ref<Seen[]>([])
-const loadingModels = ref(false)
-const loadingNodes = ref(false)
-const storeError = ref('')
+// Invalidate old choices while typing, query the new address only on change.
+const source = ref('')
+watch(open, (isOpen) => {
+  if (!isOpen) return
+  form.value = props.dataset ? pick(props.dataset) : blank()
+  source.value = form.value.source_url
+  defaultStore.value = null
+  advanced.value = []
+})
+const ready = computed(() => open.value && source.value === form.value.source_url)
+const readValues = async (request: unknown) => (await api.post('/datasets/values', request)).data
+const readError = (error: unknown) => apiErrorText(error, t('datasets.dialog.storeReadFailed'))
+const { values: models, error: storeError, loading: loadingModels, defaultStore, retry: retryModels } =
+  useDatasetValues(() => ready.value
+    ? { source_url: source.value, field: 'model', model: '' } : null, readValues, readError)
+const { values: nodes, error: nodeError, loading: loadingNodes, retry: retryNodes } =
+  useDatasetValues(
+    () => ready.value && form.value.model
+      ? { source_url: source.value, field: 'forwarded_to', model: form.value.model } : null,
+    readValues, readError,
+  )
 const check = ref<Check | null>(null)
 const checking = ref(false)
 
@@ -67,7 +82,7 @@ const refreshOptions = computed(() =>
     ? REFRESH.value
     : [...REFRESH.value, { value: form.value.refresh_hours, label: t('datasets.dialog.everyN', { n: form.value.refresh_hours }) }])
 const storeUrl = computed(() => form.value.source_url.trim() || defaultStore.value || '')
-const canSave = computed(() => Boolean(form.value.model.trim() && storeUrl.value))
+const canSave = computed(() => !props.unavailable && Boolean(form.value.model.trim() && storeUrl.value))
 
 /** The ID LLMBench will know it by, as the server derives it. */
 const slug = computed(() => {
@@ -86,17 +101,6 @@ const expected = computed(() => {
 
 const fmt = (n: number) => n.toLocaleString()
 
-watch(open, (isOpen) => {
-  if (!isOpen) return
-  const d = props.dataset
-  form.value = d ? pick(d) : blank()
-  advanced.value = []
-  check.value = null
-  nodes.value = []
-  void loadModels()
-  if (d?.model) void loadNodes()
-})
-
 function pick(d: ReplayDataset): ReplayDatasetForm {
   const out = blank()
   for (const key of Object.keys(out) as (keyof ReplayDatasetForm)[]) {
@@ -106,75 +110,34 @@ function pick(d: ReplayDataset): ReplayDatasetForm {
   return out
 }
 
-async function values(field: 'model' | 'forwarded_to') {
-  const { data } = await api.post('/datasets/values', {
-    field, model: form.value.model, source_url: form.value.source_url,
-  })
-  defaultStore.value = data.victorialogs_url || ''
-  return data as { values: Seen[]; error: string | null }
-}
-
-async function loadModels() {
-  loadingModels.value = true
-  try {
-    const data = await values('model')
-    models.value = data.values
-    storeError.value = data.error && storeUrl.value ? data.error : ''
-  } catch (error) {
-    storeError.value = apiErrorText(error, t('datasets.dialog.storeReadFailed'))
-  } finally {
-    loadingModels.value = false
-  }
-}
-
-async function loadNodes() {
-  if (!form.value.model) {
-    nodes.value = []
-    return
-  }
-  loadingNodes.value = true
-  try {
-    nodes.value = (await values('forwarded_to')).values
-  } catch {
-    nodes.value = []
-  } finally {
-    loadingNodes.value = false
-  }
-}
-
-function onModel() {
+function onSource() {
+  source.value = form.value.source_url
   form.value.forwarded_to = []
-  void loadNodes()
 }
 
 // Count what the filters match, a moment after they stop changing.
-let timer = 0
-let asked = 0
 watch(
-  () => JSON.stringify([form.value.model, form.value.forwarded_to, form.value.window_hours,
+  () => JSON.stringify([ready.value, source.value, form.value.model, form.value.forwarded_to, form.value.window_hours,
     form.value.statuses, form.value.uris, form.value.extra_logsql, storeUrl.value]),
-  () => {
-    window.clearTimeout(timer)
-    if (!open.value || !form.value.model.trim() || !storeUrl.value) {
-      check.value = null
-      return
-    }
-    timer = window.setTimeout(runCheck, 600)
+  (_value, _old, cleanup) => {
+    check.value = null
+    checking.value = false
+    if (!ready.value || !form.value.model.trim() || !storeUrl.value) return
+    let active = true
+    const timer = window.setTimeout(async () => {
+      checking.value = true
+      try {
+        const { data } = await api.post('/datasets/check', form.value)
+        if (active) check.value = data
+      } catch (error) {
+        if (active) check.value = { matched: 0, hours: 24, error: apiErrorText(error, t('datasets.dialog.checkFailed')) }
+      } finally {
+        if (active) checking.value = false
+      }
+    }, 600)
+    cleanup(() => { active = false; window.clearTimeout(timer) })
   },
 )
-
-async function runCheck() {
-  const mine = ++asked
-  checking.value = true
-  try {
-    const { data } = await api.post('/datasets/check', form.value)
-    if (mine === asked) check.value = data
-  } catch (error) {
-    if (mine === asked) check.value = { matched: 0, hours: 24, error: apiErrorText(error, t('datasets.dialog.checkFailed')) }
-  } finally {
-    if (mine === asked) checking.value = false
-  }
-}
 
 async function save() {
   busy.value = true
@@ -203,7 +166,7 @@ async function save() {
 
 <template>
   <el-dialog v-model="open" :title="dataset ? t('datasets.dialog.edit', { name: dataset.display_name || dataset.name }) : t('datasets.newDataset')"
-    width="580px" append-to-body>
+    width="580px" append-to-body :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy">
     <el-form label-position="top" @submit.prevent>
       <el-form-item v-if="defaultStore === ''" required>
         <template #label>
@@ -211,7 +174,7 @@ async function save() {
           <InfoHint :width="340"><span v-html="t('datasets.dialog.storeHint')" /></InfoHint>
         </template>
         <el-input v-model="form.source_url" class="mono" placeholder="http://victorialogs:9428"
-          @change="loadModels" />
+          @change="onSource" />
       </el-form-item>
 
       <el-form-item required>
@@ -220,13 +183,16 @@ async function save() {
           <InfoHint :width="320">{{ t('datasets.dialog.modelHint') }}</InfoHint>
         </template>
         <el-select v-model="form.model" filterable allow-create default-first-option
-          :loading="loadingModels" :placeholder="t('datasets.dialog.modelPlaceholder')" @change="onModel">
+          :loading="loadingModels" :placeholder="t('datasets.dialog.modelPlaceholder')" @change="form.forwarded_to = []">
           <el-option v-for="m in models" :key="m.value" :value="m.value" :label="m.value">
             <span>{{ m.value }}</span>
             <span class="muted opt-help">{{ t('datasets.dialog.perDay', { n: fmt(m.count) }) }}</span>
           </el-option>
         </el-select>
-        <div v-if="storeError" class="tiny error-text">{{ t('datasets.dialog.storeError', { error: storeError }) }}</div>
+        <div v-if="storeError" class="tiny error-text">
+          {{ t('datasets.dialog.storeError', { error: storeError }) }}
+          <el-button link type="primary" @click="retryModels">{{ t('common.retry') }}</el-button>
+        </div>
       </el-form-item>
 
       <el-form-item>
@@ -241,6 +207,10 @@ async function save() {
             <span class="muted opt-help">{{ t('datasets.dialog.perDay', { n: fmt(n.count) }) }}</span>
           </el-option>
         </el-select>
+        <div v-if="nodeError" class="tiny error-text">
+          {{ t('datasets.dialog.storeError', { error: nodeError }) }}
+          <el-button link type="primary" @click="retryNodes">{{ t('common.retry') }}</el-button>
+        </div>
       </el-form-item>
 
       <el-form-item>
@@ -326,7 +296,7 @@ async function save() {
                 <InfoHint>{{ t('datasets.dialog.storeAdvHint') }}</InfoHint>
               </template>
               <el-input v-model="form.source_url" class="mono" :placeholder="defaultStore"
-                @change="loadModels" />
+                @change="onSource" />
             </el-form-item>
             <el-form-item>
               <template #label>
@@ -415,7 +385,8 @@ async function save() {
       </el-collapse>
     </el-form>
     <template #footer>
-      <el-button @click="open = false">{{ t('datasets.dialog.cancel') }}</el-button>
+      <div v-if="unavailable" class="tiny error-text">{{ t('datasets.changed') }}</div>
+      <el-button :disabled="busy" @click="open = false">{{ t('datasets.dialog.cancel') }}</el-button>
       <el-button type="primary" :loading="busy" :disabled="!canSave" @click="save">
         {{ editing ? t('datasets.dialog.save') : t('datasets.dialog.create') }}
       </el-button>
