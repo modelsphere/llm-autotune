@@ -17,8 +17,8 @@ import {
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
 import {
-  canIssueWorkspaceToken, hostedAgentNotice, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
-  workspacePlacement, workspaceUsage,
+  canIssueWorkspaceToken, hostedAgentNotice, messageDraft, messageKinds, messageThread, messageTooLong,
+  validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
   type WorkspaceEvent, type WorkspaceJob,
 } from '../utils/workspace'
 
@@ -96,8 +96,7 @@ const visibleMessages = computed(() => messageThread(messages.value).slice(0, me
 const managed = computed(() => !!(workspace.value?.isolated && workspace.value?.hands_off))
 const canSend = computed(() => workspace.value && !workspace.value.hands_off &&
   !['stopping', 'stopped'].includes(workspace.value.status))
-const msgKinds = computed(() => ['steer', 'query', 'review'].filter(kind =>
-  workspace.value?.agent?.capabilities?.includes(kind)))
+const msgKinds = computed(() => messageKinds(workspace.value?.agent?.capabilities))
 const msgKind = ref('')
 const replyTo = ref('')
 const msgText = ref('')
@@ -106,7 +105,8 @@ const sendError = ref('')
 const rejectedReply = ref('')
 const replyClosed = computed(() => !!replyTo.value && (rejectedReply.value === replyTo.value ||
   !messages.value.some(m => m.id === replyTo.value && m.kind === 'ask' && m.status === 'open')))
-const draft = computed(() => replyClosed.value ? undefined
+const tooLong = computed(() => messageTooLong(msgText.value))
+const draft = computed(() => replyClosed.value || tooLong.value ? undefined
   : messageDraft(msgKind.value, msgText.value, replyTo.value, messages.value))
 let pendingMessage: { signature: string; key: string } | undefined
 watch([msgText, replyTo, msgKind], () => { sendError.value = '' })
@@ -125,7 +125,15 @@ const logsText = ref('')
 const logsError = ref('')
 const events = shallowRef<WorkspaceEvent[]>([])
 const eventCount = ref(200)
-const visibleEvents = computed(() => events.value.slice(0, eventCount.value))
+const reviewsOnly = ref(false)
+const filteredEvents = computed(() => reviewsOnly.value
+  ? events.value.filter(e => e.kind === 'agent.review') : events.value)
+const visibleEvents = computed(() => filteredEvents.value.slice(0, eventCount.value))
+
+function showReviews() {
+  reviewsOnly.value = true
+  tab.value = 'events'
+}
 
 const autoRefresh = ref(true)
 let currentRead: AbortController | undefined
@@ -199,7 +207,7 @@ async function sendMessage() {
     pendingMessage = undefined
     msgText.value = ''
     replyTo.value = ''
-    ElMessage.success(t('workspaces.sent'))
+    ElMessage.success(t('workspaces.messageSaved'))
     await refreshCurrentTab()
   } catch (err: any) {
     if (body.kind === 'answer' && err?.response?.status === 409 &&
@@ -353,16 +361,19 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
     }
     const body = action === 'confirm' && planEdit.value ? { plan: planEdit.value.plan } : undefined
     await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/${action}`, body)
-    ElMessage.success(t('workspaces.actionDone'))
+    ElMessage.success(t(action === 'stop' ? 'workspaces.stopRequested' : 'workspaces.actionDone'))
     await refreshCurrentTab()
   } catch (err: any) {
+    const status = err?.response?.status
+    const uncertain = !status || status === 408 || status >= 500
     if (action !== 'confirm') {
-      ElMessage.error(apiErrorText(err, err?.message || t('common.loadFailed')))
+      // The allocation may already have changed despite a lost response.
+      if (uncertain || status === 409) await refreshCurrentTab()
+      ElMessage.error(uncertain ? t('workspaces.actionUnconfirmed')
+        : apiErrorText(err, err?.message || t('common.loadFailed')))
       return
     }
     const problems = err?.response?.data?.error?.problems
-    const status = err?.response?.status
-    const uncertain = !status || status === 408 || status >= 500
     confirmError.value = apiErrorText(err,
       t(uncertain ? 'workspaces.startUnconfirmed' : 'workspaces.startRefused'))
     if (Array.isArray(problems) && problems.some(p => p?.path?.startsWith('/messages/'))) {
@@ -436,6 +447,7 @@ watch(selectedName, async (name) => {
 })
 
 watch(tab, value => {
+  if (value !== 'events') reviewsOnly.value = false
   if (value !== 'jobs') {
     jobFocus.value = ''
     jobs.value = []
@@ -666,11 +678,19 @@ onBeforeUnmount(() => currentRead?.abort())
     <el-tag v-else-if="placement.status === 'released'" type="info">
       {{ t('workspaces.released') }}
     </el-tag>
+    <p v-if="!managed && workspace?.status === 'paused'" class="state-note">
+      {{ t('workspaces.pausedNote') }}
+      <span v-if="isHosted">{{ t('workspaces.pausedHosted') }}</span>
+    </p>
+    <p v-if="!managed && workspace?.status === 'stopping'" class="state-note" role="status">
+      {{ t('workspaces.stoppingNote') }}
+    </p>
     <WorkspaceConfigDrawer v-model="configId" />
     <el-tabs v-model="tab">
       <el-tab-pane :label="t('workspaces.results')" name="results">
         <WorkspaceResults v-if="workspace && workspace.target && tab === 'results' && !error"
-          :workspace="workspace" :managed="managed" @show-job="showJob" @show-config="configId = $event" />
+          :workspace="workspace" :managed="managed" @show-job="showJob" @show-config="configId = $event"
+          @show-messages="tab = 'messages'" />
       </el-tab-pane>
       <el-tab-pane :label="t('workspaces.jobs')" name="jobs">
         <WorkspaceJobs v-if="tab === 'jobs'" v-model:focus="jobFocus"
@@ -721,10 +741,10 @@ onBeforeUnmount(() => currentRead?.abort())
             <el-option v-for="kind in msgKinds" :key="kind" :value="kind" :label="kind" />
           </el-select>
           <el-input
-            v-model="msgText"
-            :disabled="sending"
+            v-model="msgText" type="textarea" :autosize="{ minRows: 1, maxRows: 6 }"
+            :disabled="sending" :aria-label="t('workspaces.messagePlaceholder')"
             :placeholder="t('workspaces.messagePlaceholder')"
-            @keydown.enter="onMessageEnter"
+            @keydown.enter.exact="onMessageEnter"
           />
           <el-button type="primary" :disabled="!draft || (!!replyTo && (loading || !!error))"
             :loading="sending" @click="sendMessage">
@@ -733,40 +753,44 @@ onBeforeUnmount(() => currentRead?.abort())
         </div>
 
         <p v-else-if="canSend">{{ t('workspaces.noMessages') }}</p>
+        <p v-if="canSend && !replyTo && msgKind" class="state-note">
+          {{ t('workspaces.messageHelp.' + msgKind) }}
+        </p>
+        <p v-if="canSend && isHosted && workspace?.status !== 'paused' && workspace?.status !== 'running'
+          && !workspace?.agent?.pod?.applied" class="state-note">
+          {{ t('workspaces.hostedOffline') }}
+        </p>
+        <el-alert v-if="canSend && tooLong" :title="t('workspaces.messageTooLong')"
+          type="warning" :closable="false" class="mb" />
         <el-alert v-if="canSend && replyClosed" :title="t('workspaces.replyClosed')"
           :description="msgKinds.length ? t('workspaces.sendSeparately') : ''"
           type="warning" :closable="false" class="mb" />
         <el-alert v-else-if="sendError" :title="sendError" type="error" :closable="false" class="mb" />
-        <el-table :data="visibleMessages" row-key="id" style="width: 100%" v-loading="loading && !messages.length">
-          <el-table-column prop="id" label="ID" width="70" />
-          <el-table-column prop="from" :label="t('workspaces.from')" width="110" />
-          <el-table-column :label="t('workspaces.kind')" width="122">
-            <template #default="{ row }">
-              {{ row.kind }}
-              <span v-if="row.in_reply_to"> ↪ #{{ row.in_reply_to }}</span>
-              <div v-if="row.status === 'answered'" class="muted">{{ t('workspaces.answered') }}</div>
-            </template>
-          </el-table-column>
-          <el-table-column :label="t('workspaces.content')">
-            <template #default="{ row }">
-              <details v-if="row.kind === 'notice' && row.notice?.type">
-                <summary>{{ row.notice.type }} {{ row.notice.status || '' }}</summary>
-                <pre class="inline-pre">{{ row.body }}</pre>
-              </details>
-              <pre v-else class="inline-pre">{{ row.text || row.body || '' }}</pre>
-              <span v-if="row.default">{{ t('workspaces.defaultReply') }} {{ row.default }}</span>
+        <ol class="thread" v-loading="loading && !messages.length">
+          <li v-for="row in visibleMessages" :key="row.id">
+            <div class="thread-heading">
+              <span>#{{ row.id }} · {{ row.from }}</span>
+              <strong>{{ row.kind }}<template v-if="row.in_reply_to"> ↪ #{{ row.in_reply_to }}</template></strong>
+              <span v-if="row.status === 'answered'">{{ t('workspaces.answered') }}</span>
+              <span v-if="row.status === 'open' && row.kind === 'query'">{{ t('workspaces.unanswered') }}</span>
+              <el-button v-if="row.kind === 'review'" link type="primary" @click="showReviews">
+                {{ t('workspaces.viewReviews') }}
+              </el-button>
               <el-button v-if="canSend && row.kind === 'ask' && row.status === 'open'"
                 link type="primary" :disabled="sending" @click="replyTo = row.id">
                 {{ t(row.blocking ? 'workspaces.answerRequired' : 'workspaces.answer') }}
               </el-button>
-            </template>
-          </el-table-column>
-          <el-table-column :label="t('workspaces.time')" width="180">
-            <template #default="{ row }">
-              <span :title="exactTime(row.at)">{{ absoluteTime(row.at) }}</span>
-            </template>
-          </el-table-column>
-        </el-table>
+              <span :title="exactTime(row.at)" class="thread-time">{{ absoluteTime(row.at) }}</span>
+            </div>
+            <details v-if="row.kind === 'notice' && row.notice?.type">
+              <summary>{{ row.notice.type }} {{ row.notice.status || '' }}</summary>
+              <pre class="inline-pre">{{ row.body }}</pre>
+            </details>
+            <pre v-else class="inline-pre">{{ row.text || row.body || '' }}</pre>
+            <span v-if="row.default" class="muted">{{ t('workspaces.defaultReply') }} · {{ row.default }}</span>
+          </li>
+        </ol>
+        <p v-if="!messages.length && !loading && !error" class="state-note">{{ t('workspaces.emptyThread') }}</p>
         <el-button v-if="messageCount < messages.length" @click="messageCount += 100">
           {{ t('workspaces.olderMessages') }}
         </el-button>
@@ -778,30 +802,32 @@ onBeforeUnmount(() => currentRead?.abort())
       </el-tab-pane>
 
       <el-tab-pane :label="t('workspaces.events')" name="events">
-        <el-table :data="visibleEvents" row-key="id" style="width: 100%"
-          v-loading="loading && !events.length">
-          <el-table-column prop="id" label="ID" width="80" />
-          <el-table-column :label="t('workspaces.kind')" width="200">
-            <template #default="{ row }">
-              {{ row.kind }}
+        <el-checkbox v-if="reviewsOnly || msgKinds.includes('review') || events.some(e => e.kind === 'agent.review')"
+          v-model="reviewsOnly">{{ t('workspaces.onlyReviews') }}</el-checkbox>
+        <ol class="thread" v-loading="loading && !events.length">
+          <li v-for="row in visibleEvents" :key="row.id">
+            <div class="thread-heading">
+              <span>#{{ row.id }} · {{ row.actor }}</span>
+              <strong>{{ row.kind }}</strong>
               <el-button v-if="row.subject?.type === 'job'" link type="primary" @click="showJob(row.subject.id)">
                 Job #{{ row.subject.id }}
               </el-button>
+              <span :title="exactTime(row.at)" class="thread-time">{{ absoluteTime(row.at) }}</span>
+            </div>
+            <template v-if="row.kind === 'agent.review' && row.data?.text">
+              <pre class="inline-pre">{{ row.data.text }}</pre>
+              <details>
+                <summary>{{ t('workspaces.eventDetails') }}</summary>
+                <pre class="inline-pre">{{ JSON.stringify(row.data, null, 2) }}</pre>
+              </details>
             </template>
-          </el-table-column>
-          <el-table-column prop="actor" :label="t('workspaces.from')" width="120" />
-          <el-table-column :label="t('workspaces.content')">
-            <template #default="{ row }">
-              <pre class="inline-pre">{{ JSON.stringify(row.data ?? {}, null, 2) }}</pre>
-            </template>
-          </el-table-column>
-          <el-table-column :label="t('workspaces.time')" width="180">
-            <template #default="{ row }">
-              <span :title="exactTime(row.at)">{{ absoluteTime(row.at) }}</span>
-            </template>
-          </el-table-column>
-        </el-table>
-        <el-button v-if="eventCount < events.length" @click="eventCount += 200">
+            <pre v-else class="inline-pre">{{ JSON.stringify(row.data ?? {}, null, 2) }}</pre>
+          </li>
+        </ol>
+        <p v-if="!visibleEvents.length && !loading && !error" class="state-note">
+          {{ t(reviewsOnly ? 'workspaces.noReviews' : 'workspaces.noEvents') }}
+        </p>
+        <el-button v-if="eventCount < filteredEvents.length" @click="eventCount += 200">
           {{ t('workspaces.olderEvents') }}
         </el-button>
       </el-tab-pane>
@@ -903,6 +929,23 @@ summary { cursor: pointer; }
   word-break: break-word;
   font-family: inherit;
 }
+.state-note {
+  color: var(--el-text-color-regular);
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 8px 0 12px;
+}
+.thread { padding: 0; margin: 0; list-style: none; font-size: 14px; line-height: 1.5; }
+.thread li { padding: 12px 0; border-top: 1px solid var(--el-border-color-light); overflow-wrap: anywhere; }
+.thread-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 4px;
+  color: var(--el-text-color-regular);
+}
+.thread-time { margin-left: auto; font-size: 12px; }
 .msg-form {
   display: flex;
   gap: 8px;
@@ -911,7 +954,7 @@ summary { cursor: pointer; }
 @media (max-width: 600px) {
   .page { padding: 8px 0; }
   .msg-form { flex-wrap: wrap; align-items: center; }
-  .msg-form .el-input { min-width: 100%; order: 1; }
+  .msg-form .el-textarea { min-width: 100%; order: 1; }
   .msg-form .el-button { margin-left: auto; }
   .right .el-button { margin-left: 0; }
   .brief .el-button { white-space: normal; height: auto; text-align: left; }

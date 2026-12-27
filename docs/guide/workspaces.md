@@ -176,24 +176,37 @@ recovers. A log read error can occur even when the engine produced output.
 
 ## Talk to the agent
 
-Open questions appear first in **Messages**. Use **Reply** on a question to
+Open questions from the agent appear first in **Messages**. Use **Reply** to
 keep your answer attached to it. If someone already answered, the draft
 stays in the composer. To send a separate message, close the reply tag and
 choose the intended message type.
+
+For a new message, check the type before you send. The composer initially
+selects `query` if available and remembers your choice while the page stays
+open. In an interactive TuningAgent workspace, all three types can use model
+tokens.
+
+| Type | When to use it | Where to look |
+|---|---|---|
+| `query` | Ask a read-only question about the run. | Look in **Messages** for an `answer` referencing your question number, such as `answer ↪ #12`. |
+| `steer` | Give instructions for the next trials. This can restart tuning after a final check and use GPU time. | Check **Measurement jobs** and **Artifacts & Transcript** for changes. |
+| `review` | Ask a reviewer for feedback on the search. The agent receives the suggestions too. | Select **View reviews** to filter **Events** to `agent.review`. Check the focus and time in the event data. |
+
+Use **Shift+Enter** for a new line and **Enter** to send. Keep each message
+within 4,000 characters, the amount delivered in a workspace message event.
+A saved message confirms receipt by the platform. Use **Refresh** to check
+for a reply. If a question remains unanswered, check the agent heartbeat,
+model budget and logs. A hosted agent may be offline before it starts or
+while the workspace is paused.
 
 When the connection drops during delivery, retry the unchanged draft in the
 same tab. The server can recognize the earlier request and return the original
 message. Check the thread before rewriting a message or reloading the page.
 
-In a running interactive TuningAgent workspace, choose `query` for a
-read-only question or `steer` to direct the next trials. Both can spend
-model tokens. After the agent explicitly requests final verification, it
-waits for user direction once the check completes or fails. A new `steer`
-can resume tuning and spend GPU time.
-
 **Pause** cancels measurements in progress, including a final check, and
 releases resources. **Resume** queues a new allocation for the remaining
-time. The agent must request any interrupted final check again. In a managed
+time. The agent must request any interrupted final check again. If an action
+times out, refresh and check the latest status before retrying. In a managed
 Arena workspace, the tournament controls the lifecycle and disables human
 steering.
 
@@ -219,10 +232,19 @@ can also schedule verification of a declared best near the deadline. Look
 for **Final check passed** and click the final **Job #** to check the independent
 measurement. A successful run alone does not establish qualification.
 
-For interactive TuningAgent, check **Artifacts & Transcript** for
-`report.md`. Wait for any final check you want to keep to finish. Choose
-**Stop** to release the allocation when you are done and check for
-**Resources released**. The owner can still inspect results and send an
+If verification is running, open the linked **Job #** to check progress. On
+held-out data, a second job can measure the start configuration for comparison.
+If a new check fails, inspect its reason and job. An earlier verified result
+can remain the official final.
+
+After an explicit final check passes or fails, interactive TuningAgent waits
+for instructions. Check **Artifacts & Transcript** for `report.md`. The
+workspace can still hold its GPUs. Use `query` to ask about the result or
+`steer` to request another trial within the remaining limits.
+
+Wait for any check you want to keep to finish. **Stop** permanently ends the
+workspace and can interrupt unfinished checks. Wait for `stopped` and check
+for **Resources released**. The owner can still inspect results and send an
 eligible configuration to Hub after stopping.
 
 To retire an agent version from new workspaces, its owner or an administrator

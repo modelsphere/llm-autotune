@@ -5,7 +5,7 @@ import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import {
-  findHandoff, handoffKey, isFinal,
+  checkProgress, findHandoff, handoffKey, isFinal,
   type Handoff, type Problem, type TrackTarget, type WorkspaceResult,
 } from '../utils/workspace'
 
@@ -13,7 +13,7 @@ const props = defineProps<{
   workspace: Record<string, any>
   managed: boolean
 }>()
-const emit = defineEmits<{ showJob: [id: string]; showConfig: [id: string] }>()
+const emit = defineEmits<{ showJob: [id: string]; showConfig: [id: string]; showMessages: [] }>()
 const { t } = useI18n()
 const rows = ref<WorkspaceResult[]>([])
 const handoffs = ref<Handoff[]>([])
@@ -22,6 +22,8 @@ const sending = ref(false)
 const error = ref('')
 const handoffError = ref('')
 const final = computed(() => rows.value.find(isFinal))
+const checks = computed(() => checkProgress(rows.value))
+const verifying = computed(() => checks.value.some(row => row.final_check?.status === 'running'))
 const target = computed<TrackTarget | null>(() =>
   !props.managed && props.workspace.target?.track ? props.workspace.target : null)
 const sent = computed(() => final.value && target.value
@@ -161,7 +163,26 @@ watch(() => props.workspace, load, { immediate: true })
         </div>
       </template>
     </div>
-    <p v-else-if="!loading && !error">{{ t(workspace.status === 'stopped' ? 'workspaces.noFinal' : 'workspaces.awaitingFinal') }}</p>
+    <p v-else-if="!loading && !error && (!checks.length || workspace.status === 'stopped')">
+      {{ t(workspace.status === 'stopped' ? 'workspaces.noFinal' : 'workspaces.awaitingFinal') }}
+    </p>
+    <template v-if="!error">
+      <div v-for="row in checks" :key="row.id" class="check">
+        <strong>{{ t(verifying ? 'workspaces.checkRunning' : 'workspaces.checkFailed', { config: row.config.id }) }}</strong>
+        <el-button v-if="row.final_check?.job" type="primary" link @click="emit('showJob', row.final_check.job)">
+          Job #{{ row.final_check.job }}
+        </el-button>
+        <el-button v-if="row.final_check?.start_job" type="primary" link @click="emit('showJob', row.final_check.start_job)">
+          {{ t('workspaces.startCheck') }} #{{ row.final_check.start_job }}
+        </el-button>
+        <div v-if="row.final_check?.problems?.length" class="error">{{ problems(row.final_check.problems) }}</div>
+      </div>
+      <p v-if="!managed && workspace.status === 'running' && (final || checks.length)">
+        {{ t(verifying ? 'workspaces.waitForCheck' : 'workspaces.releaseAfterCheck') }}
+        <el-button v-if="!verifying && !workspace.hands_off && workspace.agent?.capabilities?.includes('steer')"
+          type="primary" link @click="emit('showMessages')">{{ t('workspaces.steerNext') }}</el-button>
+      </p>
+    </template>
     <el-table v-if="rows.length" :data="rows" row-key="id" style="width: 100%">
       <el-table-column label="Config" width="140">
         <template #default="{ row }">
@@ -214,6 +235,8 @@ watch(() => props.workspace, load, { immediate: true })
 }
 .value { font-size: 22px; margin: 6px 0; }
 .error { color: var(--el-color-danger); }
-p { margin: 8px 0; }
+.check { margin: 8px 0; overflow-wrap: anywhere; }
+.check .el-button { margin-left: 6px; }
+p { margin: 8px 0; line-height: 1.5; }
 a { color: var(--el-color-primary); }
 </style>

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
-  canIssueWorkspaceToken, hostedAgentNotice, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
+  canIssueWorkspaceToken, checkProgress, hostedAgentNotice, messageDraft, messageKinds, messageThread, messageTooLong, validWorkspaceId, workspaceEvents,
   workspacePlacement, workspaceRecipe, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
@@ -60,6 +60,34 @@ test('only an external workspace owner can manually issue a token before stoppin
     { status: 'stopping' }, { isolated: true, hands_off: true }]) {
     assert.equal(canIssueWorkspaceToken({ ...ws, ...patch }, 'alice'), false)
   }
+})
+
+test('message defaults favor questions and respect declared capabilities', () => {
+  assert.deepEqual(messageKinds(['steer', 'ask', 'query', 'review']), ['query', 'steer', 'review'])
+  assert.deepEqual(messageKinds(['steer', 'ask']), ['steer'])
+  assert.deepEqual(messageKinds(['review']), ['review'])
+  assert.deepEqual(messageKinds(), [])
+  assert.deepEqual(messageKinds(null), [])
+})
+
+test('the event delivery limit counts Unicode code points and preserves line breaks', () => {
+  const limit = '🧪'.repeat(3997) + '\n中a'
+  assert.equal(messageTooLong(' ' + limit + ' '), false)
+  assert.equal(messageTooLong(limit + '文'), true)
+  assert.equal(messageTooLong('x'.repeat(4001)), true)
+})
+
+test('verification progress distinguishes the latest attempt from the official final', () => {
+  const check = (job, status) => ({ final_check: { job, status } })
+  const ok = { ...check('9007199254740992', 'passed'), declared: 'final' }
+  const stale = check('70', 'failed')
+  const failed = check('9007199254740993', 'failed')
+  const pending = [check('10', 'running'), check('11', 'running')]
+  assert.deepEqual(checkProgress([{}, ok, stale]), [])
+  assert.deepEqual(checkProgress([failed, ok, stale]), [failed])
+  assert.deepEqual(checkProgress([failed, ...pending, ok]), pending)
+  assert.deepEqual(checkProgress([{}, { final_check: null }]), [])
+  assert.equal(isFinal(ok), true)
 })
 
 test('a pending answer cannot become a steering message when its question closes', () => {

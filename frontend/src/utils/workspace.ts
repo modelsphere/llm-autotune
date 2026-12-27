@@ -162,6 +162,17 @@ export function jobStatusKey(job: WorkspaceJob) {
   return job.status
 }
 
+export function messageKinds(capabilities?: string[] | null) {
+  // An empty composer defaults to a read-only question if the agent supports it.
+  return ['query', 'steer', 'review'].filter(kind => capabilities?.includes(kind))
+}
+
+// Core stores the full message but its workspace.message event only carries
+// the first 4,000 Unicode code points. TuningAgent reads this event.
+export function messageTooLong(text: string) {
+  return [...text.trim()].length > 4000
+}
+
 export function messageDraft(kind: string, text: string, replyTo: string,
   messages: { id: string; kind?: string; status?: string }[]) {
   const content = text.trim()
@@ -202,7 +213,7 @@ export interface WorkspaceResult {
   feasible: boolean
   declared?: string
   objective?: { mean: number; gain?: number }
-  final_check?: { status: string; job: string; value?: number; gain?: number; problems: Problem[] }
+  final_check?: { status: string; job?: string | null; start_job?: string; value?: number; gain?: number; problems: Problem[] }
 }
 
 export interface WorkspaceConfig {
@@ -242,6 +253,19 @@ export interface Handoff {
 
 export function isFinal(row: WorkspaceResult) {
   return row.declared === 'final' && row.final_check?.status === 'passed'
+}
+
+// Results are ordered by search result ID. A fresh verification can reuse
+// any result, and a failed check does not replace a previous verified final.
+export function checkProgress(rows: WorkspaceResult[]) {
+  const running = rows.filter(r => r.final_check?.status === 'running')
+  if (running.length) return running
+  let latest: WorkspaceResult | undefined
+  for (const row of rows) {
+    const job = row.final_check?.job
+    if (job && validWorkspaceId(job) && BigInt(job) > BigInt(latest?.final_check?.job ?? '0')) latest = row
+  }
+  return latest?.final_check?.status === 'failed' ? [latest] : []
 }
 
 // Prefer an existing entry over any later failed attempt. Slugs can be renamed or reused.
