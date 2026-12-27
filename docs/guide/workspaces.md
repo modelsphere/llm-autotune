@@ -39,6 +39,19 @@ triggers a status check. If that check fails too, use **Refresh** before
 retrying **Confirm & Start**. A workspace in `waiting` has already queued its
 allocation.
 
+## Connect an external agent
+
+The workspace owner can choose **External agent token** in the workspace
+header, then **Generate token**. Each new token immediately revokes its
+predecessor. Keep the dialog open until you have copied the token into the
+external agent's secret store. Use it as `AUTOTUNE_TOKEN` with the displayed
+`AUTOTUNE_API` and `AUTOTUNE_WORKSPACE`. The agent needs network access to
+that API. Keep tokens out of configuration files, shell history and logs.
+
+The dialog cannot recover an earlier token. If the connection drops during
+generation, you can generate a replacement and update the external agent.
+Stopping the workspace revokes its token. Hosted agents connect automatically.
+
 ## Check progress
 
 | What you see | What to check |
@@ -90,9 +103,19 @@ declare a final configuration and pass its verification before the workspace
 has an official result. Click the **Job #** on the final check for the
 underlying attempts. A successful run alone does not establish qualification.
 
+In an ordinary workspace, choose **Config #** in the header for the starting
+recipe or in **Results** for a measured recipe. Check the configuration hash
+and copy or download the Recipe YAML. Mounted files appear as paths, sizes and
+hashes. To retain their contents, reuse the config ID on this installation or
+send the verified result directly to Hub. Review environment variables and
+inputs before sharing a recipe.
+
 For an independent workspace created from a Hub track, choose **Send to Hub**
 after verification. Hub remeasures the configuration on the currently
 published revision. Compare **Tuning revision** and **Track revision at
 hand-off** if the track has changed. The Hub entry records the new
-measurement and score. For tournament evaluations, follow the
+measurement and score. If the response is lost, the page checks the
+receipts once. Choose **Refresh** if the status remains unclear. After an
+explicit rejection, fix the reported issue and choose **Retry hand-off**.
+For tournament evaluations, follow the
 [Arena handoff](arena.md#review-a-result) instead.
