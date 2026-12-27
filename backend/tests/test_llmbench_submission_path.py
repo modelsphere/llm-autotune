@@ -63,17 +63,19 @@ def _stack():
     return supervisor, factory
 
 
-def test_a_submission_carries_the_benchmark_the_hardware_and_the_config():
+def test_a_submission_carries_the_benchmark_the_hardware_and_the_config(monkeypatch):
     sent: list[httpx.Request] = []
 
     def llmbench(request: httpx.Request) -> httpx.Response:
         sent.append(request)
+        if request.url.path == "/submissions/idempotency":
+            return httpx.Response(200, json={"supported": True})
         if request.url.path == "/submissions/preflight":
             return httpx.Response(200, json={"ok": True, "checks": []})
         return httpx.Response(202, json={"id": 41, "status": "queued"})
 
     supervisor, factory = _stack()
-    supervisor.settings.public_ui_url = "https://autotune.example/"
+    monkeypatch.setattr(supervisor.settings, "public_ui_url", "https://autotune.example/")
     evaluator = LLMBenchEvaluator(client=LLMBenchClient(
         base_url="http://llmbench.test", api_key="llmb_service",
         transport=httpx.MockTransport(llmbench)))
@@ -87,6 +89,19 @@ def test_a_submission_carries_the_benchmark_the_hardware_and_the_config():
     assert ref == "41"
     submit = sent[-1]
     assert submit.url.path == "/submissions/benchmarks/autotune-screen-v1/submit"
+    assert submit.method == "PUT"
+    with factory() as restored:
+        key = supervisor._bench_context(restored.get(Run, 7))["submission_key"]
+        assert key == submit.headers["Idempotency-Key"] == context["submission_key"]
+        assert len(key) == 64
+        from datetime import UTC, timedelta, timezone
+
+        same = restored.get(Run, 7)
+        original = same.created_at.replace(tzinfo=UTC)
+        same.created_at = original.astimezone(timezone(timedelta(hours=8)))
+        assert supervisor._bench_context(same)["submission_key"] == key
+        same.created_at += timedelta(seconds=1)
+        assert supervisor._bench_context(same)["submission_key"] != key
     assert submit.headers["authorization"] == "Bearer llmb_service"
     body = json.loads(submit.content)
     assert body["endpoint_url"] == "http://198.51.100.10:28200"

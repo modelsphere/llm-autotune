@@ -1,13 +1,15 @@
 """LLMBench adapter — routes all expensive benchmarking to the external
 platform.
 
-Contract verified against the LLMBench source (2026-07-30):
+Contract with LLMBench (revision 011 for keyed writes):
 
   auth     a personal API key ("llmb_…") is a bearer credential in its own
            right — no login round-trip. resolve_user_from_token() treats keys
            and JWTs identically, so a key confers the same permissions.
            Username/password login remains as a fallback.
-  submit   POST /submissions/benchmarks/{slug}/submit  -> 202 {id, status, …}
+  submit   PUT /submissions/benchmarks/{slug}/submit  -> 202 {id, status, …}
+           with Idempotency-Key after GET /submissions/idempotency. An
+           explicit legacy deployment uses POST without a key instead.
            body: endpoint_url, model, api_key (of the *target* endpoint, ""
            for keyless), optional description_summary/_detail, optional
            hardware (cards_per_machine, machine_count, card_type), optional
@@ -42,21 +44,35 @@ from app.evaluation.base import (
     Evaluator,
     EvaluatorBusy,
     EvaluatorRejected,
+    SubmissionUnconfirmed,
 )
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_FAIL = {"failed", "canceled"}
 API_KEY_PREFIX = "llmb_"
+_LOST_ACK = (
+    "LLMBench submission status is unknown. Check the submission list before retrying "
+    "this job. Automatic replay was stopped to avoid a duplicate measurement."
+)
 
 # Gateway hiccups worth waiting out inline: a proxy in front of LLMBench
 # answering 502/504 while the service catches its breath. Retried in `_send`.
 _RETRYABLE_STATUS = {502, 504}
-# Every way the platform can be momentarily unwilling rather than the config
-# bad. 429/503 are deliberate backpressure (quota, operator cordon); 502/504
-# are a gateway that stayed down past our retries. All mean "defer and try
-# again", never "fail the run".
+# Reads and keyed writes may safely wait for the next supervisor tick.
+# An unkeyed write needs an explicit refusal before it is safe to defer.
 _UNAVAILABLE_STATUS = {429, 502, 503, 504}
+
+
+def _explicit_refusal(response: httpx.Response) -> bool:
+    if response.status_code not in (429, 503):
+        return False
+    try:
+        data = response.json()
+    except ValueError:
+        return False
+    detail = data.get("detail") if isinstance(data, dict) else None
+    return isinstance(detail, str) and bool(detail.strip())
 
 
 class LLMBenchClient:
@@ -77,6 +93,7 @@ class LLMBenchClient:
         self.email = email if email is not None else settings.llmbench_email
         self.password = password if password is not None else settings.llmbench_password
         self._token: str | None = self.api_key or None
+        self._keyed_submissions = False
         # One catalog read serves every question asked of it within a
         # short window (see list_benchmarks).
         self._benchmarks: tuple[float, list[dict]] | None = None
@@ -119,7 +136,10 @@ class LLMBenchClient:
         self.login()
         return True
 
-    def _send(self, method: str, path: str, *, auth: bool = True, **kwargs) -> httpx.Response:
+    def _send(
+        self, method: str, path: str, *, auth: bool = True,
+        replay_safe: bool = True, **kwargs,
+    ) -> httpx.Response:
         """One LLMBench call, retried through transient faults.
 
         A flaky intranet produces connect/read timeouts, resets and DNS
@@ -130,14 +150,30 @@ class LLMBenchClient:
         status are returned whole for the caller to interpret; a re-auth on an
         expired JWT is done once, out of band of the transient-retry budget.
         """
+        def send_once() -> httpx.Response:
+            # Login and token refresh happen outside the ambiguous-write
+            # guard. A lost login response cannot create a measurement.
+            with self._open(auth=auth) as client:
+                try:
+                    result = client.request(method, path, **kwargs)
+                except httpx.RequestError as exc:
+                    if not replay_safe and not isinstance(
+                        exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                    ):
+                        raise SubmissionUnconfirmed(_LOST_ACK) from exc
+                    raise
+            if not replay_safe and (
+                result.status_code >= 500 or result.status_code in (408, 429)
+            ) and not _explicit_refusal(result):
+                raise SubmissionUnconfirmed(_LOST_ACK)
+            return result
+
         last_error: httpx.TransportError | None = None
         for attempt in range(self._max_attempts):
             try:
-                with self._open(auth=auth) as client:
-                    response = client.request(method, path, **kwargs)
+                response = send_once()
                 if auth and self._retry_after_reauth(response):
-                    with self._open(auth=auth) as client:
-                        response = client.request(method, path, **kwargs)
+                    response = send_once()
             except httpx.TransportError as exc:
                 last_error = exc
                 if attempt == self._max_attempts - 1:
@@ -168,6 +204,30 @@ class LLMBenchClient:
 
     # -- API ----------------------------------------------------------------
 
+    def _require_keyed_submit(self) -> None:
+        # An old server would silently ignore an Idempotency-Key on POST. Use
+        # a distinct method once support is known, including on every retry.
+        if self._keyed_submissions:
+            return
+        res = self._send("GET", "/submissions/idempotency")
+        if res.status_code in (404, 405, 422):
+            # Older routers parse "idempotency" as an integer submission id.
+            # This may also be the first request after a restart that lost
+            # a valid PUT receipt. Never downgrade a keyed caller to POST.
+            raise EvaluatorRejected(
+                "LLMBench does not advertise idempotent submissions. Check existing "
+                "submissions and upgrade every replica before retrying."
+            )
+        self._raise_if_busy(res)
+        res.raise_for_status()
+        try:
+            capabilities = res.json()
+        except ValueError as exc:
+            raise EvaluatorRejected("Invalid LLMBench submission capability response") from exc
+        if not isinstance(capabilities, dict) or capabilities.get("supported") is not True:
+            raise EvaluatorRejected("LLMBench sent an unknown submission capability response")
+        self._keyed_submissions = True
+
     def submit(
         self,
         benchmark_slug: str,
@@ -182,6 +242,7 @@ class LLMBenchClient:
         source_url: str | None = None,
         extra_body: dict[str, Any] | None = None,
         receipt: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         body: dict[str, Any] = {
             "endpoint_url": endpoint_url,
@@ -213,8 +274,15 @@ class LLMBenchClient:
                 body[key] = value
 
         try:
+            keyed = idempotency_key is not None
+            if keyed:
+                self._require_keyed_submit()
             response = self._send(
-                "POST", f"/submissions/benchmarks/{benchmark_slug}/submit", json=body
+                "PUT" if keyed else "POST",
+                f"/submissions/benchmarks/{benchmark_slug}/submit",
+                json=body,
+                headers={"Idempotency-Key": idempotency_key} if keyed else {},
+                replay_safe=keyed,
             )
         except httpx.TransportError as exc:
             # Could not reach LLMBench at all after generous retries — the
@@ -223,9 +291,22 @@ class LLMBenchClient:
             raise EvaluatorBusy(f"LLMBench unreachable after retries: {exc}") from exc
         self._raise_if_busy(response)
         if response.status_code == 409:
-            raise EvaluatorRejected("LLMBench refused the queued benchmark version or dataset")
+            raise EvaluatorRejected(
+                "LLMBench refused the queued benchmark version, dataset or submission identity"
+            )
+        if keyed and response.status_code in (404, 405):
+            raise EvaluatorRejected(
+                "LLMBench could not accept the keyed request. Check the benchmark and "
+                "that all backend instances support idempotent submissions."
+            )
         response.raise_for_status()  # 202 on success
-        result = response.json()
+        try:
+            result = response.json()
+            ref = str(result.get("id", "")) if isinstance(result, dict) else ""
+            if not (ref.isascii() and ref.isdigit() and not ref.startswith("0") and len(ref) <= 64):
+                raise ValueError("invalid submission id")
+        except ValueError as exc:
+            raise SubmissionUnconfirmed(_LOST_ACK) from exc
         if receipt is not None:
             from app.evaluation.benchmark_pin import verify_response
 
@@ -777,6 +858,9 @@ class LLMBenchEvaluator(Evaluator):
             source_url=context.get("source_url"),
             extra_body=context.get("extra_body"),
             **({"receipt": context["receipt"]} if "receipt" in context else {}),
+            idempotency_key=(
+                None if get_settings().llmbench_legacy_submit else context.get("submission_key")
+            ),
         )
 
     def _preflight_or_reject(self, endpoint_url: str, model_name: str, api_key: str) -> None:

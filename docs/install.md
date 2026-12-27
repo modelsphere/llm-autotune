@@ -1,5 +1,8 @@
 # Installing
 
+Use LLMBench with migration `011_submission_keys` and its matching API.
+For older servers, review the [legacy worker setting and upgrade order](upgrading.md#benchmark-submissions).
+
 LLM AutoTune uses two kinds of cluster:
 
 - **The platform cluster** runs LLM AutoTune and LLMBench: the APIs, the

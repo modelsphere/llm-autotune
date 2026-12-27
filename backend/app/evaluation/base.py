@@ -23,6 +23,10 @@ class EvaluatorRejected(RuntimeError):
     That IS a verdict on the run: fail it instead of retrying."""
 
 
+class SubmissionUnconfirmed(RuntimeError):
+    """A submission may exist. Repeating the request could run it twice."""
+
+
 class EvalStatus(StrEnum):
     RUNNING = "running"
     PASSED = "passed"

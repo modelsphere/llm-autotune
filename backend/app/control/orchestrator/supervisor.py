@@ -9,13 +9,14 @@ Each tick (non-blocking per run):
   5. enforce       hard-kill anything past the campaign window end
 """
 
+import hashlib
 import logging
 import os
 import time
 import traceback
 from collections import deque
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -127,6 +128,7 @@ from app.evaluation import (
     EvaluatorRejected,
     HealthEvaluator,
     LLMBenchEvaluator,
+    SubmissionUnconfirmed,
 )
 from app.evaluation.benchmark_pin import apply_pin, checked_outcome, evaluation_rules_missing
 from app.hardware import is_node_pool, record_capacity
@@ -1731,6 +1733,9 @@ class Supervisor:
                 # Stay in HEALTH_CHECK and try again next tick.
                 logger.info("run %d waiting for the benchmark platform: %s", run.id, exc)
                 return
+            except SubmissionUnconfirmed as exc:
+                self._fail(session, run, "submission_unknown", str(exc))
+                return
             except EvaluatorRejected as exc:
                 # The benchmark platform refused this endpoint (preflight) —
                 # that is a verdict on the run, not a transient condition.
@@ -1862,6 +1867,9 @@ class Supervisor:
             except EvaluatorBusy as exc:
                 logger.info("baseline run %d waiting for the platform: %s", run.id, exc)
                 return
+            except SubmissionUnconfirmed as exc:
+                self._fail(session, run, "submission_unknown", str(exc))
+                return
             except EvaluatorRejected as exc:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
@@ -1927,7 +1935,14 @@ class Supervisor:
         label = "BASELINE" if run.kind == RunKind.BASELINE.value else "autotune"
         if stage == VERIFY:
             label = "VERIFY"
+        # A committed run survives a worker restart. Its own creation time
+        # also separates run counters of independent AutoTune installations.
+        created = _as_utc(run.created_at)
+        if run.id is None or created is None:
+            raise EvaluatorRejected("A persisted run is required before submitting to LLMBench")
+        identity = f"autotune-run-v1/{run.id}/{created.astimezone(UTC).isoformat()}"
         context: dict = {
+            "submission_key": hashlib.sha256(identity.encode()).hexdigest(),
             # Per stage, not per campaign: the whole point of the second stage
             # is that it is a different, more expensive benchmark.
             # A probe names its own; None -> the platform default.

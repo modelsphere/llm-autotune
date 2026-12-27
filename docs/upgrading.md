@@ -1,5 +1,34 @@
 # Upgrading
 
+## Benchmark submissions
+
+1. Drain submissions and pause AutoTune workers before changing protocols.
+   Record current run IDs, LLMBench IDs and both database backup points.
+2. Apply LLMBench migrations through `011_submission_keys` using its migration
+   hook. Roll out the corresponding API and workers. An image-only update
+   skips the migration. Check that every API replica accepts an authenticated
+   `GET /submissions/idempotency` and returns `{"supported":true}`.
+3. Upgrade AutoTune. Its supervisor sends a keyed `PUT` per run. Forward
+   `Idempotency-Key` through the proxy and allow PUT on the benchmark
+   submission route. Keep the same LLMBench account and platform secret
+   across retries. If an acknowledgment is lost, a retry within that run
+   can retrieve the original ID. A new run deliberately gets a fresh key.
+
+For a deployment still on an older LLMBench, set
+`AUTOTUNE_LLMBENCH_LEGACY_SUBMIT=true` on the AutoTune worker **before**
+resuming jobs. This explicitly selects unkeyed POST. Ambiguous responses
+stop with [submission_unknown](guide/troubleshooting.md#runs-fail).
+A worker crash before the local transaction commits can still duplicate a
+legacy submission. Reconcile outstanding work before restarting it.
+The default worker never changes a keyed request to POST, even if an old
+replica answers the capability check after a restart.
+
+To roll back, pause dispatch, drain or reconcile all submissions, and stop
+keyed writers before downgrading LLMBench. Downgrading below 011 drops the
+key mappings. Applying 011 again cannot recover them. Keep traffic paused
+if any prior request is unresolved. A shared-secret rotation can produce
+HTTP 409 on older keys. Check the existing measurement before any new run.
+
 ## Run and job controls
 
 Core revision 059 records the submitting account for new one-off API jobs.

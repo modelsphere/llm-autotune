@@ -199,7 +199,8 @@ them differently:
 | `killed_externally`, `gone`, `orphaned` | infrastructure | the container was removed outside the platform |
 | `crash_loop` | neither | the engine keeps crashing at start with no recognized cause in the log; read the log |
 | `health_check` | neither | it came up but answered wrongly |
-| `bench_preflight` | neither | LLMBench could not reach the engine's endpoint |
+| `bench_preflight` | neither | LLMBench refused the endpoint, benchmark, submission identity or protocol |
+| `submission_unknown` | neither | Acceptance could not be confirmed. [Check LLMBench before retrying](troubleshooting.md#runs-fail) |
 | `terminated` | neither | stopped deliberately: a stop request or the window closing |
 | queued again | neither | the campaign was stopped or paused while this run was going; its config runs again on the next start |
 | `unknown` | neither | no known pattern in the log; read it |

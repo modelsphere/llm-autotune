@@ -41,6 +41,7 @@ app = FastAPI(title="Mock LLMBench")
 _lock = threading.Lock()
 _submissions: dict[int, dict[str, Any]] = {}
 _next_id = 1
+_receipts: dict[str, tuple[str, int]] = {}
 
 # Card normalization baseline, as LLMBench's throughput modules declare it.
 CARD_NORM_BASELINE = 8
@@ -525,19 +526,35 @@ def preflight(body: PreflightBody):
     return {"ok": ok, "endpoint_tested": body.endpoint_url, "checks": checks}
 
 
+@app.get("/submissions/idempotency")
+def submission_capabilities():
+    return {"supported": True}
+
+
+@app.put("/submissions/benchmarks/{slug}/submit", status_code=202)
 @app.post("/submissions/benchmarks/{slug}/submit", status_code=202)
-def submit(slug: str, body: SubmitBody):
+def submit(slug: str, body: SubmitBody, request: Request):
     global _next_id
-    busy = _busy_status()
-    if busy:
-        raise HTTPException(
-            busy,
-            "Active submission limit reached (8/8)." if busy == 429
-            else "The platform is updating; new submissions are paused.",
-        )
-    if slug not in BENCHMARKS:
-        raise HTTPException(404, "Benchmark not found")
+    key = request.headers.get("Idempotency-Key")
+    if request.method == "PUT" and not key:
+        raise HTTPException(422, "Idempotency-Key required")
+    payload = json.dumps([slug, body.model_dump(mode="json")], sort_keys=True)
+    digest = hashlib.sha256(payload.encode()).hexdigest()
     with _lock:
+        if key and key in _receipts:
+            identity, previous = _receipts[key]
+            if digest != identity:
+                raise HTTPException(409, "Idempotency-Key already used for a different request")
+            return {"id": previous, "status": "queued"}
+        busy = _busy_status()
+        if busy:
+            raise HTTPException(
+                busy,
+                "Active submission limit reached (8/8)." if busy == 429
+                else "The platform is updating. New submissions are paused.",
+            )
+        if slug not in BENCHMARKS:
+            raise HTTPException(404, "Benchmark not found")
         submission_id = _next_id
         _next_id += 1
         submission = {
@@ -551,6 +568,8 @@ def submit(slug: str, body: SubmitBody):
             "error": "",
         }
         _submissions[submission_id] = submission
+        if key:
+            _receipts[key] = digest, submission_id
     threading.Thread(target=_probe_endpoint, args=(submission,), daemon=True).start()
     return {"id": submission_id, "status": "queued"}
 

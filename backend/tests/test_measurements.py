@@ -80,7 +80,9 @@ def detail():
 
 def poll(raw):
     def handler(request):
-        if request.method == "POST":
+        if request.url.path == "/submissions/idempotency":
+            return httpx.Response(200, json={"supported": True})
+        if request.method in ("POST", "PUT"):
             raw["extra_params"] = json.loads(request.content)["extra_params"]
             return httpx.Response(202, json=raw)
         return httpx.Response(200, json=raw)

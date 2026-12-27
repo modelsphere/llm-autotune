@@ -72,10 +72,12 @@ class Settings(BaseSettings):
     # Run LLMBench's own endpoint probe before submitting (near-free, and it
     # tests reachability from the benchmark platform's network position).
     llmbench_preflight: bool = True
-    # Ride out a flaky intranet: every LLMBench call retries transient faults
-    # (connect/read timeouts, resets, DNS failures, and 502/504 from a gateway
-    # in front of it) before giving up. Generous by design — a blip should never
-    # fail an otherwise-good run. Backoff is exponential: 2s, 4s, 8s, 16s, capped
+    # Use only with a fully drained, older LLMBench. Never switch protocols
+    # while a run can be retried, including after a supervisor restart.
+    llmbench_legacy_submit: bool = False
+    # Reads and keyed writes retry transient network faults and HTTP 502/504.
+    # An ambiguous legacy POST stops the run for manual reconciliation.
+    # Backoff is exponential: 2s, 4s, 8s, 16s, capped
     # at 20s, so five attempts wait ~30s in total before conceding.
     llmbench_max_attempts: int = 5
     llmbench_retry_backoff_seconds: float = 2.0
