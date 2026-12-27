@@ -11,8 +11,20 @@ import pytest_asyncio
 from app.core import apikeys
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import ApiKey, Baseline, Cluster, Node, NodeState, Pool, User
+from app.db.models import (
+    ApiKey,
+    Baseline,
+    Cluster,
+    ConfigRecord,
+    Event,
+    Job,
+    Node,
+    NodeState,
+    Pool,
+    User,
+)
 from app.main import app
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from autotune_hub.models import (
@@ -335,6 +347,40 @@ async def test_the_benchmark_must_be_able_to_report_the_target(stack, monkeypatc
         json=_body(benchmark_slug="bench-v9", target_metric="perf_mock.output_tps"),
     )
     assert no_such_bench.status_code == 422
+
+
+async def test_free_form_measurement_only_requires_a_track_before_queueing(stack, monkeypatch):
+    http, factory = stack
+    path = "/api/baseline-hub/submissions"
+    original = (await http.post(path, json=_body())).json()
+    monkeypatch.setattr(
+        "autotune_hub.benchmark_binding.BenchmarkBinder.get",
+        lambda self, slug: {
+            "id": 66, "slug": slug, "config_hash": "new12345", "measurement_only": True,
+        },
+    )
+    monkeypatch.setattr("autotune_hub.api.submissions._benchmark_catalog", lambda: None)
+
+    async def snapshot():
+        async with factory() as session:
+            entry = await session.get(BaselineSubmission, original["id"])
+            tables = [BaselineSubmission, ConfigRecord, Job, Event]
+            ids = [(await session.scalars(select(table.id))).all() for table in tables]
+            return ids, entry.benchmark_pin, entry.status, entry.version, entry.config_id
+
+    before = await snapshot()
+    explicit = {"benchmark_slug": "managed", "target_metric": "perf_mock.output_tps"}
+    for url, body in (
+        (path, _body()),  # The installation default changed since the original entry.
+        (path, _body(**explicit)),
+        (f"{path}/{original['id']}/resubmit", {}),
+        (f"{path}/{original['id']}/resubmit", {**explicit, "engine_args": {"tp": 2, "x": 3}}),
+    ):
+        response = await http.post(url, json=body)
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"].lower()
+        assert "measurement-only" in detail and "track" in detail
+        assert await snapshot() == before
 
 
 async def test_a_queued_submission_says_why_it_is_waiting(stack):

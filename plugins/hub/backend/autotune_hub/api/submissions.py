@@ -33,6 +33,7 @@ from app.plugin_api import (
     cards_used,
     catalog_payload,
     config_hash,
+    evaluation_rules_missing,
     file_digests,
     gang_blockers,
     gang_lease_warnings,
@@ -191,7 +192,23 @@ async def _standalone_pin(slug: str) -> dict:
         raise HTTPException(502, "Cannot verify the LLMBench definition") from exc
     if not held or not held.get("config_hash") or not held.get("id"):
         raise HTTPException(409, "No verifiable benchmark for this entry")
-    return benchmark_reference({**held, "slug": slug})
+    pin = benchmark_reference({**held, "slug": slug})
+    if evaluation_rules_missing(pin):
+        raise HTTPException(
+            422, "A measurement-only benchmark needs frozen evaluation rules. "
+            "Submit the configuration through a track that defines those rules.",
+        )
+    return pin
+
+
+def _track_entry_pin(track: BaselineTrack, scan: dict) -> dict:
+    pin = track.entry_pin(scan)
+    if evaluation_rules_missing(pin):
+        raise HTTPException(
+            409, "This track is missing its evaluation objective. "
+            "Ask the track administrator to set the ranking metric before submitting.",
+        )
+    return pin
 
 
 def _benchmark_catalog() -> dict[str, list[str]] | None:
@@ -312,7 +329,7 @@ async def create_submission(
     principal: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """The free-form path: any image, any weights path, any benchmark. Admin
+    """The free-form path: any image or weights path with a native-scoring benchmark. Admin
     only since tracks exist — everyone else enters a track
     (POST /baseline-hub/tracks/{slug}/submissions), where those are fixed.
     Kept for operations and the GPU-free mock end-to-end."""
@@ -328,9 +345,8 @@ async def create_submission(
         )
     _require_engine_supports_nodes(body.engine, body.machine_count)
     _require_cards_match(engine_args, body.gpu_count, body.machine_count)
-    await _require_benchmark_can_report(body.benchmark_slug, body.target_metric)
-
     pin = await _standalone_pin(body.benchmark_slug)
+    await _require_benchmark_can_report(body.benchmark_slug, body.target_metric)
     submission = BaselineSubmission(
         benchmark_pin=pin,
         name=body.name,
@@ -797,8 +813,6 @@ async def resubmit_entry(
         fixed = {f: getattr(track, f) for f in fixed}
         benchmark_slug = track.benchmark_slug
         target = track.ranking_metric or target
-    await _require_benchmark_can_report(benchmark_slug, target)
-
     scan = dict(old.bfcl_sweep or {})
     if "bfcl_sweep" in body.model_fields_set or scan:
         from autotune_hub.api.tracks import bfcl_sweep_snapshot
@@ -810,7 +824,8 @@ async def resubmit_entry(
             **{k: scan[k] for k in ("mode", "min", "max", "points")})
         scan = await bfcl_sweep_snapshot(plan, track, session)
 
-    pin = track.entry_pin(scan) if track else await _standalone_pin(benchmark_slug)
+    pin = _track_entry_pin(track, scan) if track else await _standalone_pin(benchmark_slug)
+    await _require_benchmark_can_report(benchmark_slug, target)
     sub = BaselineSubmission(
         source=dict(source or {}),
         name=pick(body.name, old.name),

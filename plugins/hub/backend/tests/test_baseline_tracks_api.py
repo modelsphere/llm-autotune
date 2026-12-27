@@ -2647,6 +2647,40 @@ async def test_managed_template_replacement_checks_collection_preview(stack, man
     assert len(FakeBinder.created) == 2
 
 
+async def test_managed_track_resubmission_keeps_the_track_rules(stack, managed_bfcl, monkeypatch):
+    http, factory, _ = stack
+    track = await _open_track(http, template="bfcl-v4-tool-use-v1",
+                              ranking_metric="bfcl_v4.total_tpm")
+    path = "/api/baseline-hub"
+    entry = await http.post(
+        f"{path}/tracks/qwen-a100/submissions",
+        json={"name": "test", "image": IMAGE, "engine_args": {"tp": 2}},
+    )
+    assert entry.status_code == 201, entry.text
+    retry = await http.post(f"{path}/submissions/{entry.json()['id']}/resubmit", json={})
+    assert retry.status_code == 200, retry.text
+    async with factory() as session:
+        for response in (entry, retry):
+            sub = await session.get(BaselineSubmission, response.json()["id"])
+            assert sub.benchmark_pin["track_revision"] == track["current_revision_id"]
+            assert sub.benchmark_pin["measurement_only"]
+            assert sub.benchmark_pin["evaluation"]["objective"]["metric"] == "bfcl_v4.total_tpm"
+
+    # A broken legacy rule snapshot is not a license to fall back to native scoring.
+    monkeypatch.setattr(BaselineTrack, "evaluation_target", lambda self: {"objective": {}})
+    for url, body in (
+        (f"{path}/tracks/qwen-a100/submissions",
+         {"name": "new", "image": IMAGE, "engine_args": {"tp": 2}}),
+        (f"{path}/submissions/{entry.json()['id']}/resubmit", {}),
+    ):
+        rejected = await http.post(url, json=body)
+        assert rejected.status_code == 409, rejected.text
+        assert "ranking metric" in rejected.json()["detail"]
+    async with factory() as session:
+        ids = (await session.scalars(select(BaselineSubmission.id))).all()
+        assert set(ids) == {entry.json()["id"], retry.json()["id"]}
+
+
 async def test_managed_bfcl_rejudges_reference_without_rebinding(stack, managed_bfcl):
     http, factory, _ = stack
     url = "/api/baseline-hub/tracks"

@@ -71,6 +71,7 @@ from autotune_hub.api.submissions import (
     _require_track_revision,
     _resolved_args,
     _runner_statuses,
+    _track_entry_pin,
     _track_resources,
 )
 from autotune_hub.api.templates import default_template, saved_templates
@@ -1969,7 +1970,7 @@ async def enter_track(
     sub = BaselineSubmission(
         name=body.name,
         bfcl_sweep=scan,
-        benchmark_pin=track.entry_pin(scan),
+        benchmark_pin=_track_entry_pin(track, scan),
         is_baseline=body.is_baseline,
         served_model_name=(
             entry_recipe.served_name if entry_recipe is not None else track.served_model_name

@@ -80,8 +80,12 @@ live, so the hook refuses this transition before changing the schema.
 
    Confirm the Core and enabled plugin revisions, node bindings, job state,
    track references and expected ranking changes. Old queued Hub entries
-   lacking a verifiable benchmark pin must be resubmitted. Keep the ingress
-   closed until checks pass. The normal Helm upgrade can now repeat the schema
+   lacking a verifiable benchmark pin must be resubmitted. For a measurement-only
+   benchmark, submit through a track so its revision supplies the evaluation
+   rules. A free-form entry's target metric alone cannot supply those rules.
+   The scheduler aborts queued entries missing these rules before allocating a
+   GPU. Entries with valid pinned rules keep them. Keep the ingress closed
+   until checks pass. The normal Helm upgrade can now repeat the schema
    step without the archive and start the new services. Run the full bootstrap
    separately if the deployment has no install or upgrade hook.
 4. If a migration fails, check each version table before restarting anything.

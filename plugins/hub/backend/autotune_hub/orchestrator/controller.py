@@ -35,6 +35,7 @@ from app.plugin_api import (
     cancel_job,
     cards_used,
     create_job,
+    evaluation_rules_missing,
     gang_blockers,
     get_settings,
     job_measurement_of,
@@ -346,6 +347,16 @@ class BaselineHubController:
             sub.error = (
                 "Cannot verify the benchmark version at the time of submission. "
                 "Please submit a new entry."
+            )
+            self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
+            return False
+        if evaluation_rules_missing(pin):
+            # Before this guard, free-form entries could pin the benchmark but
+            # no verdict rules. Do not borrow today's track rules on their behalf.
+            sub.failure_class = "evaluation_rules_missing"
+            sub.error = (
+                "This measurement-only benchmark has no frozen evaluation rules. "
+                "Submit the configuration through a track that defines those rules."
             )
             self._conclude(db, sub, BaselineSubmissionStatus.ABORTED)
             return False

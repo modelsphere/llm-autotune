@@ -218,6 +218,26 @@ def test_an_unverifiable_waiter_cannot_run_or_hold_capacity(pin):
         assert s.scalars(select(Run)).one().job_id == job.id
 
 
+@pytest.mark.parametrize("evaluation", [None, {}, {"objective": {"metric": " "}}])
+def test_a_waiter_without_rules_leaves_capacity_for_a_pinned_measurement(evaluation):
+    ref = {"id": "bench-v1", "benchmark_hash": "4bb0fdbe", "measurement_only": True}
+    invalid = ref if evaluation is None else {**ref, "evaluation": evaluation}
+    valid = {**ref, "evaluation": {"objective": {"metric": TARGET, "direction": "maximize"}}}
+    ctrl, factory = _stack([
+        _machine(), _submission(benchmark_pin=invalid), _submission(id=2, benchmark_pin=valid),
+    ])
+    _advance(ctrl, factory)
+    with factory() as s:
+        old = s.get(BaselineSubmission, 1)
+        assert old.status == BaselineSubmissionStatus.ABORTED.value
+        assert old.failure_class == "evaluation_rules_missing" and "track" in old.error.lower()
+        assert old.benchmark_pin == invalid and old.job_id is None
+        current = s.get(BaselineSubmission, 2)
+        job = s.scalars(select(Job)).one()
+        assert current.job_id == job.id and job.benchmark_pin == valid
+        assert s.scalars(select(Run)).one().job_id == job.id
+
+
 def test_only_a_matching_idle_machine_is_taken():
     wrong_type = _machine(id=1, name="gpu-h1", gpu_type="H100")
     too_small = _machine(id=3, name="gpu-3", gpu_count=1)
