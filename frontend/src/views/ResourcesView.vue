@@ -18,7 +18,6 @@ import { readKubeconfig } from '../utils/kubeconfig'
 import PageLoading from '../components/PageLoading.vue'
 import { useI18n } from '../i18n'
 import { useAuthStore } from '../stores/auth'
-import { all, useFirstLoad } from '../utils/load'
 import { usePoll } from '../utils/poll'
 import { relativeTime } from '../utils/time'
 
@@ -32,15 +31,11 @@ const isAdmin = computed(() => auth.user?.role === 'admin')
  *  URL so a link or a reload keeps it. */
 const route = useRoute()
 const router = useRouter()
-const tab = ref<'nodes' | 'pools' | 'clusters'>(
-  route.query.tab === 'clusters'
-    ? 'clusters'
-    : route.query.tab === 'pools'
-      ? 'pools'
-      : 'nodes',
-)
-watch(tab, (value) => {
-  router.replace({ query: { ...route.query, tab: value === 'nodes' ? undefined : value } })
+const tab = computed<'nodes' | 'pools' | 'clusters'>({
+  get: () => route.query.tab === 'clusters' || route.query.tab === 'pools' ? route.query.tab : 'nodes',
+  set(value) {
+    void router.replace({ query: { ...route.query, tab: value === 'nodes' ? undefined : value } })
+  },
 })
 
 /** Reaching `window` from a template needs it bound explicitly under
@@ -57,7 +52,11 @@ const lifecycle = ref<Record<number, MachineLifecycle>>({})
 const showAdd = ref(false)
 const addAdvanced = ref<string[]>([])
 const busy = ref(false)
-const poll = usePoll(() => load(), 10000)
+const loading = ref(false)
+const loaded = ref(false)
+const loadError = ref('')
+const stale = ref({ nodes: false, pools: false, clusters: false })
+const poll = usePoll(() => loading.value ? undefined : load(), 10000)
 
 const emptyForm = () => ({
   name: '',
@@ -490,20 +489,35 @@ async function useCordoned() {
   }
 }
 
+let loadId = 0
 async function load() {
-  const [ns, ps, cs, { data }] = await all(
+  // A manual refresh or a write can overtake the periodic inventory read.
+  const id = ++loadId
+  loading.value = true
+  const [ns, ps, cs, life] = await Promise.allSettled([
     api.get<{ items: Machine[] }>('/v1/nodes'),
     api.get<{ items: ResourcePool[] }>('/v1/pools'),
     api.get<Cluster[]>('/v1/clusters'),
-    api.get('/v1/nodes/lifecycle'),
-  )
-  machines.value = ns.data.items
-  pools.value = ps.data.items
-  clusters.value = cs.data
-  steps.value = data.steps
-  lifecycle.value = Object.fromEntries(
-    (data.nodes as MachineLifecycle[]).map((m) => [m.node_id, m]),
-  )
+    api.get<{ steps: string[]; nodes: MachineLifecycle[] }>('/v1/nodes/lifecycle'),
+  ])
+  if (id !== loadId) return
+  if (ns.status === 'fulfilled') machines.value = ns.value.data.items
+  if (ps.status === 'fulfilled') pools.value = ps.value.data.items
+  if (cs.status === 'fulfilled') clusters.value = cs.value.data
+  if (life.status === 'fulfilled') {
+    steps.value = life.value.data.steps
+    lifecycle.value = Object.fromEntries(life.value.data.nodes.map(m => [m.node_id, m]))
+  }
+  stale.value = {
+    nodes: ns.status === 'rejected' || life.status === 'rejected',
+    pools: ps.status === 'rejected',
+    clusters: cs.status === 'rejected',
+  }
+  const errors = [ns, ps, cs, life].flatMap(result =>
+    result.status === 'rejected' ? [apiErrorText(result.reason, t('common.loadFailed'))] : [])
+  loadError.value = [...new Set(errors)].join(' · ')
+  loaded.value = true
+  loading.value = false
 }
 
 function choosePool(id: number) {
@@ -881,9 +895,8 @@ function stepClass(machine: Machine, index: number): string {
   return stage.state === 'waiting' ? 'now pending' : 'now'
 }
 
-const first = useFirstLoad(load)
 onMounted(() => {
-  void first.run()
+  void load()
   poll.start()
 })
 </script>
@@ -897,9 +910,10 @@ onMounted(() => {
           </InfoHint>
         </h1>
       </div>
-      <div v-if="tab === 'nodes'">
+      <div>
+        <el-button :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
         <el-button text @click="openDocs">API</el-button>
-        <template v-if="isAdmin">
+        <template v-if="isAdmin && loaded && !loadError && tab === 'nodes'">
           <el-dropdown v-if="clusters.length" trigger="click" @command="addToCluster">
             <el-button type="primary">{{ t('resources.addMachine') }} ▾</el-button>
             <template #dropdown>
@@ -913,27 +927,25 @@ onMounted(() => {
           </el-dropdown>
           <el-button v-else type="primary" @click="openAdd">{{ t('resources.addMachine') }}</el-button>
         </template>
-      </div>
-      <div v-else-if="tab === 'clusters'">
-        <el-button text @click="openDocs">API</el-button>
-        <el-button v-if="isAdmin" type="primary" @click="openAddCluster">{{ t('resources.addCluster') }}</el-button>
-      </div>
-      <div v-else>
-        <el-button text @click="openDocs">API</el-button>
+        <el-button v-if="isAdmin && loaded && !stale.clusters && tab === 'clusters'"
+          type="primary" @click="openAddCluster">{{ t('resources.addCluster') }}</el-button>
       </div>
     </div>
 
     <el-tabs v-model="tab" class="resource-tabs">
-      <el-tab-pane name="nodes" :label="`${t('resources.machinesTab')} (${machines.length})`" />
+      <el-tab-pane name="nodes" :label="`${t('resources.machinesTab')} (${loaded && !stale.nodes ? machines.length : '—'})`" />
       <el-tab-pane name="pools" :label="t('resources.poolsTab')" />
-      <el-tab-pane name="clusters" :label="`${t('resources.clusters')} (${clusters.length})`" />
+      <el-tab-pane name="clusters" :label="`${t('resources.clusters')} (${loaded && !stale.clusters ? clusters.length : '—'})`" />
     </el-tabs>
 
-    <template v-if="tab === 'nodes'">
+    <el-alert v-if="loadError" :title="t('resources.err.inventory')" :closable="false" type="warning">
+      {{ loadError }}
+      <el-button size="small" :loading="loading" @click="load">{{ t('common.retry') }}</el-button>
+    </el-alert>
+    <PageLoading v-if="!loaded" />
+    <template v-else-if="tab === 'nodes'">
 
-    <PageLoading v-if="!machines.length && (first.loading || first.error)" :error="first.error"
-      @retry="first.run" />
-    <div v-else-if="!machines.length" class="empty muted">
+    <div v-if="!machines.length && !stale.nodes" class="empty muted">
       {{ t('resources.noMachines') }}
       <el-button v-if="isAdmin" link type="primary" @click="openAddCluster">{{ t('resources.addACluster') }}</el-button>
       <span v-else>{{ t('resources.adminAdds') }}</span>
@@ -957,7 +969,7 @@ onMounted(() => {
             {{ readinessLook[stageOf(m)!.readiness]?.text ?? stageOf(m)!.readiness }}
           </el-tag>
         </div>
-        <div v-if="isAdmin" class="acts">
+        <div v-if="isAdmin && !stale.nodes" class="acts">
           <el-button v-if="m.lease_state !== 'active' && m.lease_state !== 'draining'"
             size="small" type="primary" @click="lease(m)">
             {{ t('resources.leaseToPlatform') }}
@@ -1048,7 +1060,8 @@ onMounted(() => {
     </template>
 
     <template v-else-if="tab === 'pools'">
-      <ResourcePoolsTab :pools="pools" :clusters="clusters" :is-admin="isAdmin" @changed="load" />
+      <ResourcePoolsTab :pools="pools" :clusters="clusters" :is-admin="isAdmin && !stale.clusters && !stale.pools"
+        :unavailable="stale.pools" @changed="load" />
     </template>
 
     <template v-else>
@@ -1065,7 +1078,7 @@ onMounted(() => {
             {{ t('resources.noCredential') }}
           </el-tag>
         </div>
-        <div v-if="isAdmin" class="acts">
+        <div v-if="isAdmin && !stale.clusters" class="acts">
           <el-button v-if="c.driver === 'k8s'" size="small" type="primary" @click="openNodes(c)">{{ t('resources.manageMachines') }}</el-button>
           <el-button v-if="c.driver === 'k8s'" size="small" text :loading="probingCluster === c.id"
             @click="probeCluster(c)">{{ t('resources.probe') }}</el-button>
@@ -1093,7 +1106,7 @@ onMounted(() => {
       </div>
       <div v-if="c.notes" class="notes muted tiny">{{ c.notes }}</div>
     </div>
-    <div v-if="!clusters.length" class="empty muted">
+    <div v-if="!clusters.length && !stale.clusters" class="empty muted">
       {{ t('resources.noClusters') }}
       <el-button v-if="isAdmin" link type="primary"
         @click="openAddCluster">{{ t('resources.addACluster') }}</el-button>

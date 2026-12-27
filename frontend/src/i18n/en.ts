@@ -923,6 +923,7 @@ export default {
   },
   resources: {
     err: {
+      inventory: 'Some resources could not be refreshed. The displayed data may be out of date.',
       nodes: 'Could not read the cluster\'s nodes',
       addCluster: 'Could not add the cluster',
       register: 'Could not register the nodes',
@@ -1005,6 +1006,7 @@ export default {
       modelPathPlaceholder: 'Optional model weights path (e.g. /models/qwen)',
       preflightOk: 'Pool is homogeneous and ready for work',
       preflightFailed: 'Pool preflight reported failures',
+      changed: 'The pool or requirements changed. Run preflight again.',
       delete: 'Delete',
       deleteConfirm: 'Delete machine pool "{name}"?',
       deleteFailed: 'Could not delete machine pool',

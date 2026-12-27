@@ -908,6 +908,7 @@ const zh: typeof en = {
   },
   resources: {
     err: {
+      inventory: '部分资源信息刷新失败，当前数据可能已过期。',
       nodes: '无法读取集群的节点',
       addCluster: '无法添加集群',
       register: '无法注册节点',
@@ -990,6 +991,7 @@ const zh: typeof en = {
       modelPathPlaceholder: '可选：模型权重路径（如 /models/qwen）',
       preflightOk: '资源池同构且就绪',
       preflightFailed: '资源池预检发现异常',
+      changed: '资源池或预检条件已变化，请重新预检。',
       delete: '删除',
       deleteConfirm: '删除资源池 "{name}"？',
       deleteFailed: '删除资源池失败',

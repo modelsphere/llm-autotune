@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, type Cluster, type ResourcePool, type PoolPreflight } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 
-const props = defineProps<{ pools: ResourcePool[]; clusters: Cluster[]; isAdmin: boolean }>()
+const props = defineProps<{
+  pools: ResourcePool[]
+  clusters: Cluster[]
+  isAdmin: boolean
+  unavailable: boolean
+}>()
 const emit = defineEmits<{ changed: [] }>()
 const { t } = useI18n()
 const showing = ref(false)
@@ -29,7 +34,7 @@ function edit(pool: ResourcePool | null) {
 }
 
 async function save() {
-  if (!valid.value) return
+  if (!props.isAdmin || !valid.value || busy.value) return
   busy.value = true
   try {
     if (editing.value) {
@@ -53,23 +58,41 @@ async function remove(pool: ResourcePool) {
   } catch (error) { ElMessage.error(apiErrorText(error, t('resources.pools.deleteFailed'))) }
 }
 
-const probe = ref<ResourcePool | null>(null)
+const probeId = ref<string | null>(null)
+const probe = computed(() => props.pools.find(pool => pool.id === probeId.value))
 const path = ref('')
 const cards = ref(0)
 const result = ref<PoolPreflight | null>(null)
+const checking = ref(false)
+const checkError = ref('')
+let revision = 0
+
+// An unchanged poll replaces the pool object too. Only invalidate checks
+// when the pool contents or the user-supplied requirements change.
+watch([() => JSON.stringify(probe.value), path, cards, () => props.unavailable], () => {
+  revision++
+  checkError.value = probe.value && (checking.value || result.value) ? t('resources.pools.changed') : ''
+  checking.value = false
+  result.value = null
+}, { flush: 'sync' })
+
 async function preflight() {
   const pool = probe.value
-  if (!pool) return
+  if (!pool || props.unavailable || checking.value) return
+  const id = ++revision
   result.value = null
-  busy.value = true
+  checkError.value = ''
+  checking.value = true
   try {
     const { data } = await api.post<PoolPreflight>(`/v1/pools/${pool.id}/preflight`, {
       model_path: path.value.trim(), min_cards: cards.value,
     })
-    if (probe.value === pool) result.value = data
+    if (id === revision) result.value = data
   } catch (error) {
-    ElMessage.error(apiErrorText(error, t('resources.pools.preflightFailed')))
-  } finally { busy.value = false }
+    if (id === revision) checkError.value = apiErrorText(error, t('resources.pools.preflightFailed'))
+  } finally {
+    if (id === revision) checking.value = false
+  }
 }
 </script>
 
@@ -80,7 +103,7 @@ async function preflight() {
       {{ t('resources.pools.create') }}
     </el-button>
   </div>
-  <el-empty v-if="!pools.length" :description="t(clusters.length ? 'resources.pools.empty' : 'resources.noClusters')" />
+  <el-empty v-if="!unavailable && !pools.length" :description="t(clusters.length || !isAdmin ? 'resources.pools.empty' : 'resources.noClusters')" />
   <el-card v-for="pool in pools" :key="pool.id" shadow="never" class="pool">
     <div class="pool-row">
       <div>
@@ -88,7 +111,7 @@ async function preflight() {
         <span class="muted"> · {{ pool.cluster_name }} · {{ pool.gpu_type }} · {{ pool.driver }}</span>
       </div>
       <div>
-        <el-button size="small" @click="probe = pool; result = null; path = ''; cards = 0">
+        <el-button size="small" :disabled="unavailable" @click="probeId = pool.id; path = ''; cards = 0">
           {{ t('resources.preflight') }}
         </el-button>
         <template v-if="isAdmin">
@@ -139,15 +162,17 @@ async function preflight() {
     </el-form>
     <template #footer>
       <el-button @click="showing = false">{{ t('common.cancel') }}</el-button>
-      <el-button type="primary" :disabled="!valid" :loading="busy" @click="save">{{ t('common.save') }}</el-button>
+      <el-button type="primary" :disabled="!isAdmin || !valid" :loading="busy" @click="save">{{ t('common.save') }}</el-button>
     </template>
   </el-dialog>
-  <el-dialog :model-value="!!probe" :title="probe?.name" @close="probe = null">
+  <el-dialog :model-value="!!probe" :title="probe?.name" @close="probeId = null">
     <div class="members">
       <el-input v-model="path" style="flex: 1" :placeholder="t('resources.pools.modelPathPlaceholder')" />
       <el-input-number v-model="cards" :min="0" :aria-label="t('resources.gpuCount')" />
-      <el-button type="primary" :loading="busy" @click="preflight">{{ t('resources.pools.runPreflight') }}</el-button>
+      <el-button type="primary" :disabled="unavailable" :loading="checking" @click="preflight">{{ t('resources.pools.runPreflight') }}</el-button>
     </div>
+    <el-alert v-if="unavailable || checkError" type="warning" :closable="false"
+      :title="unavailable ? t('resources.err.inventory') : checkError" />
     <template v-if="result">
       <el-alert :type="result.all_ok ? 'success' : 'warning'" :closable="false"
         :title="result.homogeneity_error || t(result.all_ok ? 'resources.pools.preflightOk' : 'resources.pools.preflightFailed')" />
