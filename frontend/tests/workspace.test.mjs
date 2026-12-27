@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import {
   activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
   canIssueWorkspaceToken, checkProgress, hostedAgentNotice, messageDraft, messageKinds, messageThread, messageTooLong, validWorkspaceId, workspaceEvents,
-  workspacePlacement, workspaceRecipe, workspaceUsage,
+  workspacePlacement, workspaceRecipe, workspaceUsage, workspaceWaitReason,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -138,6 +138,15 @@ test('a failed page cannot advance the last displayed event cursor', async () =>
     return { items: [{ id: '20' }], next_cursor: '20' }
   }
   await assert.rejects(workspaceEvents(page, '17'), /try again/)
+})
+
+test('workspace wait messages distinguish exclusivity, capacity and queue order', () => {
+  const t = key => key
+  assert.equal(workspaceWaitReason('exclusive node access required', t), 'workspaces.waitExclusive')
+  assert.equal(workspaceWaitReason('insufficient unreserved cards', t), 'workspaces.waitCards')
+  assert.equal(workspaceWaitReason('waiting for an earlier request', t), 'workspaces.waitEarlier')
+  assert.equal(workspaceWaitReason('busy', t), 'workspaces.waitBusy')
+  assert.equal(workspaceWaitReason('GPU type changed', t), 'GPU type changed')
 })
 
 test('allocation lifecycle never shows historical blockers or released cards as current', () => {

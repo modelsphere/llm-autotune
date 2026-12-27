@@ -1346,6 +1346,95 @@ async def test_allocation_rechecks_caps_membership_and_weights_in_candidate_orde
                 core._grant({"hours": 1, **invalid}, s)
 
 
+@pytest.mark.parametrize(("pinned", "holder_shares", "request_shares", "cards", "reason"), [
+    (True, False, False, 1, "exclusive node access required"),
+    (True, False, True, 1, "exclusive node access required"),
+    (True, True, False, 1, "exclusive node access required"),
+    (True, True, True, 2, "insufficient unreserved cards"),
+    (True, True, True, 1, ""),
+    (False, False, False, 1, ""),
+])
+async def test_workspace_wait_on_three_gpu_node(
+    env, monkeypatch, pinned, holder_shares, request_shares, cards, reason,
+):
+    from app.control.orchestrator import allocations
+    from app.db.models import Allocation
+
+    sup = env["sup"]
+    monkeypatch.setattr(sup, "_driver_for", lambda *a: sup.driver)
+    # The first grant has not launched a pod yet. K8s still sees three free GPUs.
+    sup.driver.probe_capacity = lambda info: {
+        "supported": True, "node_count": 1, "gpu_free": 3, "node_gpu_max": 3,
+    }
+    with env["factory"].begin() as s:
+        node = s.get(Node, 1)
+        node.pool.cluster = s.get(Cluster, 1)
+        node.gpu_count = 3
+        node.node_selector = "kubernetes.io/hostname=test-host" if pinned else ""
+        s.flush()
+
+        def request(actor, share):
+            return allocations.request_allocation(
+                s, pool_id=1, node_ids=[1], cards=cards, minutes=30,
+                actor=actor, share_machine=share,
+            )
+
+        first = request("bob", holder_shares)
+        assert sup._grant_allocation(s, first)
+        second = request("alice", request_shares)
+        sup._schedule(s)
+        if not reason:
+            assert second.held_cards == {node.name: [1]}
+            return
+        assert second.status == "waiting"
+        assert second.annotations["placement_blockers"] == {node.name: reason}
+        ws = Workspace(status="waiting", owner_id=2, owner="alice", allocation_id=second.id)
+        s.add(ws)
+        s.flush()
+
+    response = await env["client"].get(f"/api/v1/workspaces/{ws.id}", headers=env["alice"])
+    assert response.status_code == 200, response.text
+    item = response.json()
+    assert item["allocation"]["blockers"] == {node.name: reason}
+    # No ticket label, allocation ID or identity of the person holding the node.
+    assert item["queue"] == {"position": 1, "reason": reason}
+    with env["factory"].begin() as s:
+        allocations.release_allocation(s, s.get(Allocation, first.id))
+        sup._schedule(s)
+        assert s.get(Allocation, second.id).status == "held"
+
+
+async def test_workspace_queue_distinguishes_earlier_ticket_from_exclusive_holder(env):
+    from app.control.orchestrator import allocations
+    from app.workspaces import core
+
+    with env["factory"].begin() as s:
+        first, second, third = [
+            allocations.request_allocation(s, node_ids=[1], cards=1, minutes=30)
+            for _ in range(3)
+        ]
+        env["sup"]._schedule(s)
+        assert first.status == "held"
+        assert second.status == third.status == "waiting"
+        ws = Workspace(status="waiting", allocation_id=third.id)
+        assert core.out(s, ws)["queue"] == {
+            "position": 2, "reason": "waiting for an earlier request",
+        }
+        allocations.release_allocation(s, first)
+        env["sup"]._schedule(s)
+        assert second.status == "held"
+        assert core.out(s, ws)["queue"] == {
+            "position": 1, "reason": "exclusive node access required",
+        }
+
+
+def test_no_queue_summary_for_conflicting_or_private_node_details():
+    from app.control.orchestrator import allocations
+
+    assert allocations.wait_reason({"a": "busy", "b": allocations.EXCLUSIVE}) == ""
+    assert allocations.wait_reason({"a": "weight check failed: private host"}) == ""
+
+
 @pytest.mark.asyncio
 async def test_preflight_and_allocation_require_devices_on_a_host_with_weights(env, monkeypatch):
     from app.control import pools

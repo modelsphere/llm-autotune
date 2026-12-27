@@ -22,6 +22,22 @@ from app.db.models import Allocation, AllocationStatus, Event, Node
 
 logger = logging.getLogger(__name__)
 
+# Fixed descriptions safe to share with a waiting workspace, including its agent.
+EXCLUSIVE = "exclusive node access required"
+SHORTAGE = "insufficient unreserved cards"
+EARLIER = "waiting for an earlier request"
+
+
+def wait_reason(blockers: dict[str, str]) -> str:
+    """Only report a common reason across candidates. Internal ticket details
+    can name other allocations, users and hosts."""
+    reasons = set(blockers.values())
+    if len(reasons) == 1:
+        reason = reasons.pop()
+        if reason in (EXCLUSIVE, SHORTAGE, EARLIER, "busy"):
+            return reason
+    return ""
+
 
 class AllocationRefused(ValueError):
     """The allocation cannot be made as asked; the message says why."""

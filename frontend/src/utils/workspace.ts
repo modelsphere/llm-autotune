@@ -295,6 +295,16 @@ export interface WorkspaceAllocation {
   blockers?: Record<string, string>
 }
 
+export function workspaceWaitReason(reason: string, t: (key: string) => string) {
+  switch (reason) {
+    case 'exclusive node access required': return t('workspaces.waitExclusive')
+    case 'insufficient unreserved cards': return t('workspaces.waitCards')
+    case 'waiting for an earlier request': return t('workspaces.waitEarlier')
+    case 'busy': return t('workspaces.waitBusy')
+    default: return reason
+  }
+}
+
 export function workspacePlacement(allocation?: WorkspaceAllocation | null) {
   // The scheduler retains the last card map after release and blockers after
   // a successful grant. Only the current allocation state tells us which apply.

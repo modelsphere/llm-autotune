@@ -1791,6 +1791,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
     target = session.get(Target, ws.target_id) if ws.target_id else None
     doc = target_document(session, ws) if target is not None else {"benchmark": {}}
     allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+    blockers = (allocation.annotations or {}).get("placement_blockers", {}) if allocation else {}
     queue = None
     if ws.status == WorkspaceStatus.WAITING.value and allocation is not None:
         from app.db.models import QueueTicket
@@ -1798,7 +1799,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         ticket = session.scalars(select(QueueTicket).where(
             QueueTicket.waiter == f"allocation:{allocation.id}")).first()
         queue = {"position": ticket.position if ticket else 0,
-                 "reason": ticket.reason if ticket else ""}
+                 "reason": alloc_book.wait_reason(blockers) if ticket else ""}
     agent = dict(ws.agent or {})
     return {
         "id": str(ws.id),
@@ -1866,7 +1867,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
             {"id": str(allocation.id), "status": allocation.status, "cards": allocation.held_cards,
              "pool_id": allocation.pool_id,
              "node_ids": (allocation.annotations or {}).get("assigned_node_ids", []),
-             "blockers": (allocation.annotations or {}).get("placement_blockers", {})}
+             "blockers": blockers}
             if allocation is not None
             else None
         ),

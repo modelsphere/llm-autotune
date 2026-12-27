@@ -18,7 +18,7 @@ import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
 import {
   canIssueWorkspaceToken, hostedAgentNotice, messageDraft, messageKinds, messageThread, messageTooLong,
-  validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage,
+  validWorkspaceId, workspaceEvents, workspacePlacement, workspaceUsage, workspaceWaitReason,
   type WorkspaceEvent, type WorkspaceJob,
 } from '../utils/workspace'
 
@@ -660,10 +660,12 @@ onBeforeUnmount(() => currentRead?.abort())
     <div v-if="placement.status === 'waiting'" class="allocation waiting">
       <strong>{{ t('workspaces.allocating') }}</strong>
       <span v-if="workspace?.queue?.position">{{ t('workspaces.queue') }} {{ workspace.queue.position }}</span>
-      <span v-if="workspace?.queue?.reason">{{ workspace.queue.reason }}</span>
       <ul v-if="placement.blockers.length">
-        <li v-for="[node, reason] in placement.blockers" :key="node"><b>{{ node }}</b> · {{ reason }}</li>
+        <li v-for="[node, reason] in placement.blockers" :key="node">
+          <b>{{ node }}</b> · {{ workspaceWaitReason(reason, t) }}
+        </li>
       </ul>
+      <span v-else-if="workspace?.queue?.reason">{{ workspaceWaitReason(workspace.queue.reason, t) }}</span>
     </div>
     <div v-else-if="placement.status === 'held'" class="allocation">
       <strong>{{ t('workspaces.allocated') }}</strong>

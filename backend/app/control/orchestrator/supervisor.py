@@ -950,46 +950,44 @@ class Supervisor:
         campaign_id: int | None,
         blocked: set[int] | frozenset[int],
         busy: set[int],
+        reasons: dict[str, str] | None = None,
     ) -> tuple[list[int], list[Run]] | None:
+        def unavailable(reason: str = "busy") -> None:
+            busy.add(node.id)
+            if reasons is not None:
+                reasons[node.name] = reason
+
         if node.id in blocked and not (
             campaign_id is not None and holds(session, node, campaign_id)
         ):
-            busy.add(node.id)
-            return None
+            return unavailable(alloc_book.EARLIER)
         held = reservations_on(session, node, exclude_campaign=campaign_id)
         if held and (not share or any(not r.share for r in held)):
-            busy.add(node.id)
-            return None
+            return unavailable(alloc_book.EXCLUSIVE)
         reserved_cards = sum(r.cards for r in held)
         allocated = alloc_book.held_on(session, node)
         if allocated and not is_node_pool(node) and (
             not share or any(not row.share_machine for row in allocated)
         ):
-            busy.add(node.id)
-            return None
+            return unavailable(alloc_book.EXCLUSIVE)
         if port_busy_reason(session, node, campaign_id=campaign_id):
-            busy.add(node.id)
-            return None
+            return unavailable()
         if node_hosts_live_gang(session, node.id):
-            busy.add(node.id)
-            return None
+            return unavailable()
 
         live = self._live_runs_on(session, node)
         if live and not self._may_share(session, share, live, node):
-            busy.add(node.id)
-            return None
+            return unavailable(alloc_book.EXCLUSIVE)
         blockers = live + self._teardown_pending_on(session, node)
         run_nodes = self._live_nodes_on(session, node) + self._teardown_pending_nodes_on(
             session, node
         )
         if node.gpu_count > 0 and any(not (rn.gpu_indices or []) for rn in run_nodes):
-            busy.add(node.id)
-            return None
+            return unavailable()
 
         if node.gpu_count <= 0:
             if blockers or held or allocated:
-                busy.add(node.id)
-                return None
+                return unavailable()
             return [], blockers
         taken = {index for rn in run_nodes for index in (rn.gpu_indices or [])}
         taken |= alloc_book.taken_on(session, node)
@@ -1310,7 +1308,7 @@ class Supervisor:
                 not is_node_pool(node) and node_has_live_session(session, node)
             ):
                 waiting.add(node.id)
-                reasons[node.name] = "busy"
+                reasons[node.name] = alloc_book.EARLIER if node.id in blocked else "busy"
                 continue
             problem = self._can_place(node, row.cards, context, hosts=hosts)
             if problem:
@@ -1332,11 +1330,13 @@ class Supervisor:
                 node = members[0]
                 found = self._free_cards_for(
                     session, node, share=bool(row.share_machine), campaign_id=None,
-                    blocked=blocked, busy=waiting,
+                    blocked=blocked, busy=waiting, reasons=reasons,
                 )
-                if found is None or len(found[0]) < row.cards:
+                if found is None:
+                    continue
+                if len(found[0]) < row.cards:
                     waiting.add(node.id)
-                    reasons[node.name] = "insufficient unreserved cards"
+                    reasons[node.name] = alloc_book.SHORTAGE
                     continue
                 grants = {node.name: found[0][:row.cards]}
             row.pool_id = members[0].pool_id
