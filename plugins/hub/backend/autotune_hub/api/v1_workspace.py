@@ -36,7 +36,7 @@ from app.plugin_api import (
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from autotune_hub.api.tracks import _track_or_404
+from autotune_hub.api.tracks import _has_recipe_destination, _track_or_404
 from autotune_hub.api.tuning_agent_link import browser_base, console_link
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission
 
@@ -72,6 +72,7 @@ async def track_workspace(
     body: dict[str, Any] = {"target": {"track": track.slug}}
     if track.current_revision_id:
         body["target"]["track_revision"] = track.current_revision_id
+    start: ConfigRecord | None = None
     ref_id = (track.reference or {}).get("measurement_id")
     reference = await session.get(BaselineMeasurement, ref_id) if ref_id else None
     if reference is None or reference.track_id != track.id:
@@ -82,7 +83,7 @@ async def track_workspace(
         if config_id is None:
             warnings.append(f"the reference entry (measurement {reference.id}) has no config "
                             "on record: name the config to start from in search.start")
-        elif await session.get(ConfigRecord, config_id) is None:
+        elif (start := await session.get(ConfigRecord, config_id)) is None:
             # The Hub's own install is the one that must hold it; another
             # install's id would be refused at creation, with no hint why.
             warnings.append(f"the reference entry names config {config_id}, which this "
@@ -102,6 +103,15 @@ async def track_workspace(
     if track.status != "open":
         warnings.append(f"the track is {track.status}: a result can still be measured, but "
                         "entering it may be refused")
+    elif not await _has_recipe_destination(
+        session, track, start.recipe if start else None, start.files if start else None,
+    ):
+        scope = "the starting recipe" if start else "recipes"
+        warnings.append(
+            f"This track cannot currently receive {scope} from a workspace. "
+            "You can still tune independently. Before sending a result to Hub, ask an "
+            "administrator to assign a compatible Kubernetes node to this track."
+        )
     return {
         "workspace": body,
         "placement": {"pool_id": track.pool_id, "node_ids": list(track.pinned_node_ids or []),

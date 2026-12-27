@@ -58,14 +58,19 @@ def cards_on_machine(sub: BaselineSubmission) -> int:
     return _cards_per_node(sub) if is_gang(sub) else sub.gpu_count
 
 
-def runs_recipes(session: Session, node: Node, recipe: dict, files: dict | None) -> bool:
-    """Only lossless command imports may also use a plain Deployment."""
+def runs_recipes(session: Session, node: Node, recipe: dict | None, files: dict | None) -> bool:
+    """A draft without a start recipe checks whether any handoff is possible.
+
+    Admission always supplies the actual recipe. A Deployment must be able
+    to reproduce that command without losing chart settings or files.
+    """
     if node.driver != "k8s" or not node.cluster_id:
         return False
     cluster = session.get(Cluster, node.cluster_id)
     return cluster is not None and (
         cluster.workload_kind == "llmservice"
-        or (cluster.workload_kind == "deployment" and command_recipe(recipe, files))
+        or (cluster.workload_kind == "deployment"
+            and (recipe is None or command_recipe(recipe, files)))
     )
 
 

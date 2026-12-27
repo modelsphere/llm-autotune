@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 
-from app.plugin_api import ConfigRecord, LLMBenchClient
+import pytest
+from app.plugin_api import Cluster, ConfigRecord, LLMBenchClient, Node, Pool, recipe_from_fields
 
 from autotune_hub.api import tuning_agent_link
 from autotune_hub.models import BaselineTrack
@@ -83,7 +84,9 @@ async def test_the_draft_is_a_body_the_workspace_api_takes(stack):  # noqa: F811
         "search": {"start": {"config": str(config_id)}},
         "grant": {"cards_per_node": 2, "nodes_count": 1},
     }
-    assert body["warnings"] == []
+    # SSH can tune but cannot receive recipe handoffs. Warn before the owner spends GPU time.
+    assert len(body["warnings"]) == 1
+    assert "starting recipe" in body["warnings"][0] and "Kubernetes" in body["warnings"][0]
     agent = {"kind": "test", "version": "1", "hosting": "external", "contract": "1"}
     assert (await http.post("/api/v1/agents", json=agent)).status_code == 201
     payload = {**body["workspace"], "grant": {"pool_id": 1, "hours": 1},
@@ -154,6 +157,54 @@ async def test_a_track_with_no_reference_says_what_to_name(stack):  # noqa: F811
     }}
     assert "no confirmed reference entry" in body["warnings"][0]
     assert "search.start" in body["warnings"][0]
+
+
+@pytest.mark.parametrize(
+    "kind,files,blocked",
+    [("llmservice", TABLE, False), ("deployment", {}, False), ("deployment", TABLE, True)],
+)
+async def test_workspace_checks_a_handoff_against_the_start_config_and_files(
+    stack, kind, files, blocked,  # noqa: F811
+):
+    http, factory, user = stack
+    track = await _open_track(http, pool_id=1, pinned_node_ids=[1])
+    async with factory() as session:
+        cluster = await session.get(Cluster, 1)
+        cluster.driver = "k8s"
+        cluster.workload_kind = kind
+        # The track can use this node, even though it currently has no lease.
+        assert (await session.get(Node, 1)).state == "away"
+        recipe = recipe_from_fields(
+            engine="sglang", image=IMAGE, served_model_name="Qwen3.8-27B", engine_args={"tp": 2},
+        )
+        cfg = ConfigRecord(config_hash="sha256:preview", recipe=recipe.model_dump(), files=files)
+        session.add(cfg)
+        await session.flush()
+        config_id = cfg.id
+        await session.commit()
+    await _reference(factory, track["id"], config_id=config_id)
+    response = await http.get(WORKSPACE, headers=user)
+    assert response.status_code == 200, response.text
+    draft = response.json()
+    assert draft["workspace"]["search"]["start"]["config"] == str(config_id)
+    assert bool(draft["warnings"]) is blocked
+    if blocked:
+        assert "starting recipe" in draft["warnings"][0]
+
+
+async def test_an_unrelated_kubernetes_pool_cannot_receive_the_handoff(stack):  # noqa: F811
+    http, factory, user = stack
+    await _open_track(http, pool_id=1, pinned_node_ids=[1])
+    async with factory() as session:
+        session.add(Cluster(id=2, name="other", driver="k8s", workload_kind="llmservice"))
+        await session.flush()
+        session.add(Pool(id=2, name="other", cluster_id=2, gpu_type="A100"))
+        await session.flush()
+        session.add(Node(id=2, name="other", pool_id=2, gpu_count=8, state="available"))
+        await session.commit()
+    draft = (await http.get(WORKSPACE, headers=user)).json()
+    assert "search" not in draft["workspace"]
+    assert any("receive recipes" in w and "Kubernetes" in w for w in draft["warnings"])
 
 
 async def test_a_reference_the_entry_knows_the_config_of(stack):  # noqa: F811

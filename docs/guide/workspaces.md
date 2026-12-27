@@ -264,6 +264,13 @@ hashes. To retain their contents, reuse the config ID on this installation or
 send the verified result directly to Hub. Review environment variables and
 inputs before sharing a recipe.
 
+When preparing a workspace from a track, check for a warning about recipe
+hand-off. You can tune on an SSH node, but the receiving track needs a compatible
+Kubernetes node in its allowed pool and node list. A Deployment accepts only
+commands that the platform can reproduce losslessly without mounted files.
+Other recipes require LLMService. The draft checks the starting recipe if
+available. Hub checks the final recipe and current placement again on transfer.
+
 For an independent workspace created from a Hub track, choose **Send to Hub**
 after verification. Hub remeasures the configuration on the currently
 published revision. Compare **Tuning revision** and **Track revision at

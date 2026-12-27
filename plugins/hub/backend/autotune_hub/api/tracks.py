@@ -2101,19 +2101,24 @@ def _same_weights(a: str, b: str) -> bool:
     return bool(a) and a.rstrip("/") == (b or "").rstrip("/")
 
 
+async def _has_recipe_destination(
+    session: AsyncSession, track: BaselineTrack, document: dict | None, files: dict | None,
+) -> bool:
+    """Ignore temporary capacity and leases, but respect the track's pool and pins."""
+    from autotune_hub.orchestrator.queue import runs_recipes
+
+    return await session.run_sync(lambda sync: any(
+        runs_recipes(sync, node, document, files)
+        for node in hub_weights.machines_for(sync, track, away=True)
+    ))
+
+
 async def _require_recipe_destination(
     session: AsyncSession, track: BaselineTrack, recipe: Recipe, files: dict,
 ) -> None:
-    """Check the exact recipe against the Track's placement before accepting a transfer.
-    Busy, quarantined and unleased nodes are still compatible destinations.
-    """
-    from autotune_hub.orchestrator.queue import runs_recipes
-
+    """Check the final recipe again even when a workspace started on a compatible node."""
     document = recipe.model_dump()
-    if await session.run_sync(lambda sync: any(
-        runs_recipes(sync, node, document, files)
-        for node in hub_weights.machines_for(sync, track, away=True)
-    )):
+    if await _has_recipe_destination(session, track, document, files):
         return
     required = "Kubernetes LLMService"
     if command_recipe(document, files):
