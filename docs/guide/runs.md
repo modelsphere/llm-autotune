@@ -32,6 +32,20 @@ your installation.
 }
 ```
 
+The saved configuration sets the total GPU request. For example, a four-GPU
+configuration on one node needs one candidate with at least four GPUs. Two
+two-GPU candidates cannot satisfy that request. When using a supported
+two-node gang, set `nodes_count` to 2 and check that each node can provide
+two GPUs.
+
+If specified, `max_gpus` caps the total across all nodes. The optional
+`cards` and `cards_per_node` fields assert the expected total and per-node
+counts. The older `cards_per_run` and `min_cards` fields are aliases of
+`cards_per_node`. A conflicting request or an incompatible registered
+node group returns HTTP 422. Check `error.problems[].path`, correct the
+configuration or placement and submit again. A compatible node that is
+currently busy can still accept queued work.
+
 Provide an `Idempotency-Key` when submitting. If the response is lost, retry
 the same request with the same key. Use a new key for a new measurement.
 For a returned job ID of 42, open `/runs?job=42` or select **Job #42** on
