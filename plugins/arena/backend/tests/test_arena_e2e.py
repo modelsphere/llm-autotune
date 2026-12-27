@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 
 import httpx
@@ -60,6 +61,7 @@ class _ScoringEvaluator(StubEvaluator):
         self.expected = {}
         self.next_val: float = 150.0
         self.ttft = 200.0
+        self.gpqa = 0.65
 
     def start(self, endpoint_url, served_model_name, context) -> str:
         ref = f"eval-{len(self.refs)}"
@@ -77,7 +79,7 @@ class _ScoringEvaluator(StubEvaluator):
                 "perf_guidellm_sweep.ttft_p50_ms": self.ttft,
                 **_sweep_level(self.ttft),
                 "perf_guidellm_sweep.request_output_tps": 40.0,
-                "opencompass.gpqa": 0.65,
+                "opencompass.gpqa": self.gpqa,
             },
             raw={
                 "status": "done",
@@ -367,11 +369,12 @@ class FakeHost:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "dual,final_ttft", [(False, 200), (True, 200), (False, 820)],
-    ids=["single", "dual", "final-misses-pinned-slo"],
+    "dual,final_ttft,final_gpqa",
+    [(False, 200, 0.65), (True, 200, 0.65), (False, 820, 0.65), (False, 200, 0.55)],
+    ids=["single", "dual", "final-misses-pinned-slo", "requalified-after-quality-change"],
 )
 async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
-    stack, monkeypatch, dual, final_ttft,
+    stack, monkeypatch, dual, final_ttft, final_gpqa,
 ):
     from app.workspaces import hosting
 
@@ -685,6 +688,7 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
     assert tuned_res["feasible"]
     stack["eval"].next_val = 120.0
     stack["eval"].ttft = final_ttft
+    stack["eval"].gpqa = final_gpqa
     decl2 = await c.post(
         f"/api/v1/workspaces/{ws_id}/results/{tuned_res['id']}/declare",
         headers=ws_hdr,
@@ -717,6 +721,33 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
         assert board["rows"][0]["rank"] is None
         assert board["rows"][0]["tracks"]["qwen-h100"]["failures"]["ttft_ms@p50"]
         return
+    if final_gpqa < 0.60:
+        assert not run_data["feasible"] and run_data["hub_handoff_status"] == "skipped"
+        with stack["factory"]() as s:
+            tr = s.scalar(select(BaselineTrack).where(BaselineTrack.slug == "qwen-h100"))
+            tr.quality_floors = {"gpqa": 0.50}
+            s.commit()
+        sup.tick()
+        with stack["factory"]() as s:
+            record = s.get(ArenaRun, run_id)
+            assert record.feasible and record.hub_handoff_status == "pending_approval"
+            assert record.pinned_revision_id != record.scoring_revision_id
+            assert record.final_result_id == run_data["final_result_id"]
+        attempts = f"/api/v1/arena/tournaments/spring-2026/runs/{run_id}"
+        with stack["factory"].begin() as s:
+            s.get(ArenaRun, run_id).final_result_id += 1
+        stale = await c.post(attempts + "/approve-handoff", headers=admin)
+        assert stale.status_code == 409
+        with stack["factory"].begin() as s:
+            s.get(ArenaRun, run_id).final_result_id = run_data["final_result_id"]
+        handed = await c.post(attempts + "/approve-handoff", headers=admin)
+        assert handed.is_success, handed.text
+        with stack["factory"]() as s:
+            source = s.get(BaselineSubmission, int(handed.json()["outcome"]["entry"])).source
+            assert source["workspace"]["result"] == str(tuned_res["id"])
+            assert source["workspace"]["track_revision"] == run_data["pinned_revision_id"]
+            assert source["arena"]["scoring_revision"] == record.scoring_revision_id
+        return
     assert run_data["feasible"] is True
     assert run_data["raw_objective"] == 120.0
     assert pytest.approx(run_data["normalized_score"], abs=1e-4) == 1.2
@@ -741,14 +772,44 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
             assert (record.scoring_revision_id != record.pinned_revision_id) == (floor == 0.9)
             assert record.final_result_id == run_data["final_result_id"]
 
-    handoff_r = await c.post(
-        f"/api/v1/arena/tournaments/spring-2026/runs/{run_id}/approve-handoff",
-        headers=admin,
-    )
-    assert handoff_r.status_code == 200, handoff_r.text
+    if dual:
+        # Failure after the Hub insert must leave no receipt and allow a retry.
+        from autotune_arena import api
+
+        original = api.handoff_to_track
+
+        async def fail_after_insert(*args):
+            await original(*args)
+            raise ValueError("receipt unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "handoff_to_track", fail_after_insert)
+            failed = await c.post(attempts + "/approve-handoff", headers=admin)
+            assert failed.status_code == 422
+        with stack["factory"]() as s:
+            assert s.get(ArenaRun, run_id).hub_handoff_status == "pending_approval"
+            assert len(list(s.scalars(select(BaselineSubmission)))) == 1  # reference only
+
+    approved = await asyncio.gather(*(
+        c.post(attempts + "/approve-handoff", headers=admin) for _ in range(2)
+    ))
+    assert sorted(r.status_code for r in approved) == [200, 409]
+    handoff_r = next(r for r in approved if r.is_success)
     assert handoff_r.json()["hub_handoff_status"] == "submitted"
     assert handoff_r.json()["outcome"]["entry"] is not None
     assert (await c.post(attempts + "/approve-handoff", headers=admin)).status_code == 409
+    with stack["factory"]() as s:
+        rows = list(s.scalars(select(BaselineSubmission).where(
+            BaselineSubmission.is_baseline.is_(False))))
+        assert len(rows) == 1 and rows[0].id == s.get(ArenaRun, run_id).hub_entry_id
+        assert rows[0].source["arena"]["final_result_id"] == run_data["final_result_id"]
+
+    # Withdrawal retains a proven score, but cannot start a retry or reopen a receipt.
+    if dual:
+        withdrawn = await c.post(f"{enroll_url}/{enr_r.json()['id']}/withdraw", headers=alice)
+        assert withdrawn.status_code == 200
+        assert (await c.post(attempts + "/retry", headers=admin)).status_code == 409
+        assert (await c.post(attempts + "/approve-handoff", headers=admin)).status_code == 409
 
     board = (await c.get("/api/v1/arena/tournaments/spring-2026/leaderboard", headers=alice)).json()
     assert board["rows"][0]["agent"] == "alice-opt@1.0"
@@ -1176,6 +1237,13 @@ async def test_manual_pin_blocks_overwritten_benchmark_and_preserves_running_wor
         s.commit()
     retry = await c.post(tour + f"/runs/{running_id}/retry", headers=admin)
     assert retry.status_code == 409, retry.text
+    preview = (await c.post(slot + "/sync", headers=admin)).json()
+    budget_change = await c.patch(tour, json={"budget": {"llm_tokens": 5000}}, headers=admin)
+    assert budget_change.is_success, budget_change.text
+    stale = await c.post(slot + "/sync", headers=admin, params={
+        "dry_run": False, "preview_id": preview["preview_id"],
+    })
+    assert stale.status_code == 409
     changed = await _switch(c, admin, slot + "/sync")
     assert changed["scheduled_reruns"] == 1
     with stack["factory"]() as s:
@@ -1184,7 +1252,15 @@ async def test_manual_pin_blocks_overwritten_benchmark_and_preserves_running_wor
             "running", "scheduled",
         ]
         assert s.get(Workspace, wid).track_revision_id == added.json()["pinned_revision_id"]
+        current_id = s.scalar(select(ArenaRun.id).where(ArenaRun.status == "scheduled"))
 
+    # The archived run is still working. It cannot block retries for a different revision.
+    assert (await c.post(tour + f"/runs/{current_id}/cancel", headers=admin)).is_success
+    retry = await c.post(tour + f"/runs/{current_id}/retry", headers=admin)
+    assert retry.status_code == 201, retry.text
+    assert retry.json()["pinned_revision_id"] == changed["to_revision"]
+
+    with stack["factory"]() as s:
         # The result arrives after the switch. It belongs to the archived board,
         # even if the old and new benchmark happen to share the same short hash.
         from autotune_arena import controller
@@ -1208,6 +1284,26 @@ async def test_manual_pin_blocks_overwritten_benchmark_and_preserves_running_wor
         from autotune_arena.api import _standings
 
         assert all(r["completed_tracks"] == 0 for r in _standings(s, tournament)["rows"])
+        assert not (s.get(Workspace, wid).grant.get("llm") or {}).get("tokens")
+        current_id = s.scalar(select(ArenaRun.id).where(ArenaRun.status == "scheduled"))
+        s.commit()
+
+    # A late, archived success must not appear in the new series or be retried as a new run.
+    conv = await c.get(tour + "/convergence", headers=alice)
+    assert conv.json()["series"] == {}
+    assert (await c.post(tour + f"/runs/{current_id}/cancel", headers=admin)).is_success
+    stale_retry = await c.post(tour + f"/runs/{running_id}/retry", headers=admin)
+    assert stale_retry.status_code == 409
+    # A withdrawn agent must not launch the replacement run on the next tick.
+    assert (await c.post(tour + f"/runs/{current_id}/retry", headers=admin)).status_code == 201
+    withdrawal = await c.post(tour + f"/enrollments/{enr.json()['id']}/withdraw", headers=alice)
+    assert withdrawal.is_success, withdrawal.text
+    with stack["factory"]() as s:
+        s.scalar(select(ArenaTournament)).status = "open"
+        controller._reconcile_runs(s)
+        remaining = list(s.scalars(select(ArenaRun).where(ArenaRun.id != running_id)))
+        assert all(r.status == "cancelled" and r.workspace_id is None for r in remaining)
+        assert s.get(ArenaRun, running_id).status == "completed"
 
 
 def _fresh_reference(s, track, value=110.0):

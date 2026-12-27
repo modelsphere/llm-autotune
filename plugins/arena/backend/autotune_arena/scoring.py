@@ -205,19 +205,22 @@ def normalize_single(
     return round(r, 6)
 
 
+def matches_revision(run: ArenaRun, slot: ArenaTrackSlot, *, legacy: bool) -> bool:
+    revision = run.scoring_revision_id or run.pinned_revision_id
+    return (
+        not slot.pinned_revision_id
+        or (legacy and not revision)
+        or revision == slot.pinned_revision_id
+    )
+
+
 def _latest_valid_runs(
     runs: list[ArenaRun], slots_by_id: dict[int, ArenaTrackSlot], *, legacy: bool
 ) -> dict[tuple[int, int], ArenaRun]:
     chosen: dict[tuple[int, int], ArenaRun] = {}
     for run in sorted(runs, key=lambda r: r.id):
         slot = slots_by_id.get(run.track_slot_id)
-        if slot is None:
-            continue
-        if (
-            slot.pinned_revision_id
-            and (not legacy or run.scoring_revision_id or run.pinned_revision_id)
-            and (run.scoring_revision_id or run.pinned_revision_id) != slot.pinned_revision_id
-        ):
+        if slot is None or not matches_revision(run, slot, legacy=legacy):
             continue
         key = (run.enrollment_id, run.track_slot_id)
         # Preserve a retry target without hiding a valid result from an earlier attempt.

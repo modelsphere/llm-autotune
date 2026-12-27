@@ -23,11 +23,11 @@ from app.plugin_api import (
     registered_params,
     require_admin_principal,
     stop_workspace,
-    workspace_results,
+    workspace_final_measurement,
 )
 from autotune_hub.public import handoff_to_track
 from fastapi import APIRouter, Body, Depends, Query
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -886,14 +886,16 @@ async def retry_run(
             or t.status in (TournamentStatus.CLOSED.value, TournamentStatus.ARCHIVED.value)
         ):
             raise ApiError(409, "state_conflict", "retry requires an active entry and track")
-        pending = session.scalar(
-            select(ArenaRun.id).where(
+        if not scoring.matches_revision(old, slot, legacy=t.scoring_version == 1):
+            raise ApiError(409, "state_conflict", "cannot retry an archived attempt")
+        pending = session.scalars(
+            select(ArenaRun).where(
                 ArenaRun.track_slot_id == slot.id,
                 ArenaRun.enrollment_id == old.enrollment_id,
                 ArenaRun.status.in_([ArenaRunStatus.SCHEDULED.value, ArenaRunStatus.RUNNING.value]),
             )
         )
-        if pending:
+        if any(scoring.matches_revision(r, slot, legacy=t.scoring_version == 1) for r in pending):
             raise ApiError(409, "state_conflict", "an attempt is already pending")
         new_run = ArenaRun(
             tournament_id=t.id,
@@ -929,13 +931,12 @@ async def approve_hub_handoff(
 ):
     def _prep(session: Session):
         t = _tournament_or_404(session, slug)
-        r = session.scalar(
-            select(ArenaRun)
-            .where(ArenaRun.tournament_id == t.id, ArenaRun.id == run_id)
-            .with_for_update()
-        )
-        if r is None:
+        r = session.get(ArenaRun, run_id)
+        if not r or r.tournament_id != t.id:
             raise ApiError(404, "not_found", f"no run {run_id} in {slug}")
+        # Serialize with a revision switch in the same slot -> run order as sync.
+        slot = session.get(ArenaTrackSlot, r.track_slot_id, with_for_update=True)
+        session.refresh(r, with_for_update=True)
         if (
             r.status != ArenaRunStatus.COMPLETED.value
             or not r.feasible
@@ -945,32 +946,46 @@ async def approve_hub_handoff(
             or r.hub_handoff_status != "pending_approval"
         ):
             raise ApiError(409, "state_conflict", "only feasible completed runs can be handed off")
-        slot = session.get(ArenaTrackSlot, r.track_slot_id)
         enr = session.get(ArenaEnrollment, r.enrollment_id)
         cfg = session.get(ConfigRecord, r.final_config_id)
         if not slot or not cfg:
             raise ApiError(404, "not_found", "track slot or config missing")
         ws = session.get(Workspace, r.workspace_id) if r.workspace_id else None
-        final_res_id = None
-        if ws is not None:
-            for item in workspace_results(session, ws):
-                if item.get("declared") == "final":
-                    final_res_id = item["id"]
-                    break
-        evidence = (
-            {"workspace": {"id": str(ws.id), "result": str(final_res_id)}}
-            if ws is not None and final_res_id
-            else {}
-        )
+        measured = workspace_final_measurement(session, ws) if ws is not None else None
+        if (
+            not measured or ws.track_revision_id != r.pinned_revision_id
+            or measured["job_id"] != r.final_job_id
+            or measured["result_id"] != r.final_result_id
+            or measured["config_id"] != r.final_config_id
+        ):
+            raise ApiError(409, "state_conflict", "the original final measurement is unavailable")
+        # A metric-only failure requalified by a later revision has no declared final.
+        evidence = {
+            "workspace": {"id": str(ws.id), "result": str(measured["workspace_result_id"])},
+            "arena": {
+                "run_id": r.id, "scoring_revision": r.scoring_revision_id or r.pinned_revision_id,
+                "final_job_id": r.final_job_id, "final_result_id": r.final_result_id,
+            },
+        }
         label = (
             f"arena:{t.slug}:{enr.agent_kind}@{enr.agent_version}" if enr else f"arena-run-{r.id}"
         )
         track = sync.slot_track(session, slot)
         if not track or (r.scoring_revision_id or r.pinned_revision_id) != slot.pinned_revision_id:
             raise ApiError(409, "state_conflict", "Cannot hand off an archived result")
-        return track.slug, cfg.id, evidence, label
+        # SQLite ignores FOR UPDATE. Claim the pending receipt atomically before
+        # calling Hub. Both writes roll back together if submission fails.
+        claim = session.execute(
+            update(ArenaRun).where(
+                ArenaRun.id == run_id, ArenaRun.hub_handoff_status == "pending_approval",
+                ArenaRun.hub_entry_id.is_(None),
+            ).values(hub_handoff_status="submitted")
+        )
+        if claim.rowcount != 1:
+            raise ApiError(409, "state_conflict", "this run was already handed off")
+        return track.slug, track.id, cfg.id, evidence, label
 
-    track_slug, cfg_id, evidence, label = await db.run_sync(_prep)
+    track_slug, track_id, cfg_id, evidence, label = await db.run_sync(_prep)
     cfg = await db.get(ConfigRecord, cfg_id)
     assert cfg is not None
     try:
@@ -979,14 +994,14 @@ async def approve_hub_handoff(
             principal,
             cfg,
             evidence,
-            {"slug": track_slug, "name": label[:128], "note": f"Arena handoff from {slug}"},
+            {"slug": track_slug, "track_id": track_id, "name": label[:128],
+             "note": f"Arena handoff from {slug}"},
         )
     except ValueError as exc:
         raise ApiError(422, "handoff_failed", str(exc)) from exc
 
     run_row = await db.get(ArenaRun, run_id)
     assert run_row is not None
-    run_row.hub_handoff_status = "submitted"
     run_row.hub_entry_id = (
         int(outcome["entry"]) if str(outcome.get("entry") or "").isdigit() else None
     )
@@ -997,12 +1012,7 @@ async def approve_hub_handoff(
 # -- Leaderboard, Matrix & Convergence -------------------------------------------------
 
 
-def _standings(session, t, *, include_provisional=True, include_archived=False, override=None):
-    slots = list(
-        session.scalars(
-            select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id)
-        ).all()
-    )
+def _verified_enrollments(session, t):
     # Legacy external/unverified entries stay inspectable in run history only.
     verified = (
         select(ArenaAgentCheck.id)
@@ -1022,7 +1032,16 @@ def _standings(session, t, *, include_provisional=True, include_archived=False, 
         )
         .where(ArenaEnrollment.tournament_id == t.id, verified)
     )
-    enrs = [e for e, ag in entrants if h.pinned_hosted(ag)]
+    return [e for e, ag in entrants if h.pinned_hosted(ag)]
+
+
+def _standings(session, t, *, include_provisional=True, include_archived=False, override=None):
+    slots = list(
+        session.scalars(
+            select(ArenaTrackSlot).where(ArenaTrackSlot.tournament_id == t.id)
+        ).all()
+    )
+    enrs = _verified_enrollments(session, t)
     runs = list(session.scalars(select(ArenaRun).where(ArenaRun.tournament_id == t.id)).all())
     runs = [
         r
@@ -1199,9 +1218,8 @@ async def get_convergence(
         }
         enrs = {
             e.id: e
-            for e in session.scalars(
-                select(ArenaEnrollment).where(ArenaEnrollment.tournament_id == t.id)
-            ).all()
+            for e in _verified_enrollments(session, t)
+            if e.status in (EnrollmentStatus.ACTIVE.value, EnrollmentStatus.WITHDRAWN.value)
         }
         q = (
             select(ArenaRun)
@@ -1222,7 +1240,11 @@ async def get_convergence(
         for r in session.scalars(q).all():
             e = enrs.get(r.enrollment_id)
             s = slots.get(r.track_slot_id)
-            if not e or not s:
+            if (
+                not e or not s or s.status != TrackSlotStatus.ACTIVE.value
+                or not r.final_job_id or not r.final_result_id
+                or not scoring.matches_revision(r, s, legacy=t.scoring_version == 1)
+            ):
                 continue
             key = f"{e.agent_kind}@{e.agent_version}"
             u = dict(r.usage or {})
