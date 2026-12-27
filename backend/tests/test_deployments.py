@@ -55,8 +55,14 @@ async def test_deployments_are_kept_up_and_benchmarked_on_the_allocation(stack):
     assert sorted(d1["gpus"] + d2["gpus"]) == [0, 1, 2, 3], "both on the allocation's cards"
 
     # A job needs cards the deployments hold: it waits.
+    # Reusing the deployment key on /jobs must never return the deployment.
+    headers = {**agent, "Idempotency-Key": "d1"}
     waiting = (await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]},
-                               headers=agent)).json()
+                               headers=headers)).json()
+    assert waiting["mode"] == "measure" and waiting["id"] != d1["id"]
+    retried = await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]},
+                              headers=headers)
+    assert retried.json()["id"] == waiting["id"]
     # Two benchmarks of one deployment run one after the other.
     b1 = await http.post(f"{base}/{d1['id']}/benchmarks", json={},
                          headers={**agent, "Idempotency-Key": "b1"})

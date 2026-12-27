@@ -202,10 +202,18 @@ async def test_the_main_flow_end_to_end(stack, monkeypatch):
     r = await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", json={"as": "final"},
                         headers=agent)
     assert r.json()["final_check"]["status"] == "running"
+    check_id = r.json()["final_check"]["job"]
+    retried = await http.post(f"/workspaces/{wid}/results/{best['id']}/declare",
+                              json={"as": "final"}, headers=agent)
+    assert retried.json()["final_check"]["job"] == check_id
     _ticks(sup, 8)
     checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
     assert checked["declared"] == "final" and checked["final_check"]["status"] == "passed"
     assert checked["final_check"]["value"] == 120.0
+    late = await http.post(f"/workspaces/{wid}/results/{best['id']}/declare",
+                           json={"as": "final"}, headers=agent)
+    assert late.json()["final_check"] == checked["final_check"]
+    assert late.json()["final_check"]["job"] == check_id
     assert checked["runs"] == 1, "the final check is not one of the search's runs"
 
     await http.post(f"/workspaces/{wid}/stop", headers=agent)

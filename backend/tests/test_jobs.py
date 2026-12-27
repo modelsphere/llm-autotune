@@ -341,6 +341,8 @@ async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
     client, factory, config_id = http
     body = {"config": str(config_id), "benchmark": "track-bench", "nodes": ["node-1"],
             "model_path": "/models/qwen", "annotations": {"ticket": "T-1"}}
+    invalid = await client.post("/api/v1/jobs", json=body, headers={"Idempotency-Key": "x" * 129})
+    assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "invalid"
     made = await client.post("/api/v1/jobs", json=body, headers={"Idempotency-Key": "k1"})
     assert made.status_code == 202, made.text
     job = made.json()
@@ -358,6 +360,39 @@ async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
     events = await client.get(f"/api/v1/jobs/{job['id']}/events")
     assert [e["kind"] for e in events.json()["items"]] == [
         "job_created", "job_cancel_requested", "job_cancelled"]
+
+
+async def test_retry_that_started_while_the_first_job_was_pinning(http, monkeypatch):
+    import asyncio
+    import threading
+
+    client, _, config_id = http
+    body = {"config": str(config_id), "benchmark": "track-bench", "nodes": ["node-1"],
+            "model_path": "/models/qwen"}
+    headers = {"Idempotency-Key": "same-request"}
+    # Hold the first request outside the DB write while the retry commits.
+    loop = asyncio.get_running_loop()
+    pinning = asyncio.Event()
+    resume = threading.Event()
+    original = route._locked
+
+    def slow_pin(slug):
+        if not pinning.is_set():
+            loop.call_soon_threadsafe(pinning.set)
+            assert resume.wait(10)
+        return original(slug)
+
+    monkeypatch.setattr(route, "_locked", slow_pin)
+    first = asyncio.create_task(client.post("/api/v1/jobs", json=body, headers=headers))
+    try:
+        await asyncio.wait_for(pinning.wait(), 10)
+        retry = await client.post("/api/v1/jobs", json=body, headers=headers)
+    finally:
+        resume.set()
+        initial = await first
+    assert initial.status_code == retry.status_code == 202
+    assert initial.json()["id"] == retry.json()["id"]
+    assert len((await client.get("/api/v1/jobs")).json()["items"]) == 1
 
 
 async def test_a_job_log_is_its_latest_run_unless_one_is_named(http, monkeypatch):

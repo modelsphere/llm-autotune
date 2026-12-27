@@ -27,7 +27,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError
+from app.api.v1 import ApiError, IdempotencyKey
 from app.api.v1.jobs import config_ref
 from app.api.v1.jobs import out as job_out
 from app.control.engines import references
@@ -475,7 +475,7 @@ def _owner_only(principal: Principal) -> None:
 
 @router.post("/workspaces", status_code=201, summary="Create a workspace")
 async def create_workspace(body: dict[str, Any] = Body(...),
-                           idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                           idempotency_key: IdempotencyKey = None,
                            db: AsyncSession = Depends(get_async_session),
                            principal: Principal = Depends(get_principal)):
     _person(principal)
@@ -553,7 +553,7 @@ def _workspace_view(item: dict, principal: Principal) -> dict:
 
 async def _act(db: AsyncSession, workspace_id: int, principal: Principal, fn) -> dict[str, Any]:
     def _do(session: Session) -> None:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
             fn(session, ws)
         except (core.WorkspaceRefused, target_book.TargetRefused) as exc:
@@ -643,15 +643,16 @@ async def workspace_jobs(workspace_id: int, db: AsyncSession = Depends(get_async
 @router.post("/workspaces/{workspace_id}/jobs", status_code=202,
              summary="Agent: measure one config on the allocation")
 async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
-                            idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                            idempotency_key: IdempotencyKey = None,
                             db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
 
     def _add(session: Session) -> int:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         if idempotency_key:
             again = session.scalars(select(Job).where(
-                Job.workspace_id == ws.id, Job.idempotency_key == idempotency_key)).first()
+                Job.workspace_id == ws.id, Job.mode == JobMode.MEASURE.value,
+                Job.final.is_(False), Job.idempotency_key == idempotency_key)).first()
             if again is not None:
                 return again.id
         config = _config_of(session, body.get("config"), ws, principal.actor)
@@ -720,7 +721,7 @@ async def declare_result(workspace_id: int, result_id: str, body: dict[str, Any]
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
     def _declare(session: Session) -> None:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         row = _result_row(session, ws, result_id)
         try:
             core.declare(session, ws, row, str(body.get("as") or ""), actor=principal.actor)
@@ -977,7 +978,7 @@ async def list_deployments(workspace_id: int, live: bool = False,
 @router.post("/workspaces/{workspace_id}/deployments", status_code=202,
              summary="Agent: launch a config and keep it up")
 async def create_deployment(workspace_id: int, body: dict[str, Any] = Body(...),
-                            idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                            idempotency_key: IdempotencyKey = None,
                             db: AsyncSession = Depends(get_async_session),
                             principal: Principal = Depends(get_principal)):
     cards = body.get("cards")
@@ -986,7 +987,7 @@ async def create_deployment(workspace_id: int, body: dict[str, Any] = Body(...),
                        [{"path": "/cards", "message": "expected an integer"}])
 
     def _add(session: Session) -> int:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         if idempotency_key:
             again = session.scalars(select(Job).where(
                 Job.workspace_id == ws.id, Job.mode == JobMode.DEPLOY.value,
@@ -1038,8 +1039,7 @@ async def release_deployment(workspace_id: int, deployment_id: str,
              status_code=202, summary="Agent: benchmark a kept deployment")
 async def benchmark_deployment(workspace_id: int, deployment_id: str,
                                body: dict[str, Any] | None = Body(None),
-                               idempotency_key: str | None = Header(None,
-                                                                    alias="Idempotency-Key"),
+                               idempotency_key: IdempotencyKey = None,
                                db: AsyncSession = Depends(get_async_session),
                                principal: Principal = Depends(get_principal)):
     body = body or {}
@@ -1050,7 +1050,7 @@ async def benchmark_deployment(workspace_id: int, deployment_id: str,
                        [{"path": "/final", "message": "declare the result instead"}])
 
     def _add(session: Session) -> int:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         row = _deployment(session, ws, deployment_id)
         if idempotency_key:
             again = session.scalars(select(Job).where(
@@ -1246,7 +1246,7 @@ async def list_messages(workspace_id: int, open: bool = False, after: str | None
 
 @router.post("/workspaces/{workspace_id}/messages", status_code=201, summary="Add a message")
 async def post_message(workspace_id: int, body: dict[str, Any] = Body(...),
-                       idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                       idempotency_key: IdempotencyKey = None,
                        db: AsyncSession = Depends(get_async_session),
                        principal: Principal = Depends(get_principal)):
     def _post(session: Session) -> int:
@@ -1255,8 +1255,6 @@ async def post_message(workspace_id: int, body: dict[str, Any] = Body(...),
         ws = _visible(session, workspace_id, principal, for_update=True)
         author = "agent" if principal.is_agent else principal.actor
         if idempotency_key:
-            if len(idempotency_key) > 128:
-                raise ApiError(422, "invalid", "Idempotency-Key exceeds 128 characters")
             again = session.scalars(select(WorkspaceMessage).where(
                 WorkspaceMessage.workspace_id == ws.id, WorkspaceMessage.author == author,
                 WorkspaceMessage.to == ("user" if principal.is_agent else "agent"),

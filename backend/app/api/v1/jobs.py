@@ -11,13 +11,13 @@ from __future__ import annotations
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError
+from app.api.v1 import ApiError, IdempotencyKey
 from app.control.orchestrator import jobs as job_book
 from app.core.auth import Principal, get_principal, job_stop_denial
 from app.db.base import get_async_session
@@ -32,6 +32,7 @@ from app.db.models import (
     Result,
     Run,
     RunStatus,
+    User,
     Workspace,
 )
 from app.evaluation.benchmark_pin import reference
@@ -263,7 +264,7 @@ def _locked(slug: str) -> dict:
 @router.post("", status_code=202, summary="A one-off measurement outside any workspace")
 async def create_job(
     body: dict[str, Any] = Body(...),
-    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    idempotency_key: IdempotencyKey = None,
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
@@ -302,6 +303,13 @@ async def create_job(
     pin = await anyio.to_thread.run_sync(_locked, slug)
 
     def _create(session: Session) -> int:
+        # Another request can commit while we check the remote benchmark.
+        # Lock only for the local lookup and write, never during LLMBench I/O.
+        if idempotency_key:
+            session.scalar(select(User.id).where(User.id == principal.user.id).with_for_update())
+            existing = _again(session)
+            if existing is not None:
+                return existing.id
         config = _config_ref(session, body["config"])
         pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(session, body)
         try:

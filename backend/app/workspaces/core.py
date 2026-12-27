@@ -1579,7 +1579,11 @@ def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
         row.declared_at = now()
         _event(session, ws, "declared", result=row.id, declared="best", actor=actor)
         return
-    if row.final_check_status == "running":
+    # The client may have lost its response even after the check finished.
+    # A failed check, or a new choice after a different final, can be retried.
+    if row.final_check_status == "running" or (
+        row.declared == "final" and row.final_check_status == "passed"
+    ):
         return
     job = add_job(session, ws, session.get(ConfigRecord, row.config_id), actor=actor, final=True,
                   annotations={"final_check": f"result {row.id}"})

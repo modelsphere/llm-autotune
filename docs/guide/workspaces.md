@@ -57,6 +57,17 @@ time. The agent must request any interrupted final check again. In a managed
 Arena workspace, the tournament controls the lifecycle and disables human
 steering.
 
+## Retry a measurement request
+
+When writing an agent, send a distinct `Idempotency-Key` of up to 128 characters
+for each new measurement or deployment. If the response is lost, repeat the same
+request with the same key and credentials to retrieve the original job. Use a
+fresh key for an intentional repeat, even with an identical configuration.
+
+If the response to a final declaration was lost, read the result first. A repeat
+for the same running check or the current verified final returns that check.
+Declaring a failed result again starts a fresh check and consumes budget.
+
 ## Read the outcome
 
 **Results** separates search statistics from the final check. An agent must
