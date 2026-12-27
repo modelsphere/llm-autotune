@@ -20,6 +20,7 @@ from typing import Any
 import anyio
 from app.plugin_api import (
     Baseline,
+    BFCLSweepPlan,
     Campaign,
     Job,
     LLMBenchClient,
@@ -52,6 +53,7 @@ from app.plugin_api import (
 )
 from app.plugin_api import preflight as pf
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,6 +78,7 @@ from autotune_hub.schemas import (
     BaselineSubmissionCreate,
     BaselineSubmissionDetailOut,
     BaselineSubmissionOut,
+    HubEntryInput,
 )
 
 router = APIRouter(prefix="/baseline-hub", tags=["baseline hub"])
@@ -742,6 +745,22 @@ async def resubmit(
     return await resubmit_entry(submission_id, body, principal, session)
 
 
+def _sweep_plan(
+    body: BaselineResubmit | HubEntryInput, old: BaselineSubmission | None,
+) -> BFCLSweepPlan | None:
+    """Both preflight and submission resolve an omitted scan from the original entry."""
+    if "bfcl_sweep" in body.model_fields_set or not old or not old.bfcl_sweep:
+        return body.bfcl_sweep
+    try:
+        return BFCLSweepPlan.model_validate(
+            {k: v for k, v in old.bfcl_sweep.items() if k in BFCLSweepPlan.model_fields}
+        )
+    except ValidationError:
+        raise HTTPException(
+            409, "Cannot reuse the BFCL plan. Set bfcl_sweep or pass null for fixed concurrency."
+        ) from None
+
+
 async def resubmit_entry(
     submission_id: int,
     body: BaselineResubmit,
@@ -813,16 +832,12 @@ async def resubmit_entry(
         fixed = {f: getattr(track, f) for f in fixed}
         benchmark_slug = track.benchmark_slug
         target = track.ranking_metric or target
-    scan = dict(old.bfcl_sweep or {})
-    if "bfcl_sweep" in body.model_fields_set or scan:
+    scan = {}
+    if "bfcl_sweep" in body.model_fields_set or old.bfcl_sweep:
         from autotune_hub.api.tracks import bfcl_sweep_snapshot
-        from autotune_hub.schemas import BFCLSweepPlan
-        if old.track_id is None:
+        if track is None:
             raise HTTPException(422, "BFCL scans require a standalone BFCL track")
-        track = await session.get(BaselineTrack, old.track_id)
-        plan = body.bfcl_sweep if "bfcl_sweep" in body.model_fields_set else BFCLSweepPlan(
-            **{k: scan[k] for k in ("mode", "min", "max", "points")})
-        scan = await bfcl_sweep_snapshot(plan, track, session)
+        scan = await bfcl_sweep_snapshot(_sweep_plan(body, old), track, session)
 
     pin = _track_entry_pin(track, scan) if track else await _standalone_pin(benchmark_slug)
     await _require_benchmark_can_report(benchmark_slug, target)

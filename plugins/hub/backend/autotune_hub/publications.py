@@ -3,11 +3,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.plugin_api import Target, TargetRevision, bind_track_target, direction
+from app.plugin_api import Target, TargetRevision, WorkspaceRefused, bind_track_target, direction
 from sqlalchemy import insert, inspect, select, update
 from sqlalchemy.orm import attributes
 
-from autotune_hub.models import BaselineTrack, TrackAddress, TrackPublication, TrackRevision
+from autotune_hub.models import (
+    BaselineTrack,
+    BaselineTrackStatus,
+    TrackAddress,
+    TrackPublication,
+    TrackRevision,
+)
 from autotune_hub.revisions import (
     classify_track_diff,
     content,
@@ -28,13 +34,18 @@ def find_track(session, slug: str, *, lock=False):
 
 
 def track_binding(session, slug: str) -> dict | None:
-    track = find_track(session, slug)
+    # This hook admits new jobs and workspaces. Existing work reads its frozen revision.
+    track = find_track(session, slug, lock=True)
     if track is None:
         return None
+    if track.status == BaselineTrackStatus.RETIRED.value:
+        raise WorkspaceRefused(
+            "This track is retired. Choose an open track.",
+            [{"path": "/target", "message": "track retired"}],
+            code="state_conflict", status=409,
+        )
     pin = track.publication
     if not pin or not pin.target_id:
-        from app.plugin_api import WorkspaceRefused
-
         raise WorkspaceRefused("track has no published target")
     contract = published_contract(session, track.id, pin.revision_id)
     reference = None

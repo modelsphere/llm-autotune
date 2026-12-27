@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from app.plugin_api import (
+    ApiError,
     BFCLSweepPlan,
     check_launch_files,
     coerce_gpu_type,
@@ -676,6 +677,44 @@ class WeightsCheckIn(BaseModel):
     model_path: str = Field(min_length=1, max_length=255)
     gpu_type: str = Field(min_length=1)
     image: str = Field(default="", max_length=255)
+
+
+class HubEntryInput(BaseModel):
+    """The config-based v1 entry and preflight share one submission contract."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    config: str | int | dict[str, Any] | None = None
+    from_entry: dict[str, Any] | None = Field(default=None, alias="from")
+    expected_track_revision: str | None = Field(default=None, min_length=1, max_length=32)
+    note: str | None = None
+    annotations: dict[str, Any] | None = None
+    bfcl_sweep: BFCLSweepPlan | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _unsupported(cls, raw):
+        if isinstance(raw, dict):
+            for key in ("bfcl_concurrency_grid", "concurrency_grid", "extra_params", "machine"):
+                if key in raw:
+                    hint = ("the Hub chooses the machine from the track's available nodes"
+                            if key == "machine" else "use bfcl_sweep with min, max and points")
+                    raise ApiError(422, "not_supported", hint,
+                                   [{"path": f"/{key}", "message": hint}])
+        return raw
+
+    @field_validator("config")
+    @classmethod
+    def _config_ref(cls, value):
+        if isinstance(value, dict) and set(value) - {"id", "config_hash"}:
+            raise ValueError("name a config by id or config_hash")
+        return value
+
+    @field_validator("from_entry")
+    @classmethod
+    def _previous(cls, value):
+        if value is not None and (set(value) != {"entry"} or not str(value["entry"]).isdigit()):
+            raise ValueError("from names an entry by id")
+        return value
 
 
 class TrackEntryPreflight(BaseModel):

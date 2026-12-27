@@ -2400,6 +2400,28 @@ async def test_scan_plan_is_frozen_forwarded_and_preserved_when_resubmitting(sta
         assert not (await session.execute(select(Run))).scalars().all()  # no point fan-out
 
 
+async def test_bfcl_scan_budget_uses_the_frozen_protocol_without_reloading_it(monkeypatch):
+    from app.plugin_api import BFCLSweepPlan
+    from fastapi import HTTPException
+
+    def unexpected(*args):
+        pytest.fail("a saved benchmark must not be read from a template or LLMBench")
+
+    monkeypatch.setattr(tracks_api, "saved_templates", unexpected)
+    monkeypatch.setattr(tracks_api, "BenchmarkBinder", unexpected)
+    track = BaselineTrack(template="bfcl-v4-tool-use-v1", benchmark_config_hash="abc12345")
+    plan = BFCLSweepPlan(min=1, max=2, points=2)
+    module = {"module_name": "bfcl_v4", "params": {"max_seconds": 86400}}
+    track.benchmark_snapshot = {"modules": [module]}
+    with pytest.raises(HTTPException, match="47 hours") as exc:
+        await tracks_api.bfcl_sweep_snapshot(plan, track, None)
+    assert exc.value.status_code == 422
+    module["params"]["max_total_seconds"] = 47 * 3600
+    track.benchmark_snapshot = {"modules": [module]}
+    snapshot = await tracks_api.bfcl_sweep_snapshot(plan, track, None)
+    assert snapshot["resolved_concurrencies"] == [1, 2]
+
+
 async def test_scan_rejects_impossible_ranges_and_combined_workloads(stack):
     http, _, _ = stack
     await _open_track(http, template="sweep-bfcl-v1")

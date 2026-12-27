@@ -8,7 +8,7 @@ from app.plugin_api import Cluster, ConfigRecord, create_job
 from sqlalchemy import select
 
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission
-from tests.test_baseline_tracks_api import IMAGE, _open_track, stack  # noqa: F401
+from tests.test_baseline_tracks_api import IMAGE, _open_track, managed_bfcl, stack  # noqa: F401
 from tests.test_entry_recipes import BASE, _variant
 
 V1 = "/api/v1/hub/tracks"
@@ -299,6 +299,82 @@ async def test_a_new_version_comes_from_an_entry(stack):  # noqa: F811
     assert bad.status_code == 422 and bad.json()["error"]["problems"][0]["path"] == "/from"
 
 
+async def test_v1_freezes_and_replays_bfcl_sweeps(stack, managed_bfcl):  # noqa: F811
+    http, factory, user = stack
+    await _open_track(http, template="bfcl-v4-tool-use-v1", ranking_metric="bfcl_v4.total_tpm")
+    config = await _known_config(http)
+    path = f"{V1}/qwen-a100/entries"
+    grid = {"mode": "linear", "min": 1, "max": 8, "points": 5}
+
+    async def submit(body, expected, key):
+        headers = {**user, "Idempotency-Key": key}
+        made = await http.post(path, json=body, headers=headers)
+        assert made.status_code == 202, made.text
+        item = made.json()
+        ident = item["id"]
+        sweep = item["bfcl_sweep"]
+        assert sweep.get("resolved_concurrencies") == expected
+        if expected is None:
+            assert sweep == {}
+        read = await http.get(f"{path}/{ident}", headers=user)
+        assert read.json()["bfcl_sweep"] == sweep
+        again = await http.post(path, json=body, headers=headers)
+        assert again.json()["id"] == ident and again.json()["bfcl_sweep"] == sweep
+        async with factory() as session:
+            sub = await session.get(BaselineSubmission, int(ident))
+            assert sub.benchmark_pin.get("bfcl_concurrency_grid") == expected
+            assert sub.benchmark_pin["evaluation"]["objective"]["metric"] == "bfcl_v4.total_tpm"
+        return ident
+
+    levels = [1, 3, 5, 6, 8]
+    original = await submit({"config": config, "bfcl_sweep": grid}, levels, "new")
+    conflict = await http.post(
+        path, json={"config": config, "bfcl_sweep": None},
+        headers={**user, "Idempotency-Key": "new"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["problems"][0]["path"] == "/bfcl_sweep"
+    evolve = {"from": {"entry": original}}
+    await submit(evolve, levels, "inherit")
+    changed = {"bfcl_sweep": {**grid, "max": 12}}
+    await submit({**evolve, **changed, "config": config}, [1, 4, 7, 9, 12], "change")
+    await submit({**evolve, "bfcl_sweep": None}, None, "clear")
+    await submit({"config": config, "bfcl_sweep": None}, None, "fixed")
+    assert (await http.post("/api/baseline-hub/tracks/qwen-a100/retire")).is_success
+    assert await submit({"config": config, "bfcl_sweep": grid}, levels, "new") == original
+
+
+async def test_v1_rejects_invalid_or_unsupported_sweep_inputs_before_queueing(stack):  # noqa: F811
+    http, factory, user = stack
+    await _open_track(http, template="sweep-bfcl-v1")
+    config = await _known_config(http)
+    path = f"{V1}/qwen-a100/entries"
+    grid = {"min": 1, "max": 8, "points": 5}
+    async with factory() as session:
+        original = await session.scalar(select(BaselineSubmission.id))
+    for fields, problem in [
+        ({"bfcl_sweep": {**grid, "points": True}}, "/bfcl_sweep/points"),
+        ({"bfcl_sweep": {**grid, "max": 2}}, "/bfcl_sweep"),
+        ({"bfcl_sweep": {**grid, "step": 1}}, "/bfcl_sweep/step"),
+        ({"bfcl_concurrency_grid": [1, 8]}, "/bfcl_concurrency_grid"),
+        ({"concurrency_grid": [1, 8]}, "/concurrency_grid"),
+        ({"extra_params": {"bfcl_concurrency_grid": [1, 8]}}, "/extra_params"),
+    ]:
+        for ref in ({"config": config}, {"from": {"entry": original}}):
+            for endpoint in (path, path + "/check"):
+                response = await http.post(endpoint, json={**ref, **fields}, headers=user)
+                assert response.status_code == 422, response.text
+                assert response.json()["error"]["problems"][0]["path"] == problem
+                if "bfcl_sweep" not in fields:
+                    assert "bfcl_sweep" in response.json()["error"]["message"]
+    for endpoint in (path, path + "/check"):
+        invalid = await http.post(endpoint, json={"config": config, "bfcl_sweep": grid},
+                                  headers=user)
+        assert invalid.status_code == 422 and "standalone BFCL" in invalid.text
+    async with factory() as session:
+        assert (await session.scalars(select(BaselineSubmission.id))).all() == [original]
+
+
 async def test_an_entry_is_checked_without_submitting(stack, monkeypatch):  # noqa: F811
     from app.plugin_api import preflight as pf
 
@@ -316,11 +392,20 @@ async def test_an_entry_is_checked_without_submitting(stack, monkeypatch):  # no
         "key": "benchmark", "label": "Benchmark", "status": "pass", "detail": "ok",
         "hint": "", "group": ""})
     monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
-    http, _, _ = stack
+    http, factory, _ = stack
     await _open_track(http)
     config_id = await _known_config(http)
-    for body in ({"config": config_id}, {}):
-        checked = await http.post(f"{V1}/qwen-a100/entries/check", json=body)
+    check = f"{V1}/qwen-a100/entries/check"
+    # A previous entry can carry a scan from before a change of benchmark.
+    async with factory() as session:
+        entry = await session.scalar(select(BaselineSubmission))
+        entry.bfcl_sweep = {"mode": "linear", "min": 1, "max": 8, "points": 5}
+        previous = {"from": {"entry": entry.id}}
+        await session.commit()
+    refused = await http.post(check, json=previous)
+    assert refused.status_code == 422 and "standalone BFCL" in refused.text
+    for body in ({"config": config_id}, {}, None, {**previous, "bfcl_sweep": None}):
+        checked = await http.post(check, json=body)
         assert checked.status_code == 200, checked.text
         out = checked.json()
         assert out["event"] == "done" and out["steps"][0]["key"] == "entry"

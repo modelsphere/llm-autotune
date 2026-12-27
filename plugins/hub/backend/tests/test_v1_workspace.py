@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 
-from app.plugin_api import ConfigRecord
+from app.plugin_api import ConfigRecord, LLMBenchClient
 
 from autotune_hub.api import tuning_agent_link
 from autotune_hub.models import BaselineTrack
@@ -20,6 +20,7 @@ from tests.test_baseline_tracks_api import (
     IMAGE,
     _measurement,
     _open_track,
+    managed_bfcl,  # noqa: F401
     stack,  # noqa: F401
 )
 
@@ -98,6 +99,48 @@ async def test_the_draft_is_a_body_the_workspace_api_takes(stack):  # noqa: F811
     refused = await http.post("/api/v1/workspaces", json=payload)
     assert refused.status_code == 409, refused.text
     assert refused.json()["error"]["problems"][0]["path"] == "/target/track_revision"
+
+
+async def test_retirement_refuses_only_new_bindings(stack, managed_bfcl, monkeypatch):  # noqa: F811
+    http, factory, user = stack
+    await _open_track(http, template="bfcl-v4-tool-use-v1", ranking_metric="bfcl_v4.total_tpm")
+    track = (await http.get("/api/v1/hub/tracks/qwen-a100", headers=user)).json()
+    target = track["target"]
+    bench = target["benchmark"]
+    monkeypatch.setattr(LLMBenchClient, "get_benchmark", lambda self, slug: {
+        "id": bench["benchmark_id"], "slug": slug, "config_hash": bench["benchmark_hash"],
+        "is_locked": True, "measurement_only": True, "sealed_digest": bench["benchmark_digest"],
+    })
+    agent = {"kind": "test", "version": "1", "hosting": "external", "contract": "1"}
+    assert (await http.post("/api/v1/agents", json=agent)).status_code == 201
+    config = str(await _config(factory))
+    ref = {"id": target["id"], "revision": target["revision"]}
+    workspace = {
+        "target": {"track": "qwen-a100", "track_revision": track["current_revision_id"]},
+        "agent": {"kind": "test", "version": "1"}, "search": {"start": {"config": config}},
+        "grant": {"pool_id": 1, "hours": 1},
+    }
+    job = {"config": config, "target": ref, "benchmark": bench["id"], "pool_id": 1,
+           "model_path": target["model_path"]}
+    old = []
+    for path, body in (("/api/v1/workspaces", workspace), ("/api/v1/jobs", job)):
+        headers = {**user, "Idempotency-Key": f"before-{path.rsplit('/', 1)[1]}"}
+        made = await http.post(path, json=body, headers=headers)
+        assert made.is_success, made.text
+        old.append((path, body, headers, made.json()["id"]))
+
+    lifecycle = "/api/baseline-hub/tracks/qwen-a100"
+    assert (await http.post(lifecycle + "/retire")).is_success
+    for path, body, headers, ident in old:
+        assert (await http.get(f"{path}/{ident}", headers=user)).is_success
+        again = await http.post(path, json=body, headers=headers)
+        assert again.is_success and again.json()["id"] == ident
+        refused = await http.post(path, json=body, headers=user)
+        assert refused.status_code == 409, refused.text
+    by_id = await http.post("/api/v1/workspaces", json={**workspace, "target": ref}, headers=user)
+    assert by_id.status_code == 409 and "retired" in by_id.text
+    assert (await http.post(lifecycle + "/reopen")).is_success
+    assert (await http.post("/api/v1/jobs", json=job, headers=user)).status_code == 202
 
 
 async def test_a_track_with_no_reference_says_what_to_name(stack):  # noqa: F811

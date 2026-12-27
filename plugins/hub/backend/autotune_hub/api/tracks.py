@@ -23,6 +23,7 @@ import yaml
 from app.plugin_api import (
     GPU_TYPES,
     MODEL_MOUNT,
+    BenchmarkSpec,
     Campaign,
     Candidate,
     ConfigRecord,
@@ -55,6 +56,7 @@ from app.plugin_api import (
 )
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -757,15 +759,28 @@ async def bfcl_sweep_snapshot(plan, track: BaselineTrack, session: AsyncSession)
         return {}
     if not track.benchmark_config_hash:
         raise HTTPException(409, "BFCL scan requires a recorded benchmark version")
-    if track.template:
+    # Validate the published measurement protocol, even if its template has
+    # since changed. Only pre-snapshot tracks need the legacy fallback.
+    modules = track.benchmark_snapshot.get("modules") or []
+    if not modules and track.template:
         texts = await saved_templates(session)
-        names = [m["module_name"] for m in load_template(track.template, texts)["modules"]]
-    else:
-        modules = await anyio.to_thread.run_sync(
-            lambda: BenchmarkBinder().modules(track.benchmark_slug))
-        names = [m["module_name"] for m in modules]
-    if names != ["bfcl_v4"]:
+        modules = load_template(track.template, texts)["modules"]
+    if not modules:
+        try:
+            held = await anyio.to_thread.run_sync(BenchmarkBinder().get, track.benchmark_slug)
+        except BindingError as exc:
+            raise HTTPException(502, "Cannot verify the BFCL benchmark") from exc
+        if not held or held.get("config_hash") != track.benchmark_config_hash:
+            raise HTTPException(409, "BFCL scan requires the track's recorded benchmark version")
+        modules = held.get("modules") or []
+    if [m.get("module_name") for m in modules] != ["bfcl_v4"]:
         raise HTTPException(422, "Concurrency scans require a standalone BFCL track")
+    params = modules[0].get("params") or modules[0].get("params_json") or {}
+    limits = {k: params[k] for k in ("max_seconds", "max_total_seconds") if k in params}
+    try:
+        BenchmarkSpec(kind="bfcl", bfcl={"concurrency_grid": plan.resolved(), **limits})
+    except ValidationError:
+        raise HTTPException(422, "Check the BFCL scan budget (47 hours max)") from None
     return {**plan.snapshot(), "benchmark_config_hash": track.benchmark_config_hash}
 
 
@@ -2430,7 +2445,9 @@ async def preflight_entry(
             await _require_track_machine(session, track)
             if has_entry:
                 raw.setdefault("name", "preflight")
-                entry = await _read_entry(session, track, TrackEntryCreate.model_validate(raw))
+                draft = TrackEntryCreate.model_validate(raw)
+                await bfcl_sweep_snapshot(draft.bfcl_sweep, track, session)
+                entry = await _read_entry(session, track, draft)
                 image, per_node, nodes_wanted = entry.image, entry.per_node, entry.nodes
                 recipe_dict = entry.recipe.recipe.model_dump() if entry.recipe else {}
                 detail = (f"{entry.engine}, {entry.image}, {per_node} card(s)"

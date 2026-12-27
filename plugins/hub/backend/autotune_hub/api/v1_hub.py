@@ -51,6 +51,7 @@ from autotune_hub.schemas import (
     BaselineTrackCreate,
     BaselineTrackOut,
     BaselineTrackUpdate,
+    HubEntryInput,
     NodeWeights,
     ParamsRollout,
     ParamsRolloutOut,
@@ -152,6 +153,7 @@ def _entry(
         "name": sub.name,
         "config": {"id": str(sub.config_id) if sub.config_id else None,
                    "config_hash": sub.config_hash or ""},
+        "bfcl_sweep": dict(sub.bfcl_sweep or {}),
         "job": str(sub.job_id) if sub.job_id else None,
         "job_status": job_status,
         "status": _ENTRY_STATUS.get(sub.status, sub.status),
@@ -338,26 +340,20 @@ async def _config(session: AsyncSession, ref: Any) -> ConfigRecord:
              summary="Submit a config; the Hub measures it with a job on the full benchmark")
 async def submit_entry(
     slug: str,
-    body: dict[str, Any] = Body(...),
+    body: HubEntryInput,
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
     session: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
     """Set expected_track_revision to the current_revision_id shown while drafting.
     A mismatch returns 409 for a new entry. A previously accepted Idempotency-Key
-    returns its original entry, even after a revision change."""
-    if not body.get("config") and body.get("from") is None:
+    returns its original entry, even after a revision change. On a standalone
+    BFCL track, pass bfcl_sweep to scan. On a new version omit it to inherit
+    the plan or pass null to restore fixed concurrency."""
+    if not body.config and body.from_entry is None:
         raise ApiError(422, "invalid", "an entry names its config, or the entry it is a new "
                        "version of (`from`)", [{"path": "/config", "message": "required"}])
-    if body.get("machine"):
-        raise ApiError(422, "not_supported",
-                       "the Hub chooses the machine: one of the track's card type that holds "
-                       "the weights", [{"path": "/machine", "message": "not taken yet"}])
-    annotations = body.get("annotations") or {}
-    if not isinstance(annotations, dict):
-        raise ApiError(422, "invalid", "annotations is an object",
-                       [{"path": "/annotations", "message": "expected an object"}])
-    expected = body.get("expected_track_revision")
+    expected = body.expected_track_revision
     # Serialize the replay lookup with publication and creation. A replay has
     # already been measured or queued on its original revision.
     track = await _track_or_404(session, slug, lock=expected is not None or bool(idempotency_key))
@@ -368,22 +364,29 @@ async def submit_entry(
             BaselineSubmission.source["idempotency_key"].as_string() == idempotency_key,
         ).order_by(BaselineSubmission.id).limit(1))
         if sub is not None:
+            if "bfcl_sweep" in body.model_fields_set:
+                grid = body.bfcl_sweep.resolved() if body.bfcl_sweep else None
+                if grid != (sub.bfcl_sweep or {}).get("resolved_concurrencies"):
+                    raise ApiError(
+                        409, "state_conflict", "use a new Idempotency-Key for a different grid",
+                        [{"path": "/bfcl_sweep", "message": "different concurrency grid"}],
+                    )
             return _entry(sub, slug, (await _latest(session, [sub])).get(sub.id))
     submissions_api._require_track_revision(track, expected)
-    note = str(body.get("note") or "")
-    if body.get("from") is not None:
-        return await _new_version(session, principal, slug, body, note, annotations,
-                                  idempotency_key)
-    config = await _config(session, body["config"])
+    if body.from_entry is not None:
+        return await _new_version(session, principal, slug, body, idempotency_key)
+    config = await _config(session, body.config)
+    note = body.note or ""
     entry = TrackEntryCreate(
         name=(note[:128] or f"config {config.id}"),
         notes=note,
+        bfcl_sweep=body.bfcl_sweep,
         recipe_text=json.dumps(config.recipe or {}),
         recipe_source=f"config {config.id}",
         files=dict(config.files or {}),
     )
     source = {"kind": "config", "config_id": config.id, "config_hash": config.config_hash,
-              "annotations": annotations}
+              "annotations": body.annotations or {}}
     if idempotency_key:
         source["idempotency_key"] = idempotency_key
     out = await enter_track(slug, entry, principal, session, source=source)
@@ -407,21 +410,19 @@ def _require_owner(sub: BaselineSubmission, principal: Principal) -> None:
                    f"entry {sub.id} was submitted by {sub.created_by_name or 'someone else'}")
 
 
-async def _new_version(session, principal, slug, body, note, annotations, idempotency_key):
+async def _new_version(session, principal, slug, body: HubEntryInput, idempotency_key):
     """`from: {"entry": id}`: the next version of that entry, its config
     measured again, or `config` in its place. The old version and its
     measurement stay as they were."""
-    ref = body["from"]
-    if not isinstance(ref, dict) or not str(ref.get("entry") or "").isdigit():
-        raise ApiError(422, "invalid", "from names an entry: {\"entry\": \"<id>\"}",
-                       [{"path": "/from", "message": "expected {\"entry\": id}"}])
-    old = await _entry_or_404(session, slug, str(ref["entry"]))
+    old = await _entry_or_404(session, slug, str(body.from_entry["entry"]))
     _require_owner(old, principal)
     overrides: dict[str, Any] = {}
-    if note:
-        overrides["notes"] = note
-    if body.get("config"):
-        config = await _config(session, body["config"])
+    if body.note:
+        overrides["notes"] = body.note
+    if "bfcl_sweep" in body.model_fields_set:
+        overrides["bfcl_sweep"] = body.bfcl_sweep
+    if body.config:
+        config = await _config(session, body.config)
         if dict(config.files or {}) != dict(old.files or {}):
             raise ApiError(
                 422, "not_supported",
@@ -429,7 +430,7 @@ async def _new_version(session, principal, slug, body, note, annotations, idempo
                 "other files as an entry of its own",
                 [{"path": "/config", "message": "its files differ from the entry's"}])
         overrides["recipe_text"] = json.dumps(config.recipe or {})
-    source = {"kind": "version", "from_entry": old.id, "annotations": annotations}
+    source = {"kind": "version", "from_entry": old.id, "annotations": body.annotations or {}}
     if idempotency_key:
         source["idempotency_key"] = idempotency_key
     out = await submissions_api.resubmit_entry(
@@ -443,7 +444,7 @@ async def _new_version(session, principal, slug, body, note, annotations, idempo
              summary="Every check an entry meets on its way to a measurement, without submitting")
 async def check_entry(
     slug: str,
-    body: dict[str, Any] = Body(default={}),
+    body: HubEntryInput = Body(default_factory=HubEntryInput),
     stream: bool = False,
     session: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
@@ -452,16 +453,17 @@ async def check_entry(
     id}}` checks an entry's config again; no body checks the track itself,
     with its first verified image. `stream=true` answers as it goes, one JSON
     object per line, as the old preflight does."""
+    track = await _track_or_404(session, slug)
+    submissions_api._require_track_revision(track, body.expected_track_revision)
+    old = None
+    if body.from_entry is not None:
+        old = await _entry_or_404(session, slug, str(body.from_entry["entry"]))
+    await tracks_api.bfcl_sweep_snapshot(submissions_api._sweep_plan(body, old), track, session)
     raw: dict[str, Any] = {}
     config = None
-    if body.get("config"):
-        config = await _config(session, body["config"])
-    elif body.get("from") is not None:
-        ref = body["from"]
-        if not isinstance(ref, dict) or not str(ref.get("entry") or "").isdigit():
-            raise ApiError(422, "invalid", "from names an entry",
-                           [{"path": "/from", "message": "expected {\"entry\": id}"}])
-        old = await _entry_or_404(session, slug, str(ref["entry"]))
+    if body.config:
+        config = await _config(session, body.config)
+    elif old is not None:
         if not old.config_id:
             raise ApiError(409, "state_conflict",
                            f"entry {old.id} has no config record; check a config instead")
