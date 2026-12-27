@@ -124,7 +124,8 @@ def _ticks(sup, n):
         sup.tick()
 
 
-async def _workspace(http, configs, *, card_type="H100", images=(), objective=METRIC, **search):
+async def _workspace(http, configs, *, card_type="H100", images=(), objective=METRIC,
+                     max_candidates=None, **search):
     r = await http.post("/agents", json={"kind": "minimal", "version": "0.1",
                                          "contract": "1", "hosting": "external"})
     assert r.status_code == 201, r.text
@@ -141,7 +142,8 @@ async def _workspace(http, configs, *, card_type="H100", images=(), objective=ME
     r = await http.post("/workspaces", json={
         "name": "thin", "target": {"id": target["id"]},
         "search": {"start": {"config": configs[0]}, **search},
-        "grant": {"pool":"test","nodes":["node-1"],"cards_per_node":4, "hours": 2},
+        "grant": {"pool": "test", "nodes": ["node-1"], "cards_per_node": 4, "hours": 2,
+                  **({"max_candidates": max_candidates} if max_candidates is not None else {})},
         "agent": {"kind": "minimal", "params": {"configs": configs[1:]}}})
     assert r.status_code == 201, r.text
     return r.json()
@@ -232,6 +234,81 @@ async def test_summary_never_compares_means_across_datasets_or_benchmarks(stack,
     report = (await http.get(report_path)).text
     assert "No configuration qualified" in report
     assert "Nothing was measured" not in report
+
+
+@pytest.mark.parametrize("value", [-1, True, 2.5, "3"])
+async def test_candidate_limit_requires_a_nonnegative_integer(stack, value):
+    _, _, factory, _ = stack
+    with factory() as db, pytest.raises(core.WorkspaceRefused) as denied:
+        core._grant({"pool": "test", "hours": 1, "max_candidates": value}, db)
+    assert denied.value.problems[0]["path"] == "/grant/max_candidates"
+
+
+async def _capped(stack, limit):
+    http, sup, _, configs = stack
+    ws = await _workspace(http, configs, max_candidates=limit)
+    assert ws["grant"]["max_candidates"] == limit
+    assert ws["grant"]["used"]["candidates"] == 0
+    root = "/workspaces/" + ws["id"]
+    assert (await http.post(root + "/confirm")).json()["status"] == "waiting"
+    _ticks(sup, 1)
+    token = (await http.post(root + "/agent/token")).json()["token"]
+    return root, {"Authorization": f"Bearer {token}"}
+
+
+async def test_zero_candidates_allows_the_start_and_its_independent_final(stack):
+    http, sup, _, configs = stack
+    root, agent = await _capped(stack, 0)
+    denied = await http.post(root + "/jobs", json={"config": configs[1]}, headers=agent)
+    assert denied.status_code == 409
+    job = await http.post(root + "/jobs", json={"config": configs[0]}, headers=agent)
+    assert job.status_code == 202, job.text
+    _ticks(sup, 10)
+    results = (await http.get(root + "/results", headers=agent)).json()["items"]
+    assert len(results) == 1
+    declared = await http.post(root + f"/results/{results[0]['id']}/declare",
+                               json={"as": "final"}, headers=agent)
+    assert declared.status_code == 200, declared.text
+    assert declared.json()["final_check"]["job"] != job.json()["id"]
+    _ticks(sup, 10)
+    final = (await http.get(root + "/results", headers=agent)).json()["items"][0]
+    assert final["final_check"]["status"] == "passed"
+    assert (await http.get(root)).json()["grant"]["used"]["candidates"] == 0
+
+
+@pytest.mark.parametrize("mode", ["jobs", "deployments"])
+async def test_one_candidate_budget_shared_by_jobs_and_deployments(stack, mode):
+    http, _, factory, configs = stack
+    root, agent = await _capped(stack, 1)
+    same = {"from": configs[1], "changes": {}}
+    preview = root + "/configs/check"
+    body = {"config": configs[1]}
+    assert (await http.post(preview, json=body, headers=agent)).json()["ok"]
+    assert (await http.get(root)).json()["grant"]["used"]["candidates"] == 0
+    headers = {**agent, "Idempotency-Key": "a"}
+    made = await http.post(root + "/" + mode, json=body, headers=headers)
+    assert made.status_code == 202, made.text
+    again = await http.post(root + "/" + mode, json=body, headers=headers)
+    assert again.json()["id"] == made.json()["id"]
+    cancelled = await http.post("/jobs/" + made.json()["id"] + "/cancel")
+    assert cancelled.status_code == 202, cancelled.text
+    assert cancelled.json()["attempts"] == 0
+    assert (await http.get(root, headers=agent)).json()["grant"]["used"]["candidates"] == 1
+    check = await http.post(preview, json={"config": configs[2]}, headers=agent)
+    assert check.json()["ok"] is False
+    assert check.json()["problems"][0]["path"] == "/grant/max_candidates"
+    allowed = await http.post(preview, json={"config": same}, headers=agent)
+    assert allowed.json()["ok"], allowed.text
+    for endpoint in ("jobs", "deployments"):
+        denied = await http.post(root + "/" + endpoint, json={"config": configs[2]}, headers=agent)
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["error"]["code"] == "grant_exceeded"
+    with factory() as db:
+        assert len(db.scalars(select(Job)).all()) == 1
+    for config in (same, configs[0]):
+        r = await http.post(root + "/jobs", json={"config": config}, headers=agent)
+        assert r.status_code == 202, r.text
+    assert (await http.get(root)).json()["grant"]["used"]["candidates"] == 1
 
 
 async def test_the_main_flow_end_to_end(stack, monkeypatch):

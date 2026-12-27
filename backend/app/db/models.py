@@ -2146,7 +2146,7 @@ class Workspace(Base):
     track_revision_id: Mapped[str | None] = mapped_column(String(32))
     # {start: config id, bases, levers, stop, notes, datasets, submit}
     search: Mapped[dict] = mapped_column(JsonCol, default=dict)
-    # {cards: [{machine, count}], hours, llm: {tokens}, max_deployments}
+    # Placement, hours, llm budget, concurrent deployments and optional max_candidates.
     grant: Mapped[dict] = mapped_column(JsonCol, default=dict)
     # {kind, version, params, contract, hosting, capabilities}
     agent: Mapped[dict] = mapped_column(JsonCol, default=dict)

@@ -301,6 +301,12 @@ def _grant(raw: Any, session: Session | None = None) -> dict[str, Any]:
     if not isinstance(hours, (int, float)) or hours <= 0:
         raise WorkspaceRefused("the grant needs hours",
                                [{"path": "/grant/hours", "message": "expected a positive number"}])
+    limit = raw.get("max_candidates")
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise WorkspaceRefused(
+            "max_candidates is a nonnegative whole number",
+            [{"path": "/grant/max_candidates", "message": "expected an integer >= 0"}],
+        )
     llm = raw.get("llm") or {}
     llm_out: dict[str, Any] = {}
     if llm.get("tokens") is not None:
@@ -359,6 +365,7 @@ def _grant(raw: Any, session: Session | None = None) -> dict[str, Any]:
         "hours": float(hours),
         "llm": llm_out,
         "max_deployments": _max_deployments(raw.get("max_deployments")),
+        **({"max_candidates": limit} if limit is not None else {}),
     }
 
 
@@ -1051,6 +1058,41 @@ def _lever(ws: Workspace, name: str) -> bool:
     return bool(((ws.search or {}).get("levers") or {}).get(name, {}).get("allowed"))
 
 
+def _candidate_ids(session: Session, ws: Workspace) -> set[int]:
+    """Count a config once on acceptance, across retries, deployments and datasets."""
+    start = (ws.search or {}).get("start")
+    if not str(start or "").isdigit():  # Setup has no resolved start yet.
+        return set()
+    return set(session.scalars(select(Job.config_id).where(
+        Job.workspace_id == ws.id, Job.final.is_(False), Job.config_id != int(start),
+    ).distinct()))
+
+
+def check_candidate_limit(session: Session, ws: Workspace, config: ConfigRecord) -> None:
+    """Read-only in preflight. Admission holds the workspace lock through job creation."""
+    limit = (ws.grant or {}).get("max_candidates")
+    if limit is None:
+        return
+    candidate = config.id
+    if candidate is None:
+        # A preview of an inline edit may resolve to an already measured config.
+        from app.control.recipe import Recipe
+        from app.ledger import configs as ledger
+
+        _, existing = ledger.identify(session, Recipe.model_validate(config.recipe), config.files)
+        candidate = existing.id if existing is not None else None
+    if candidate == int(ws.search["start"]):
+        return
+    used = _candidate_ids(session, ws)
+    if candidate not in used and len(used) >= limit:
+        raise WorkspaceRefused(
+            f"the workspace has used {len(used)}/{limit} new configs. Reuse a previous "
+            "config or declare a qualified result for final verification",
+            [{"path": "/grant/max_candidates", "message": "no new configurations remaining"}],
+            code="grant_exceeded", status=409,
+        )
+
+
 def one_pod(config: ConfigRecord) -> None:
     """v1 launches a workspace's config as one pod on one of its machines: a
     multi-node or disaggregated one would wait for cards no machine has."""
@@ -1112,7 +1154,7 @@ def add_job(session: Session, ws: Workspace, config: ConfigRecord, *, actor: str
                                code="state_conflict", status=409)
     from app.workspaces import preflight
 
-    preflight.validate(session, ws, config)
+    preflight.validate(session, ws, config, final=final)
     allocation = session.get(Allocation, ws.allocation_id)
     doc = target_document(session, ws)
     left = max(1, int(((as_utc(ws.deadline) or now()) - now()).total_seconds() // 60))
@@ -1789,6 +1831,8 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
             **dict(ws.grant or {}),
             "deadline": ws.deadline.isoformat() if ws.deadline else None,
             "used": {
+                **({"candidates": len(_candidate_ids(session, ws))}
+                   if (ws.grant or {}).get("max_candidates") is not None else {}),
                 "llm_tokens": total_llm_tokens(ws),
                 "llm_input_tokens": int(ws.llm_input_tokens or 0),
                 "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),

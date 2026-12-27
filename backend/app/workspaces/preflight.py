@@ -135,12 +135,14 @@ def _managed_config(session: Session, ws: Workspace, config: ConfigRecord) -> No
                                 code="lever_not_allowed")
 
 
-def validate(session: Session, ws: Workspace, config: ConfigRecord) -> dict:
+def validate(session: Session, ws: Workspace, config: ConfigRecord, *, final: bool = False) -> dict:
     try:
         if managed_evaluation(ws):
             _managed_config(session, ws, config)
         core.one_pod(config)
         core.check_levers(session, ws, config)
+        if not final:
+            core.check_candidate_limit(session, ws, config)
     except (TypeError, AttributeError, KeyError) as exc:
         raise core.WorkspaceRefused("malformed recipe values") from exc
     hw = engines.hardware(session, ws)
