@@ -26,8 +26,15 @@ A job can have several **runs** if the system retries an interrupted attempt.
    agent, arrange to run it yourself and connect it with a workspace token.
 4. Review the request. If you edit the JSON directly, the form locks and only
    the JSON is submitted. Rebuilding from the form discards manual edits.
-5. Create the workspace and choose **Confirm & Start**. If a question blocks
-   startup, open **Messages**, reply to it, then confirm again.
+5. Create the workspace. **Confirm & Start** queues the GPU request. To
+   review a plan first, choose **Request a plan** if the agent offers it.
+   Planning can spend model tokens. It does not reserve GPUs. For an external
+   agent, connect it as described below.
+6. If you requested a plan, answer any blocking questions in **Messages**.
+   Review the search datasets and tuning controls. You can edit the plan
+   before **Confirm & Start**. Auto-refresh keeps your local edits. They are
+   sent only when you confirm, so copy them before leaving or reloading the page.
+   If the agent submits a different plan, review the latest one before starting.
 
 If the track changed during setup, reload it and review the new revision,
 start config and eligible nodes before creating the workspace. Use **Refresh**

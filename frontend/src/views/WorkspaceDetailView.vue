@@ -10,6 +10,10 @@ import { useAuthStore } from '../stores/auth'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
+import {
+  briefRevision, planIssue, supportsBrief, updatePlan,
+  type PlanEdit, type WorkspaceBrief,
+} from '../utils/workspaceBrief'
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
 import {
@@ -248,12 +252,61 @@ async function loadEvents(signal: AbortSignal) {
   if (batch.length && !signal.aborted) events.value = batch.concat(events.value)
 }
 
+const offersPlan = computed(() => supportsBrief(workspace.value))
+const planPath = `/v1/workspaces/${encodeURIComponent(workspaceId)}/brief`
+const brief = shallowRef<WorkspaceBrief | null>(null)
+const planEdit = ref<PlanEdit>()
+const planError = ref('')
+const planIssueKey = computed(() => planIssue(brief.value, planEdit.value))
+const planRequested = computed(() => offersPlan.value &&
+  ['drafting', 'waiting_for_user'].includes(workspace.value?.brief?.status))
+const cannotConfirm = computed(() => checkingStart.value || (offersPlan.value &&
+  (!!planIssueKey.value || (planRequested.value && (!brief.value || !!planError.value)))))
+
+async function loadPlan(signal: AbortSignal) {
+  if (!planRequested.value) {
+    brief.value = null
+    planError.value = ''
+    return
+  }
+  try {
+    const { data } = await api.get<WorkspaceBrief>(planPath, { signal })
+    if (signal.aborted) return
+    brief.value = data
+    planError.value = ''
+  } catch (err) {
+    // A failed plan read must not block opening Messages to answer a question.
+    if (!signal.aborted) planError.value = apiErrorText(err, t('common.loadFailed'))
+  }
+}
+
+async function startPlan() {
+  if (!offersPlan.value || planRequested.value || acting.value || loading.value) return
+  acting.value = true
+  planError.value = ''
+  try {
+    const { data } = await api.post<WorkspaceBrief>(planPath)
+    brief.value = data
+    workspace.value = { ...workspace.value, brief: { status: data.status } }
+  } catch (err) {
+    // The start is idempotent. Reconcile a lost reply before offering a retry.
+    const reason = apiErrorText(err, t('workspaces.planRequestFailed'))
+    await refreshCurrentTab()
+    if (!planRequested.value && offersPlan.value) planError.value = reason
+  } finally {
+    acting.value = false
+  }
+}
+
 async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
-  if (acting.value || (action === 'confirm' && checkingStart.value)) return
+  if (acting.value || (action === 'confirm' && cannotConfirm.value)) return
+  const reviewed = brief.value && briefRevision(brief.value)
+  const confirmPrompt = brief.value?.status === 'drafting' ? 'confirmWhileDrafting'
+    : brief.value?.status === 'waiting_for_user' ? 'confirmWithPlan' : 'confirmPrompt'
   if (action === 'confirm' || action === 'pause' || action === 'stop') {
     const promptKey =
       action === 'confirm'
-        ? t('workspaces.confirmPrompt')
+        ? t('workspaces.' + confirmPrompt)
         : action === 'stop'
           ? t('workspaces.stopPrompt')
           : t('workspaces.pausePrompt')
@@ -274,7 +327,17 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
   acting.value = true
   if (action === 'confirm') confirmError.value = ''
   try {
-    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/${action}`)
+    if (action === 'confirm' && offersPlan.value) {
+      // The agent may have submitted its plan while the confirmation dialog was open.
+      await refreshCurrentTab()
+      if (error.value || cannotConfirm.value || workspace.value?.status !== 'ready') return
+      if (reviewed !== (brief.value && briefRevision(brief.value))) {
+        confirmError.value = t('workspaces.planRefresh')
+        return
+      }
+    }
+    const body = action === 'confirm' && planEdit.value ? { plan: planEdit.value.plan } : undefined
+    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/${action}`, body)
     ElMessage.success(t('workspaces.actionDone'))
     await refreshCurrentTab()
   } catch (err: any) {
@@ -312,6 +375,8 @@ async function refreshCurrentTab() {
     checkingStart.value = false
     if (data.status !== 'ready') confirmError.value = ''
     error.value = ''
+    if (planRequested.value || brief.value || planError.value) await loadPlan(signal)
+    if (signal.aborted) return
     if (tab.value === 'artifacts') await loadArtifacts(signal)
     else if (tab.value === 'jobs') await loadJobs(signal)
     else if (tab.value === 'messages') await loadMessages(signal)
@@ -419,7 +484,7 @@ onBeforeUnmount(() => currentRead?.abort())
           type="primary"
           size="small"
           :loading="acting"
-          :disabled="checkingStart"
+          :disabled="cannotConfirm"
           @click="lifecycleAction('confirm')"
         >
           {{ t('workspaces.confirm') }}
@@ -484,6 +549,47 @@ onBeforeUnmount(() => currentRead?.abort())
       show-icon
       class="mb"
     />
+    <section v-if="offersPlan" class="brief mb" :aria-label="t('workspaces.planTitle')">
+      <div class="brief-heading">
+        <strong>{{ t('workspaces.planTitle') }}</strong>
+        <template v-if="!planRequested">
+          <span class="muted">{{ t('workspaces.planOptional') }}</span>
+          <el-button size="small" :disabled="acting || loading || checkingStart" @click="startPlan">
+            {{ t('workspaces.requestPlan') }}
+          </el-button>
+        </template>
+        <span v-else-if="brief?.status === 'drafting'" class="muted" role="status">
+          {{ t('workspaces.planDrafting') }}
+        </span>
+      </div>
+      <el-alert v-if="planError" type="error" :title="planError" show-icon :closable="false">
+        <el-button link :disabled="loading || acting" @click="refreshCurrentTab">
+          {{ t('workspaces.refresh') }}
+        </el-button>
+      </el-alert>
+      <template v-if="brief?.status === 'waiting_for_user'">
+        <span>{{ t('workspaces.planReview') }}</span>
+        <el-input type="textarea" :autosize="{ minRows: 3, maxRows: 10 }"
+          :aria-label="t('workspaces.planTitle')" :disabled="acting || checkingStart"
+          :model-value="planEdit?.plan ?? brief.plan" :readonly="planIssueKey === 'planChanged'"
+          @update:model-value="(value: string) => { if (brief) planEdit = updatePlan(brief, value) }" />
+        <div>{{ t('workspaces.planDatasets') }} · {{ brief.search_datasets.join(', ') }}</div>
+        <details v-if="Object.keys(brief.levers).length">
+          <summary>{{ t('workspaces.planLevers') }}</summary>
+          <pre>{{ JSON.stringify(brief.levers, null, 2) }}</pre>
+        </details>
+      </template>
+      <el-alert v-if="planIssueKey" :title="t('workspaces.' + planIssueKey)" type="warning"
+        :closable="false" show-icon />
+      <div v-if="planEdit || brief?.questions.length" class="brief-heading">
+        <el-button v-if="brief?.questions.length" link type="primary" @click="tab = 'messages'">
+          {{ t('workspaces.planOpenMessages', { count: brief.questions.length }) }}
+        </el-button>
+        <el-button v-if="planEdit" link :disabled="acting" @click="planEdit = undefined">
+          {{ t('workspaces.resetPlan') }}
+        </el-button>
+      </div>
+    </section>
     <div v-if="workspace" class="run-info">
       <span v-if="workspace.status === 'running' && workspace.agent?.doing && !workspace.agent.stalled">
         {{ workspace.agent.doing }}
@@ -673,6 +779,19 @@ onBeforeUnmount(() => currentRead?.abort())
 </template>
 
 <style scoped>
+.brief {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 12px 16px;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 6px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.brief-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.brief-heading .el-button { margin-left: 0; }
+.brief pre { white-space: pre-wrap; margin: 4px 0; }
 .page {
   padding: 16px 24px;
 }
@@ -757,5 +876,13 @@ summary { cursor: pointer; }
   display: flex;
   gap: 8px;
   margin-bottom: 12px;
+}
+@media (max-width: 600px) {
+  .page { padding: 8px 0; }
+  .msg-form { flex-wrap: wrap; align-items: center; }
+  .msg-form .el-input { min-width: 100%; order: 1; }
+  .msg-form .el-button { margin-left: auto; }
+  .right .el-button { margin-left: 0; }
+  .brief .el-button { white-space: normal; height: auto; text-align: left; }
 }
 </style>
