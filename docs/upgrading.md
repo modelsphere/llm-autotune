@@ -14,6 +14,13 @@ job returns HTTP 409. Check the original job before submitting more work.
 Downgrading past 059 removes the recorded account identifiers. Re-upgrading
 leaves those jobs under administrator control.
 
+Hand-off receipts and unpublished previews are visible to the evidence
+owner and administrators. For a workspace, send its verified final result
+as `evidence.workspace`. A tournament requires Arena approval. Direct
+`evidence.job` submissions are for standalone measurements owned by the
+caller. An administrator can handle historical jobs without a recorded
+account. Public Hub entries and benchmark history remain readable.
+
 ## One-time migration for legacy resources and Hub tracks
 
 **Plan a maintenance window** if the AutoTune database still has `machines`
