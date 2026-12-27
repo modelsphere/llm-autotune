@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkspaceResults from '../components/WorkspaceResults.vue'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
+import { workspaceUsage } from '../utils/workspace'
 
 interface ArtifactMeta {
   name: string
@@ -46,6 +47,7 @@ const loading = ref(false)
 const acting = ref(false)
 const workspace = ref<Record<string, any> | null>(null)
 const error = ref('')
+const usage = computed(() => workspaceUsage(workspace.value))
 
 // Artifacts
 const artifacts = ref<ArtifactMeta[]>([])
@@ -332,9 +334,6 @@ onBeforeUnmount(() => {
         <el-tag v-if="workspace?.grant?.used?.gpu_hours" size="small" effect="plain">
           {{ Number(workspace.grant.used.gpu_hours).toFixed(2) }} GPU-h
         </el-tag>
-        <el-tag v-if="workspace?.grant?.used?.llm_cost_usd" size="small" effect="plain">
-          ${{ Number(workspace.grant.used.llm_cost_usd).toFixed(4) }}
-        </el-tag>
       </div>
       <div class="right">
         <el-button
@@ -394,13 +393,24 @@ onBeforeUnmount(() => {
       class="mb"
     />
 
+    <el-alert
+      v-if="usage.notice"
+      :title="t('workspaces.' + usage.notice)"
+      :type="usage.notice === 'missingUsage' ? 'error' : 'warning'"
+      :closable="false"
+      show-icon
+      class="mb"
+    />
     <div v-if="workspace" class="run-info">
-      <span v-if="workspace.agent?.doing">{{ workspace.agent.doing }}</span>
+      <span v-if="workspace.status === 'running' && workspace.agent?.doing && !workspace.agent.stalled">
+        {{ workspace.agent.doing }}
+      </span>
       <span v-if="workspace.queue">{{ t('workspaces.queue') }} {{ workspace.queue.position || '—' }} · {{ workspace.queue.reason }}</span>
       <span v-if="workspace.grant?.nodes_count">
         {{ workspace.grant.nodes_count }} × {{ workspace.grant.cards_per_node }} GPU · {{ workspace.grant.hours }} h
       </span>
-      <span v-if="workspace.grant?.llm?.tokens">{{ workspace.grant.used?.llm_tokens ?? 0 }} / {{ workspace.grant.llm.tokens }} tokens</span>
+      <el-tag v-if="usage.tokens" effect="plain">{{ t('workspaces.llmTokens') }} · {{ usage.tokens }}</el-tag>
+      <el-tag v-if="usage.cost" effect="plain">{{ t('workspaces.llmCost') }} · {{ usage.cost }}</el-tag>
       <details v-if="Object.keys(workspace.agent?.params || {}).length">
         <summary>{{ t('workspaces.agentParams') }}</summary>
         <pre class="inline-pre">{{ JSON.stringify(workspace.agent.params, null, 2) }}</pre>

@@ -86,3 +86,43 @@ export function handoffKey(workspace: string, result: string, target: TrackTarge
   const key = 'ws-' + workspace + '-result-' + result + '-track-' + (target.track_id ?? target.track)
   return prior?.status === 'failed' ? key + '-retry-' + prior.id : key
 }
+
+interface WorkspaceGrant {
+  llm?: { tokens?: number; cost_usd?: number }
+  used?: { llm_tokens?: number; llm_cost_usd?: number }
+}
+
+const usd = new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', maximumFractionDigits: 8,
+})
+const count = new Intl.NumberFormat('en-US')
+
+function usageText(used: number | undefined, limit: number | undefined, format: Intl.NumberFormat) {
+  const measured = used == null ? '—' : format.format(used)
+  if (limit != null) return measured + ' / ' + format.format(limit)
+  return used != null && used > 0 ? measured : ''
+}
+
+export function workspaceUsage(ws: {
+  status?: string; outcome?: string; grant?: WorkspaceGrant
+} | null) {
+  const { llm, used } = ws?.grant ?? {}
+  const tokens = usageText(used?.llm_tokens, llm?.tokens, count)
+  const cost = usageText(used?.llm_cost_usd, llm?.cost_usd, usd)
+  let notice = ''
+  // Only the server's outcome establishes why a workspace stopped. The
+  // returned cost may be rounded, so don't infer a cause from it alone.
+  if (ws?.status === 'stopped') {
+    if (ws.outcome === 'missing_llm_usage') notice = 'missingUsage'
+    if (ws.outcome === 'budget') {
+      if (llm?.tokens != null && used?.llm_tokens != null && used.llm_tokens >= llm.tokens) {
+        notice = 'tokenBudgetReached'
+      } else if (llm?.cost_usd != null && (llm.tokens == null || used?.llm_tokens != null)) {
+        notice = 'costBudgetReached'
+      } else {
+        notice = 'budgetReached'
+      }
+    }
+  }
+  return { tokens, cost, notice }
+}
