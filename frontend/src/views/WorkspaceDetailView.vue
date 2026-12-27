@@ -11,7 +11,7 @@ import { api } from '../api/client'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import {
-  briefRevision, planIssue, supportsBrief, updatePlan,
+  briefRevision, planIssue, planLimit, supportsBrief, updatePlan,
   type PlanEdit, type WorkspaceBrief,
 } from '../utils/workspaceBrief'
 import { usePoll } from '../utils/poll'
@@ -257,6 +257,7 @@ const planPath = `/v1/workspaces/${encodeURIComponent(workspaceId)}/brief`
 const brief = shallowRef<WorkspaceBrief | null>(null)
 const planEdit = ref<PlanEdit>()
 const planError = ref('')
+const planLimitKey = computed(() => planLimit(brief.value))
 const planIssueKey = computed(() => planIssue(brief.value, planEdit.value))
 const planRequested = computed(() => offersPlan.value &&
   ['drafting', 'waiting_for_user'].includes(workspace.value?.brief?.status))
@@ -301,7 +302,8 @@ async function startPlan() {
 async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') {
   if (acting.value || (action === 'confirm' && cannotConfirm.value)) return
   const reviewed = brief.value && briefRevision(brief.value)
-  const confirmPrompt = brief.value?.status === 'drafting' ? 'confirmWhileDrafting'
+  const confirmPrompt = planLimitKey.value ? 'confirmWithoutPlan'
+    : brief.value?.status === 'drafting' ? 'confirmWhileDrafting'
     : brief.value?.status === 'waiting_for_user' ? 'confirmWithPlan' : 'confirmPrompt'
   if (action === 'confirm' || action === 'pause' || action === 'stop') {
     const promptKey =
@@ -558,8 +560,18 @@ onBeforeUnmount(() => currentRead?.abort())
             {{ t('workspaces.requestPlan') }}
           </el-button>
         </template>
-        <span v-else-if="brief?.status === 'drafting'" class="muted" role="status">
+        <span v-else-if="brief?.status === 'drafting' && !planLimitKey && planIssueKey !== 'planBudget'"
+          class="muted" role="status">
           {{ t('workspaces.planDrafting') }}
+        </span>
+      </div>
+      <el-alert v-if="planLimitKey" type="warning" :title="t('workspaces.' + planLimitKey)"
+        show-icon :closable="false" />
+      <div v-else-if="brief?.status === 'drafting' && brief.inference?.status === 'available'"
+        class="muted">
+        {{ t('workspaces.planUsage', { used: brief.inference.tokens_used, limit: brief.inference.token_limit }) }}
+        <span v-if="brief.inference.expires_at" :title="exactTime(brief.inference.expires_at)">
+          · {{ t('workspaces.planUntil', { time: absoluteTime(brief.inference.expires_at) }) }}
         </span>
       </div>
       <el-alert v-if="planError" type="error" :title="planError" show-icon :closable="false">

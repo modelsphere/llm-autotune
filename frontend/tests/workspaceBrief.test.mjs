@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { briefRevision, planIssue, supportsBrief, updatePlan } from '../src/utils/workspaceBrief.ts'
+import { briefRevision, planIssue, planLimit, supportsBrief, updatePlan } from '../src/utils/workspaceBrief.ts'
 
 const ready = { status: 'ready', agent: { capabilities: ['brief'] } }
 const submitted = {
@@ -37,4 +37,24 @@ test('blocking questions need an answer even during drafting', () => {
     assert.equal(planIssue({ ...brief, questions: [{ id: '7' }] }), undefined)
     assert.equal(planIssue(brief), undefined)
   }
+})
+
+test('a planning limit allows a direct start, exhausting the whole budget prevents it', () => {
+  const draft = { ...submitted, status: 'drafting', plan: '' }
+  const make = (status, tokens_used = 10) => ({ ...draft, inference: { status, tokens_used } })
+  assert.equal(planLimit(null), undefined)
+  assert.equal(planLimit(draft), undefined)
+  assert.equal(planLimit(make('available')), undefined)
+  assert.equal(briefRevision(make('available')), briefRevision(make('available', 12)))
+  for (const [status, key] of Object.entries({
+    expired: 'planExpired', unauthorized: 'planUnauthorized', token_limit: 'planLimit',
+  })) {
+    const stalled = make(status)
+    assert.equal(planLimit(stalled), key)
+    assert.notEqual(briefRevision(stalled), briefRevision(draft))
+    assert.equal(planIssue(stalled), undefined)
+    assert.equal(planIssue({ ...stalled, questions: [{ blocking: true }] }), 'planQuestions')
+    assert.equal(planLimit({ ...stalled, ...submitted }), undefined)
+  }
+  assert.equal(planIssue(make('budget_exhausted')), 'planBudget')
 })
