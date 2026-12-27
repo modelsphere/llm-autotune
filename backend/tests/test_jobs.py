@@ -540,6 +540,37 @@ def test_a_job_reads_its_measurements_by_module():
     assert not m["partial"]
 
 
+def test_job_keeps_namespaced_readings_with_their_module_instance():
+    from app.evaluation.point_values import reading_values
+
+    # LLMBench BFCL reports first generated token and first answer separately.
+    bfcl, _ = reading_values("bfcl_v4", {}, [
+        {"id": "ttft", "stat": "p99", "value": 100},
+        {"id": "bfcl.answer_ttft", "stat": "p99", "value": 400},
+        {"id": "bfcl.http_attempt_success_rate", "value": 0.5},
+        {"id": "total_token_rate", "value": 60},
+    ])
+    second = {"bfcl_v4#2.ttft_p99_ms": 700, "bfcl_v4#2.total_tpm": 120}
+    guide, _ = reading_values("perf_guidellm_sweep", {}, [
+        {"id": "guidellm.tpot", "stat": "p99", "value": 15},
+    ])
+    guide["perf_guidellm_sweep.c8.output_tps_mean"] = 900
+    data = {**bfcl, **second, **guide}
+    job = Job(id=5, method="llmbench")
+    result = Result(id=6, metrics=dict(data))
+    items = route.measurements(job, result, None)
+    assert [item["module"] for item in items] == ["bfcl_v4", "bfcl_v4#2", "perf_guidellm_sweep"]
+    assert [item["raw"] for item in items] == [bfcl, second, guide]
+    assert items[0]["metrics"]["total_tpm"] == 3600
+    assert items[0]["metrics"]["ttft_ms@p99"] == 400  # legacy alias remains first answer
+    assert items[1]["metrics"]["ttft_ms@p99"] == 700
+    assert result.metrics == data
+
+    partial = {"metrics": data, "modules": [{"key": "bfcl_v4", "status": "done"}]}
+    item, = route.measurements(job, None, None, partial=partial)
+    assert item["partial"] and item["raw"] == bfcl
+
+
 class Modules(StubEvaluator):
     def poll(self, external_ref) -> EvalOutcome:
         return EvalOutcome(

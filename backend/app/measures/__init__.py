@@ -40,15 +40,26 @@ __all__ = [
 _SUBMISSION_KEYS = {"score_total"}
 
 
+def _module_field(key: str) -> tuple[str, str | None]:
+    """A legacy instance.field feeds an adapter. An instance/ref identifies
+    the same module, but dots in its metric ID or dimensions belong to the ref."""
+    head, dot, field = key.partition(".")
+    instance, slash, _ = head.partition("/")
+    if slash:
+        return instance, None
+    return (head, field) if dot else ("", None)
+
+
 def _split(metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """A run's flat `<module>.<key>` metrics, grouped by module, in the order
-    the modules first appear."""
+    """Legacy fields by instance in appearance order, including ref-only instances."""
     out: dict[str, dict[str, Any]] = {}
     for key, value in (metrics or {}).items():
-        if key in _SUBMISSION_KEYS or "." not in key:
+        module, field = _module_field(key)
+        if not module or key in _SUBMISSION_KEYS:
             continue
-        module, _, rest = key.partition(".")
-        out.setdefault(module, {})[rest] = value
+        raw = out.setdefault(module, {})
+        if field is not None:
+            raw[field] = value
     return out
 
 
@@ -146,13 +157,15 @@ class Reader:
 
     def scenario_for(self, name: str) -> Scenario | None:
         """The module instance supplying a raw key or measure reference."""
+        module, field = _module_field(name)
+        if module and (field is not None or name in self.metrics):
+            return main_scenario(self.scenarios, module)
         if is_measure_ref(name):
             try:
                 return main_scenario(self.scenarios, parse(name).scenario)
             except RefError:
                 return None
-        module, dot, _ = name.partition(".")
-        return main_scenario(self.scenarios, module) if dot else None
+        return None
 
     def get(self, name: str, default: Any = None) -> Any:
         if name in self.metrics:

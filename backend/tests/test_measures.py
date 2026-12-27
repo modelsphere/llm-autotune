@@ -308,6 +308,27 @@ def test_quality_modules_and_an_unknown_module_keep_their_score():
     assert value("brand_new_module/score", scenarios) == 3.0
 
 
+def test_metric_refs_are_owned_by_instance_and_never_parsed_as_legacy_fields():
+    from app.evaluation.point_values import ref_key
+    from app.measures import Reader
+
+    answer = "bfcl_v4#2/bfcl.answer_ttft@p99"
+    first = "bfcl_v4#2/ttft@p99"
+    task = ref_key({"instance": "opencompass", "id": "accuracy", "dimensions": {"task": "a.b"}})
+    reader = Reader({
+        answer: 400, first: 100, "bfcl_v4#2.ttft_p99_ms": 400,
+        task: 0.71, "opencompass.gpqa_diamond": 0.7,
+        "custom/custom.quality@mean": 0.9,
+    })
+    bfcl, quality, custom = reader.scenarios
+    assert [s.key for s in reader.scenarios] == ["bfcl_v4#2", "opencompass", "custom"]
+    assert reader.scenario_for(answer) is reader.scenario_for(first) is bfcl
+    assert reader.get(answer) == 400 and reader.get(first) == 100
+    assert reader.scenario_for(task) is quality and reader.get(task) == 0.71
+    assert reader.get("opencompass/accuracy[gpqa_diamond]") == 0.7
+    assert reader.scenario_for("custom/custom.quality@mean") is custom
+
+
 def test_the_main_scenario_is_the_first_throughput_one():
     metrics, _ = _replay()
     both = {"functional_acceptance.pass_rate": 1.0, **metrics}

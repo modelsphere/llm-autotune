@@ -82,7 +82,7 @@ def measurements(
     for scenario in measures_of(metrics, reports, cards):
         if done is not None and scenario.key not in done:
             continue
-        prefix = f"{scenario.key}."
+        prefixes = (f"{scenario.key}.", f"{scenario.key}/")
         out.append({
             "id": f"{rid}.{scenario.key}",
             "job": str(job.id),
@@ -92,7 +92,7 @@ def measurements(
             "target_revision": (job.benchmark_pin or {}).get("target_revision"),
             "method": job.method,
             "metrics": {k: v for k, v in scenario.operating.items() if v is not None},
-            "raw": {k: v for k, v in metrics.items() if k.startswith(prefix)},
+            "raw": {k: v for k, v in metrics.items() if k.startswith(prefixes)},
             "at": at,
             "partial": result is None,
         })
