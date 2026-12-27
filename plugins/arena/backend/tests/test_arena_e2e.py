@@ -45,12 +45,21 @@ _counter = itertools.count()
 METRIC = "perf_guidellm_sweep.total_tpm_card_norm"
 
 
+def _sweep_level(ttft):
+    return {
+        "perf_guidellm_sweep.reported_concurrency": 1,
+        "perf_guidellm_sweep.c1.ttft_p50_ms": ttft,
+        "perf_guidellm_sweep.c1.request_output_tps": 40.0,
+    }
+
+
 class _ScoringEvaluator(StubEvaluator):
     def __init__(self):
         super().__init__()
         self.refs: dict[str, float] = {}
         self.expected = {}
         self.next_val: float = 150.0
+        self.ttft = 200.0
 
     def start(self, endpoint_url, served_model_name, context) -> str:
         ref = f"eval-{len(self.refs)}"
@@ -65,7 +74,8 @@ class _ScoringEvaluator(StubEvaluator):
                 METRIC: self.refs[ref],
                 # The smoke check has a different objective from the tournament.
                 "perf_guidellm_sweep.output_tps": 20.0,
-                "perf_guidellm_sweep.ttft_p50_ms": 200.0,
+                "perf_guidellm_sweep.ttft_p50_ms": self.ttft,
+                **_sweep_level(self.ttft),
                 "perf_guidellm_sweep.request_output_tps": 40.0,
                 "opencompass.gpqa": 0.65,
             },
@@ -356,8 +366,13 @@ class FakeHost:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dual", [False, True], ids=["single", "dual"])
-async def test_smoke_check_enrollment_hosted_scoring_and_handoff(stack, monkeypatch, dual):
+@pytest.mark.parametrize(
+    "dual,final_ttft", [(False, 200), (True, 200), (False, 820)],
+    ids=["single", "dual", "final-misses-pinned-slo"],
+)
+async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
+    stack, monkeypatch, dual, final_ttft,
+):
     from app.workspaces import hosting
 
     kube = FakeHost()
@@ -646,7 +661,9 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(stack, monkeypa
         sup.tick()
     res_list = (await c.get(f"/api/v1/workspaces/{ws_id}/results", headers=ws_hdr)).json()["items"]
     tuned_res = next(x for x in res_list if x["config"]["id"] == stack["cfg_tuned"])
+    assert tuned_res["feasible"]
     stack["eval"].next_val = 120.0
+    stack["eval"].ttft = final_ttft
     decl2 = await c.post(
         f"/api/v1/workspaces/{ws_id}/results/{tuned_res['id']}/declare",
         headers=ws_hdr,
@@ -665,6 +682,19 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(stack, monkeypa
         await c.get(f"/api/v1/arena/tournaments/spring-2026/runs/{run_id}", headers=alice)
     ).json()
     assert run_data["status"] == "completed"
+    if final_ttft > 500:
+        # Keep independent evidence for a future rejudge, never promote an SLO miss.
+        assert run_data["raw_objective"] == 120.0
+        assert run_data["feasible"] is False
+        assert run_data["judgement"]["status"] == "unqualified"
+        assert run_data["judgement"]["checked"]["ttft_ms@p50"] == final_ttft
+        assert run_data["hub_handoff_status"] == "skipped"
+        tour = "/api/v1/arena/tournaments/spring-2026"
+        denied = await c.post(f"{tour}/runs/{run_id}/approve-handoff", headers=admin)
+        assert denied.status_code == 409
+        board = (await c.get(f"{tour}/leaderboard", headers=alice)).json()
+        assert board["rows"][0]["rank"] is None
+        return
     assert run_data["feasible"] is True
     assert run_data["raw_objective"] == 120.0
     assert pytest.approx(run_data["normalized_score"], abs=1e-4) == 1.2
@@ -1137,7 +1167,7 @@ async def test_manual_pin_blocks_overwritten_benchmark_and_preserves_running_wor
         monkeypatch.setattr(controller, "workspace_summary", lambda *args: {})
         monkeypatch.setattr(controller, "workspace_final_measurement", lambda *args: {
             "benchmark_hash": old.pinned_benchmark_hash, "value": 150,
-            "metrics": {METRIC: 150.0, "gpqa.accuracy": .98}, "cards": 2,
+            "metrics": {METRIC: 150.0, "gpqa.accuracy": .98, **_sweep_level(200)}, "cards": 2,
             "config_id": stack["cfg_tuned"], "job_id": 801, "result_id": 812,
         })
         controller._reconcile_runs(s)
@@ -1243,7 +1273,10 @@ async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
         track = s.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
         metric = "bfcl_v4.total_tpm"
         initial = s.get(BaselineMeasurement, track.reference["measurement_id"])
+        track.slo = {}  # This BFCL-only track has no latency or rate gate.
+        s.flush()
         base = BaselineMeasurement(
+            source={"measurement_batch": track.measurement_batch},
             submission_id=initial.submission_id, track_id=track.id, served_model_name="qwen",
             benchmark_slug=track.benchmark_slug,
             metrics=points(800, 2000), target_metric=metric, objective_value=2000,

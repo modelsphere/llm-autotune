@@ -33,6 +33,7 @@ from autotune_hub.publications import (
     find_track,
     publication,
     published_contract,
+    revision_redlines,
     revision_reference,
 )
 from autotune_hub.revisions import (
@@ -216,6 +217,7 @@ __all__ = [
     "find_track",
     "publication",
     "published_contract",
+    "revision_redlines",
     "revision_reference",
     "handoff_to_track",
     "latest_measurement_for_submission",

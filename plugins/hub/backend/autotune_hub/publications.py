@@ -213,11 +213,21 @@ def persist_publication(connection, track, *, migration=False, core=True):
     connection.execute(insert(TrackPublication).values(**values))
     attributes.set_committed_value(track, "publication", TrackPublication(**values))
 
-def _redlines(track: BaselineTrack) -> list[dict[str, Any]]:
+
+def revision_redlines(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Mirror the pinned Workspace target, including pre-Revision SLO snapshots."""
+    spec = snapshot.get("evaluation") or {}
+    if snapshot.get("required_instances") or (spec.get("benchmark") or {}).get("measurement_only"):
+        # Managed measurements bind per-instance limits, never a second unscoped gate.
+        return []
+    return _redlines(spec.get("search_gate", snapshot.get("slo")))
+
+
+def _redlines(slo: dict[str, Any] | None) -> list[dict[str, Any]]:
     """The track's gate as redlines, by measure name."""
     from autotune_hub.templates import Gate
 
-    gate = Gate.from_dict(track.slo or {})
+    gate = Gate.from_dict(slo or {})
     out = []
     if gate.ttft_ms:
         out.append({"metric": f"ttft_ms@{gate.ttft_percentile}", "op": "<=",
@@ -256,7 +266,7 @@ def target_document(track: BaselineTrack) -> dict:
             if metric
             else None,
         },
-        "redlines": _redlines(track),
+        "redlines": _redlines(track.slo),
         "metric_rules": track.metric_rules,
         "quality": [
             {"task": task, "floor": floor}

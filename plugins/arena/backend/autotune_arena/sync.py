@@ -31,6 +31,7 @@ from autotune_hub.public import (
     classify_track_diff,
     publication,
     published_contract,
+    revision_redlines,
     revision_reference,
     track_reference_summary,
     track_revision_id,
@@ -154,6 +155,7 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
         snap.get("quality_floors") or {},
         (snap.get("evaluation") or {}).get("metrics"),
         direction=snap.get("direction"),
+        redlines=revision_redlines(snap),
         unit=(snap.get("objective") or {}).get("unit"),
         required_instances=snap.get("required_instances", ()),
     )
