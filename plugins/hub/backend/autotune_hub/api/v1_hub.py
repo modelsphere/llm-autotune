@@ -343,6 +343,9 @@ async def submit_entry(
     session: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
+    """Set expected_track_revision to the current_revision_id shown while drafting.
+    A mismatch returns 409 for a new entry. A previously accepted Idempotency-Key
+    returns its original entry, even after a revision change."""
     if not body.get("config") and body.get("from") is None:
         raise ApiError(422, "invalid", "an entry names its config, or the entry it is a new "
                        "version of (`from`)", [{"path": "/config", "message": "required"}])
@@ -354,14 +357,19 @@ async def submit_entry(
     if not isinstance(annotations, dict):
         raise ApiError(422, "invalid", "annotations is an object",
                        [{"path": "/annotations", "message": "expected an object"}])
-    track = await _track_or_404(session, slug)
+    expected = body.get("expected_track_revision")
+    # Serialize the replay lookup with publication and creation. A replay has
+    # already been measured or queued on its original revision.
+    track = await _track_or_404(session, slug, lock=expected is not None or bool(idempotency_key))
     if idempotency_key:
-        for sub in (await session.execute(select(BaselineSubmission).where(
+        sub = await session.scalar(select(BaselineSubmission).where(
             BaselineSubmission.track_id == track.id,
             BaselineSubmission.created_by_name == principal.actor,
-        ))).scalars():
-            if (sub.source or {}).get("idempotency_key") == idempotency_key:
-                return _entry(sub, slug, (await _latest(session, [sub])).get(sub.id))
+            BaselineSubmission.source["idempotency_key"].as_string() == idempotency_key,
+        ).order_by(BaselineSubmission.id).limit(1))
+        if sub is not None:
+            return _entry(sub, slug, (await _latest(session, [sub])).get(sub.id))
+    submissions_api._require_track_revision(track, expected)
     note = str(body.get("note") or "")
     if body.get("from") is not None:
         return await _new_version(session, principal, slug, body, note, annotations,
@@ -421,15 +429,13 @@ async def _new_version(session, principal, slug, body, note, annotations, idempo
                 "other files as an entry of its own",
                 [{"path": "/config", "message": "its files differ from the entry's"}])
         overrides["recipe_text"] = json.dumps(config.recipe or {})
-    out = await submissions_api.resubmit(old.id, BaselineResubmit(**overrides), principal,
-                                         session)
-    sub = await session.get(BaselineSubmission, out.id)
-    source = {**dict(sub.source or {}), "kind": "version", "from_entry": old.id,
-              "annotations": annotations}
+    source = {"kind": "version", "from_entry": old.id, "annotations": annotations}
     if idempotency_key:
         source["idempotency_key"] = idempotency_key
-    sub.source = source
-    await session.commit()
+    out = await submissions_api.resubmit_entry(
+        old.id, BaselineResubmit(**overrides), principal, session, source=source,
+    )
+    sub = await session.get(BaselineSubmission, out.id)
     return _entry(sub, slug, None)
 
 

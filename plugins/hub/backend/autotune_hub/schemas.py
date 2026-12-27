@@ -84,6 +84,7 @@ class BaselineResubmit(BaseModel):
     given carries over from the submission being evolved."""
 
     name: str | None = Field(default=None, max_length=128)
+    expected_track_revision: str | None = Field(default=None, min_length=1, max_length=32)
     bfcl_sweep: BFCLSweepPlan | None = None
     is_baseline: bool | None = None
     model_path: str | None = None
@@ -734,6 +735,7 @@ class TrackEntryCreate(BaseModel):
     command, as explicit dicts, or both (explicit wins, as everywhere in the
     hub). Everything the track fixes is not accepted here at all."""
 
+    expected_track_revision: str | None = Field(default=None, min_length=1, max_length=32)
     bfcl_sweep: BFCLSweepPlan | None = None
     name: str = Field(min_length=1, max_length=128)
     # This is the track's out-of-the-box config: what the others are compared

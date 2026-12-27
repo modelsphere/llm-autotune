@@ -723,6 +723,18 @@ async def resubmit(
     """Evolve a baseline: clone with overrides as the next version. The old
     submission and its measurement stay exactly as they were — versions are
     how a baseline changes, rows are never edited."""
+    return await resubmit_entry(submission_id, body, principal, session)
+
+
+async def resubmit_entry(
+    submission_id: int,
+    body: BaselineResubmit,
+    principal: Principal,
+    session: AsyncSession,
+    *,
+    source: dict[str, Any] | None = None,
+):
+    """Persist the v1 idempotency key and the new version in the same transaction."""
     old = await session.get(BaselineSubmission, submission_id)
     if old is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
@@ -800,6 +812,7 @@ async def resubmit(
 
     pin = track.entry_pin(scan) if track else await _standalone_pin(benchmark_slug)
     sub = BaselineSubmission(
+        source=dict(source or {}),
         name=pick(body.name, old.name),
         bfcl_sweep=scan,
         benchmark_pin=pin,
@@ -915,15 +928,35 @@ async def _require_track_machine(session: AsyncSession, track: BaselineTrack) ->
         )
 
 
+def _require_track_revision(track: BaselineTrack | None, expected: str | None) -> None:
+    """Call after locking the track, before resolving its submission settings."""
+    if expected is None:
+        return
+    if not isinstance(expected, str) or not 1 <= len(expected) <= 32:
+        raise HTTPException(422, "expected_track_revision must be a non-empty revision ID")
+    if track is None or track.current_revision_id != expected:
+        raise HTTPException(409, {
+            "code": "track_revision_changed",
+            "message": "Track revision changed. Reload the track before submitting.",
+        })
+
+
 async def _track_for_resubmit(
     session: AsyncSession, old: BaselineSubmission, body: BaselineResubmit
 ) -> BaselineTrack | None:
     """A version of a track entry stays inside the track: the fixed fields
     cannot be overridden, the image must be verified, and a retired track
     takes no new versions. A free-form submission carries no track."""
-    if not old.track_id:
+    track = None
+    if old.track_id is not None:
+        lock = body.expected_track_revision is not None
+        track = await session.get(
+            BaselineTrack, old.track_id, populate_existing=lock,
+            with_for_update={"of": BaselineTrack} if lock else None,
+        )
+    _require_track_revision(track, body.expected_track_revision)
+    if old.track_id is None:
         return None
-    track = await session.get(BaselineTrack, old.track_id)
     if track is None or track.status != BaselineTrackStatus.OPEN.value:
         raise HTTPException(
             status.HTTP_409_CONFLICT,

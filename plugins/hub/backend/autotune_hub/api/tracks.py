@@ -67,6 +67,7 @@ from autotune_hub.api.submissions import (
     _out,
     _require_benchmark_can_report,
     _require_track_machine,
+    _require_track_revision,
     _resolved_args,
     _runner_statuses,
     _track_resources,
@@ -188,8 +189,8 @@ def _keep_hash_in_lineage(track: BaselineTrack, new_hash: str) -> None:
     track.benchmark_config_hash = new_hash
 
 
-async def _track_or_404(session: AsyncSession, slug: str) -> BaselineTrack:
-    track = await session.run_sync(lambda db: find_track(db, slug))
+async def _track_or_404(session: AsyncSession, slug: str, *, lock: bool = False) -> BaselineTrack:
+    track = await session.run_sync(lambda db: find_track(db, slug, lock=lock))
     if track is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no track {slug!r}")
     return track
@@ -1928,7 +1929,8 @@ async def enter_track(
 ):
     """An entry, from a person or from the platform: a measured run entered as
     it ran, a TuningAgent result. `source` records where it came from."""
-    track = await _track_or_404(session, slug)
+    track = await _track_or_404(session, slug, lock=body.expected_track_revision is not None)
+    _require_track_revision(track, body.expected_track_revision)
     _require_open(track)
     await _require_track_machine(session, track)
 
