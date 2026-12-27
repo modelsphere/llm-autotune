@@ -660,8 +660,8 @@ async def enroll_agent(
 
     def _enroll(session: Session) -> tuple[int, int]:
         t = h.tournament_or_404(session, slug, write=True)
-        if t.status not in (TournamentStatus.OPEN.value, TournamentStatus.DRAFT.value):
-            raise ApiError(409, "state_conflict", f"tournament is {t.status}; cannot enroll")
+        if t.status != TournamentStatus.OPEN.value:
+            raise ApiError(409, "state_conflict", f"cannot enroll while tournament is {t.status}")
         ag = session.scalars(
             select(AgentKindRow).where(AgentKindRow.kind == kind, AgentKindRow.version == version)
         ).first()

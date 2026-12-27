@@ -886,8 +886,12 @@ async def test_archive_cancels_only_unstarted_work_and_freezes_configuration(sta
     assert (await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "1"))).is_success
     with stack["factory"].begin() as s:
         s.add(ArenaAgentCheck(agent_kind="demo", agent_version="1", status="passed"))
-    assert (await c.post(tour + "/open", headers=admin)).is_success
     entrant = {"agent_kind": "demo", "agent_version": "1"}
+    # A check can be reused across tournaments. It must not bypass the opening date.
+    refused = await c.post(tour + "/enrollments", headers=alice, json=entrant)
+    assert refused.status_code == 409 and "draft" in refused.json()["error"]["message"]
+    assert (await c.get(tour + "/runs", headers=admin)).json()["items"] == []
+    assert (await c.post(tour + "/open", headers=admin)).is_success
     enr = await c.post(tour + "/enrollments", headers=alice, json=entrant)
     assert enr.json()["scheduled_runs"] == 1
     entry = f"{tour}/enrollments/{enr.json()['id']}"
