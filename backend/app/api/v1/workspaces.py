@@ -548,7 +548,7 @@ def _workspace_view(item: dict, principal: Principal) -> dict:
             item.pop(k, None)
         for k in ("pod", "llm"):
             item["agent"].pop(k, None)
-        for k in ("nodes", "pool", "pool_id", "node_ids"):
+        for k in ("nodes", "pool", "pool_id", "node_ids", "candidate_pool_ids", "gang_name"):
             item["grant"].pop(k, None)
     return item
 

@@ -811,6 +811,28 @@ async def _priced_task(env, tokens):
     return wid, token
 
 
+async def test_managed_agent_gets_card_limits_without_placement_identifiers(env):
+    wid, token = await _priced_task(env, 500)
+    with env["factory"].begin() as session:
+        ws = session.get(Workspace, wid)
+        ws.grant = {**ws.grant, "candidate_pool_ids": [1, 2], "gang_name": "private-group",
+                    "cards_per_node": 4, "nodes_count": 2, "gpu_type": "H100"}
+    path = f"/api/v1/workspaces/{wid}"
+    client = env["client"]
+    response = await client.get(path, headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    item = response.json()
+    grant = item["grant"]
+    assert not {"nodes", "pool", "pool_id", "node_ids", "candidate_pool_ids", "gang_name"} & set(
+        grant
+    )
+    assert grant["cards_per_node"] == 4 and grant["nodes_count"] == 2
+    assert grant["gpu_type"] == "H100"
+    assert "allocation" not in item
+    owner_view = (await client.get(path, headers=env["admin"])).json()
+    assert owner_view["grant"]["candidate_pool_ids"] == [1, 2]
+
+
 @pytest.mark.parametrize("fault", [
     "ok", "read-error", "timeout", "bad-body", "missing", "cancel", "send-error",
     "write-error", "connect-error", "cancel-complete", "close-error", "exact", "over",
