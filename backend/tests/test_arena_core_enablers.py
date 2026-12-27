@@ -131,6 +131,7 @@ async def env(monkeypatch, tmp_path):
         yield {
             "client": client,
             "factory": factory,
+            "async_pool": engine.pool,
             "sup": sup,
             "admin": {"Authorization": f"Bearer {admin_tok}"},
             "alice": {"Authorization": f"Bearer {alice_tok}"},
@@ -782,6 +783,158 @@ async def test_cluster_pool_node_containment_live_move_and_pp_gangs(env):
     ws_pp_state = (await c.get(f"/api/v1/workspaces/{ws_pp}", headers=admin)).json()
     assert ws_pp_state["status"] == "running"
     assert list(ws_pp_state["allocation"]["cards"].keys()) == ["pp-n1", "pp-n2"]
+
+
+@pytest.mark.parametrize("disconnect", [
+    "none", "done", "sending", "before-usage", "after-usage", "send-error", "external",
+    "malformed", "read-error", "close-error",
+])
+async def test_managed_stream_disconnect(env, monkeypatch, disconnect, caplog):
+    """Exercise ASGI disconnects directly. ASGITransport buffers the entire response."""
+    from datetime import UTC, datetime, timedelta
+
+    import anyio
+    from starlette.requests import ClientDisconnect
+
+    from app.api.arena_gateway import app as gateway
+    from app.workspaces import core
+
+    endpoint = await env["client"].post("/api/llm-endpoints", headers=env["admin"], json={
+        "name": "arena", "base_url": "https://example.test/v1", "model": "approved",
+        "api_key": "private-upstream", "input_price_per_1m": 2.5, "cached_input_price_per_1m": 0.25,
+        "output_price_per_1m": 10.0,
+    })
+    assert endpoint.is_success, endpoint.text
+    with env["factory"]() as s:
+        ws = Workspace(
+            status="running", owner_id=2, owner="alice", isolated=True, hands_off=True,
+            deadline=datetime.now(UTC) + timedelta(minutes=10),
+            agent={"hosting": "hosted", "llm": {"endpoint": endpoint.json()["id"]}},
+            grant={"llm": {"tokens": 15 if disconnect == "done" else 40}},
+        )
+        s.add(ws)
+        s.flush()
+        wid = ws.id
+        token = core.issue_token(s, ws)
+        s.commit()
+
+    disconnected = anyio.Event()
+    closed = []
+    malformed = b'data: {"usage":{"prompt_tokens":"invalid"}}\n\n'
+    first = b'data: {"choices":[]}\n\n'
+    usage = (b'data: {"usage":{"prompt_tokens":10,"completion_tokens":5,'
+             b'"prompt_tokens_details":{"cached_tokens":4}}}\n\n')
+    done = b'data: [DONE]\n\n'
+
+    class Upstream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield first
+            if disconnect == "malformed":
+                yield malformed
+                yield done
+                return
+            if disconnect == "read-error":
+                raise httpx.ReadError("private-upstream")
+            if disconnect == "before-usage":
+                disconnected.set()
+                await anyio.sleep_forever()
+            yield usage[:13]
+            yield usage[13:]
+            if disconnect == "after-usage":
+                disconnected.set()
+                await anyio.sleep_forever()
+            yield usage
+            yield done
+            if disconnect == "done":
+                await anyio.sleep_forever()
+
+        async def aclose(self):
+            await anyio.sleep(0)
+            closed.append("response")
+            if disconnect == "close-error":
+                raise httpx.CloseError("private-upstream")
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self):
+            await anyio.sleep(0)
+            closed.append("client")
+
+    def handler(request):
+        return httpx.Response(200, headers={
+            "content-type": "text/event-stream; src=private-upstream", "x-upstream": "private",
+        }, stream=Upstream())
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: Transport(handler))
+    monkeypatch.setitem(gateway.dependency_overrides, get_async_session,
+                        app.dependency_overrides[get_async_session])
+    scope = {
+        "type": "http", "method": "POST", "path": "/api/v1/llm-proxy/chat/completions",
+        "asgi": {"version": "3.0", "spec_version": "2.4" if disconnect == "send-error" else "2.3"},
+        "scheme": "https", "query_string": b"", "server": ("gateway.test", 443),
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+    }
+    body = b'{"messages":[],"stream":true}'
+    chunks = []
+
+    async def receive():
+        nonlocal body
+        if body:
+            chunk, body = body, None
+            return {"type": "http.request", "body": chunk}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+            headers = dict(message["headers"])
+            assert b"x-upstream" not in headers
+            assert b"private-upstream" not in headers[b"content-type"]
+            return
+        chunks.append(message["body"])
+        if message["body"] == done:
+            if disconnect == "send-error":
+                raise OSError("peer closed")
+            if disconnect == "external":
+                scope_cancel.cancel()
+                await anyio.sleep_forever()
+            if disconnect in ("sending", "done", "close-error"):
+                disconnected.set()
+                if disconnect != "done":
+                    await anyio.sleep_forever()
+
+    started = datetime.now(UTC)
+    with anyio.fail_after(5), anyio.CancelScope() as scope_cancel:
+        if disconnect == "send-error":
+            with pytest.raises(ClientDisconnect):
+                await gateway(scope, receive, send)
+        elif disconnect == "read-error":
+            with pytest.raises(httpx.ReadError, match="^inference stream interrupted$"):
+                await gateway(scope, receive, send)
+        else:
+            await gateway(scope, receive, send)
+    assert "private-upstream" not in caplog.text
+    assert closed == ["response", "client"]
+    assert env["async_pool"].checkedout() == 0
+    with env["factory"]() as s:
+        ws = s.get(Workspace, wid)
+        expiry = ws.llm_proxy_until.replace(tzinfo=UTC)
+        assert started + timedelta(seconds=1) <= expiry <= datetime.now(UTC) + timedelta(seconds=1)
+        if disconnect in ("before-usage", "malformed", "read-error"):
+            tail = malformed + done if disconnect == "malformed" else b""
+            assert b"".join(chunks) == first + tail
+            assert core.total_llm_tokens(ws) == 0
+            assert (ws.status, ws.stop_reason) == ("stopping", "missing_llm_usage")
+        else:
+            remaining = b"" if disconnect == "after-usage" else usage + done
+            assert b"".join(chunks) == first + usage + remaining
+            counts = (ws.llm_input_tokens, ws.llm_cached_input_tokens, ws.llm_output_tokens)
+            assert counts == (6, 4, 5)
+            assert ws.llm_cost_usd == pytest.approx(0.000066)
+            if disconnect == "done":
+                assert (ws.status, ws.stop_reason) == ("stopping", "budget")
+            else:
+                assert ws.status == "running"
 
 
 @pytest.mark.asyncio

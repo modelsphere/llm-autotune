@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -185,10 +187,10 @@ class SseUsageTracker:
         if not payload or payload == "[DONE]":
             return
         try:
-            obj = json.loads(payload)
-        except ValueError:
+            usage = _extract_usage_dict(json.loads(payload))
+        except (ValueError, TypeError, OverflowError):
+            # Malformed counters are not valid usage. Never log the upstream frame.
             return
-        usage = _extract_usage_dict(obj)
         if usage is None:
             return
         # Streaming events may emit input usage in an earlier frame (`message_start`)
@@ -290,11 +292,27 @@ async def _inference_slot(db: AsyncSession = Depends(get_async_session)):
     finally:
         if held:
             wid, until, retry = held
-            await db.rollback()
-            await db.execute(update(Workspace).where(
-                Workspace.id == wid, Workspace.llm_proxy_until == until,
-            ).values(llm_proxy_until=retry).execution_options(synchronize_session=False))
-            await db.commit()
+            with anyio.CancelScope(shield=True):
+                await db.rollback()
+                await db.execute(update(Workspace).where(
+                    Workspace.id == wid, Workspace.llm_proxy_until == until,
+                ).values(llm_proxy_until=retry).execution_options(synchronize_session=False))
+                await db.commit()
+
+
+async def _proxy_resources():
+    """Settle the stream and close HTTP resources before releasing the slot and DB.
+
+    A disconnect cancels Starlette's streaming task, possibly while the generator
+    is suspended at yield. Its finally block may run after the DB session closes.
+    Request-scoped cleanup instead runs once, after the streaming task has exited.
+    """
+    resources = AsyncExitStack()
+    try:
+        yield resources
+    finally:
+        with anyio.CancelScope(shield=True):
+            await resources.aclose()
 
 
 def _safe_content(value: Any) -> bool:
@@ -356,6 +374,7 @@ async def proxy_llm(
     request: Request,
     db: AsyncSession = Depends(get_async_session),
     acquire=Depends(_inference_slot),
+    resources: AsyncExitStack = Depends(_proxy_resources),
 ):
     token, anthropic_auth = _extract_token(request)
     if not token:
@@ -430,14 +449,23 @@ async def proxy_llm(
         else:
             fwd_headers["authorization"] = f"Bearer {target.api_key}"
 
+    async def _close(resource: httpx.Response | httpx.AsyncClient):
+        try:
+            await resource.aclose()
+        except httpx.HTTPError:
+            if not principal.managed:
+                raise
+            logger.warning("failed to close upstream for ws %s", workspace_id)
+
     client = httpx.AsyncClient(timeout=PROXY_TIMEOUT, transport=_transport())
+    resources.push_async_callback(_close, client)
     try:
         upstream_req = client.build_request(
             request.method, upstream_url, headers=fwd_headers, content=body_bytes
         )
         upstream_resp = await client.send(upstream_req, stream=True)
+        resources.push_async_callback(_close, upstream_resp)
     except httpx.HTTPError as exc:
-        await client.aclose()
         return JSONResponse(
             {"error": {"message": ("upstream unavailable" if principal.managed
                                    else f"upstream LLM unreachable: {exc}"),
@@ -453,18 +481,12 @@ async def proxy_llm(
     content_type = (upstream_resp.headers.get("content-type") or "").lower()
     if principal.managed:
         if upstream_resp.status_code != 200:
-            await upstream_resp.aclose()
-            await client.aclose()
             raise HTTPException(502, "inference rejected by upstream")
         resp_headers = {}
     is_sse = "text/event-stream" in content_type
 
     if not is_sse:
-        try:
-            raw = await upstream_resp.aread()
-        finally:
-            await upstream_resp.aclose()
-            await client.aclose()
+        raw = await upstream_resp.aread()
         if upstream_resp.status_code == 200:
             try:
                 parsed = json.loads(raw)
@@ -488,31 +510,36 @@ async def proxy_llm(
 
     tracker = SseUsageTracker()
 
+    async def _settle_stream():
+        usage = tracker.finish()
+        if principal.managed or usage.total > 0:
+            try:
+                await db.run_sync(_record_usage_sync, workspace_id, target, usage)
+                await db.commit()
+            except Exception as exc:
+                await db.rollback()
+                logger.error("failed to record streamed LLM usage for ws %s (%s)",
+                             workspace_id, type(exc).__name__)
+
+    if upstream_resp.status_code == 200:
+        resources.push_async_callback(_settle_stream)
+
     async def _stream():
         try:
             async for chunk in upstream_resp.aiter_bytes():
                 if upstream_resp.status_code == 200:
                     tracker.feed(chunk)
                 yield chunk
-        finally:
-            await upstream_resp.aclose()
-            await client.aclose()
-            if upstream_resp.status_code == 200:
-                usage = tracker.finish()
-                if principal.managed or usage.total > 0:
-                    try:
-                        await db.run_sync(
-                            lambda s: _record_usage_sync(s, workspace_id, target, usage)
-                        )
-                        await db.commit()
-                    except Exception:
-                        logger.exception(
-                            "failed to record streamed LLM usage for ws %s", workspace_id
-                        )
+        except httpx.HTTPError:
+            if principal.managed:
+                raise httpx.ReadError("inference stream interrupted") from None
+            raise
 
     return StreamingResponse(
         _stream(),
         status_code=upstream_resp.status_code,
         headers=resp_headers,
-        media_type=upstream_resp.headers.get("content-type"),
+        media_type="text/event-stream" if principal.managed else upstream_resp.headers.get(
+            "content-type"
+        ),
     )
