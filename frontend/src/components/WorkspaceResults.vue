@@ -1,0 +1,195 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ElMessageBox } from 'element-plus'
+import { api } from '../api/client'
+import { useI18n } from '../i18n'
+import {
+  findHandoff, handoffKey, isFinal,
+  type Handoff, type Problem, type TrackTarget, type WorkspaceResult,
+} from '../utils/workspace'
+
+const props = defineProps<{
+  workspace: Record<string, any>
+  managed: boolean
+}>()
+const { t } = useI18n()
+const rows = ref<WorkspaceResult[]>([])
+const handoffs = ref<Handoff[]>([])
+const loading = ref(false)
+const sending = ref(false)
+const error = ref('')
+const handoffError = ref('')
+const final = computed(() => rows.value.find(isFinal))
+const target = computed<TrackTarget | null>(() =>
+  !props.managed && props.workspace.target?.track ? props.workspace.target : null)
+const sent = computed(() => final.value && target.value
+  ? findHandoff(handoffs.value, props.workspace.id, final.value.id, target.value) : undefined)
+const entryUrl = computed(() => {
+  const url = sent.value?.outcome?.entry_url
+  return url && /^https?:\/\//i.test(url) ? url : undefined
+})
+
+function format(value?: number, percent = false) {
+  if (value == null || !Number.isFinite(value)) return '—'
+  if (percent) return (value > 0 ? '+' : '') + (value * 100).toFixed(2) + '%'
+  return String(Number(value.toPrecision(7)))
+}
+
+function problems(items?: Problem[]) {
+  return items?.map(p => [p.path, p.message].filter(Boolean).join(' · ')).join(' / ')
+}
+
+function explain(err: any) {
+  const e = err?.response?.data?.error
+  return [e?.message || err?.message || String(err), problems(e?.problems)].filter(Boolean).join(' · ')
+}
+
+let request = 0
+async function load() {
+  if (sending.value) return
+  const current = ++request
+  const id = props.workspace.id
+  loading.value = true
+  error.value = ''
+  try {
+    const { data } = await api.get('/v1/workspaces/' + id + '/results')
+    if (current !== request) return
+    rows.value = data.items
+    if (target.value && final.value) {
+      // Complete the history lookup before offering a send action, even if
+      // other destinations pushed this entry off the first page.
+      const history: Handoff[] = []
+      let cursor: string | undefined
+      do {
+        const response = await api.get('/v1/handoffs', { params: { workspace: id, cursor } })
+        if (current !== request) return
+        history.push(...response.data.items)
+        cursor = response.data.next_cursor
+      } while (cursor)
+      handoffs.value = history
+    }
+  } catch (err: any) {
+    if (current === request) error.value = explain(err)
+  } finally {
+    if (current === request) loading.value = false
+  }
+}
+
+async function send() {
+  const row = final.value
+  const track = target.value
+  const id = props.workspace.id
+  if (!track || !row || sending.value || loading.value || error.value ||
+      (sent.value && sent.value.status !== 'failed')) return
+  const key = handoffKey(id, row.id, track, sent.value)
+  sending.value = true
+  try {
+    await ElMessageBox.confirm(t('workspaces.returnConfirm', {
+      config: row.config.id, track: track.track, revision: track.track_revision ?? '—',
+    }), t('workspaces.returnToHub'), { type: 'warning' })
+  } catch {
+    sending.value = false
+    return
+  }
+  handoffError.value = ''
+  try {
+    const { data } = await api.post<Handoff>('/v1/handoffs', {
+      config: row.config.id,
+      evidence: { workspace: { id, result: row.id } },
+      to: { track: { slug: track.track, track_id: track.track_id } },
+    }, { headers: { 'Idempotency-Key': key } })
+    handoffs.value.unshift(data)
+  } catch (err: any) {
+    handoffError.value = explain(err)
+  } finally {
+    sending.value = false
+  }
+}
+
+watch(() => props.workspace, load, { immediate: true })
+</script>
+
+<template>
+  <div>
+    <el-alert v-if="error" type="error" :closable="false" :title="error" />
+    <div v-if="final" class="official">
+      <div>
+        <strong>{{ t('workspaces.officialResult') }} · Config #{{ final.config.id }}</strong>
+        <div class="value">
+          {{ format(final.final_check?.value) }} {{ workspace.target?.objective?.unit }}
+          <small v-if="final.final_check?.gain != null">{{ format(final.final_check.gain, true) }}</small>
+        </div>
+        <span>Job #{{ final.final_check?.job }} · {{ t('workspaces.tuningRevision') }}
+          {{ workspace.target?.track_revision ?? workspace.target?.revision }}</span>
+      </div>
+      <template v-if="target">
+        <div v-if="sent?.outcome?.entry">
+          <a v-if="entryUrl" :href="entryUrl" target="_blank" rel="noopener noreferrer">
+            Hub Entry #{{ sent.outcome.entry }} ↗
+          </a>
+          <strong v-else>Hub Entry #{{ sent.outcome.entry }}</strong>
+          <p v-if="sent.outcome.track_revision">{{ t('workspaces.entryRevision') }} {{ sent.outcome.track_revision }}</p>
+          <p>{{ t('workspaces.hubRecheck') }}</p>
+        </div>
+        <span v-else-if="sent && sent.status !== 'failed'">#{{ sent.id }} · {{ sent.status }}</span>
+        <div v-else>
+          <el-button type="primary" :disabled="loading || !!error" :loading="sending" @click="send">
+            {{ t(sent ? 'workspaces.retryReturn' : 'workspaces.returnToHub') }}
+          </el-button>
+          <p v-if="sent" class="error">{{ problems(sent.problems) || sent.status }}</p>
+          <p v-if="handoffError" class="error">{{ handoffError }}</p>
+        </div>
+      </template>
+    </div>
+    <p v-else-if="!loading && !error">{{ t(workspace.status === 'stopped' ? 'workspaces.noFinal' : 'workspaces.awaitingFinal') }}</p>
+    <el-table v-if="rows.length" :data="rows" row-key="id" style="width: 100%">
+      <el-table-column label="Config" width="140">
+        <template #default="{ row }">
+          #{{ row.config.id }} <el-tag v-if="row.declared" size="small">{{ row.declared }}</el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column prop="dataset" :label="t('workspaces.searchDataset')" min-width="130" />
+      <el-table-column prop="runs" :label="t('workspaces.runs')" width="90" />
+      <el-table-column :label="t('workspaces.searchMean')" min-width="125">
+        <template #default="{ row }">{{ format(row.objective?.mean) }}</template>
+      </el-table-column>
+      <el-table-column :label="t('workspaces.searchGain')" min-width="130">
+        <template #default="{ row }">{{ format(row.objective?.gain, true) }}</template>
+      </el-table-column>
+      <el-table-column :label="t('workspaces.searchStatus')" min-width="130">
+        <template #default="{ row }">
+          {{ row.runs ? t(row.feasible ? 'workspaces.feasible' : 'workspaces.infeasible') : '—' }}
+        </template>
+      </el-table-column>
+      <el-table-column :label="t('workspaces.finalCheck')" min-width="192">
+        <template #default="{ row }">
+          <template v-if="row.final_check">
+            {{ row.final_check.status }}
+            <span v-if="row.final_check.job"> · Job #{{ row.final_check.job }}</span>
+            <div class="error">{{ problems(row.final_check.problems) }}</div>
+          </template>
+          <template v-else>—</template>
+        </template>
+      </el-table-column>
+    </el-table>
+  </div>
+</template>
+
+<style scoped>
+.official {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  margin-bottom: 14px;
+  background: var(--el-fill-color-lighter);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.value { font-size: 22px; margin: 6px 0; }
+.error { color: var(--el-color-danger); }
+p { margin: 8px 0; }
+a { color: var(--el-color-primary); }
+</style>

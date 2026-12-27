@@ -1450,6 +1450,10 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
             final_check.update(start_job=str(row.final_check_start_job_id),
                                value=on.get("value"), start_value=on.get("start_value"),
                                gain=on.get("gain"))
+        elif row.declared == "final" and row.final_check_status == "passed":
+            measurement = final_measurement(session, ws)
+            if measurement and measurement["job_id"] == row.final_check_job_id:
+                final_check["value"] = measurement["value"]
     if row.dataset == VALIDATION:
         default_hash = doc["benchmark"].get("benchmark_hash", "")
     else:

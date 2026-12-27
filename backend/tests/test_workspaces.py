@@ -21,7 +21,18 @@ from app.control.orchestrator.supervisor import Supervisor
 from app.control.recipe.legacy import from_fields
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Allocation, Cluster, Job, Node, NodeState, Pool, Run, User
+from app.db.models import (
+    AgentKindRow,
+    Allocation,
+    Cluster,
+    Job,
+    Node,
+    NodeState,
+    Pool,
+    Run,
+    User,
+    WorkspaceResult,
+)
 from app.evaluation.base import EvalOutcome, EvalStatus
 from app.ledger import configs as ledger_configs
 from app.main import app
@@ -194,6 +205,7 @@ async def test_the_main_flow_end_to_end(stack, monkeypatch):
     _ticks(sup, 8)
     checked = (await http.get(f"/workspaces/{wid}/results/{best['id']}", headers=agent)).json()
     assert checked["declared"] == "final" and checked["final_check"]["status"] == "passed"
+    assert checked["final_check"]["value"] == 120.0
     assert checked["runs"] == 1, "the final check is not one of the search's runs"
 
     await http.post(f"/workspaces/{wid}/stop", headers=agent)
@@ -208,20 +220,43 @@ async def test_the_main_flow_end_to_end(stack, monkeypatch):
     handed = []
 
     async def to_track(session, principal, config, evidence, settings):
+        if settings["slug"] == "refused":
+            session.add(Cluster(id=2, name="uncommitted", driver="ssh_docker"))
+            await session.flush()
+            raise ValueError("cannot create entry")
         handed.append((config.id, evidence, settings))
         return {"entry": "7", "track": settings["slug"]}
 
     fake = Plugin(name="fakehub", api_version=PLUGIN_API_VERSION,
                   handoff_destinations={"track": to_track})
     monkeypatch.setattr(plugins, "enabled", lambda: [fake])
-    r = await http.post("/handoffs", json={
+    request = {
         "config": best["config"]["id"],
         "evidence": {"workspace": {"id": wid, "result": best["id"]}},
-        "to": {"track": "qwen-h100"}})
+        "to": {"track": "qwen-h100"},
+    }
+    headers = {"Idempotency-Key": "send-final"}
+    r = await http.post("/handoffs", json=request, headers=headers)
     assert r.status_code == 202, r.text
     assert r.json()["status"] == "done" and r.json()["outcome"]["entry"] == "7"
     assert r.json()["to"] == {"track": {"slug": "qwen-h100"}}
     assert handed[0][1] == {"workspace": {"id": wid, "result": best["id"]}}
+    replay = await http.post("/handoffs", json=request, headers=headers)
+    assert replay.json()["id"] == r.json()["id"] and len(handed) == 1
+    refused_body = {**request, "to": {"track": "refused"}}
+    assert (await http.post("/handoffs", json=refused_body, headers=headers)).status_code == 409
+    failed = (await http.post("/handoffs", json=refused_body)).json()
+    assert (failed["status"], failed["problems"][0]["message"]) == ("failed", "cannot create entry")
+    with factory() as session:
+        assert session.get(Cluster, 2) is None, "destination writes must be rolled back"
+        session.get(WorkspaceResult, int(best["id"])).final_check_status = "running"
+        session.commit()
+    assert (await http.post("/handoffs", json=request)).status_code == 409
+    page = (await http.get(f"/handoffs?workspace={wid}&limit=1")).json()
+    assert page["items"] == [failed]
+    page = (await http.get(f"/handoffs?workspace={wid}&cursor={page['next_cursor']}")).json()
+    assert page["items"] == [r.json()] and page["next_cursor"] is None
+    assert (await http.get("/handoffs?workspace=123456")).status_code == 404
     not_final = by_config[configs[2]]
     refused = await http.post("/handoffs", json={
         "config": not_final["config"]["id"],
@@ -361,3 +396,35 @@ async def test_an_allocation_waits_for_a_policy_session_on_its_machine(stack, mo
     held["session"] = False
     _ticks(sup, 2)
     assert (await http.get(f"/workspaces/{wid}")).json()["status"] == "running"
+
+
+async def test_workspace_uses_the_selected_active_agent_and_parameter_values(stack):
+    http, _, factory, configs = stack
+    original = await _workspace(http, configs)
+    for version in ("1", "2"):
+        registered = await http.post("/agents", json={
+            "kind": "custom", "version": version, "contract": "1", "hosting": "external",
+            "params": {"plan": True, "rounds": 3, "mode": "normal"},
+        })
+        assert registered.status_code == 201, registered.text
+    agent = {"kind": "custom", "version": "1", "params": {"plan": False, "rounds": 0}}
+    body = {
+        "target": {"id": original["target"]["id"]}, "agent": agent,
+        "search": {"start": {"config": configs[0]}},
+        "grant": {"pool": "test", "cards_per_node": 2, "hours": 1},
+    }
+    headers = {"Idempotency-Key": "new-run"}
+    ws = (await http.post("/workspaces", json=body, headers=headers)).json()
+    assert ws["agent"]["version"] == "1"
+    assert ws["agent"]["params"] == {"plan": False, "rounds": 0, "mode": "normal"}
+    invalid = await http.post("/workspaces", json={**body, "agent": {**agent, "params": {"x": 1}}})
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["problems"][0]["path"] == "/agent/params"
+    with factory() as session:
+        session.query(AgentKindRow).filter_by(kind="custom", version="1").one().status = "archived"
+        session.commit()
+    replay = await http.post("/workspaces", json=body, headers=headers)
+    assert replay.json()["id"] == ws["id"]
+    missing = await http.post("/workspaces", json=body)
+    assert missing.status_code == 422
+    assert missing.json()["error"]["problems"][0]["path"] == "/agent/version"

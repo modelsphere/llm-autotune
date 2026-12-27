@@ -354,6 +354,9 @@ async def export_kind(kind: str, version: str, db: AsyncSession = Depends(get_as
 
 
 def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
+    if raw is not None and not isinstance(raw, dict):
+        raise ApiError(422, "invalid", "agent must be an object",
+                       [{"path": "/agent", "message": "expected an object"}])
     raw = raw or {}
     kind = str(raw.get("kind") or "tuning-agent")
     query = select(AgentKindRow).where(AgentKindRow.kind == kind, AgentKindRow.status == "active")
@@ -363,7 +366,8 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
     if row is None:
         raise ApiError(422, "invalid", f"no agent kind {kind}"
                        + (f" {raw['version']}" if raw.get("version") else ""),
-                       [{"path": "/agent/kind", "message": "not registered"}])
+                       [{"path": "/agent/version" if raw.get("version") else "/agent/kind",
+                         "message": "not registered or archived"}])
     conf = hosting.settings(session)
     if row.hosting == "hosted" and not (conf.get("cluster") and conf.get("api_url")):
         raise ApiError(422, "not_supported", "this install hosts no agents yet: an admin sets "
@@ -372,7 +376,8 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
     try:
         values = portable.registered_params(row, raw.get("params", {}), strict=False)
     except (ValueError, TypeError) as exc:
-        raise ApiError(422, "invalid", "invalid agent parameters") from exc
+        raise ApiError(422, "invalid", "invalid agent parameters",
+                       [{"path": "/agent/params", "message": str(exc)}]) from exc
     out: dict[str, Any] = {
         "kind": row.kind, "version": row.version, "params": values,
         "contract": row.contract, "hosting": row.hosting,
@@ -474,6 +479,7 @@ async def create_workspace(body: dict[str, Any] = Body(...),
 
     def _create(session: Session) -> int:
         if idempotency_key:
+            session.scalar(select(User.id).where(User.id == principal.user.id).with_for_update())
             again = session.scalars(select(Workspace).where(
                 Workspace.idempotency_key == idempotency_key,
                 Workspace.owner_id == principal.user.id)).first()

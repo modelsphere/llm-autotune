@@ -9,7 +9,7 @@ interface WorkspaceItem {
   name: string
   status: string
   agent?: { kind?: string; hosting?: string; version?: string }
-  target?: { track?: { slug?: string } | string; name?: string }
+  target?: { id?: string; track_revision?: string; track?: { slug?: string } | string; name?: string }
   created_at?: string
 }
 
@@ -18,14 +18,16 @@ const { t } = useI18n()
 
 const loading = ref(false)
 const items = ref<WorkspaceItem[]>([])
+const cursor = ref<string>()
 const error = ref('')
 
-async function load() {
+async function load(more = false) {
   loading.value = true
   error.value = ''
   try {
-    const { data } = await api.get('/v1/workspaces')
-    items.value = Array.isArray(data?.items) ? data.items : []
+    const { data } = await api.get('/v1/workspaces', { params: { cursor: more ? cursor.value : undefined } })
+    items.value = more ? [...items.value, ...data.items] : data.items
+    cursor.value = data.next_cursor
   } catch (err: any) {
     error.value = err?.response?.data?.error?.message || err?.message || String(err)
   } finally {
@@ -35,9 +37,9 @@ async function load() {
 
 function trackLabel(w: WorkspaceItem): string {
   const tr = w.target?.track
-  if (typeof tr === 'string') return tr
+  if (typeof tr === 'string') return [tr, w.target?.track_revision].filter(Boolean).join(' · ')
   if (tr && typeof tr === 'object' && tr.slug) return tr.slug
-  return w.target?.name || '—'
+  return w.target?.name || (w.target?.id ? 'Target #' + w.target.id : '—')
 }
 
 function statusType(status: string): 'success' | 'warning' | 'danger' | 'info' {
@@ -62,7 +64,7 @@ onMounted(load)
         <el-button type="primary" @click="router.push('/workspaces/new')">
           + {{ t('workspaces.newTitle') }}
         </el-button>
-        <el-button :loading="loading" @click="load">{{ t('workspaces.refresh') }}</el-button>
+        <el-button :loading="loading" @click="load()">{{ t('workspaces.refresh') }}</el-button>
       </div>
     </div>
 
@@ -84,7 +86,7 @@ onMounted(load)
       </el-table-column>
       <el-table-column :label="t('workspaces.agent')" width="200">
         <template #default="{ row }">
-          <span>{{ row.agent?.kind || '—' }}</span>
+          <span>{{ [row.agent?.kind, row.agent?.version].filter(Boolean).join('@') || '—' }}</span>
           <el-tag v-if="row.agent?.hosting" size="small" type="info" style="margin-left: 6px">
             {{ row.agent.hosting }}
           </el-tag>
@@ -99,6 +101,7 @@ onMounted(load)
         </template>
       </el-table-column>
     </el-table>
+    <el-button v-if="cursor" :loading="loading" @click="load(true)">{{ t('workspaces.loadMore') }}</el-button>
   </div>
 </template>
 

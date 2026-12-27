@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import WorkspaceResults from '../components/WorkspaceResults.vue'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
 
@@ -21,6 +22,8 @@ interface MessageItem {
   text?: string
   body?: string
   status?: string
+  blocking?: boolean
+  default?: string
 }
 
 interface EventItem {
@@ -35,8 +38,9 @@ const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
 
-const workspaceId = computed(() => String(route.params.id ?? ''))
-const tab = ref<'artifacts' | 'messages' | 'logs' | 'events'>('artifacts')
+// App keys router-view by path, so late actions stay bound to this workspace.
+const workspaceId = String(route.params.id ?? '')
+const tab = ref<'results' | 'artifacts' | 'messages' | 'logs' | 'events'>('results')
 
 const loading = ref(false)
 const acting = ref(false)
@@ -54,7 +58,16 @@ const lastSha = ref('')
 
 // Messages
 const messages = ref<MessageItem[]>([])
-const msgKind = ref<'steer' | 'query' | 'review'>('steer')
+const managed = computed(() => !!(workspace.value?.isolated && workspace.value?.hands_off))
+const canSend = computed(() => workspace.value && !workspace.value.hands_off &&
+  !['stopping', 'stopped'].includes(workspace.value.status))
+const msgKinds = computed(() => ['steer', 'query', 'review'].filter(kind =>
+  workspace.value?.agent?.capabilities?.includes(kind)))
+const msgKind = ref('')
+const replyTo = ref('')
+watch(msgKinds, kinds => {
+  if (!kinds.includes(msgKind.value)) msgKind.value = kinds[0] || ''
+})
 const msgText = ref('')
 const sending = ref(false)
 
@@ -69,7 +82,7 @@ let timer: number | null = null
 const selectedMeta = computed(() => artifacts.value.find((a) => a.name === selectedName.value) ?? null)
 const isHtml = computed(() => (selectedMeta.value?.content_type ?? '').toLowerCase().startsWith('text/html'))
 const isHosted = computed(() => workspace.value?.agent?.hosting === 'hosted')
-const isActive = computed(() => ['draft', 'waiting', 'running', 'stopping'].includes(workspace.value?.status ?? ''))
+const isActive = computed(() => ['draft', 'ready', 'waiting', 'running', 'stopping'].includes(workspace.value?.status ?? ''))
 
 function encodeArtifactPath(name: string): string {
   return name.split('/').map(encodeURIComponent).join('/')
@@ -79,7 +92,7 @@ async function loadWorkspace() {
   loading.value = true
   error.value = ''
   try {
-    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}`)
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}`)
     workspace.value = data
   } catch (err: any) {
     error.value = err?.response?.data?.error?.message || err?.message || String(err)
@@ -90,7 +103,7 @@ async function loadWorkspace() {
 
 async function loadArtifacts(forceBody = false) {
   try {
-    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/artifacts`)
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/artifacts`)
     const list: ArtifactMeta[] = Array.isArray(data?.items) ? data.items : []
     artifacts.value = list
     if (!selectedName.value || !list.some((a) => a.name === selectedName.value)) {
@@ -105,8 +118,8 @@ async function loadArtifacts(forceBody = false) {
         await loadArtifactBody(selectedName.value, meta?.sha256 ?? '')
       }
     }
-  } catch {
-    // keep existing state on transient poll error
+  } catch (err: any) {
+    error.value = err?.response?.data?.error?.message || err?.message || String(err)
   }
 }
 
@@ -115,7 +128,7 @@ async function loadArtifactBody(name: string, sha = '') {
   artifactLoading.value = true
   try {
     const { data } = await api.get<Blob>(
-      `/v1/workspaces/${encodeURIComponent(workspaceId.value)}/artifacts/${encodeArtifactPath(name)}`,
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/artifacts/${encodeArtifactPath(name)}`,
       { responseType: 'blob' },
     )
     const text = /^(text\/|application\/json|image\/svg)/i.test(data.type) ? await data.text() : ''
@@ -129,21 +142,31 @@ async function loadArtifactBody(name: string, sha = '') {
 }
 
 async function loadMessages() {
-  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/messages`)
-  messages.value = Array.isArray(data?.items) ? data.items : []
+  const all: MessageItem[] = []
+  let after: string | undefined
+  do {
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/messages`,
+      { params: { after, limit: 500 } })
+    all.push(...data.items)
+    after = data.next_cursor
+  } while (after)
+  messages.value = all
+  if (!all.some(m => m.id === replyTo.value && m.status === 'open')) replyTo.value = ''
 }
 
 async function sendMessage() {
-  if (!msgText.value.trim() && msgKind.value !== 'review') return
+  if (!msgText.value.trim() || !canSend.value || sending.value || !(replyTo.value || msgKind.value)) return
   sending.value = true
   try {
-    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/messages`, {
-      kind: msgKind.value,
+    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/messages`, {
+      kind: replyTo.value ? 'answer' : msgKind.value,
+      in_reply_to: replyTo.value || undefined,
       text: msgText.value.trim(),
     })
     msgText.value = ''
-    await loadMessages()
+    replyTo.value = ''
     ElMessage.success(t('workspaces.sent'))
+    await refreshCurrentTab()
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.error?.message || err?.message || String(err))
   } finally {
@@ -159,7 +182,7 @@ async function loadLogs() {
     return
   }
   try {
-    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/agent/logs`, {
+    const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/agent/logs`, {
       params: { tail: 500 },
       responseType: 'text',
     })
@@ -170,7 +193,7 @@ async function loadLogs() {
 }
 
 async function loadEvents() {
-  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/events`, {
+  const { data } = await api.get(`/v1/workspaces/${encodeURIComponent(workspaceId)}/events`, {
     params: { limit: 200 },
   })
   const items: EventItem[] = Array.isArray(data?.items) ? data.items : []
@@ -199,11 +222,15 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
   }
   acting.value = true
   try {
-    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId.value)}/${action}`)
-    ElMessage.success(action)
+    await api.post(`/v1/workspaces/${encodeURIComponent(workspaceId)}/${action}`)
+    ElMessage.success(t('workspaces.actionDone'))
     await refreshCurrentTab()
   } catch (err: any) {
-    ElMessage.error(err?.response?.data?.error?.message || err?.message || String(err))
+    const e = err?.response?.data?.error
+    if (action === 'confirm' && e?.problems?.some((p: any) => p.path?.startsWith('/messages/'))) {
+      tab.value = 'messages'
+    }
+    ElMessage.error(e?.message || err?.message || String(err))
   } finally {
     acting.value = false
   }
@@ -211,10 +238,15 @@ async function lifecycleAction(action: 'confirm' | 'pause' | 'resume' | 'stop') 
 
 async function refreshCurrentTab() {
   await loadWorkspace()
-  if (tab.value === 'artifacts') await loadArtifacts()
-  else if (tab.value === 'messages') await loadMessages()
-  else if (tab.value === 'logs') await loadLogs()
-  else if (tab.value === 'events') await loadEvents()
+  if (error.value) return
+  try {
+    if (tab.value === 'artifacts') await loadArtifacts()
+    else if (tab.value === 'messages') await loadMessages()
+    else if (tab.value === 'logs') await loadLogs()
+    else if (tab.value === 'events') await loadEvents()
+  } catch (err: any) {
+    error.value = err?.response?.data?.error?.message || err?.message || String(err)
+  }
 }
 
 function downloadArtifact() {
@@ -252,10 +284,10 @@ watch(tab, () => {
   refreshCurrentTab()
 })
 
-onMounted(async () => {
-  await refreshCurrentTab()
+onMounted(() => {
+  void refreshCurrentTab()
   timer = window.setInterval(() => {
-    if (autoRefresh.value && isActive.value) {
+    if (autoRefresh.value && isActive.value && !loading.value && !acting.value && !sending.value) {
       refreshCurrentTab()
     }
   }, 15_000)
@@ -274,16 +306,19 @@ onBeforeUnmount(() => {
         <h2 class="title">
           #{{ workspaceId }} {{ workspace?.name || '' }}
         </h2>
-        <el-tag v-if="workspace?.status" size="small">{{ workspace.status }}</el-tag>
+        <el-tag v-if="workspace?.status" size="small">
+          {{ [workspace.status, workspace.outcome].filter(Boolean).join(' · ') }}
+        </el-tag>
         <span v-if="workspace?.target?.objective" class="muted">
-          {{ workspace.target.track }} {{ workspace.target.track_revision }}
+          {{ workspace.target.track || 'Target #' + workspace.target.id }}
+          · {{ t('workspaces.tuningRevision') }} {{ workspace.target.track_revision ?? workspace.target.revision }}
           · {{ workspace.target.objective.name || workspace.target.objective.metric }}
           {{ workspace.target.objective.unit }}
           <code v-if="workspace.target.objective.ref">{{ workspace.target.objective.metric }}</code>
-          · Config #{{ workspace.search?.start }}
+          <template v-if="workspace.search?.start"> · Config #{{ workspace.search.start.config ?? workspace.search.start }}</template>
         </span>
         <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
-          {{ workspace.agent.kind }} · {{ workspace.agent.hosting }}
+          {{ [workspace.agent.kind, workspace.agent.version].filter(Boolean).join('@') }} · {{ workspace.agent.hosting }}
         </el-tag>
         <el-tag v-if="workspace?.isolated" size="small" type="warning">
           {{ t('workspaces.isolated') }}
@@ -303,7 +338,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="right">
         <el-button
-          v-if="workspace?.status === 'ready'"
+          v-if="!managed && workspace?.status === 'ready'"
           type="primary"
           size="small"
           :loading="acting"
@@ -312,7 +347,7 @@ onBeforeUnmount(() => {
           {{ t('workspaces.confirm') }}
         </el-button>
         <el-button
-          v-if="workspace?.status === 'running'"
+          v-if="!managed && workspace?.status === 'running'"
           size="small"
           :loading="acting"
           @click="lifecycleAction('pause')"
@@ -320,7 +355,7 @@ onBeforeUnmount(() => {
           {{ t('workspaces.pause') }}
         </el-button>
         <el-button
-          v-if="workspace?.status === 'paused'"
+          v-if="!managed && workspace?.status === 'paused'"
           type="primary"
           size="small"
           :loading="acting"
@@ -329,7 +364,7 @@ onBeforeUnmount(() => {
           {{ t('workspaces.resume') }}
         </el-button>
         <el-button
-          v-if="['ready', 'waiting', 'running', 'paused', 'draft'].includes(workspace?.status ?? '')"
+          v-if="!managed && ['ready', 'waiting', 'running', 'paused', 'draft'].includes(workspace?.status ?? '')"
           type="danger"
           plain
           size="small"
@@ -359,7 +394,23 @@ onBeforeUnmount(() => {
       class="mb"
     />
 
+    <div v-if="workspace" class="run-info">
+      <span v-if="workspace.agent?.doing">{{ workspace.agent.doing }}</span>
+      <span v-if="workspace.queue">{{ t('workspaces.queue') }} {{ workspace.queue.position || '—' }} · {{ workspace.queue.reason }}</span>
+      <span v-if="workspace.grant?.nodes_count">
+        {{ workspace.grant.nodes_count }} × {{ workspace.grant.cards_per_node }} GPU · {{ workspace.grant.hours }} h
+      </span>
+      <span v-if="workspace.grant?.llm?.tokens">{{ workspace.grant.used?.llm_tokens ?? 0 }} / {{ workspace.grant.llm.tokens }} tokens</span>
+      <details v-if="Object.keys(workspace.agent?.params || {}).length">
+        <summary>{{ t('workspaces.agentParams') }}</summary>
+        <pre class="inline-pre">{{ JSON.stringify(workspace.agent.params, null, 2) }}</pre>
+      </details>
+    </div>
     <el-tabs v-model="tab">
+      <el-tab-pane :label="t('workspaces.results')" name="results">
+        <WorkspaceResults v-if="workspace && workspace.target && tab === 'results' && !error"
+          :workspace="workspace" :managed="managed" />
+      </el-tab-pane>
       <el-tab-pane :label="t('workspaces.artifacts')" name="artifacts">
         <div v-if="!artifacts.length" class="empty">
           {{ t('workspaces.noArtifacts') }}
@@ -398,22 +449,22 @@ onBeforeUnmount(() => {
           class="mb"
           :title="t('workspaces.handsOffNotice')"
         />
-        <div v-else class="msg-form">
-          <el-select v-model="msgKind" style="width: 120px">
-            <el-option value="steer" label="steer" />
-            <el-option value="query" label="query" />
-            <el-option value="review" label="review" />
+        <div v-else-if="canSend && (msgKinds.length || replyTo)" class="msg-form">
+          <el-tag v-if="replyTo" closable @close="replyTo = ''">{{ t('workspaces.answer') }} #{{ replyTo }}</el-tag>
+          <el-select v-else v-model="msgKind" style="width: 120px">
+            <el-option v-for="kind in msgKinds" :key="kind" :value="kind" :label="kind" />
           </el-select>
           <el-input
             v-model="msgText"
             :placeholder="t('workspaces.messagePlaceholder')"
             @keyup.enter="sendMessage"
           />
-          <el-button type="primary" :loading="sending" @click="sendMessage">
+          <el-button type="primary" :disabled="!msgText.trim()" :loading="sending" @click="sendMessage">
             {{ t('workspaces.send') }}
           </el-button>
         </div>
 
+        <p v-else-if="canSend">{{ t('workspaces.noMessages') }}</p>
         <el-table :data="messages" style="width: 100%">
           <el-table-column prop="id" label="ID" width="70" />
           <el-table-column prop="from" :label="t('workspaces.from')" width="110" />
@@ -421,6 +472,11 @@ onBeforeUnmount(() => {
           <el-table-column :label="t('workspaces.content')">
             <template #default="{ row }">
               <pre class="inline-pre">{{ row.text || row.body || '' }}</pre>
+              <span v-if="row.default">{{ t('workspaces.defaultReply') }} {{ row.default }}</span>
+              <el-button v-if="canSend && row.kind === 'ask' && row.status === 'open'"
+                link type="primary" @click="replyTo = row.id">
+                {{ t(row.blocking ? 'workspaces.answerRequired' : 'workspaces.answer') }}
+              </el-button>
             </template>
           </el-table-column>
           <el-table-column prop="at" :label="t('workspaces.time')" width="180" />
@@ -461,9 +517,14 @@ onBeforeUnmount(() => {
   margin-bottom: 12px;
   flex-wrap: wrap;
 }
+.run-info { margin: 12px 0; font-size: 14px; }
+.run-info summary { cursor: pointer; }
 .left,
-.right {
+.right,
+.run-info {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 10px;
 }
