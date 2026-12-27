@@ -208,6 +208,23 @@ def _guidellm_level(
     return out
 
 
+def sweep_point(
+    raw: dict[str, Any], level: int, cards: float | None, params: dict[str, Any]
+) -> dict[str, float]:
+    """Read one GuideLLM point without selecting an operating level."""
+    point = _guidellm_level(
+        raw,
+        float(level),
+        cards,
+        params,
+        aggregate_out="output_tps_mean",
+        aggregate_in="input_tps_mean",
+    )
+    if (passed := flag(raw.get("meets_slo"))) is not None:
+        point["meets_slo"] = passed
+    return point
+
+
 def _sweep(sc: Scenario, raw: dict[str, Any], params: dict[str, Any], cards: float | None) -> None:
     levels: dict[int, dict[str, Any]] = {}
     for key, value in raw.items():
@@ -215,19 +232,10 @@ def _sweep(sc: Scenario, raw: dict[str, Any], params: dict[str, Any], cards: flo
         match = _LEVEL.match(head)
         if match and leaf:
             levels.setdefault(int(match.group(1)), {})[leaf] = value
-    flagged = {c: flag(lv.get("meets_slo")) for c, lv in levels.items()}
+    flagged = {}
     for c, lv in sorted(levels.items()):
-        point = _guidellm_level(
-            lv,
-            float(c),
-            cards,
-            params,
-            aggregate_out="output_tps_mean",
-            aggregate_in="input_tps_mean",
-        )
-        if flagged[c] is not None:
-            point["meets_slo"] = flagged[c]
-        sc.points[f"c{c}"] = point
+        sc.points[f"c{c}"] = sweep_point(lv, c, cards, params)
+        flagged[c] = sc.points[f"c{c}"].get("meets_slo")
 
     def total(c: int) -> float:
         return number(levels[c].get("total_tps_mean")) or -1.0

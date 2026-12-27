@@ -10,7 +10,7 @@ from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS
 from app.evaluation.point_values import BFCL, SWEEP, derived, finite, points_for, ref_key
 from app.evaluation.track_rules import compile_limits, sweep_limits
 from app.measures import Reader, RefError, is_measure_ref, main_scenario, parse
-from app.measures.adapters import OPENCOMPASS_TASKS
+from app.measures.adapters import OPENCOMPASS_TASKS, sweep_point
 
 
 def quality_key(task: str) -> str:
@@ -41,16 +41,22 @@ def metric_value(reader: Reader, key: str) -> float | None:
     return None
 
 
+def _implicit_ref(key):
+    if not is_measure_ref(key):
+        return None
+    try:
+        ref = parse(key)
+    except RefError:
+        return None
+    return ref if ref.point is None else None
+
+
 def _get(reader, key, rule=None, *, selected=None):
     # Keep exact typed readings and explicit :cN / :peak queries intact. An
     # implicit legacy measure must follow the judgement, not the diagnostic
     # adapter's independent choice of an operating point.
-    if selected and is_measure_ref(key) and not ("/" in key and key in reader.metrics):
-        try:
-            ref = parse(key)
-        except RefError:
-            ref = None
-        if ref and ref.point is None:
+    if selected and not ("/" in key and key in reader.metrics):
+        if ref := _implicit_ref(key):
             scenario = main_scenario(reader.scenarios, ref.scenario)
             if scenario and scenario.family == SWEEP and scenario.key in selected:
                 level = selected[scenario.key]["concurrency"]
@@ -201,6 +207,11 @@ def evaluate_track(
             if k.startswith((prefix, module + "/"))
             and k.removeprefix(prefix) not in BFCL_SCAN_METRIC_KEYS - {"reported_concurrency"}
         }
+        sweep_refs = {}
+        if family == SWEEP:
+            for k in local:
+                if k.startswith(module + "/") and (ref := _implicit_ref(k)):
+                    sweep_refs[k] = ref.key
         mode = params.get("report_level", "slo_best") if family == SWEEP else "slo_best"
         if params.get("search_mode") == "auto":
             mode = "auto"
@@ -218,7 +229,16 @@ def evaluate_track(
                 raw[f"{prefix}c{level}.valid"] = int(not issue)
             if mode == "fixed" and level != params.get("fixed_level"):
                 continue
-            reader = Reader(values, [report], cards)
+            # The candidate has scalar readings, without the scan's cN groups.
+            # Project legacy constraints locally and keep projected aliases out
+            # of the evidence and the published metrics.
+            candidate = values
+            if sweep_refs and level is not None:
+                fields = {k[len(prefix):]: v for k, v in values.items() if k.startswith(prefix)}
+                point = sweep_point(fields, level, cards, params)
+                candidate = {k: point.get(name) for k, name in sweep_refs.items()}
+                candidate.update(values)
+            reader = Reader(candidate, [report], cards)
             bad = {
                 k: unavailable.get(k) or msg
                 for k, r in local.items()

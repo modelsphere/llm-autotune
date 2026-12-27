@@ -108,6 +108,7 @@ async def test_manual_target_and_job_keep_compatible_metric_spellings(http, seal
         "bfcl_v4.c4.total_tpm", "bfcl_v4.reported_concurrency", "bfcl_v4/accuracy[overall]",
         "bfcl_v4.first_token_p99_ms", {"instance": "bfcl_v4", "id": "ttft", "stat": "p99"},
         "perf_guidellm_sweep.total_tps_mean", "perf_guidellm_sweep/total_tpm_per_gpu:peak",
+        "perf_guidellm_sweep/total_tpm",
         "perf_guidellm_sweep.c4.total_tps_mean", "perf_guidellm_sweep.c4.meets_slo",
         "bfcl_v4.sweep_complete", "replay.total_tpm_full_run", "replay/total_token_rate",
         "opencompass.gpqa_diamond", "opencompass/accuracy[gpqa_diamond]", "gpqa_diamond",

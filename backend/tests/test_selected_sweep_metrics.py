@@ -128,3 +128,61 @@ def test_workspace_objective_aggregates_the_selected_rates(monkeypatch):
     assert [d["value"] for d in result["decisions"]] == [1200, 2400]
     assert result["metrics"][metric]["mean"] == result["objective"]["mean"] == 1800
     assert result["objective"]["gain"] == 1
+
+
+@pytest.mark.parametrize(("name", "minimum", "expected"), [
+    ("output_tpm", 5000, 6000), ("output_tpm:operating", 5000, 6000),
+    ("ttft_ms@p50", 800, 890), ("concurrency", 4, 8),
+])
+def test_old_sweep_limits_check_each_candidate_before_selection(name, minimum, expected):
+    raw, report = grid()
+    raw[f"{SWEEP}.c2.total_tps_mean"] = 200
+    limit = f"{SWEEP}/{name}"
+    v = judge(f"{SWEEP}/output_token_rate", raw, [report],
+              redlines=[{"metric": limit, "op": ">=", "value": minimum}])
+    assert v["status"] == "qualified" and v["value"] == 100
+    assert v["selected"][SWEEP]["concurrency"] == 8
+    assert v["checked"][limit] == expected
+    assert v["rejected"][SWEEP][0]["level"] == 2
+    assert limit not in v["metrics"]
+
+
+def test_legacy_limit_preserves_missing_vs_failing_and_never_accepts_a_typo():
+    raw, report = grid()
+    metric = f"{SWEEP}/output_tpm"
+    v = judge("total_tpm", raw, [report], metric_rules={metric: {"min": 6001}})
+    assert v["status"] == "unqualified" and v["selected"] == {} and v["value"] is None
+    for c in (2, 8):
+        del raw[f"{SWEEP}.c{c}.output_tps_mean"]
+    for key in (metric, f"{SWEEP}/total_tpmm", f"{SWEEP}/ttft_ms@p17"):
+        v = judge("total_tpm", raw, [report], metric_rules={key: {"min": 0}})
+        assert v["status"] == "insufficient_evidence" and not v["selected"]
+        assert v["value"] is None and key not in v["metrics"]
+
+
+def test_structured_constraint_uses_point_units_and_respects_unavailable_output():
+    points = [
+        {"id": c, "axes": {"concurrency": c}, "phase": "measure", "status": "completed",
+         "readings": [
+             {"id": "total_token_rate", "value": 200 if c == 2 else 150},
+             {"id": "output_token_rate", "value": rate},
+             {"id": "ttft", "stat": "p50", "value": 100},
+             {"id": "output_token_rate_per_slot", "value": 15},
+         ]}
+        for c, rate in ((2, 30), (8, 120))
+    ]
+    report = {"module": SWEEP, "params": {"search_mode": "grid", "slo_ttft_percentile": "p50"},
+              "measurement": {"version": 1, "points": points}}
+    rules = {f"{SWEEP}/output_tpm": {"min": 6000}, f"{SWEEP}/output_token_rate": {"min": 100}}
+    v = judge("output_tpm", {}, [report], metric_rules=rules)
+    assert v["selected"][SWEEP]["concurrency"] == 8 and v["status"] == "qualified"
+    assert v["checked"][f"{SWEEP}/output_token_rate"] == 120
+    assert v["checked"][f"{SWEEP}/output_tpm"] == v["value"] == 7200
+    points[1]["readings"][1].update(value=None, reason="collection_failed")
+    v = judge("output_tpm", {}, [report], metric_rules={f"{SWEEP}/output_tpm": {"min": 6000}})
+    assert not v["selected"] and v["value"] is None
+    assert v["rejected"][SWEEP][1]["limits"][f"{SWEEP}/output_tpm"] == "was not reported"
+    points[0]["readings"][1].update(value=None, reason="collection_failed")
+    v = judge("output_tpm", {}, [report], metric_rules={f"{SWEEP}/output_tpm": {"min": 6000}})
+    assert v["status"] == "insufficient_evidence" and v["value"] is None
+    assert not v["selected"]
