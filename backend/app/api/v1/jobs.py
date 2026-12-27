@@ -38,7 +38,13 @@ from app.db.models import (
     User,
     Workspace,
 )
-from app.evaluation.benchmark_pin import evaluation_rules_missing, reference, rule_pin
+from app.evaluation.base import EvaluatorRejected
+from app.evaluation.benchmark_pin import (
+    evaluation_rules_missing,
+    reference,
+    rule_pin,
+    verify_measurement_identity,
+)
 from app.evaluation.bfcl_sweep import BFCLSweepPlan
 from app.evaluation.llmbench import LLMBenchClient, module_reports
 from app.ledger import refs
@@ -97,6 +103,50 @@ def measurements(
             "partial": result is None,
         })
     return out
+
+
+def _qualification(job: Job, run: Run | None, result: Result | None) -> dict | None:
+    """Report the worker's stored decision for the last attempt, never re-score a result."""
+    pin = job.benchmark_pin or {}
+    keys = ("benchmark_id", "benchmark_hash", "benchmark_digest", "target_id", "target_revision")
+    if (
+        job.origin_kind != "api" or job.workspace_id is not None or job.submitted_by_id is None
+        or job.mode != JobMode.MEASURE.value or job.status != JobStatus.DONE.value
+        or pin.get("measurement_only") is not True or evaluation_rules_missing(pin)
+        or pin.get("id") != job.benchmark_slug or not all(pin.get(k) for k in keys)
+        or run is None or result is None or result.run_id != run.id
+        or run.status not in (RunStatus.SUCCEEDED.value, RunStatus.FAILED.value)
+    ):
+        return None
+    raw = result.raw or {}
+    if (
+        raw.get("status") != "done" or raw.get("passed") is not None
+        or not isinstance(raw.get("measurement_manifest"), dict) or not raw["measurement_manifest"]
+        or not isinstance(raw.get("runs"), list) or not raw["runs"]
+        or not isinstance(run.benchmark_receipt, dict)
+    ):
+        return None
+    try:
+        verify_measurement_identity(run, raw)
+    except (EvaluatorRejected, KeyError, TypeError, ValueError):
+        return None
+
+    # A false Result.passed can also mean missing evidence or incomparable conditions.
+    status = "undetermined"
+    if result.passed is True and run.status == RunStatus.SUCCEEDED.value and not run.failure_class:
+        status = "qualified"
+    elif (result.passed is False and run.status == RunStatus.FAILED.value
+          and run.failure_class == "benchmark_not_passed"):
+        status = "unqualified"
+    levels = {}
+    for row in raw["runs"]:
+        module = row.get("instance") if isinstance(row, dict) else None
+        if not isinstance(module, str) or not module:
+            return None
+        level = (result.metrics or {}).get(f"{module}.reported_concurrency")
+        if type(level) is int and level > 0:
+            levels[module] = level
+    return {"status": status, "reported_concurrency": levels}
 
 
 def out(session: Session, job: Job, known: list | None = None, *,
@@ -173,6 +223,8 @@ def out(session: Session, job: Job, known: list | None = None, *,
         "for_reference": _reference(session, job, known),
         "objective": _objective(session, job, known),
     }
+    if not managed and (qualification := _qualification(job, latest, result)):
+        item["qualification"] = qualification
     if managed:
         for key in ("nodes", "pinned_node_ids", "pool", "pool_id", "gang_name", "origin",
                     "actor", "runs"):

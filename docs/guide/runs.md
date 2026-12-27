@@ -76,6 +76,16 @@ The queued job's `benchmark_pin` records the accepted benchmark hash and,
 for managed measurements, the target revision and rules. The top-level
 `benchmark_hash` comes from the result and may be empty while queued.
 
+A job with status `done` finished measuring. For standalone measurement-only
+jobs, check `qualification.status` for the recorded decision under the pinned
+target rules. `qualified` means the configuration met the requirements,
+`unqualified` means it fell short, and `undetermined` means there was no
+conclusive decision. Missing readings can leave a result undetermined.
+`qualification.reported_concurrency` lists the selected concurrency for each
+module that recorded one. A concurrency can occur at more than one point.
+If `qualification` is absent, for example on older jobs without a matching
+receipt, do not infer a pass from completion.
+
 The saved configuration sets the total GPU request. For example, a four-GPU
 configuration on one node needs one candidate with at least four GPUs. Two
 two-GPU candidates cannot satisfy that request. When using a supported

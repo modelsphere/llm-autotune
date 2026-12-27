@@ -120,10 +120,8 @@ def _verify_result(run, raw, pin):
         raise EvaluatorRejected("LLMBench result does not match the accepted submission")
 
 
-def checked_measurements(run, raw):
-    """Read pinned evidence for the rule engine without creating a native verdict."""
-    from app.measures.measurements import read_measurements
-
+def verify_measurement_identity(run, raw):
+    """Match the accepted submission without applying today's measurement or target rules."""
     pin = run.job.benchmark_pin if run.job else None
     receipt = run.benchmark_receipt
     required = ("measurement_digest", "execution_digest", "benchmark_digest")
@@ -132,6 +130,13 @@ def checked_measurements(run, raw):
     ):
         raise EvaluatorRejected("Missing accepted measurement identity")
     _verify_result(run, raw, pin)
+
+
+def checked_measurements(run, raw):
+    """Read pinned evidence for the rule engine without creating a native verdict."""
+    from app.measures.measurements import read_measurements
+
+    verify_measurement_identity(run, raw)
     return read_measurements(raw)
 
 

@@ -18,7 +18,14 @@ const status = computed(() => {
   <section class="job-context">
     <div class="line">
       <strong>{{ t('runs.job', { id: job.id }) }}</strong>
-      <el-tag :type="job.status === 'failed' ? 'danger' : job.status === 'done' ? 'success' : 'info'">
+      <template v-if="job.qualification">
+        <el-tag type="info">{{ t('runs.measurementComplete') }}</el-tag>
+        <el-tag :type="job.qualification.status === 'qualified' ? 'success'
+          : job.qualification.status === 'unqualified' ? 'danger' : 'warning'">
+          {{ t('runs.qualification.' + job.qualification.status) }}
+        </el-tag>
+      </template>
+      <el-tag v-else :type="job.status === 'failed' ? 'danger' : job.status === 'done' ? 'success' : 'info'">
         {{ status }}
       </el-tag>
       <el-tag v-if="job.final" size="small">{{ t('workspaces.finalCheck') }}</el-tag>
@@ -33,6 +40,9 @@ const status = computed(() => {
       <span v-if="versions.targetId || versions.targetRevision">
         Target<template v-if="versions.targetId"> #{{ versions.targetId }}</template>
         <template v-if="versions.targetRevision"> · {{ t('runs.targetRevision', { revision: versions.targetRevision }) }}</template>
+      </span>
+      <span v-for="(level, module) in job.qualification?.reported_concurrency" :key="module">
+        <code>{{ module }}</code> · {{ t('runs.reportedConcurrency', { level }) }}
       </span>
       <span v-if="versions.trackRevision">{{ t('runs.trackRevision') }} · <code>{{ versions.trackRevision }}</code></span>
       <span v-if="versions.pinned">{{ t('runs.pinnedBenchmark') }} · <code>{{ versions.pinned }}</code></span>

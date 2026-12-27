@@ -287,6 +287,13 @@ const zh: typeof en = {
     trackRevision: 'Track 版本',
     pinnedBenchmark: '提交时固定的基准哈希',
     measuredBenchmark: '测量记录的基准哈希',
+    measurementComplete: '测量已完成',
+    qualification: {
+      qualified: '符合目标要求',
+      unqualified: '未达到目标要求',
+      undetermined: '无法判定是否达标',
+    },
+    reportedConcurrency: '选定并发 {level}',
     noRules: '此任务缺少固定的判定规则，无法判断性能是否合格。',
     retryWithTarget: '使用 POST /api/v1/jobs 指定与基准匹配的 target.id 和 target.revision，换用新的 Idempotency-Key 提交新任务。',
     startFromTrack: '或从已发布的 Track 创建调优工作区',

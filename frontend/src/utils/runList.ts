@@ -10,6 +10,10 @@ import type { WorkspaceJob } from './workspace'
 export interface JobDetail extends WorkspaceJob {
   benchmark: string
   benchmark_hash?: string | null
+  qualification?: {
+    status: 'qualified' | 'unqualified' | 'undetermined'
+    reported_concurrency: Record<string, number>
+  }
   benchmark_pin?: {
     target_id?: number | string | null
     target_revision?: number | null

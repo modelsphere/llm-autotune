@@ -296,6 +296,13 @@ export default {
     trackRevision: 'Track revision',
     pinnedBenchmark: 'Pinned benchmark hash',
     measuredBenchmark: 'Measured benchmark hash',
+    measurementComplete: 'Measurement completed',
+    qualification: {
+      qualified: 'Target requirements met',
+      unqualified: 'Target requirements not met',
+      undetermined: 'Qualification undetermined',
+    },
+    reportedConcurrency: 'Selected concurrency {level}',
     noRules: 'AutoTune could not tell whether this configuration qualified because the job had no saved evaluation rules.',
     retryWithTarget: 'Submit a new job using POST /api/v1/jobs. Set target.id and target.revision to match the benchmark and use a new Idempotency-Key.',
     startFromTrack: 'Or start a workspace from a published track',
