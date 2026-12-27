@@ -54,6 +54,7 @@ async def test_the_receipt_and_publish_permission_follow_the_evidence(stack, peo
     monkeypatch.setattr(handoffs, "_publish_catalog", publish)
     assert (await http.post(path + "/publish", headers=other)).status_code == 404
     assert (await http.post(path + "/publish", headers=owner)).status_code == 202
+    assert (await http.post(path + "/publish", headers=owner)).status_code == 409
     assert published == [2]
 
 

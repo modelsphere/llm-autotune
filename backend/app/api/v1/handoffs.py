@@ -25,13 +25,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app import plugins
-from app.api.v1 import ApiError
+from app.api.v1 import ApiError, IdempotencyKey
 from app.core.auth import Principal, get_principal, managed_evaluation, owner_or_admin
 from app.db.base import get_async_session
 from app.db.models import (
@@ -78,8 +78,11 @@ def _visible_handoffs(principal: Principal):
     ))
 
 
-async def _receipt(db: AsyncSession, principal: Principal, handoff_id: int) -> Handoff:
-    row = await db.scalar(_visible_handoffs(principal).where(Handoff.id == handoff_id))
+async def _receipt(
+    db: AsyncSession, principal: Principal, handoff_id: int, *, for_update: bool = False,
+) -> Handoff:
+    query = _visible_handoffs(principal).where(Handoff.id == handoff_id)
+    row = await db.scalar(query.with_for_update() if for_update else query)
     if row is None:
         raise ApiError(404, "not_found", f"no hand-off {handoff_id}")
     return row
@@ -149,7 +152,7 @@ def _evidence(session: Session, config: ConfigRecord, raw: Any,
 @router.post("", status_code=202, summary="Send a config with its evidence to one destination")
 async def create_handoff(
     body: dict[str, Any] = Body(...),
-    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    idempotency_key: IdempotencyKey = None,
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
@@ -343,7 +346,8 @@ async def publish_handoff(handoff_id: int, db: AsyncSession = Depends(get_async_
                           principal: Principal = Depends(get_principal)):
     if principal.is_agent:
         raise ApiError(403, "forbidden", "a person publishes a hand-off")
-    row = await _receipt(db, principal, handoff_id)
+    # Only one request may take this preview through its publishing side effect.
+    row = await _receipt(db, principal, handoff_id, for_update=True)
     if row.status != "preview":
         raise ApiError(409, "state_conflict", f"hand-off {handoff_id} is {row.status}; "
                        "only a preview is published")
