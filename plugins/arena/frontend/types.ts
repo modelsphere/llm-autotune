@@ -199,6 +199,8 @@ export interface LeaderboardTrackCell {
   pinned_revision_id?: string
   scoring_revision_id?: string
   measured_ratio?: number | null
+  matches_start_config?: boolean | null
+  matches_reference_config?: boolean | null
   floor_applied?: boolean
   judgement_history?: { revision_id: string; objective: number; score: number | null }[]
   status: string

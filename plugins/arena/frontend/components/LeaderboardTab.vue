@@ -5,7 +5,7 @@ import { useRouter } from 'vue-router'
 import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi, arenaErrorCode } from '../api'
-import { formatScore, showWorkspaceLink, tieCosts } from '../standings'
+import { configurationMatch, formatScore, showWorkspaceLink, tieCosts } from '../standings'
 import type {
   ArenaRun,
   ArenaTournament,
@@ -136,6 +136,12 @@ function fmtCell(cell: LeaderboardTrackCell | undefined, rowStatus: string): str
   const ratio = cell.measured_ratio ?? cell.ratio
   if (ratio != null) return fmtGain((ratio - 1) * 100, 1)
   return cell.normalized_score != null ? cell.normalized_score.toFixed(2) : '—'
+}
+
+function configLabel(cell: LeaderboardTrackCell) {
+  const match = configurationMatch(cell)
+  if (!match) return ''
+  return t(match === 'reference' ? 'arena.leaderboard.repeatedReference' : 'arena.leaderboard.retainedStart')
 }
 
 // One scale across the visible tracks. The two sides meet at the baseline.
@@ -360,8 +366,12 @@ defineExpose({ reload: load, cancelRun })
                 >
                   <template #reference>
                     <button type="button" class="result" :class="cellClass(row.tracks[tr.slug])"
-                      :aria-label="`${row.agent} · ${tr.slug} · ${fmtCell(row.tracks[tr.slug], row.status)}`">
+                      :aria-label="[row.agent, tr.slug, fmtCell(row.tracks[tr.slug], row.status),
+                        configLabel(row.tracks[tr.slug])].filter(Boolean).join(' · ')">
                       {{ fmtCell(row.tracks[tr.slug], row.status) }}
+                      <span v-if="configurationMatch(row.tracks[tr.slug])" class="config-label">
+                        {{ configLabel(row.tracks[tr.slug]) }}
+                      </span>
                       <span v-if="row.tracks[tr.slug].hub_handoff_status === 'pending_approval'"
                         class="dot pending" :title="t('arena.runs.handoffPending')" />
                       <span v-else-if="row.tracks[tr.slug].hub_handoff_status === 'submitted'"
@@ -379,6 +389,9 @@ defineExpose({ reload: load, cancelRun })
                       <template v-if="row.tracks[tr.slug].final_config_id">
                         · Config #{{ row.tracks[tr.slug].final_config_id }}
                       </template>
+                    </div>
+                    <div v-if="configurationMatch(row.tracks[tr.slug])" class="small">
+                      {{ t('arena.leaderboard.configuration.' + configurationMatch(row.tracks[tr.slug])) }}
                     </div>
                     <div v-if="row.tracks[tr.slug].hub_entry_id" class="small">
                       Hub Entry #{{ row.tracks[tr.slug].hub_entry_id }}
@@ -591,6 +604,13 @@ defineExpose({ reload: load, cancelRun })
   color: inherit;
   cursor: pointer;
   white-space: nowrap;
+}
+.config-label {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.3;
 }
 .result.best { font-weight: 700; }
 .result.state { color: var(--autotune-muted); }

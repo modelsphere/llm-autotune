@@ -419,3 +419,52 @@ def test_waiting_for_evidence_cannot_outscore_a_provisional_result(status):
     t.scoring_version = 1
     historical = rank_tournament(t, slots, enrs[:2], attempts)["rows"]
     assert all(row["score"] == 1.0 for row in historical)
+
+
+@pytest.mark.parametrize(("start", "reference", "matches_start", "matches_reference"), [
+    (8, 8, True, True),
+    (8, 1, True, False),
+    (1, 8, False, True),
+    (1, 2, False, False),
+    (None, None, None, None),
+])
+def test_same_config_comparisons_leave_ranks_and_scores_intact(
+    start, reference, matches_start, matches_reference,
+):
+    t, slots, enrs, runs = _fixture()
+    before = rank_tournament(t, slots, enrs, runs)
+    slots[0].pinned_start_config_id = 8  # The current default must not replace dispatch evidence.
+    slots[0].pinned_snapshot["reference_config_id"] = reference
+    runs[0].evidence = {"start_config_id": start}
+    runs[0].final_config_id = 8
+    board = rank_tournament(t, slots, enrs, runs)
+    cell = board["rows"][0]["tracks"]["track-a"]
+    assert cell["matches_start_config"] is matches_start
+    assert cell["matches_reference_config"] is matches_reference
+    assert cell["measured_ratio"] == pytest.approx(1.5)
+    for old, current in zip(before["rows"], board["rows"], strict=True):
+        assert (old["score"], old["rank"]) == (current["score"], current["rank"])
+
+
+def test_config_comparisons_respect_scoring_revision_and_missing_evidence():
+    t, slots, enrs, runs = _fixture()
+    run, slot = runs[0], slots[0]
+    slot.pinned_snapshot["reference_config_id"] = 8
+    run.evidence = {"start_config_id": 8}
+    run.final_config_id = 8
+
+    def cell():
+        board = rank_tournament(t, slots, enrs, runs)
+        return next(row for row in board["rows"] if row["enrollment_id"] == 1)["tracks"]["track-a"]
+
+    run.reference_value = 110
+    assert cell()["matches_reference_config"] is None
+    run.reference_value = 100
+    run.pinned_revision_id = "rev-earlier"
+    run.scoring_revision_id = slot.pinned_revision_id
+    assert cell()["matches_reference_config"] is True
+    assert cell()["matches_start_config"] is True
+    run.evidence = {}
+    assert cell()["matches_start_config"] is None
+    run.final_config_id = None
+    assert cell()["matches_reference_config"] is None

@@ -175,6 +175,13 @@ export default {
       saveFailed: 'Could not save tournament settings',
     },
     leaderboard: {
+      retainedStart: 'Kept start',
+      repeatedReference: 'Same config',
+      configuration: {
+        start: 'The final check used the starting configuration. The score compares it with the track reference.',
+        reference: 'The final check and reference used the same configuration. The difference is between measurements.',
+        both: 'The agent kept the starting configuration, which was also the reference. The difference is between measurements.',
+      },
       loadFailed: 'Could not load leaderboard',
       empty: 'No scored agents yet',
       sortBy: 'Sort leaderboard',

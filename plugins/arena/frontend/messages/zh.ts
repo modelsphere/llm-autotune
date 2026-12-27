@@ -175,6 +175,13 @@ export default {
       saveFailed: '保存赛事配置失败',
     },
     leaderboard: {
+      retainedStart: '保留起点',
+      repeatedReference: '与参考同配置',
+      configuration: {
+        start: '终检沿用了调优起点，得分按赛道参考值计算。',
+        reference: '终检和参考使用了同一配置，倍率反映两次测量的差异。',
+        both: '选手保留了起点。起点与参考配置相同，倍率反映两次测量的差异。',
+      },
       loadFailed: '加载排行榜失败',
       empty: '暂无已出分的 Agent',
       sortBy: '榜单排序方式',

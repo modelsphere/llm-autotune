@@ -205,6 +205,27 @@ def normalize_single(
     return round(r, 6)
 
 
+def _config_matches(run: ArenaRun, slot: ArenaTrackSlot) -> dict[str, bool | None]:
+    """Compare the configuration used at dispatch and the reference used for scoring."""
+    final = run.final_config_id if run.status == ArenaRunStatus.COMPLETED.value else None
+
+    def same(config_id):
+        if not final or type(config_id) is not int or config_id <= 0:
+            return None
+        return config_id == final
+
+    revision = run.scoring_revision_id or run.pinned_revision_id
+    reference = None
+    if (revision and revision == slot.pinned_revision_id
+            and slot.pinned_reference_value is not None
+            and run.reference_value in (None, slot.pinned_reference_value)):
+        reference = (slot.pinned_snapshot or {}).get("reference_config_id")
+    return {
+        "matches_start_config": same((run.evidence or {}).get("start_config_id")),
+        "matches_reference_config": same(reference),
+    }
+
+
 def matches_revision(run: ArenaRun, slot: ArenaTrackSlot, *, legacy: bool) -> bool:
     revision = run.scoring_revision_id or run.pinned_revision_id
     return (
@@ -460,6 +481,7 @@ def rank_tournament(
                 "run_id": run.id,
                 "workspace_id": str(run.workspace_id) if run.workspace_id else None,
                 "final_config_id": run.final_config_id,
+                **_config_matches(run, slot),
                 "feasible": ok,
                 "pinned_revision_id": run.pinned_revision_id or None,
                 "scoring_revision_id": run.scoring_revision_id or run.pinned_revision_id or None,

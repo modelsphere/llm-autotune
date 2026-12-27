@@ -1,4 +1,10 @@
-import type { LeaderboardRow, TournamentScoring } from './types'
+import type { LeaderboardRow, LeaderboardTrackCell, TournamentScoring } from './types'
+
+export function configurationMatch(cell: LeaderboardTrackCell) {
+  if (cell.status !== 'completed' || !cell.feasible || !cell.final_config_id) return ''
+  if (cell.matches_start_config) return cell.matches_reference_config ? 'both' : 'start'
+  return cell.matches_reference_config ? 'reference' : ''
+}
 
 // The board identifies owners by username. The API enforces visibility by ID.
 export function showWorkspaceLink(owner: string, user?: { role: string; username: string } | null) {

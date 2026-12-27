@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { formatScore, showWorkspaceLink, tieCosts } from '../frontend/standings.ts'
+import { configurationMatch, formatScore, showWorkspaceLink, tieCosts } from '../frontend/standings.ts'
 
 test('workspace links are for administrators and regular users viewing their own entry', () => {
   const user = { role: 'user', username: 'alice' }
@@ -49,4 +49,19 @@ test('honor the cost order, keep zeroes and omit empty or legacy-only cost lists
   assert.equal(tieCosts(rows, reversed).get(1), '0 GPU·h → $0.000000')
   assert.equal(tieCosts(rows, { ...rules, tie_breakers: [] }).size, 0)
   assert.equal(tieCosts(rows, { ...rules, tie_breakers: ['enrolled_at'] }).size, 0)
+})
+
+test('show configuration matches only for completed, qualifying results with evidence', () => {
+  const c = { status: 'completed', feasible: true, final_config_id: 8, measured_ratio: 1.032013 }
+  assert.equal(configurationMatch(c), '')
+  const start = { ...c, matches_start_config: true }
+  const ref = { ...c, matches_reference_config: true }
+  const both = { ...start, ...ref }
+  assert.equal(configurationMatch(start), 'start')
+  assert.equal(configurationMatch(ref), 'reference')
+  assert.equal(configurationMatch(both), 'both')
+  assert.equal(configurationMatch({ ...both, status: 'failed' }), '')
+  assert.equal(configurationMatch({ ...both, feasible: false }), '')
+  assert.equal(configurationMatch({ ...both, final_config_id: null }), '')
+  assert.equal(configurationMatch({ ...both, measured_ratio: 0.95, floor_applied: true }), 'both')
 })
