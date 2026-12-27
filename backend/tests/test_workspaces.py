@@ -292,6 +292,51 @@ async def test_a_workspace_token_reaches_its_own_workspace_only(stack):
     assert person.status_code == 403, "the agent's channel takes the token"
 
 
+async def test_only_the_owner_can_rotate_an_external_workspace_token(stack):
+    from app.db.models import Workspace
+
+    http, _, factory, configs = stack
+    wid = (await _workspace(http, configs))["id"]
+    path = f"/workspaces/{wid}"
+    issue = path + "/agent/token"
+    initial = await http.post(issue)
+    assert initial.status_code == 201
+    original = {"Authorization": "Bearer " + initial.json()["token"]}
+    with factory.begin() as session:
+        another_admin = User(id=2, username="other", password_hash="x", role="admin")
+        session.add(another_admin)
+        admin = {"Authorization": f"Bearer {create_token(another_admin)}"}
+    assert (await http.get(path, headers=admin)).status_code == 200
+    assert (await http.post(issue, headers=admin)).status_code == 403
+    assert (await http.get(path, headers=original)).status_code == 200
+    assert (await http.post(issue, headers=original)).status_code == 403
+    replacement = await http.post(issue)
+    assert replacement.status_code == 201 and replacement.headers["cache-control"] == "no-store"
+    assert (await http.get(path, headers=original)).status_code == 401
+    current = {"Authorization": "Bearer " + replacement.json()["token"]}
+    with factory.begin() as session:
+        ws = session.get(Workspace, int(wid))
+        ws.status = "stopping"
+    assert (await http.post(issue)).status_code == 409
+    assert (await http.get(path, headers=current)).status_code == 200
+
+
+async def test_manual_token_issue_cannot_disconnect_a_hosted_agent(stack):
+    from app.db.models import Workspace
+    from app.workspaces import core
+
+    http, _, factory, configs = stack
+    wid = (await _workspace(http, configs))["id"]
+    with factory.begin() as session:
+        ws = session.get(Workspace, int(wid))
+        ws.agent = {**ws.agent, "hosting": "hosted"}
+        hosted = {"Authorization": "Bearer " + core.issue_token(session, ws)}
+    path = f"/workspaces/{wid}"
+    denied = await http.post(path + "/agent/token")
+    assert denied.status_code == 403 and "token" not in denied.json()
+    assert (await http.get(path, headers=hosted)).status_code == 200
+
+
 async def test_stop_gives_the_agent_its_grace_then_releases_what_is_left(stack, monkeypatch):
     http, sup, factory, configs = stack
     from app.workspaces import core

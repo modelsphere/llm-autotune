@@ -604,18 +604,26 @@ async def resume_workspace(workspace_id: int, db: AsyncSession = Depends(get_asy
 @router.post("/workspaces/{workspace_id}/agent/token", status_code=201,
              tags=["Agent hosting"],
              summary="Issue the workspace token an external agent runs with (shown once)")
-async def workspace_token(workspace_id: int, db: AsyncSession = Depends(get_async_session),
+async def workspace_token(workspace_id: int, response: Response,
+                          db: AsyncSession = Depends(get_async_session),
                           principal: Principal = Depends(get_principal)):
     _owner_only(principal)
 
     def _issue(session: Session) -> str:
-        ws = _visible(session, workspace_id, principal)
-        if ws.status == "stopped":
-            raise ApiError(409, "state_conflict", "the workspace is stopped")
+        # Manual rotation invalidates the current token. Hosted credentials
+        # belong to the platform and rotate only as part of its pod lifecycle.
+        ws = _visible(session, workspace_id, principal, for_update=True)
+        if ws.owner_id != principal.user.id:
+            raise ApiError(403, "forbidden", "only the workspace owner can issue a token")
+        if (ws.agent or {}).get("hosting") != "external":
+            raise ApiError(403, "forbidden", "manual tokens are only for external agents")
+        if ws.status in ("stopping", "stopped"):
+            raise ApiError(409, "state_conflict", f"the workspace is {ws.status}")
         return core.issue_token(session, ws)
 
     token = await db.run_sync(_issue)
     await db.commit()
+    response.headers["Cache-Control"] = "no-store"
     return {"token": token, "workspace": str(workspace_id),
             "note": "Shown once. Send it as `Authorization: Bearer <token>`; it reaches this "
                     "workspace only and is revoked when the workspace stops."}
