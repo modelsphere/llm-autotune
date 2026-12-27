@@ -61,7 +61,7 @@ Import a config through `POST /api/v1/configs/import`. Given that config's
 ID, the example accepts a request like this at `POST /api/example/measurements`.
 
 ```json
-{"config_id": 7, "benchmark": "smoke", "machines": ["node-1"]}
+{"config_id": 7, "benchmark": "smoke", "node_ids": [4]}
 ```
 
 Use the public services inside a synchronous session, or pass the operation to
@@ -75,11 +75,17 @@ config = session.get(ConfigRecord, config_id)
 if config is None:
     raise ValueError("unknown config")
 job = create_job(
-    session, config=config, benchmark_slug="smoke", machine_names=["node-1"],
+    session, config=config, benchmark_slug="smoke", node_ids=[4],
     origin_kind="example", origin_ref=str(principal.user.id), actor=principal.actor,
 )
 result = job_out(session, job)
 ```
+
+This minimal example assumes a benchmark with a native verdict. For a
+measurement-only benchmark, supply a sealed `benchmark_pin` with the
+published evaluation rules. A job without those rules stops before
+placement. See [Check one job](guide/runs.md#check-one-job) for the
+equivalent API request using a target revision.
 
 Handle `JobRefused` by rolling back the transaction. Read a submitted job at
 `GET /api/v1/jobs/{id}`. Before calling `cancel_job(session, job, actor=...)`,

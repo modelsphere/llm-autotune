@@ -128,7 +128,7 @@ from app.evaluation import (
     HealthEvaluator,
     LLMBenchEvaluator,
 )
-from app.evaluation.benchmark_pin import apply_pin, checked_outcome
+from app.evaluation.benchmark_pin import apply_pin, checked_outcome, evaluation_rules_missing
 from app.hardware import is_node_pool, record_capacity
 from app.ledger import configs as ledger_configs
 from app.staging import (
@@ -1030,6 +1030,13 @@ class Supervisor:
             return False
         from app.control import pools as pool_book
 
+        # Jobs queued before rule binding was required must not claim a device.
+        if evaluation_rules_missing(job.benchmark_pin):
+            job_book.refuse(
+                session, job, "evaluation_rules_missing",
+                "No pinned evaluation rules for managed measurement",
+            )
+            return True
         plan = job_book.plan_for(job)
         world = job_book.cards_of(job)
         if int(job.nodes_count or 1) > 1 or job.gang_name:

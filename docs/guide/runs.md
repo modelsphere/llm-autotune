@@ -24,13 +24,48 @@ your installation.
 ```json
 {
   "config": "27",
-  "benchmark": "track-bench",
+  "benchmark": "native-smoke",
   "model_path": "/models/qwen",
   "pool": "gpu-lab",
   "nodes": ["box-1", "box-2"],
   "nodes_count": 1
 }
 ```
+
+The example uses a benchmark with its own verdict. Omit `target` for that
+case. For a **measurement-only** benchmark, use its slug and add a saved
+target to the same request so AutoTune can evaluate the measurements.
+For example, a Track may publish these values.
+
+```json
+{
+  "config": "27",
+  "benchmark": "track-bench",
+  "target": {"id": 6, "revision": 2, "track_revision": "07d3178e05514154"},
+  "model_path": "/models/qwen",
+  "pool": "gpu-lab"
+}
+```
+
+Copy `target_id`, `target_revision` and `current_revision_id` from the
+current Track into `id`, `revision` and `track_revision` respectively.
+Including the Track revision lets the server reject an outdated page.
+A standalone target only needs its positive integer ID and revision from
+`GET /api/v1/targets/{id}`. Use the target's exact locked benchmark and
+model path. Respect its GPU type and any Track pool or node restrictions.
+Use a [workspace](workspaces.md) when search and final checks use
+different benchmarks.
+
+If submission fails, check `error.problems[].path`. HTTP 422 indicates
+missing or incompatible arguments. HTTP 404 can indicate an unknown target
+or revision. On HTTP 409 refresh the publication and check the benchmark
+and idempotency key. A retry of the original request returns its original
+rules. To correct the target on a previous submission, use a new key.
+A legacy job with `evaluation_rules_missing` needs a new submission.
+
+The queued job's `benchmark_pin` records the accepted benchmark hash and,
+for managed measurements, the target revision and rules. The top-level
+`benchmark_hash` comes from the result and may be empty while queued.
 
 The saved configuration sets the total GPU request. For example, a four-GPU
 configuration on one node needs one candidate with at least four GPUs. Two

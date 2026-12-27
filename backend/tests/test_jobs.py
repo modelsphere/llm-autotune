@@ -695,3 +695,219 @@ async def test_key_names_are_audit_labels_not_submitter_ids(http):
     reply = await client.post("/api/v1/jobs", json=body, headers=headers[0])
     assert reply.status_code == 409
     assert await submit(1) == second
+
+
+# One-off measurements have no workspace to supply the adjudication rules.
+_ONLY = {
+    "id": "managed", "benchmark_id": 89, "benchmark_hash": "1234",
+    "benchmark_digest": "a" * 64, "measurement_only": True,
+}
+
+
+async def _target_for_job(http, monkeypatch, *, track=False, **changes):
+    from app.workspaces import targets
+
+    client, factory, config_id = http
+    monkeypatch.setattr(route, "_locked", lambda _: dict(_ONLY))
+    doc = {
+        "benchmark": dict(_ONLY), "objective": {"metric": "replay.uptime", "direction": "maximize"},
+        "quality": [{"task": "bfcl", "floor": 0.75}], "redlines": [],
+        "metric_rules": {"replay.uptime": {"min": 0.95}},
+        "model_path": "/private/default", "model": {"hf_id": "qwen"},
+        "card_type": "H100", **changes,
+    }
+    async with factory() as session:
+        target = await session.run_sync(lambda s: targets.create(s, doc, actor="admin"))
+        if track:
+            target.track, target.track_id = "published", 12
+            binding = {
+                "target_id": target.id, "target_revision": 1, "track_id": 12,
+                "revision_id": "rev-a",
+                "placement": {"gpu_type": "H100", "pool_id": 1, "node_ids": [1]},
+            }
+            monkeypatch.setattr(targets, "track_binding", lambda s, slug: binding)
+        await session.commit()
+    return {
+        "config": str(config_id), "benchmark": "managed", "pool_id": 1,
+        "target": {"id": str(target.id), "revision": 1},
+        "model_path": "/private/default",
+    }
+
+
+async def test_measurement_job_pins_the_requested_revision_and_never_rebinds(http, monkeypatch):
+    from app.db.models import Target
+    from app.workspaces import targets
+
+    client, factory, _ = http
+    body = await _target_for_job(http, monkeypatch)
+    tid = int(body["target"]["id"])
+    async with factory() as session:
+        target = await session.get(Target, tid)
+        newer = {"benchmark": _ONLY, "objective": {"metric": "other"}}
+        await session.run_sync(lambda s: targets.revise(s, target, newer, actor="admin"))
+        await session.commit()
+    headers = {"Idempotency-Key": "repeat-check"}
+    posted = await client.post("/api/v1/jobs", json=body, headers=headers)
+    assert posted.status_code == 202, posted.text
+    job = posted.json()
+    pin = job["benchmark_pin"]
+    assert pin["target_id"] == tid and pin["target_revision"] == job["target_revision"] == 1
+    assert pin["benchmark_digest"] == _ONLY["benchmark_digest"]
+    assert pin["evaluation"] == {
+        "objective": {"metric": "replay.uptime", "direction": "maximize"},
+        "metric_rules": {"replay.uptime": {"min": 0.95}}, "redlines": [],
+        "quality": [{"task": "bfcl", "floor": 0.75}],
+    }
+    assert "/private/default" not in posted.text and "model" not in pin
+    monkeypatch.setattr(route, "_locked", lambda _: pytest.fail("replayed a pinned request"))
+    retry = await client.post("/api/v1/jobs", json=body, headers=headers)
+    assert retry.json()["id"] == job["id"] and retry.json()["benchmark_pin"] == pin
+    body["target"]["revision"] = 2
+    conflict = await client.post("/api/v1/jobs", json=body, headers=headers)
+    assert conflict.status_code == 409
+    async with factory() as session:
+        assert len((await session.scalars(select(Job))).all()) == 1
+
+
+@pytest.mark.parametrize(("target", "status", "path"), [
+    (None, 422, "/target"),
+    ("1", 422, "/target"),
+    ({"id": True, "revision": 1}, 422, "/target/id"),
+    ({"id": 1}, 422, "/target/revision"),
+    ({"id": 1, "revision": 0}, 422, "/target/revision"),
+    ({"id": 1, "revision": 1.5}, 422, "/target/revision"),
+    ({"id": 1, "revision": 99}, 404, "/target/revision"),
+    ({"id": 999, "revision": 1}, 404, "/target/id"),
+    ({"id": 1, "revision": 1, "track_revision": "stale"}, 409, "/target/track_revision"),
+])
+async def test_one_off_job_requires_a_real_explicit_target(http, monkeypatch, target, status, path):
+    client, factory, _ = http
+    body = await _target_for_job(http, monkeypatch)
+    body.pop("target")
+    body["evaluation"] = {"objective": {"metric": "injected"}}
+    if target is not None:
+        body["target"] = target
+    rejected = await client.post("/api/v1/jobs", json=body)
+    assert rejected.status_code == status, rejected.text
+    assert rejected.json()["error"]["problems"][0]["path"] == path
+    async with factory() as session:
+        assert await session.scalar(select(Job)) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "other"}, {"benchmark_hash": "5678"}, {"benchmark_id": 90},
+    {"benchmark_digest": "b" * 64}, {"measurement_only": False}, {"benchmark_digest": None},
+])
+async def test_target_and_locked_benchmark_must_agree_before_queueing(http, monkeypatch, change):
+    client, factory, _ = http
+    body = await _target_for_job(http, monkeypatch, benchmark={**_ONLY, **change})
+    rejected = await client.post("/api/v1/jobs", json=body)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["problems"][0]["path"] == "/benchmark"
+    async with factory() as session:
+        assert await session.scalar(select(Job)) is None
+
+
+@pytest.mark.parametrize("doc", [
+    {"objective": {}}, {"objective": {"metric": " "}}, {"final_benchmark": _ONLY},
+])
+async def test_incomplete_or_split_rules_need_a_workspace(http, monkeypatch, doc):
+    client, _, _ = http
+    body = await _target_for_job(http, monkeypatch, **doc)
+    rejected = await client.post("/api/v1/jobs", json=body)
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["problems"][0]["path"] == "/target"
+
+
+async def test_job_inherits_current_track_placement_and_revision(http, monkeypatch):
+    client, factory, _ = http
+    body = await _target_for_job(http, monkeypatch, track=True)
+    async with factory() as session:
+        session.add(Node(pool_id=1, id=2, name="other", host="x", gpu_count=8,
+                         state=NodeState.AVAILABLE.value))
+        await session.commit()
+    body["target"]["track_revision"] = "rev-a"
+    made = await client.post("/api/v1/jobs", json=body)
+    assert made.status_code == 202, made.text
+    job = made.json()
+    assert job["pinned_node_ids"] == [1]
+    assert job["benchmark_pin"]["track_revision"] == "rev-a"
+    assert job["benchmark_pin"]["track_id"] == 12
+    outside = await client.post("/api/v1/jobs", json={**body, "node_ids": [2]})
+    assert outside.status_code == 422
+    body["target"]["track_revision"] = "rev-b"
+    assert (await client.post("/api/v1/jobs", json=body)).status_code == 409
+
+
+async def test_native_one_off_job_refuses_an_unused_target(http):
+    client, _, cid = http
+    body = {"config": str(cid), "benchmark": "track-bench", "pool": "lab",
+            "target": {"id": "1", "revision": 1}}
+    response = await client.post("/api/v1/jobs", json=body)
+    assert response.status_code == 422
+    assert response.json()["error"]["problems"][0]["path"] == "/target"
+
+
+def test_unbound_queued_measurement_never_takes_a_card_or_blocks_next_job():
+    sup, factory = _stack()
+    orphan = _job(factory, benchmark_slug="managed", benchmark_pin=_ONLY)
+    current = _job(factory)
+    _ticks(sup, 6)
+    with factory() as s:
+        refused = s.get(Job, orphan)
+        assert refused.status == "failed" and refused.attempts == 0
+        assert refused.failure_class == "evaluation_rules_missing"
+        assert s.scalar(select(Run).where(Run.job_id == orphan)) is None
+        assert s.get(Job, current).status == "done"
+
+
+@pytest.mark.parametrize(("doc", "path"), [
+    ({"model_path": "/elsewhere"}, "/model_path"),
+    ({"card_type": "A100"}, "/pool"),
+])
+async def test_job_cannot_borrow_target_for_another_environment(http, monkeypatch, doc, path):
+    client, _, _ = http
+    body = await _target_for_job(http, monkeypatch, **doc)
+    rejected = await client.post("/api/v1/jobs", json=body)
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["problems"][0]["path"] == path
+    assert "/elsewhere" not in rejected.text
+
+
+@pytest.mark.parametrize("missing", [None, "retired", "revision", "revision_without_track"])
+async def test_track_must_still_publish_the_selected_target(http, monkeypatch, missing):
+    from app.workspaces import targets
+    from app.workspaces.core import WorkspaceRefused
+
+    client, _, _ = http
+    body = await _target_for_job(http, monkeypatch, track=True)
+
+    def changed(*args):
+        if missing is None:
+            return None
+        if missing == "retired":
+            raise WorkspaceRefused("no publication")
+        return {
+            "target_id": int(body["target"]["id"]),
+            "track_id": 12, "target_revision": 2 if missing == "revision" else 1,
+        }
+
+    monkeypatch.setattr(targets, "track_binding", changed)
+    response = await client.post("/api/v1/jobs", json=body)
+    assert response.status_code == 409
+    assert response.json()["error"]["problems"][0]["path"] == "/target/revision"
+
+
+async def test_target_bound_job_does_not_lose_its_rules_when_track_changes(http, monkeypatch):
+    from app.workspaces import targets
+
+    client, _, _ = http
+    body = await _target_for_job(http, monkeypatch, track=True)
+    headers = {"Idempotency-Key": "before-edit"}
+    made = await client.post("/api/v1/jobs", json=body, headers=headers)
+    assert made.status_code == 202
+    monkeypatch.setattr(targets, "track_binding", lambda *args: None)
+    retry = await client.post("/api/v1/jobs", json=body, headers=headers)
+    assert retry.json()["id"] == made.json()["id"]
+    assert retry.json()["benchmark_pin"]["track_revision"] == "rev-a"
+    assert (await client.post("/api/v1/jobs", json=body)).status_code == 409

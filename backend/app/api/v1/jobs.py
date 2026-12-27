@@ -32,10 +32,11 @@ from app.db.models import (
     Result,
     Run,
     RunStatus,
+    Target,
     User,
     Workspace,
 )
-from app.evaluation.benchmark_pin import reference
+from app.evaluation.benchmark_pin import evaluation_rules_missing, reference, rule_pin
 from app.evaluation.llmbench import LLMBenchClient, module_reports
 from app.ledger import refs
 from app.measures import measures_of
@@ -229,7 +230,7 @@ _config_ref = config_ref
 
 
 def _resolve_job_placement(
-    session: Session, body: dict[str, Any], config: ConfigRecord
+    session: Session, body: dict[str, Any], config: ConfigRecord, placement: dict,
 ) -> tuple[int, list[int], int, str]:
     from app.control import pools as pool_book
 
@@ -245,15 +246,116 @@ def _resolve_job_placement(
     try:
         shape = pool_book.job_shape(body, cards)
         pool, nodes = pool_book.resolve_placement(
-            session, pool_ref=pool_ref, node_refs=node_refs
+            session, pool_ref=pool_ref, node_refs=node_refs,
+            parent_pool_id=placement.get("pool_id"), parent_node_ids=placement.get("node_ids"),
         )
         assert pool is not None
+        if placement.get("gpu_type"):
+            from app.hardware import normalize_gpu_type
+
+            if normalize_gpu_type(pool.gpu_type) != normalize_gpu_type(placement["gpu_type"]):
+                raise _target_error("/pool", "pool does not match the target card type")
         pool_book.check_job_capacity(
             nodes or pool_book.pool_nodes(session, pool.id), shape, pinned=bool(nodes),
         )
     except pool_book.PlacementRefused as exc:
         raise ApiError(exc.status, exc.code, str(exc), exc.problems) from exc
     return pool.id, [n.id for n in nodes], shape.nodes_count, shape.gang_name
+
+
+def _target_error(path: str, message: str, status: int = 422) -> ApiError:
+    code = {404: "not_found", 409: "state_conflict"}.get(status, "invalid")
+    return ApiError(status, code, message, [{"path": path, "message": message}])
+
+
+def _target_ref(body: dict) -> tuple[int, int, str | None] | None:
+    raw = body.get("target")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"id", "revision", "track_revision"}:
+        raise _target_error("/target", "expected a target id and revision")
+
+    def number(key: str) -> int:
+        value = str(raw.get(key))
+        if (len(value) > 10 or not value.isascii() or not value.isdecimal()
+                or not 0 < int(value) <= 2**31 - 1):
+            raise _target_error(f"/target/{key}", "expected a positive integer")
+        return int(value)
+
+    track = raw.get("track_revision")
+    if track is not None and (not isinstance(track, str) or not track.strip()):
+        raise _target_error("/target/track_revision", "expected a non-empty track revision")
+    return number("id"), number("revision"), track
+
+
+def _job_rules(
+    session: Session, body: dict, benchmark: dict, ref: tuple[int, int, str | None] | None,
+) -> tuple[dict, dict]:
+    """Bind one measurement to a saved revision. Never infer a track from a slug."""
+    from sqlalchemy.exc import NoResultFound
+
+    from app.workspaces import targets
+
+    if not benchmark.get("measurement_only"):
+        if ref is not None:
+            raise _target_error("/target", "this benchmark uses its own scoring, omit target")
+        return benchmark, {}
+    if ref is None:
+        raise _target_error(
+            "/target", "a measurement-only benchmark needs target.id and target.revision; "
+            "use the target published by the track or create a matching target",
+        )
+    tid, revision, expected_track = ref
+    target = session.get(Target, tid)
+    if target is None:
+        raise _target_error("/target/id", "unknown target", 404)
+    try:
+        doc = targets.revision(session, target, revision).document
+    except NoResultFound:
+        raise _target_error("/target/revision", "unknown target revision", 404) from None
+    if doc.get("final_benchmark"):
+        raise _target_error("/target", "use a workspace for separate search and final benchmarks")
+    held = doc.get("benchmark") or {}
+    fields = ("id", "benchmark_id", "benchmark_hash", "benchmark_digest", "measurement_only")
+    if not all(benchmark.get(k) and benchmark[k] == held.get(k) for k in fields):
+        raise _target_error("/benchmark", "the target needs this exact sealed benchmark revision",
+                            409)
+    pin = {
+        **benchmark, "target_id": tid, "target_revision": revision, "evaluation": rule_pin(doc),
+    }
+    if evaluation_rules_missing(pin):
+        raise _target_error("/target", "the target revision needs an objective metric")
+    placement = {"gpu_type": doc.get("card_type")}
+    if target.track_id:
+        from app.workspaces.core import WorkspaceRefused
+
+        try:
+            binding = targets.track_binding(session, target.track)
+        except (targets.TargetRefused, WorkspaceRefused):
+            binding = None
+        if (not binding or not binding.get("revision_id") or not binding.get("placement")
+                or binding.get("target_id") != tid
+                or binding.get("target_revision") != revision
+                or binding.get("track_id") != target.track_id):
+            raise _target_error("/target/revision", "refresh the track's published target", 409)
+        pin.update(track_id=target.track_id, track_revision=binding["revision_id"])
+        placement = binding["placement"]
+    if expected_track is not None and expected_track != pin.get("track_revision"):
+        raise _target_error("/target/track_revision", "the track changed, refresh the target", 409)
+    if doc.get("model_path") and body.get("model_path") != doc["model_path"]:
+        raise _target_error("/model_path", "provide the model path for this target revision")
+    return pin, placement
+
+
+def _check_replay(job: Job, slug: str, ref: tuple[int, int, str | None] | None) -> None:
+    """A retry reads its frozen rules even after the publication has moved on."""
+    pin = job.benchmark_pin or {}
+    if ref is None and not pin.get("target_id"):
+        return
+    if (not ref or slug != job.benchmark_slug
+            or ref[:2] != (pin.get("target_id"), pin.get("target_revision"))
+            or (ref[2] is not None and ref[2] != pin.get("track_revision"))):
+        raise _target_error("/target", "use a new Idempotency-Key for a different target", 409)
 
 
 def _locked(slug: str) -> dict:
@@ -285,6 +387,7 @@ async def create_job(
         raise ApiError(422, "invalid", f"a job needs {', '.join(missing)}",
                        [{"path": f"/{k}", "message": "required"} for k in missing])
     slug = str(body["benchmark"])
+    target = _target_ref(body)
     minutes = body.get("max_minutes", DEFAULT_MINUTES)
     if type(minutes) is not int or minutes <= 0:
         raise ApiError(422, "invalid", "max_minutes is a positive number of minutes",
@@ -305,12 +408,14 @@ async def create_job(
         if existing is None and session.scalar(match.where(Job.submitted_by_id.is_(None))):
             raise ApiError(409, "state_conflict",
                            "a previous submission has no verified owner; check it before retrying")
+        if existing is not None:
+            _check_replay(existing, slug, target)
         return existing
 
     again = await db.run_sync(_again)
     if again is not None:
         return await db.run_sync(lambda s: out(s, s.get(Job, again.id)))
-    pin = await anyio.to_thread.run_sync(_locked, slug)
+    locked = await anyio.to_thread.run_sync(_locked, slug)
 
     def _create(session: Session) -> int:
         # Another request can commit while we check the remote benchmark.
@@ -321,7 +426,10 @@ async def create_job(
             if existing is not None:
                 return existing.id
         config = _config_ref(session, body["config"])
-        pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(session, body, config)
+        pin, placement = _job_rules(session, body, locked, target)
+        pool_id, node_ids, nodes_count, gang_name = _resolve_job_placement(
+            session, body, config, placement,
+        )
         try:
             job = job_book.create_job(
                 session, config=config, benchmark_slug=slug, benchmark_pin=pin, pool_id=pool_id,

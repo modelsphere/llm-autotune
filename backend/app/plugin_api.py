@@ -128,6 +128,7 @@ from app.db.models import (
 from app.db.models import JsonCol as JsonType
 from app.evaluation import scenarios
 from app.evaluation.aggregate import ResultSummary, summary_of
+from app.evaluation.benchmark_pin import evaluation_rules_missing
 from app.evaluation.benchmark_pin import reference as benchmark_reference
 from app.evaluation.benchmark_spec import BenchmarkSpec, ensure_spec, metric_problem
 from app.evaluation.benchmark_spec import document as benchmark_document
@@ -436,6 +437,7 @@ __all__ = [
     "metric_options",
     "metric_ref_problem",
     "benchmark_reference",
+    "evaluation_rules_missing",
     "ResultSummary",
     "direction",
     "improvement_pct",

@@ -30,6 +30,16 @@ def selected(benchmark: dict[str, Any], dataset=None) -> dict[str, Any]:
     return ref
 
 
+def evaluation_rules_missing(pin: dict | None) -> bool:
+    """A sealed measurement has no native verdict to fall back to."""
+    if not pin or not pin.get("measurement_only"):
+        return False
+    rules = pin.get("evaluation")
+    objective = rules.get("objective") if isinstance(rules, dict) else None
+    metric = objective.get("metric") if isinstance(objective, dict) else None
+    return not isinstance(metric, str) or not metric.strip()
+
+
 def rule_pin(doc):
     return {
         k: deepcopy(doc[k])
@@ -141,9 +151,7 @@ def checked_outcome(run, outcome: EvalOutcome) -> EvalOutcome:
             from app.measures import Reader
 
             doc = (pin or {}).get("evaluation") or {}
-            if not (pin or {}).get("measurement_only") or not (doc.get("objective") or {}).get(
-                "metric"
-            ):
+            if not (pin or {}).get("measurement_only") or evaluation_rules_missing(pin):
                 raise EvaluatorRejected("No pinned evaluation rules for managed measurement")
             checked_measurements(run, raw)
             verdict = target_verdict(doc, Reader({}, module_reports(raw), cards_of(run.job)))
