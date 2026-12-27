@@ -757,7 +757,7 @@ def _sweep_plan(
         )
     except ValidationError:
         raise HTTPException(
-            409, "Cannot reuse the BFCL plan. Set bfcl_sweep or pass null for fixed concurrency."
+            409, "Cannot reuse the BFCL plan. Set bfcl_sweep or pass null for benchmark defaults."
         ) from None
 
 

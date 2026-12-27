@@ -349,7 +349,7 @@ async def submit_entry(
     A mismatch returns 409 for a new entry. A previously accepted Idempotency-Key
     returns its original entry, even after a revision change. On a standalone
     BFCL track, pass bfcl_sweep to scan. On a new version omit it to inherit
-    the plan or pass null to restore fixed concurrency."""
+    the plan or pass null to use the benchmark defaults, including any preset grid."""
     if not body.config and body.from_entry is None:
         raise ApiError(422, "invalid", "an entry names its config, or the entry it is a new "
                        "version of (`from`)", [{"path": "/config", "message": "required"}])
