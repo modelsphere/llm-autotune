@@ -2,8 +2,9 @@
 
 Mounted at `/api/v1/llm-proxy/{path:path}`.
 
-Ordinary workspaces retain the following behavior. Managed tasks additionally restrict
-model, fields, tool types, size, request rate and concurrency.
+Ordinary running workspaces retain the following behavior. Managed tasks and
+pre-allocation planning restrict the model, fields, tool types, size and
+concurrency. Managed tasks also limit the request rate.
 
 - Zero behavior change to the agent harness: HTTP method, path, query string,
   non-hop-by-hop headers, request body, response status, and streaming SSE
@@ -41,6 +42,7 @@ from app.core import platform_settings as ps
 from app.core.auth import _principal_from_key, managed_evaluation
 from app.db.base import get_async_session
 from app.db.models import LlmEndpoint, Workspace, WorkspaceStatus
+from app.workspaces import brief
 from app.workspaces import core as ws_core
 
 logger = logging.getLogger(__name__)
@@ -234,30 +236,15 @@ def _resolve_endpoint(session: Session, ws: Workspace) -> ps.LlmTarget | None:
     return ps.target_of(row) if row is not None else None
 
 
-def _budget_error(ws: Workspace) -> str | None:
-    if ws.status != WorkspaceStatus.RUNNING.value:
-        return f"workspace {ws.id} is {ws.status}, not running"
-    llm_grant = (ws.grant or {}).get("llm") or {}
-    token_cap = llm_grant.get("tokens")
-    total_tokens = (
-        int(ws.llm_input_tokens or 0)
-        + int(ws.llm_cached_input_tokens or 0)
-        + int(ws.llm_output_tokens or 0)
-    )
-    if token_cap is not None and total_tokens >= int(token_cap):
-        return f"LLM token budget exceeded ({total_tokens} / {token_cap})"
-    cost_cap = llm_grant.get("cost_usd")
-    if cost_cap is not None and float(ws.llm_cost_usd or 0.0) >= float(cost_cap):
-        return f"LLM cost budget exceeded (${ws.llm_cost_usd:.4f} / ${float(cost_cap):.4f})"
-    return None
-
-
 def _record_usage_sync(
     session: Session, workspace_id: int, target: ps.LlmTarget, usage: TokenUsage
 ) -> None:
     ws = session.get(Workspace, workspace_id, populate_existing=True)
     if usage.total <= 0:
-        if ws and managed_evaluation(ws) and ws.status == WorkspaceStatus.RUNNING.value:
+        # Only restricted requests settle missing usage. A plan may already
+        # have been submitted or confirmed while the response was streaming.
+        if ws and ws.status in (WorkspaceStatus.READY.value, WorkspaceStatus.WAITING.value,
+                                WorkspaceStatus.RUNNING.value):
             ws_core.request_stop(session, ws, by="platform", reason="missing_llm_usage")
         return
     if ws is None:
@@ -277,22 +264,24 @@ def _record_usage_sync(
 
 
 async def _inference_slot(db: AsyncSession = Depends(get_async_session)):
-    """One managed request per workspace across workers, including streaming."""
+    """One managed or planning request per workspace, including streaming."""
     held = None
 
-    async def acquire(wid):
+    async def acquire(wid, *, planning=False):
         nonlocal held
         now = datetime.now(UTC)
         until = now + timedelta(minutes=6)
+        eligible = (Workspace.status == WorkspaceStatus.READY.value,) if planning else (
+            Workspace.status == WorkspaceStatus.RUNNING.value, Workspace.deadline > now,
+        )
         result = await db.execute(update(Workspace).where(
-            Workspace.id == wid, Workspace.status == WorkspaceStatus.RUNNING.value,
-            Workspace.deadline > now,
+            Workspace.id == wid, *eligible,
             or_(Workspace.llm_proxy_until.is_(None), Workspace.llm_proxy_until <= now),
         ).values(llm_proxy_until=until).execution_options(synchronize_session=False))
         if not result.rowcount:
             raise HTTPException(429, "workspace inference busy")
         await db.commit()
-        held = (wid, until, now + timedelta(seconds=1))
+        held = (wid, until, now if planning else now + timedelta(seconds=1))
 
     try:
         yield acquire
@@ -398,22 +387,32 @@ async def proxy_llm(
             status_code=401,
         )
     workspace_id = principal.workspace_id
+    planning = None
 
     def _preflight(session: Session) -> tuple[ps.LlmTarget | None, str | None, int]:
-        ws = session.get(Workspace, workspace_id)
+        nonlocal planning
+        ws = session.get(Workspace, workspace_id, populate_existing=True)
         if ws is None:
             return None, "workspace not found", 404
-        if ws.isolated and (request.method != "POST" or path not in {
+        planning = brief.inference(ws)
+        if (ws.isolated or planning) and (request.method != "POST" or path not in {
             "chat/completions", "responses", "messages", "v1/chat/completions",
             "v1/responses", "v1/messages",
         }):
             return None, "only inference requests are available", 403
-        err = _budget_error(ws)
-        if err is not None:
-            if ws.status == WorkspaceStatus.RUNNING.value:
-                ws_core.request_stop(session, ws, by="platform", reason="budget")
-                return None, err, 429
-            return None, err, 409
+        if planning:
+            status = planning["status"]
+            if status != "available":
+                if status in ("token_limit", "expired"):
+                    return None, "Plan limit reached. Confirm to skip planning or stop.", 429
+                if status == "budget_exhausted":
+                    return None, "The workspace LLM budget is exhausted.", 429
+                return None, "The owner must request the plan.", 403
+        elif ws.status != WorkspaceStatus.RUNNING.value:
+            return None, f"workspace {ws.id} is {ws.status}, not running", 409
+        elif err := ws_core.llm_budget_error(ws):
+            ws_core.request_stop(session, ws, by="platform", reason="budget")
+            return None, err, 429
         target = _resolve_endpoint(session, ws)
         if target is None:
             return None, "no LLM endpoint configured for this workspace", 503
@@ -423,6 +422,8 @@ async def proxy_llm(
     if err_msg is not None:
         await db.commit()
         code = "budget_exceeded" if err_status == 429 else "proxy_refused"
+        if planning and planning["status"] != "available":
+            code = "brief_" + planning["status"]
         return JSONResponse(
             {"error": {"message": err_msg, "type": code, "code": code}},
             status_code=err_status,
@@ -438,11 +439,15 @@ async def proxy_llm(
         for k, v in request.headers.items()
         if k.lower() not in _HOP_BY_HOP_REQ
     }
-    if principal.managed:
+    restricted = principal.managed or bool(planning)
+    if restricted:
         body_bytes = await _managed_body(request, target.model, path)
-        await acquire(workspace_id)
+        await acquire(workspace_id, planning=bool(planning))
         ws = await db.get(Workspace, workspace_id, populate_existing=True)
-        if _budget_error(ws):
+        if planning:
+            if (brief.inference(ws) or {}).get("status") != "available":
+                raise HTTPException(409, "inference for this plan ended")
+        elif ws.status != WorkspaceStatus.RUNNING.value or ws_core.llm_budget_error(ws):
             raise HTTPException(429, "workspace inference budget exhausted")
         await db.commit()
         fwd_headers = {"content-type": "application/json"}
@@ -460,7 +465,7 @@ async def proxy_llm(
         try:
             await resource.aclose()
         except httpx.HTTPError:
-            if not principal.managed:
+            if not restricted:
                 raise
             logger.warning("failed to close upstream for ws %s", workspace_id)
 
@@ -474,7 +479,7 @@ async def proxy_llm(
         resources.push_async_callback(_close, upstream_resp)
     except httpx.HTTPError as exc:
         return JSONResponse(
-            {"error": {"message": ("upstream unavailable" if principal.managed
+            {"error": {"message": ("upstream unavailable" if restricted
                                    else f"upstream LLM unreachable: {exc}"),
                        "type": "upstream_error", "code": "upstream_error"}},
             status_code=502,
@@ -486,14 +491,14 @@ async def proxy_llm(
         if k.lower() not in _HOP_BY_HOP_RESP
     }
     content_type = (upstream_resp.headers.get("content-type") or "").lower()
-    if principal.managed:
+    if restricted:
         if upstream_resp.status_code != 200:
             raise HTTPException(502, "inference rejected by upstream")
         resp_headers = {}
     is_sse = "text/event-stream" in content_type
 
     if not is_sse:
-        if principal.managed:
+        if restricted:
             # A 200 has already been accepted. HTTPX may fail while reading
             # or closing the response. Keep the received bytes so a complete
             # usage record survives either cancellation or a late close error.
@@ -529,7 +534,7 @@ async def proxy_llm(
 
     async def _settle_stream():
         usage = tracker.finish()
-        if principal.managed or usage.total > 0:
+        if restricted or usage.total > 0:
             try:
                 await db.run_sync(_record_usage_sync, workspace_id, target, usage)
                 await db.commit()
@@ -548,7 +553,7 @@ async def proxy_llm(
                     tracker.feed(chunk)
                 yield chunk
         except httpx.HTTPError:
-            if principal.managed:
+            if restricted:
                 raise httpx.ReadError("inference stream interrupted") from None
             raise
 
@@ -556,7 +561,7 @@ async def proxy_llm(
         _stream(),
         status_code=upstream_resp.status_code,
         headers=resp_headers,
-        media_type="text/event-stream" if principal.managed else upstream_resp.headers.get(
+        media_type="text/event-stream" if restricted else upstream_resp.headers.get(
             "content-type"
         ),
     )

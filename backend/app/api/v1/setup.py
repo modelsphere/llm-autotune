@@ -284,8 +284,10 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
 # -- a draft's steps, and Brief ------------------------------------------------------
 
 
-def _visible(session: Session, workspace_id: int, principal: Principal) -> Workspace:
-    ws = session.get(Workspace, workspace_id)
+def _visible(session: Session, workspace_id: int, principal: Principal, *,
+             for_update: bool = False) -> Workspace:
+    ws = session.get(Workspace, workspace_id, with_for_update=for_update,
+                     populate_existing=for_update)
     allowed = ws is not None and (
         principal.for_workspace(workspace_id)
         or (not principal.is_agent and (ws.owner_id == principal.user.id
@@ -339,9 +341,9 @@ async def start_brief(workspace_id: int, db: AsyncSession = Depends(get_async_se
     _person(principal)
 
     def _start(session: Session) -> dict[str, Any]:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
-            brief_book.start(session, ws, actor=principal.actor)
+            brief_book.start(session, ws, actor=principal.actor, requester_id=principal.user.id)
         except core.WorkspaceRefused as exc:
             raise _refused(exc) from exc
         return brief_book.out(session, ws)
@@ -368,7 +370,7 @@ async def submit_plan(workspace_id: int, body: dict[str, Any] = Body(...),
         raise ApiError(403, "forbidden", "the workspace's agent hands in its plan")
 
     def _submit(session: Session) -> dict[str, Any]:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
             brief_book.submit(session, ws, body, actor=principal.actor)
         except core.WorkspaceRefused as exc:

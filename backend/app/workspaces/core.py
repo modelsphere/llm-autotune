@@ -109,6 +109,18 @@ def _told(session: Session, ws: Workspace, kind: str) -> list[dict[str, Any]]:
     )) if kind in (m.body or {})]
 
 
+def llm_budget_error(ws: Workspace) -> str | None:
+    grant = (ws.grant or {}).get("llm") or {}
+    tokens = grant.get("tokens")
+    if tokens is not None and total_llm_tokens(ws) >= int(tokens):
+        return f"LLM token budget exceeded ({total_llm_tokens(ws)} / {tokens})"
+    cost = grant.get("cost_usd")
+    spent = float(ws.llm_cost_usd or 0.0)
+    if cost is not None and spent >= float(cost):
+        return f"LLM cost budget exceeded (${spent:.4f} / ${float(cost):.4f})"
+    return None
+
+
 def total_llm_tokens(ws: Workspace) -> int:
     return (
         int(ws.llm_input_tokens or 0)
@@ -975,16 +987,11 @@ def _advance_one(session: Session, ws: Workspace) -> None:
     if ws.status == WorkspaceStatus.RUNNING.value:
         _update_gpu_hours(session, ws)
         deadline = as_utc(ws.deadline)
-        llm_grant = (ws.grant or {}).get("llm") or {}
-        tokens = llm_grant.get("tokens")
-        cost_cap = llm_grant.get("cost_usd")
         if allocation is None or allocation.status != AllocationStatus.HELD.value or (
             deadline is not None and moment >= deadline
         ):
             request_stop(session, ws, by="platform", reason="deadline")
-        elif tokens is not None and total_llm_tokens(ws) >= int(tokens):
-            request_stop(session, ws, by="platform", reason="budget")
-        elif cost_cap is not None and float(ws.llm_cost_usd or 0.0) >= float(cost_cap):
+        elif llm_budget_error(ws):
             request_stop(session, ws, by="platform", reason="budget")
         else:
             _notices(session, ws)
