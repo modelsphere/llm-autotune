@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
-  canIssueWorkspaceToken, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
+  canIssueWorkspaceToken, hostedAgentNotice, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
   workspacePlacement, workspaceRecipe, workspaceUsage,
 } from '../src/utils/workspace.ts'
 
@@ -192,4 +192,40 @@ test('time the active gate, not a previous run, queue or benchmark', async () =>
   assert.equal(gateStart({ status: 'gating', steps: [{ ...gate, ended_at: start }] }), undefined)
   assert.equal(gateStart({ status: 'gating', steps: [{ ...gate, status: 'done' }] }), undefined)
   assert.equal(gateStart({ status: 'gating' }), undefined)
+})
+
+test('hosted startup distinguishes applying, pod readiness and first agent heartbeat', () => {
+  const agent = { hosting: 'hosted', pod: { applied: true, name: 'private-pod' } }
+  const ws = { status: 'ready', brief: { status: 'drafting' }, agent }
+  const observe = (pod, fields = {}) => hostedAgentNotice({
+    ...ws, agent: { ...agent, pod: { ...agent.pod, pod }, ...fields },
+  })
+  const pending = { phase: 'Pending', ready: false }
+  const ready = { phase: 'Running', ready: true }
+  assert.equal(observe(null).key, 'agentFirstHeartbeat')
+  assert.deepEqual(observe(pending), { key: 'agentPending', type: 'info' })
+  assert.equal(observe({ ...ready, ready: false }).key, 'agentNotReady')
+  assert.equal(observe(ready).key, 'agentFirstHeartbeat')
+  assert.equal(observe(ready, { last_heartbeat: '2026-12-27T01:00Z' }), undefined)
+  assert.equal(hostedAgentNotice({ status: 'running', agent }).key, 'agentFirstHeartbeat')
+  assert.equal(hostedAgentNotice({ status: 'waiting', brief: { status: 'confirmed' }, agent }).key,
+    'agentFirstHeartbeat')
+  for (const patch of [{ brief: undefined }, { brief: { status: 'waiting_for_user' } },
+    { agent: { hosting: 'external' } }, { hands_off: true }, { status: 'waiting' },
+    { status: 'draft' }, { status: 'paused' }, { status: 'stopped' }]) {
+    assert.equal(hostedAgentNotice({ ...ws, ...patch }), undefined)
+  }
+})
+
+test('hosting notices use bounded categories and omit raw cluster details', () => {
+  function notice(waiting, error = '') {
+    const pod = { error, pod: { phase: 'Pending', ready: false, waiting, node: 'private-node' } }
+    return hostedAgentNotice({ status: 'running', agent: { hosting: 'hosted', pod } })
+  }
+  assert.deepEqual(notice('private reason'), { key: 'agentPending', type: 'info' })
+  assert.deepEqual(notice('ImagePullBackOff', 'private error'), { key: 'podError', type: 'error' })
+  for (const [waiting, key] of Object.entries({
+    ImagePullBackOff: 'agentImageWait', ErrImagePull: 'agentImageWait',
+    CrashLoopBackOff: 'agentRestartWait', CreateContainerConfigError: 'agentSetupWait',
+  })) assert.deepEqual(notice(waiting), { key, type: 'warning' })
 })

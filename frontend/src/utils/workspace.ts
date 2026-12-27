@@ -88,6 +88,45 @@ export function canIssueWorkspaceToken(workspace: {
     ['draft', 'ready', 'waiting', 'running', 'paused'].includes(workspace.status ?? '')
 }
 
+// Hosting reports Pending even when it cannot see a pod yet. The controller
+// applying its workload or a ready container alone cannot establish a heartbeat.
+export function hostedAgentNotice(ws: {
+  status?: string
+  hands_off?: boolean
+  brief?: { status?: string }
+  agent?: {
+    hosting?: string
+    stalled?: boolean
+    last_heartbeat?: string | null
+    pod?: { error?: string; pod?: { phase?: string; ready?: boolean; waiting?: string | null } | null }
+  }
+} | null) {
+  const agent = ws?.agent
+  if (!ws || agent?.hosting !== 'hosted') return
+  // Neither raw hosting exceptions nor unknown container reasons belong in the page.
+  if (agent.pod?.error) return { key: 'podError', type: 'error' } as const
+  if (ws.hands_off || !(ws.status === 'running' ||
+    (ws.status === 'ready' && ws.brief?.status === 'drafting') ||
+    (ws.status === 'waiting' && ws.brief?.status === 'confirmed'))) return
+
+  const pod = agent.pod?.pod
+  if (pod && !pod.ready) {
+    switch (pod.waiting) {
+      case 'ErrImagePull':
+      case 'ImagePullBackOff':
+      case 'InvalidImageName': return { key: 'agentImageWait', type: 'warning' } as const
+      case 'CreateContainerConfigError':
+      case 'CreateContainerError':
+      case 'RunContainerError': return { key: 'agentSetupWait', type: 'warning' } as const
+      case 'CrashLoopBackOff': return { key: 'agentRestartWait', type: 'warning' } as const
+    }
+    return { key: pod.phase === 'Pending' ? 'agentPending' : 'agentNotReady', type: 'info' } as const
+  }
+  if (!agent.last_heartbeat) {
+    return { key: 'agentFirstHeartbeat', type: agent.stalled ? 'warning' : 'info' } as const
+  }
+}
+
 export interface WorkspaceEvent {
   id: string
   subject?: { type: string; id: string }

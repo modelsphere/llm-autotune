@@ -71,6 +71,15 @@ Calls count against the same token and cost limits as tuning. The platform
 also checks a 128,000-token ceiling for planning. These checks run before
 each request, so the last response can take the total above a limit.
 
+The window includes hosted agent startup. **Pending** means the platform
+is waiting for a ready pod. Even a ready pod can still be waiting for its
+first agent heartbeat. Neither status tells you whether a model call has
+started. Check the displayed token usage and deadline. If Pending persists,
+ask your administrator to check cluster capacity and pod quotas. For image
+or container startup errors, share the workspace ID and the displayed
+category with your administrator. **Confirm & Start** requests GPUs even if
+the agent is still waiting to start. Resolve hosting errors first.
+
 Requesting the same plan again keeps the original window and usage. The
 agent waits once it submits the plan. If the planning window or its extra
 token limit runs out first, choose **Confirm & Start** to skip review

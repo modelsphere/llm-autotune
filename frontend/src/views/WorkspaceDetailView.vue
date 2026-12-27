@@ -17,7 +17,7 @@ import {
 import { usePoll } from '../utils/poll'
 import { absoluteTime, exactTime } from '../utils/time'
 import {
-  canIssueWorkspaceToken, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
+  canIssueWorkspaceToken, hostedAgentNotice, messageDraft, messageThread, validWorkspaceId, workspaceEvents,
   workspacePlacement, workspaceUsage,
   type WorkspaceEvent, type WorkspaceJob,
 } from '../utils/workspace'
@@ -261,6 +261,19 @@ const planLimitKey = computed(() => planLimit(brief.value))
 const planIssueKey = computed(() => planIssue(brief.value, planEdit.value))
 const planRequested = computed(() => offersPlan.value &&
   ['drafting', 'waiting_for_user'].includes(workspace.value?.brief?.status))
+const drafting = computed(() => planRequested.value &&
+  (brief.value?.status ?? workspace.value?.brief?.status) === 'drafting')
+const hostingNotice = computed(() => hostedAgentNotice(workspace.value))
+const planNotice = computed(() => {
+  if (planError.value) return
+  // Never suggest starting while questions, budget or hosting need attention.
+  if (planIssueKey.value) return { key: planIssueKey.value, type: 'warning' } as const
+  if (planLimitKey.value) return {
+    key: planLimitKey.value, type: 'warning',
+    detail: hostingNotice.value?.key ?? 'planSkip',
+  } as const
+  if (drafting.value) return hostingNotice.value
+})
 const cannotConfirm = computed(() => checkingStart.value || (offersPlan.value &&
   (!!planIssueKey.value || (planRequested.value && (!brief.value || !!planError.value)))))
 
@@ -527,9 +540,10 @@ onBeforeUnmount(() => currentRead?.abort())
     <el-alert v-if="confirmError" :title="confirmError" type="error" show-icon class="mb"
       :closable="!checkingStart" @close="confirmError = ''" />
     <el-alert
-      v-if="workspace?.agent?.pod?.error"
-      :title="`${t('workspaces.podError')}: ${workspace.agent.pod.error}`"
-      type="error"
+      v-if="hostingNotice && !drafting"
+      :title="t('workspaces.' + hostingNotice.key)"
+      :type="hostingNotice.type"
+      :closable="false"
       show-icon
       class="mb"
     />
@@ -560,18 +574,20 @@ onBeforeUnmount(() => currentRead?.abort())
             {{ t('workspaces.requestPlan') }}
           </el-button>
         </template>
-        <span v-else-if="brief?.status === 'drafting' && !planLimitKey && planIssueKey !== 'planBudget'"
+        <span v-else-if="drafting && !planNotice && !planError"
           class="muted" role="status">
           {{ t('workspaces.planDrafting') }}
         </span>
       </div>
-      <el-alert v-if="planLimitKey" type="warning" :title="t('workspaces.' + planLimitKey)"
+      <el-alert v-if="planNotice" :type="planNotice.type" :title="t('workspaces.' + planNotice.key)"
+        :description="'detail' in planNotice ? t('workspaces.' + planNotice.detail) : undefined"
         show-icon :closable="false" />
-      <div v-else-if="brief?.status === 'drafting' && brief.inference?.status === 'available'"
+      <div v-if="drafting && !planError && brief?.inference?.tokens_used != null && brief.inference.token_limit != null"
         class="muted">
         {{ t('workspaces.planUsage', { used: brief.inference.tokens_used, limit: brief.inference.token_limit }) }}
-        <span v-if="brief.inference.expires_at" :title="exactTime(brief.inference.expires_at)">
-          · {{ t('workspaces.planUntil', { time: absoluteTime(brief.inference.expires_at) }) }}
+        <span v-if="brief.inference.status === 'available' && brief.inference.expires_at"
+          :title="exactTime(brief.inference.expires_at)">
+          {{ t('workspaces.planUntil', { time: absoluteTime(brief.inference.expires_at) }) }}
         </span>
       </div>
       <el-alert v-if="planError" type="error" :title="planError" show-icon :closable="false">
@@ -591,8 +607,6 @@ onBeforeUnmount(() => currentRead?.abort())
           <pre>{{ JSON.stringify(brief.levers, null, 2) }}</pre>
         </details>
       </template>
-      <el-alert v-if="planIssueKey" :title="t('workspaces.' + planIssueKey)" type="warning"
-        :closable="false" show-icon />
       <div v-if="planEdit || brief?.questions.length" class="brief-heading">
         <el-button v-if="brief?.questions.length" link type="primary" @click="tab = 'messages'">
           {{ t('workspaces.planOpenMessages', { count: brief.questions.length }) }}
@@ -603,7 +617,7 @@ onBeforeUnmount(() => currentRead?.abort())
       </div>
     </section>
     <div v-if="workspace" class="run-info">
-      <span v-if="workspace.status === 'running' && workspace.agent?.doing && !workspace.agent.stalled">
+      <span v-if="workspace.status === 'running' && workspace.agent?.doing && !workspace.agent.stalled && !hostingNotice">
         {{ workspace.agent.doing }}
       </span>
       <span v-if="workspace.grant?.nodes_count">
