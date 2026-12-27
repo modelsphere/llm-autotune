@@ -1085,7 +1085,7 @@ const zh: typeof en = {
     sshUser: 'SSH 用户',
     sshPort: 'SSH 端口',
     gpuCount: 'GPU 数量',
-    gpuCountHint: '保存时从机器读取；只有读不到时才需要手动设置。',
+    gpuCountHint: '填写实际 GPU 数量。保存后可重新读取 GPU 核实容量。',
     readOnSave: '保存时读取',
     gpuType: 'GPU 型号',
     anyCard: '（任意卡）',

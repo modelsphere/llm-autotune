@@ -19,6 +19,7 @@ import PageLoading from '../components/PageLoading.vue'
 import { useI18n } from '../i18n'
 import { useAuthStore } from '../stores/auth'
 import { usePoll } from '../utils/poll'
+import { nodePayload } from '../utils/nodeForm'
 import { relativeTime } from '../utils/time'
 
 /** Adding, editing and probing clusters is for admins; the API refuses the
@@ -75,7 +76,9 @@ const emptyForm = () => ({
 })
 const form = ref(emptyForm())
 /** null = the dialog is adding; a number = editing that machine. */
-const editingId = ref<number | null>(null)
+const originalNode = ref<Machine | null>(null)
+const editingId = computed(() => originalNode.value?.id ?? null)
+let nodeRequest = 0
 
 /** A launch kind as a tag: LLMService is current, the rest are deprecated. */
 function launchLook(kind: string): { text: string; type: 'success' | 'warning' } {
@@ -533,7 +536,8 @@ function stageOf(machine: Machine): MachineLifecycle | undefined {
 }
 
 function openAdd() {
-  editingId.value = null
+  nodeRequest++
+  originalNode.value = null
   form.value = emptyForm()
   if (!pools.value.length) {
     if (!clusters.value.length) openAddCluster()
@@ -548,14 +552,17 @@ function openAdd() {
 const leaseOnAdd = ref(true)
 
 async function openEdit(machine: Machine) {
+  const request = ++nodeRequest
   try {
     const { data } = await api.get<Machine>(`/v1/nodes/${machine.id}`)
+    if (request !== nodeRequest) return
     machine = data
   } catch (error) {
+    if (request !== nodeRequest) return
     ElMessage.error(apiErrorText(error, t('resources.err.save')))
     return
   }
-  editingId.value = machine.id
+  originalNode.value = machine
   form.value = {
     name: machine.name,
     pool_id: machine.pool_id,
@@ -714,16 +721,13 @@ async function probeCluster(c: Cluster) {
 async function save() {
   busy.value = true
   try {
-    const payload = { ...form.value, lease: leaseOnAdd.value }
+    const payload = nodePayload(form.value, originalNode.value, leaseOnAdd.value)
     if (editingId.value === null) await api.post('/v1/nodes', payload)
     else await api.patch(`/v1/nodes/${editingId.value}`, payload)
     showAdd.value = false
     await load()
   } catch (error: any) {
-    const text = apiErrorText(error, t('resources.err.save'))
-    // The machine could not be read: the count it needs is under Advanced.
-    if (text.includes('GPU count')) addAdvanced.value = ['advanced']
-    ElMessage.error(text)
+    ElMessage.error(apiErrorText(error, t('resources.err.save')))
   } finally {
     busy.value = false
   }
@@ -1137,7 +1141,7 @@ onMounted(() => {
           </el-tag>
           <span v-else class="muted tiny">{{ t('resources.launchDefaultCluster') }}</span>
         </el-form-item>
-        <el-form-item v-if="form.driver !== 'k8s'" :label="t('resources.host')">
+        <el-form-item v-if="form.driver !== 'k8s'" :label="t('resources.host')" required>
           <el-input v-model="form.host" class="mono" placeholder="10.0.0.24" />
         </el-form-item>
         <el-form-item v-if="form.driver === 'k8s'">
@@ -1146,6 +1150,14 @@ onMounted(() => {
             <InfoHint><span v-html="t('resources.nodeSelectorHint')" /></InfoHint>
           </template>
           <el-input v-model="form.node_selector" class="mono" placeholder="label=value" />
+        </el-form-item>
+        <el-form-item required>
+          <template #label>
+            {{ t('resources.gpuCount') }}
+            <InfoHint>{{ t('resources.gpuCountHint') }}</InfoHint>
+          </template>
+          <el-input-number v-model="form.gpu_count" :min="originalNode?.gpu_count === 0 ? 0 : 1"
+            :max="65535" :precision="0" :value-on-clear="originalNode?.gpu_count ?? 8" />
         </el-form-item>
         <el-checkbox v-if="editingId === null" v-model="leaseOnAdd" class="lease-now">
           {{ t('resources.leaseToPlatform') }}
@@ -1158,9 +1170,6 @@ onMounted(() => {
             <el-input-number v-model="form.ssh_port" :min="1" :max="65535" />
           </el-form-item>
         </div>
-        <el-form-item :label="t('resources.gpuCount')">
-          <el-input-number v-model="form.gpu_count" :min="0" :max="1024" :value-on-clear="8" />
-        </el-form-item>
         <template v-if="form.driver !== 'k8s'">
           <el-form-item>
             <template #label>
@@ -1183,7 +1192,8 @@ onMounted(() => {
       </el-form>
       <template #footer>
         <el-button @click="showAdd = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :disabled="!form.name.trim() || !form.pool_id" :loading="busy" @click="save">
+        <el-button type="primary" :disabled="!form.name.trim() || !form.pool_id ||
+          (form.driver === 'ssh_docker' && !form.host.trim())" :loading="busy" @click="save">
           {{ editingId === null ? t('resources.add') : t('common.save') }}
         </el-button>
       </template>

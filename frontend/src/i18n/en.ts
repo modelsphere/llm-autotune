@@ -1100,7 +1100,7 @@ export default {
     sshUser: 'SSH user',
     sshPort: 'SSH port',
     gpuCount: 'GPU count',
-    gpuCountHint: 'Read from the machine on save; set it only if it cannot be read.',
+    gpuCountHint: 'Enter the actual GPU count. After saving, use Re-read GPUs to check capacity.',
     readOnSave: 'read on save',
     gpuType: 'GPU type',
     anyCard: '(any card)',
