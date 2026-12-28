@@ -609,6 +609,58 @@ def test_a_deployment_runs_service_left_behind_holds_the_port_until_it_is_gone()
     assert plain.release_leftovers(_spec())
 
 
+@pytest.mark.parametrize("multi_node", [False, True])
+def test_unreachable_teardown_quarantines_its_nodes_and_unblocks_cancel(multi_node):
+    from datetime import timedelta
+
+    from app.control.orchestrator import jobs
+    from app.control.orchestrator.lifecycle import now
+    from app.db.models import Job, JobStatus, RunNode
+    from tests.test_supervisor import make_supervisor
+
+    supervisor, factory = make_supervisor()
+    _on_a_fixed_port_cluster(factory)
+    supervisor._driver_for = lambda machine: supervisor.driver
+
+    def unreachable(spec):
+        raise ConnectionError("cannot verify cluster certificate")
+
+    supervisor.driver.attach = unreachable
+    supervisor.driver.release_leftovers = lambda spec: pytest.fail("unverified workload")
+    with factory() as s:
+        _run(s, 62, machine=1, status=RunStatus.FAILED.value, teardown_pending=True,
+             campaign_id=None, candidate_id=None, job_id=1, finished_at=now())
+        if multi_node:
+            s.add(RunNode(run_id=62, node_id=7, rank=1))
+        machine = s.get(Node, 1)
+        machine.state = NodeState.RESERVED.value
+        job = s.get(Job, 1)
+        job.status = JobStatus.RELEASING.value
+        job.cancel_requested_at = now()
+        s.commit()
+
+        supervisor._reap_teardowns(s)
+        jobs.sync(s)
+        s.commit()
+        assert port_holder(s, s.get(Node, 8)).id == 62
+        assert not machine.needs_attention and job.status == JobStatus.RELEASING.value
+
+        run = s.get(Run, 62)
+        run.finished_at = now() - timedelta(seconds=supervisor.settings.teardown_giveup_seconds + 1)
+        supervisor._reap_teardowns(s)
+        jobs.sync(s)
+        s.commit()
+        assert not run.teardown_pending and port_holder(s, s.get(Node, 8)) is None
+        assert machine.needs_attention and machine.state == NodeState.RESERVED.value
+        assert s.get(Node, 7).needs_attention == multi_node
+        assert not s.get(Node, 8).needs_attention
+        assert job.status == JobStatus.CANCELLED.value
+        supervisor._reap_teardowns(s)
+        events = list(s.scalars(select(Event.kind).where(Event.run_id == 62)))
+        assert events.count("run_teardown_quarantined") == 1
+        assert "run_teardown_confirmed" not in events
+
+
 def test_a_teardown_that_cannot_remove_the_port_service_is_confirmed_at_giveup():
     """A cluster that will not delete it must not hold the cards forever: at
     the give-up the teardown is confirmed, and the next launch finds the

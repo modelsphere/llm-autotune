@@ -214,6 +214,19 @@ If an edit or removal is refused, review the reported blocker. Wait for
 active work and teardown to finish and for allocations to release the node.
 Check queued jobs, legacy campaign pins and named groups before removal.
 
+### When the worker cannot verify teardown
+
+If a cluster connection fails during cleanup, the worker keeps the run's
+reservation while it retries. Once the teardown timeout expires, a failed
+connection leaves the assigned nodes quarantined. The worker records
+`run_teardown_quarantined`, stops retrying, and allows the job to finish.
+Other nodes can use the scheduler's fixed NodePort slot again.
+
+The remote workload or Service may still exist. Restore the trusted
+cluster connection and check the run's workload, pods, and port owner
+before returning any quarantined node to service. Check each rank of
+a multi-node run.
+
 ## Bare-metal machines over ssh
 
 The worker connects over ssh and runs the engine with `docker run`.

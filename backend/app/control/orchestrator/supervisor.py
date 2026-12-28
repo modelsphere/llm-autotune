@@ -564,14 +564,16 @@ class Supervisor:
         grace = self.settings.teardown_grace_seconds
         giveup = self.settings.teardown_giveup_seconds
         for run in pending:
+            elapsed = (_now() - (_as_utc(run.finished_at) or _now())).total_seconds()
             try:
                 spec = self._spec_for(session, run)
                 driver = self._driver_for(spec.machine)
                 handle = driver.attach(spec)
             except Exception:
                 logger.exception("teardown reap for run %d failed to attach", run.id)
+                if elapsed >= giveup and run.status in TERMINAL_RUN_STATES:
+                    self._quarantine_unreachable_run(session, run)
                 continue
-            elapsed = (_now() - (_as_utc(run.finished_at) or _now())).total_seconds()
             if handle is None:
                 # The container is gone; what can outlive it (a fixed NodePort's
                 # Service) must be too before the run stops holding the port.
@@ -618,6 +620,26 @@ class Supervisor:
                     run.teardown_attempts += 1
                 except Exception:
                     logger.exception("forced teardown for run %d failed", run.id)
+
+    def _quarantine_unreachable_run(self, session: Session, run: Run) -> None:
+        # No handle means we cannot ask which ranks are still alive. Keep every
+        # assigned node out of rotation, including a legacy master without a rank.
+        ids = {rn.node_id for rn in nodes_of(session, run.id)}
+        ids.add(run.node_id)
+        ids.discard(None)
+        nodes = session.scalars(select(Node).where(Node.id.in_(ids))).all()
+        if not nodes or len(nodes) != len(ids):
+            return
+        for node in nodes:
+            self._quarantine_machine(
+                session, node,
+                f"Run {run.id}: unable to verify teardown. Check the workload before reuse.",
+            )
+        run.teardown_pending = False
+        self._event(
+            session, "run_teardown_quarantined", run_id=run.id, job_id=run.job_id,
+            campaign_id=run.campaign_id, payload={"node_ids": sorted(node.id for node in nodes)},
+        )
 
     def _release_run_machines(self, session: Session, run: Run) -> None:
         released = False
