@@ -13,10 +13,11 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
 from app import plugins
 from app.agent.overlay import RunOverlay
-from app.db.models import Campaign, Candidate, Node, Result, Run
+from app.db.models import Campaign, Candidate, Job, Node, Result, Run
 from app.staging import PROBE
 
 
@@ -31,7 +32,13 @@ class RunBundle:
 
 
 async def load_run(session: AsyncSession, run_id: int) -> RunBundle | None:
-    run = await session.get(Run, run_id)
+    # results_part reads the job's evaluation pin synchronously. Load it even
+    # if a selector has already put the Run in this session's identity map.
+    run = await session.scalar(
+        select(Run).where(Run.id == run_id).options(
+            joinedload(Run.job).load_only(Job.benchmark_pin)
+        )
+    )
     if run is None:
         return None
     candidate = await session.get(Candidate, run.candidate_id) if run.candidate_id else None

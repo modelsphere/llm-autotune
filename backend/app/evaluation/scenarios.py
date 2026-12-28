@@ -134,10 +134,12 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
                     "steady_state" if params.get("steady_state_only") else "full_run"
                 )
         if is_bfcl(report):
+            # A grid can retain the fixed-mode default even when no point qualified.
+            if concurrency is None and not params.get("concurrency_grid"):
+                concurrency = as_number(params.get("concurrency"))
             out.append({
                 "key": key, "kind": "bfcl", "label": scenario_label(report),
-                "case_concurrency": as_number(metrics.get(f"{key}.reported_concurrency"))
-                    or as_number(params.get("concurrency")),
+                "case_concurrency": concurrency,
                 "concurrency_grid": params.get("concurrency_grid"),
                 "sweep_complete": as_flag(metrics.get(f"{key}.sweep_complete")),
                 "sweep_canceled": as_flag(metrics.get(f"{key}.sweep_canceled")),

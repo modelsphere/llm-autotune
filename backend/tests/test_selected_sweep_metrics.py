@@ -72,6 +72,18 @@ def test_failed_and_unversioned_scans_do_not_invent_a_selection():
     assert judge("output_tpm:c8", raw, [report])["value"] == 6000
 
 
+def test_legacy_peak_keeps_the_reading_but_fails_the_module_when_uptime_misses():
+    raw, report = grid()
+    raw[f"{SWEEP}.c8.total_tps_mean"] = 200
+    report["params"]["report_level"] = "peak"
+    report["passed"] = True
+    verdict = judge("output_tpm", raw, [report], metric_rules={f"{SWEEP}.uptime": {"min": 0.99}})
+    assert verdict["selected"][SWEEP]["concurrency"] == 8
+    assert verdict["value"] == 6000 and verdict["status"] == "unqualified"
+    assert verdict["reports"][0]["passed"] is False
+    assert report["passed"] is True
+
+
 def test_structured_peak_rejects_a_higher_diagnostic_point_for_all_implicit_names():
     points = [
         {"id": c, "axes": {"concurrency": c}, "phase": "measure", "status": "completed",

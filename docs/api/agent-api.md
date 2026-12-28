@@ -486,7 +486,9 @@ fields are unknown. Opening an archive does not rescore it.
 Supply both `current_baseline` and `current_attempt` to find a reusable report.
 An unfiltered list still includes historical reports. The compatibility endpoint
 returns `matches`, the run IDs, the track slug, and the saved and current scoring
-revision and reference measurement IDs. A change to the snapshot can invalidate
+revision and reference measurement IDs. When a source run has been removed,
+`matches` is false and `missing_run_id` identifies the missing run. The saved
+report and its exports remain available. A change to the snapshot can invalidate
 reuse even if both run IDs and the final score stay the same. Recheck before
 publication and on retries. If the check fails, keep the archive and regenerate
 the current comparison from eligible measurements.

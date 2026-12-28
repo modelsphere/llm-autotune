@@ -278,7 +278,7 @@ def evaluate_track(
                 values[prefix + "reported_level_meets_slo"] = values[prefix + "meets_slo"]
         raw.update(values)
         selected[module] = {"point_id": pid, "concurrency": level, "missing": unavailable}
-        report.update(passed=True, error="")
+        report["error"] = ""
         for b in report.get("bounds") or []:
             key = prefix + b["metric"]
             rule = limits.get(key, b)
@@ -295,12 +295,19 @@ def evaluate_track(
                 missing.append(key)
             failures[key] = f"{key} {msg}"
     value = _get(reader, objective, selected=selected) if objective else None
-    for report in reports:
-        if report.get("measurement") is None:
+    for name, report in indexed.items():
+        # Peak and Auto can select a measured point that misses a limit.
+        # Keep the reading, and judge legacy selections by the same limits.
+        structured = report.get("measurement") is not None
+        if not structured and name not in selected:
             continue
-        name = report.get("module") or report["module_name"]
         prefix = name + "."
-        bounds = [
+        report["passed"] = not any(
+            k == name or k.startswith((prefix, name + "/")) for k in failures
+        )
+        if not structured:
+            continue
+        report["bounds"] = [
             {
                 "role": "redline",
                 "metric": k.removeprefix(prefix),
@@ -312,10 +319,6 @@ def evaluate_track(
             for k, r in limits.items()
             if k.startswith((prefix, name + "/"))
         ]
-        report["bounds"] = bounds
-        report["passed"] = not any(
-            k == name or k.startswith((prefix, name + "/")) for k in failures
-        )
     if objective and value is None and not failures:
         failures[objective] = "ranking metric missing"
         missing.append(objective)

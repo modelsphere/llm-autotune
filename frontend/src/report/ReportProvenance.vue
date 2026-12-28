@@ -19,6 +19,7 @@ type Evidence = {
 type SavedRun = { run_id: number; launch?: { origin?: { extensions?: { track_evaluation?: Evidence } } } }
 type Check = {
   matches: boolean
+  missing_run_id?: number | null
   current_revision: string | null
   current_reference: number | null
 }
@@ -66,6 +67,10 @@ async function compare() {
     </div>
     <p role="status" v-if="failed">{{ tr('当前规则暂不可用，仍可查看原报告。', 'Current rules are unavailable. The saved report remains readable.') }}</p>
     <p role="status" v-else-if="check?.matches">{{ tr('报告与当前判定一致。', 'The report matches the current evaluation.') }}</p>
+    <p role="status" v-else-if="check?.missing_run_id" class="changed">
+      {{ tr(`原始 Run #${check.missing_run_id} 已不存在，无法重新判定。可查看或导出存档，重新发布时请选择现有的运行记录。`,
+        `Source run #${check.missing_run_id} is missing. You can view or export the archive. Choose existing runs for a new publication.`) }}
+    </p>
     <p role="status" v-else-if="check" class="changed">
       {{ tr('当前判定与快照不同，发布前请重新生成报告。', 'The current evaluation differs. Regenerate the report before publication.') }}
       {{ tr('当前赛道修订', 'Current track revision') }} {{ check.current_revision ?? unknown }} ·

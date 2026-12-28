@@ -406,6 +406,9 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
                 known = (is_bfcl and field in _BFCL_PROTOCOL_FIELDS) or (
                     bv is not None and av is not None
                 )
+                # JSON stores the same numeric threshold as e.g. 0 or 0.0.
+                if type(bv) in (int, float) and type(av) in (int, float) and bv == av:
+                    continue
                 if known and str(bv) != str(av):
                     reasons.append(NotComparableReason(
                         code="module_params_differ", run_id=rid, module=key, field=field,

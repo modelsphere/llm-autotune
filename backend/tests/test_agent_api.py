@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api import agent as agent_api
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, Node, Result, Run, User
+from app.db.models import Campaign, Candidate, ConfigRecord, Job, Node, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
 from tests.resources import resource_pool
@@ -610,6 +610,38 @@ async def test_a_replay_is_a_scenario_with_metrics_instead_of_levels(stack):
 # ------------------------------------------------------------------ reports
 
 
+async def test_report_handles_job_backed_runs_and_lost_history(stack):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    base, opt = ids["A"], ids["C"]
+    async with factory() as session:
+        config = ConfigRecord(config_hash="report-config")
+        session.add(config)
+        await session.flush()
+        run = await session.get(Run, opt)
+        run.job = Job(config_id=config.id, benchmark_slug=SLUG, benchmark_pin=None)
+        await session.commit()
+    url = "/api/agent/v1/reports"
+    created = await http.post(url, json={
+        "baseline_run_id": base, "attempt_run_ids": [opt],
+        "title": "Original", "markdown": "Saved text",
+    })
+    assert created.status_code == 201, created.text
+    saved = created.json()
+    detail = f"{url}/{saved['id']}"
+    assert (await http.get(detail + "/compatibility")).json()["matches"]
+    async with factory() as session:
+        await session.delete(await session.get(Run, opt))
+        await session.commit()
+    check = await http.get(detail + "/compatibility")
+    assert check.status_code == 200 and check.json()["matches"] is False
+    assert check.json()["missing_run_id"] == opt
+    assert (await http.get(detail)).json()["comparison"] == saved["comparison"]
+    pair = {"current_baseline": base, "current_attempt": opt}
+    assert (await http.get(url, params=pair)).json() == []
+    assert (await http.get(detail + "/export.html")).status_code == 200
+
+
 async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack, monkeypatch):
     http, factory = stack
     ids = await _seed_five(factory)
@@ -1190,7 +1222,7 @@ async def test_bfcl_report_separates_accuracy_from_telemetry_and_compares_protoc
 
 
 @pytest.mark.parametrize("variant", [
-    "fixed", "minimize", "scan", "different_objective",
+    "fixed", "minimize", "scan", "different_objective", "same_threshold",
     "max_total_seconds", "max_generation_tokens",
     "infeasible_attempt", "none_feasible", "different_protocol", "different_hash",
 ])
@@ -1213,6 +1245,8 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
             candidate.kind = "verification"
         for rid, tpm in ((baseline, 12000), (attempt, 9000)):
             params = {"concurrency": 2 if rid == baseline or variant == "scan" else 8}
+            if variant == "same_threshold":
+                params["min_cache_usage_coverage"] = 0.0 if rid == baseline else 0
             if rid == attempt and variant == "scan":
                 params["concurrency_grid"] = [1, 4]
             if variant == "max_total_seconds":

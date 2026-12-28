@@ -316,6 +316,23 @@ def _detail(r: AgentReport, translations: list[AgentReport]) -> ReportDetailOut:
     )
 
 
+async def _current_report_input(
+    session: AsyncSession, baseline: int, attempts: list[int],
+) -> tuple[ComparisonDocument | None, int | None]:
+    """Saved reports outlive their source runs. Only a missing run is archival."""
+    try:
+        doc = await _load_comparison(
+            session, str(baseline), ",".join(map(str, attempts)), force=True, series_metrics="",
+        )
+    except HTTPException as exc:
+        detail = exc.detail
+        if (exc.status_code == 404 and isinstance(detail, dict)
+                and detail.get("error") == "no_such_run"):
+            return None, detail["run_id"]
+        raise
+    return doc, None
+
+
 @router.get("/reports", response_model=list[ReportOut])
 async def list_reports(
     campaign_id: int | None = Query(default=None),
@@ -335,14 +352,17 @@ async def list_reports(
     if current_baseline is not None:
         stmt = stmt.where(AgentReport.baseline_run_id == current_baseline)
     rows = (await session.execute(stmt)).scalars().all()
-    if current_baseline is not None:
+    if current_baseline is not None and current_attempt is not None:
         rows = [r for r in rows if r.comparable and r.attempt_run_ids == [current_attempt]]
         if rows:
-            doc = await _load_comparison(
-                session, str(current_baseline), str(current_attempt), force=True, series_metrics=""
+            doc, _missing = await _current_report_input(
+                session, current_baseline, [current_attempt]
             )
-            rows = [r for r in rows if doc.comparable and
-                    cmp.matches_snapshot(r.comparison or {}, doc.snapshot_digest)]
+            if doc is None or not doc.comparable:
+                return []
+            rows = [
+                r for r in rows if cmp.matches_snapshot(r.comparison or {}, doc.snapshot_digest)
+            ]
     reports = [_report_out(r) for r in rows]
     if group:
         reports = [r for r in reports if r.group is not None and r.group.slug == group]
@@ -502,19 +522,20 @@ async def report_compatibility(
     report = await session.get(AgentReport, report_id)
     if report is None:
         raise _error(404, "no_such_report", report_id=report_id)
-    doc = await _load_comparison(
-        session, str(report.baseline_run_id), ",".join(map(str, report.attempt_run_ids)),
-        force=True, series_metrics="",
+    doc, missing = await _current_report_input(
+        session, report.baseline_run_id, report.attempt_run_ids,
     )
     saved = report.comparison or {}
     origin = ((saved.get("baseline") or {}).get("launch") or {}).get("origin") or {}
     before = (origin.get("extensions") or {}).get("track_evaluation") or {}
-    now = doc.baseline.launch.origin.extensions.get("track_evaluation") or {}
+    now = (doc.baseline.launch.origin.extensions.get("track_evaluation") or {}) if doc else {}
+    group = doc.group if doc else _group_of(report)
     return {
         "baseline_run_id": report.baseline_run_id,
         "attempt_run_ids": report.attempt_run_ids,
-        "track_slug": doc.group.slug if doc.group and doc.group.kind == "track" else None,
-        "matches": bool(report.comparable and doc.comparable
+        "track_slug": group.slug if group and group.kind == "track" else None,
+        "missing_run_id": missing,
+        "matches": bool(report.comparable and doc and doc.comparable
                         and cmp.matches_snapshot(saved, doc.snapshot_digest)),
         "saved_revision": before.get("scoring_revision"),
         "current_revision": now.get("scoring_revision"),
