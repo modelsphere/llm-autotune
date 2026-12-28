@@ -52,7 +52,8 @@ def _levels(base: float, concurrencies=(1, 2, 4, 8)) -> dict:
     return {
         f"c{c}": {
             "total_tps_mean": round(base * c, 1), "output_tps": round(base * c * 0.9, 1),
-            "meets_slo": 1.0 if c <= 4 else 0.0,
+            # The uptime floor is evaluated on each level before selecting the report point.
+            "uptime": 1.0, "meets_slo": 1.0 if c <= 4 else 0.0,
             "request_output_tps": round(base * 0.9 / (1 + c / 8), 1),
             "ttft_p50_ms": 300 + 40 * c, "ttft_p99_ms": 500 + 80 * c,
         }
@@ -351,6 +352,10 @@ async def test_the_mock_writes_and_saves_both_languages(stack, seed):
 async def test_job_rejects_a_snapshot_changed_while_the_model_writes(stack, monkeypatch):
     http, factory = stack
     baseline, attempt = await _three_module(factory)
+    comparison = await http.get("/api/agent/v1/comparison",
+                                params={"baseline": baseline, "attempts": str(attempt)})
+    assert comparison.status_code == 200, comparison.text
+    assert comparison.json()["attempts"][0]["results"]["feasible"] is True
     await http.put("/api/autoreport/settings",
                    json={"base_url": "http://llm.test/v1", "model": "m"})
     calls = 0
