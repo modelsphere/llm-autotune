@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.agent.loader import load_run
 from app.agent.parts import environment_part, results_part
@@ -1299,6 +1300,12 @@ async def bench_launch(
         policy_session_id=session.id,
         idempotency_key=idempotency_key,
         launch_run_id=parent.id,
+        # Keep the launch's hardware evidence, without claiming its devices
+        # or copying unrelated deployment details into the measurement.
+        env_snapshot={
+            key: value for key, value in (parent.env_snapshot or {}).items()
+            if key in ("card_type", "machine_gpu_type")
+        },
         started_at=datetime.now(UTC),
     )
     db.add(run)
@@ -2044,6 +2051,7 @@ async def _history_entry(
     rows = (
         await db.execute(
             select(Run, Candidate, Result)
+            .options(selectinload(Run.launch))
             .join(Candidate, Run.candidate_id == Candidate.id)
             .join(Result, Result.run_id == Run.id)
             .where(

@@ -1695,6 +1695,7 @@ async def leaderboard(
     rows = (
         await session.execute(
             select(Run, Candidate, Result)
+            .options(selectinload(Run.launch))
             .join(Candidate, Run.candidate_id == Candidate.id)
             .join(Result, Result.run_id == Run.id)
             .where(

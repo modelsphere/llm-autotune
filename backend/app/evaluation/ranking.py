@@ -31,7 +31,7 @@ from typing import Any
 
 from app.control.search.space import prune_inactive
 from app.datasets import pinning
-from app.db.models import is_baseline_candidate, is_baseline_config
+from app.db.models import RunKind, is_baseline_candidate, is_baseline_config
 from app.evaluation.aggregate import summary_of
 from app.hardware import normalize_gpu_type
 from app.objective import is_timed, sort_key, target_metric
@@ -51,6 +51,26 @@ def card_type_of(run) -> str:
     the machine's declared type is the fallback. Normalized because an older
     run's snapshot may hold a legacy string ("A100-SXM4-80GB")."""
     snap = run.env_snapshot or {}
+    card = snap.get("card_type") or snap.get("machine_gpu_type")
+    if card or not getattr(run, "launch_run_id", None):
+        return normalize_gpu_type(card or "")
+
+    # Older delegated benchmarks stored the launch link but no hardware.
+    # Only trust the original launch of this exact measurement, never the
+    # current machine inventory (the node or its label can have changed).
+    launch = run.launch
+    if (
+        run.kind != RunKind.EXTERNAL.value
+        or launch is None
+        or launch.kind != RunKind.POLICY_LAUNCH.value
+        or launch.campaign_id != run.campaign_id
+        or launch.candidate_id != run.candidate_id
+        or run.policy_session_id is None
+        or launch.policy_session_id != run.policy_session_id
+        or launch.machine_id != run.machine_id
+    ):
+        return ""
+    snap = launch.env_snapshot or {}
     return normalize_gpu_type(snap.get("card_type") or snap.get("machine_gpu_type") or "")
 
 

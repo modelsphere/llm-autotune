@@ -224,6 +224,20 @@ async def _serving_launch(supervisor, policy) -> int:
     return launched.json()["id"]
 
 
+async def test_a_delegated_benchmark_keeps_the_launch_hardware_without_claiming_cards(night):
+    supervisor, driver, http = night
+    driver._env = {"card_type": "RTX3090", "image_tag": "test"}
+    policy = await _boot(supervisor, driver, http)
+    launch_id = await _serving_launch(supervisor, policy)
+    bench = await policy.post(f"/launches/{launch_id}/benchmarks", json={"suite": "screen"})
+    assert bench.status_code == 201
+    async with http.db() as db:
+        run = await db.get(Run, bench.json()["id"])
+        assert run.launch_run_id == launch_id
+        assert run.gpu_indices == []
+        assert run.env_snapshot == {"card_type": "RTX3090", "machine_gpu_type": "H100"}
+
+
 async def test_a_benchmark_stops_when_the_engine_under_it_crashes(night):
     """LLMBench cannot tell a dead engine from a slow one: the platform, which
     launched it, ends the benchmark with the launch."""
