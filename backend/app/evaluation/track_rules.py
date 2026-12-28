@@ -4,10 +4,18 @@ import re
 from copy import deepcopy
 from itertools import product
 
-from llm_metric_schema import instance_names
+from llm_metric_schema import instance_names, registry
 
 from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS
-from app.evaluation.point_values import BFCL, SWEEP, aliases, finite, ref_key
+from app.evaluation.point_values import (
+    BFCL,
+    SWEEP,
+    TOKEN_DIRECTIONS,
+    aliases,
+    finite,
+    ref_key,
+    replay_totals,
+)
 from app.evaluation.scenarios import GATE_FLAG
 from app.measures import is_measure_ref, problem_with
 from app.measures.capabilities import read_catalog
@@ -90,33 +98,41 @@ def metric_choices(raw, document):
     for item, mod in zip(catalog.instances, document["modules"], strict=True):
         if item.module_name != mod["module_name"]:
             raise ValueError("catalog instance mismatch")
+        params = mod.get("params") or {}
+        refs = []
         for cap in item.capabilities or []:
-            definition = defs[cap.id]
             for stat, *args in product(cap.statistics or [None], *cap.dimensions.values()):
                 dims = dict(zip(cap.dimensions, args, strict=True))
                 ref = {"instance": item.instance, "id": cap.id, "dimensions": dims, "stat": stat}
-                key = ref_key(ref)
-                names = {}
-                for name, scale in aliases(item.instance, mod.get("params") or {}, ref):
-                    alias = item.instance + ("" if name.startswith("/") else ".") + name
-                    names[alias] = scale
-                    if name in ("total_tpm", "output_tpm", "input_tpm"):
-                        names[alias + "_card_norm"] = None
-                        names[item.instance + "/" + name + "_per_gpu"] = None
-                result.append(
-                    {
-                        "key": key,
-                        "ref": ref,
-                        "aliases": names,
-                        "name": definition.name,
-                        "unit": definition.unit,
-                        "category": definition.category,
-                        "direction": definition.direction,
-                        "description": definition.description,
-                        "uses": ["constraint"]
-                        + ([] if definition.type == "boolean" else ["ranking"]),
-                    }
-                )
+                refs.append(ref)
+        totals = [total for total, _, _ in replay_totals(item.instance, params, refs)]
+        if totals:
+            defs.setdefault("total_token_rate", registry()["total_token_rate"])
+            refs.extend(dict(instance=item.instance, stat=None, **total) for total in totals)
+        for ref in refs:
+            definition = defs[ref["id"]]
+            key = ref_key(ref)
+            names = {}
+            for name, scale in aliases(item.instance, mod.get("params") or {}, ref):
+                alias = item.instance + ("" if name.startswith("/") else ".") + name
+                names[alias] = scale
+                if name.endswith("_tpm") and name[:-4] in TOKEN_DIRECTIONS:
+                    names[alias + "_card_norm"] = None
+                    names[item.instance + "/" + name + "_per_gpu"] = None
+            result.append(
+                {
+                    "key": key,
+                    "ref": ref,
+                    "aliases": names,
+                    "name": definition.name,
+                    "unit": definition.unit,
+                    "category": definition.category,
+                    "direction": definition.direction,
+                    "description": definition.description,
+                    "uses": ["constraint"]
+                    + ([] if definition.type == "boolean" else ["ranking"]),
+                }
+            )
     return result
 
 
@@ -136,7 +152,7 @@ def unknown_target_metrics(catalog, modules, doc):
         names.update(choice["aliases"])
         # derived() also exposes a selected window's deployment rates without dimensions.
         ref = choice["ref"]
-        if ref["id"] in ("total_token_rate", "input_token_rate", "output_token_rate"):
+        if ref["id"].removesuffix("_token_rate") in TOKEN_DIRECTIONS:
             names.add(f"{ref['instance']}/{ref['id']}")
 
     # Reader also resolves legacy measure references, bare quality tasks and

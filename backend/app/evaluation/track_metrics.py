@@ -7,10 +7,18 @@ import re
 from copy import deepcopy
 
 from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS
-from app.evaluation.point_values import BFCL, SWEEP, derived, finite, points_for, ref_key
+from app.evaluation.point_values import (
+    BFCL,
+    OPENCOMPASS_TASKS,
+    SWEEP,
+    derived,
+    finite,
+    legacy_auto,
+    points_for,
+    ref_key,
+)
 from app.evaluation.track_rules import compile_limits, sweep_limits
 from app.measures import Reader, RefError, is_measure_ref, main_scenario, parse
-from app.measures.adapters import OPENCOMPASS_TASKS, sweep_point
 
 
 def quality_key(task: str) -> str:
@@ -34,10 +42,6 @@ def metric_value(reader: Reader, key: str) -> float | None:
                 break
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
         return float(value)
-    if key.endswith(".total_tpm_card_norm") and reader._cards and reader._cards > 0:
-        total = metric_value(reader, key.removesuffix("_card_norm"))
-        if total is not None:
-            return total * 8 / reader._cards
     return None
 
 
@@ -52,15 +56,13 @@ def _implicit_ref(key):
 
 
 def _get(reader, key, rule=None, *, selected=None):
-    # Keep exact typed readings and explicit :cN / :peak queries intact. An
-    # implicit legacy measure must follow the judgement, not the diagnostic
-    # adapter's independent choice of an operating point.
+    # Keep exact typed readings and explicit :cN / :peak queries intact.
+    # Bare historical references must never read a stale unscoped scalar.
     if selected and not ("/" in key and key in reader.metrics):
         if ref := _implicit_ref(key):
             scenario = main_scenario(reader.scenarios, ref.scenario)
             if scenario and scenario.family == SWEEP and scenario.key in selected:
-                level = selected[scenario.key]["concurrency"]
-                value = scenario.points.get(f"c{level}", {}).get(ref.key)
+                value = scenario.operating.get(ref.key)
                 return value if finite(value) else None
     value = reader.metrics.get(key)
     if finite(value):
@@ -72,7 +74,7 @@ def _get(reader, key, rule=None, *, selected=None):
             and 1 < value <= 100
             and max(rule.get("min", 0), rule.get("max", 0)) <= 1
         ):
-            return value / 100
+            return reader.get(f"{module}/accuracy[{task}]")
         return value
     if key in reader.metrics:
         return None
@@ -124,12 +126,16 @@ def evaluate_track(
     indexed = {str(r.get("module") or r.get("module_name")): r for r in reports}
     if len(indexed) != len(reports):
         raise ValueError("duplicate measurement instance")
-    for key in raw:
+    for key in list(raw):
         module = key.partition(".")[0]
         if module.split("#")[0] in (BFCL, SWEEP) and module not in indexed and "/" not in module:
             report = {"module": module, "bounds": [], "passed": True}
             indexed[module] = report
             reports.append(report)
+    # Some old flat snapshots have no module reports at all.
+    for name in {k.partition(".")[0] for k in raw if "." in k} - indexed.keys():
+        if name.split("#")[0] in ("replay", "perf_guidellm", "opencompass"):
+            derived(raw, name, cards)
     failures, missing, checked, selected, reasons = {}, [], {}, {}, {}
     status = ""
     for name in required_instances:
@@ -150,27 +156,25 @@ def evaluate_track(
             report.update(passed=False, error=failures[module])
             continue
         if not structured and family not in (BFCL, SWEEP):
+            derived(raw, module, cards, params)
             continue
-        if (
-            family == SWEEP
-            and not structured
-            and not params.get("search_mode")
+        auto = family == SWEEP and legacy_auto(params, raw, module + ".")
+        old_grid = (
+            family == SWEEP and not structured and not auto and not params.get("search_mode")
             and not params.get("report_level")
-            and not raw.get(module + ".search_probes")
-        ):
-            # Pre-grid records don't establish whether a level was a probe. Keep the
-            # original published scalars for archival display only.
+        )
+        if old_grid and not params.get("concurrencies"):
+            # Unversioned records do not establish whether the levels were probes.
+            # Retain only the archived scalars and explicitly addressed diagnostics.
             continue
         points = list(points_for(module, report, raw, cards))
-        if not points and not structured:
-            if raw.get(module + ".sweep_points_completed") or (
-                family == SWEEP and params.get("search_mode") == "auto"
-            ):
+        if not points and not structured and not auto:
+            if raw.get(module + ".sweep_points_completed"):
                 missing.append(module + ".levels")
                 failures[module] = "scan levels were not recorded"
                 report.update(passed=False, error=failures[module])
             else:
-                derived(raw, module, cards)
+                derived(raw, module, cards, params)
             continue
         # Never mix a prior representative or a previous judgement with the selected point.
         prefix = module + "."
@@ -179,7 +183,8 @@ def evaluate_track(
                 key.startswith(module + "/")
                 or key.startswith(prefix)
                 and not (
-                    key[len(prefix) :] in BFCL_SCAN_METRIC_KEYS
+                    old_grid and key == prefix + "peak_concurrency"
+                    or key[len(prefix) :] in BFCL_SCAN_METRIC_KEYS
                     and key != prefix + "reported_concurrency"
                     or re.match(r"c\d+\.", key[len(prefix) :])
                     and not structured
@@ -192,7 +197,8 @@ def evaluate_track(
                 if b.get("role") == "redline" and key not in limits:
                     limits[key] = {s: b[s] for s in ("min", "max") if b.get(s) is not None}
         if family == SWEEP:
-            for key, rule in sweep_limits(params, defaults=structured, recorded=True).items():
+            slo = sweep_limits(params, defaults=structured, recorded=True)
+            for key, rule in slo.items():
                 for side, bound in rule.items():
                     current = limits.setdefault(prefix + key, {})
                     if current.get(side) is not None and current[side] != bound:
@@ -207,13 +213,8 @@ def evaluate_track(
             if k.startswith((prefix, module + "/"))
             and k.removeprefix(prefix) not in BFCL_SCAN_METRIC_KEYS - {"reported_concurrency"}
         }
-        sweep_refs = {}
-        if family == SWEEP:
-            for k in local:
-                if k.startswith(module + "/") and (ref := _implicit_ref(k)):
-                    sweep_refs[k] = ref.key
         mode = params.get("report_level", "slo_best") if family == SWEEP else "slo_best"
-        if params.get("search_mode") == "auto":
+        if auto:
             mode = "auto"
         eligible, rejected = [], []
         is_scan = family in (BFCL, SWEEP) and (
@@ -229,21 +230,15 @@ def evaluate_track(
                 raw[f"{prefix}c{level}.valid"] = int(not issue)
             if mode == "fixed" and level != params.get("fixed_level"):
                 continue
-            # The candidate has scalar readings, without the scan's cN groups.
-            # Project legacy constraints locally and keep projected aliases out
-            # of the evidence and the published metrics.
-            candidate = values
-            if sweep_refs and level is not None:
-                fields = {k[len(prefix):]: v for k, v in values.items() if k.startswith(prefix)}
-                point = sweep_point(fields, level, cards, params)
-                candidate = {k: point.get(name) for k, name in sweep_refs.items()}
-                candidate.update(values)
-            reader = Reader(candidate, [report], cards)
+            # Query the isolated point through the same names as the final verdict.
+            reader = Reader(values, [report], cards)
             bad = {
                 k: unavailable.get(k) or msg
                 for k, r in local.items()
                 if (msg := _miss(_get(reader, k, r), r))
             }
+            if old_grid and values.get(prefix + "meets_slo") == 0:
+                bad[prefix + "meets_slo"] = "failed the recorded SLO"
             weight = values.get(prefix + "total_tpm") if is_scan else 0
             if not finite(weight):
                 bad[prefix + "total_tpm"] = "was not reported"
@@ -274,6 +269,13 @@ def evaluate_track(
             report.update(passed=False, error=failures[module])
             continue
         _, _, pid, level, values, unavailable = max(eligible, key=lambda e: e[:2])
+        if family == SWEEP:
+            if slo:
+                values[prefix + "reported_level_meets_slo"] = int(
+                    all(not _miss(values.get(prefix + k), r) for k, r in slo.items())
+                )
+            elif prefix + "meets_slo" in values:
+                values[prefix + "reported_level_meets_slo"] = values[prefix + "meets_slo"]
         raw.update(values)
         selected[module] = {"point_id": pid, "concurrency": level, "missing": unavailable}
         report.update(passed=True, error="")

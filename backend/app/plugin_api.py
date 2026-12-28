@@ -138,6 +138,7 @@ from app.evaluation.bfcl_sweep import BFCLSweepPlan, bfcl_levels, select_bfcl_le
 from app.evaluation.gate import Gate
 from app.evaluation.history_v1 import backfill as backfill_history_v1
 from app.evaluation.llmbench import LLMBenchClient, instance_keys, module_reports
+from app.evaluation.point_values import MACHINE_GPUS, normalized_tpm, normalized_tps
 from app.evaluation.track_metrics import comparison, evaluate_track
 from app.evaluation.track_rules import (
     compile_limits,
@@ -448,6 +449,9 @@ __all__ = [
     "BFCLSweepPlan",
     "bfcl_levels",
     "evaluate_track",
+    "normalized_tpm",
+    "normalized_tps",
+    "MACHINE_GPUS",
     "backfill_history_v1",
     "comparison",
     "compile_limits",

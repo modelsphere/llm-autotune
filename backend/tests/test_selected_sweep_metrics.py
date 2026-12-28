@@ -1,4 +1,4 @@
-"""The judgement and the archival measures view can refer to different levels."""
+"""Explicit diagnostic points stay available without selecting a second operating level."""
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -38,7 +38,9 @@ def test_legacy_names_read_the_selected_point_unless_explicit(key, expected):
         assert result["selected"][SWEEP]["concurrency"] == 2
         assert result["status"] == "qualified" and result["value"] == expected
     assert (raw, report) == before
-    assert Reader(raw, [report], 2).get("output_tpm") == 6000
+    assert Reader(raw, [report], 2).get("output_tpm") is None
+    view = Reader(result["metrics"], result["reports"], 2)
+    assert view.get("output_tpm") == 3000 and view.get("output_tpm:c8") == 6000
 
 
 def test_missing_target_cannot_borrow_a_different_level_or_an_archived_scalar():
@@ -52,7 +54,7 @@ def test_missing_target_cannot_borrow_a_different_level_or_an_archived_scalar():
         assert v["missing"] == [key]
 
 
-def test_all_slo_failures_and_unversioned_diagnostics_keep_their_old_meaning():
+def test_failed_and_unversioned_scans_do_not_invent_a_selection():
     raw, report = grid()
     report["params"].update(slo_max_ttft_ms=50, slo_ttft_percentile="p50")
     for c in (2, 8):
@@ -60,11 +62,14 @@ def test_all_slo_failures_and_unversioned_diagnostics_keep_their_old_meaning():
     verdict = judge("output_tpm", raw, [report])
     assert verdict["selected"] == {} and verdict["status"] == "unqualified"
     assert verdict["value"] is None
-    assert Reader(raw, [report], 2).get("concurrency") == 2
+    assert Reader(raw, [report], 2).get("concurrency") is None
+    assert Reader(raw, [report], 2).get("concurrency:c2") == 2
     report["params"] = {}
     raw[f"{SWEEP}.c8.meets_slo"] = 1
     archived = judge("output_tpm", raw, [report])
-    assert archived["selected"] == {} and archived["value"] == 6000
+    assert archived["selected"] == {} and archived["value"] is None
+    assert archived["status"] == "insufficient_evidence"
+    assert judge("output_tpm:c8", raw, [report])["value"] == 6000
 
 
 def test_structured_peak_rejects_a_higher_diagnostic_point_for_all_implicit_names():

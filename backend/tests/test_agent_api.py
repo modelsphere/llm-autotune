@@ -51,6 +51,7 @@ def _levels(base_tps: float) -> dict:
             "ttft_p99_ms": 500 + 80 * c,
             "tpot_p50_ms": 15.0,
             "http_status_200": 20,
+            "uptime": 1.0,
         }
     return out
 
@@ -319,19 +320,21 @@ async def test_results_come_at_four_resolutions(stack):
     assert res["status"] == "measured" and res["passed"] is True
     head = res["headline"]
     assert head["ranking_metric"] == f"{SWEEP}.output_tpm_card_norm"
+    assert res["objective_value"] == head["ranking_value"]
     assert head["ranking_value"] == res["metrics"][f"{SWEEP}.output_tpm_card_norm"]
     assert head["peak_concurrency"] == 8 and head["meets_gate"] is True
     assert head["quality"] == {"opencompass.gsm8k": 0.93}
     (scenario,) = res["scenarios"]
     assert scenario["label"] == "8k + 1k" and scenario["input_tokens"] == 8000
-    assert scenario["summary"]["concurrency"] == 8 and scenario["summary"]["meets_gate"] is True
+    assert scenario["summary"]["concurrency"] == 4 and scenario["summary"]["meets_gate"] is True
+    assert head["reported_concurrency"] == scenario["best_level"]["concurrency"] == 4
     assert [lv["concurrency"] for lv in scenario["levels"]] == [1, 2, 4, 8]
     assert scenario["levels"][0]["metrics"]["ttft_p50_ms"] == 340
-    assert scenario["metrics"]["reported_concurrency"] == 8
+    assert scenario["metrics"]["reported_concurrency"] == 4
     assert res["quality"][0]["scores"] == {"gsm8k": 0.93}
     # The same results in measures, which name a number the same in every module.
     sweep = next(m for m in res["measures"] if m["scenario"] == SWEEP)
-    # c8 is what LLMBench reported, but it missed the SLO: measures read c4.
+    # All views use the selected c4. The original c8 is preserved in raw evidence.
     assert sweep["kind"] == "sweep" and sweep["operating_level"] == "c4"
     assert sweep["points"]["c1"]["ttft_ms@p50"] == 340
     assert next(m for m in res["measures"] if m["scenario"] == "opencompass")["kind"] == "quality"
@@ -341,6 +344,7 @@ async def test_results_come_at_four_resolutions(stack):
     assert roles[("opencompass", "gsm8k")]["ok"] is True
     assert res["failure"] is None
     raw = (await http.get(f"/api/agent/v1/runs/{ids['A']}/results/raw")).json()
+    assert raw["runs"][0]["metrics_json"]["reported_concurrency"] == 8
     assert raw["runs"][0]["metrics_json"]["c1"]["output_tps"] == 45.0
 
 
@@ -464,7 +468,7 @@ async def test_markdown_rendering(stack):
         f"|  | GLM · H100 · run {ids['A']} | GLM · H100 · run {ids['C']} "
         f"| GLM · H100 · run {ids['D']} |"
     )
-    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c8" in summary
+    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c4" in summary
     assert "(+50.0%)" in summary and "| quality: gsm8k |" in summary
     assert "| ranked by: " in summary
 
@@ -606,7 +610,7 @@ async def test_a_replay_is_a_scenario_with_metrics_instead_of_levels(stack):
 # ------------------------------------------------------------------ reports
 
 
-async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack):
+async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack, monkeypatch):
     http, factory = stack
     ids = await _seed_five(factory)
     png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
@@ -625,10 +629,15 @@ async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack
     assert [a["run_id"] for a in saved["comparison"]["attempts"]] == [ids["C"], ids["D"]]
     assert saved["created_by_name"] == "admin"
 
+    def must_not_rejudge(*args, **kwargs):
+        pytest.fail("opening a saved report must not invoke the current judge")
+
+    monkeypatch.setattr("app.agent.parts.evaluate_track", must_not_rejudge)
     listed = (await http.get("/api/agent/v1/reports", params={"campaign_id": 1})).json()
     assert [x["id"] for x in listed] == [saved["id"]]
     detail = (await http.get(f"/api/agent/v1/reports/{saved['id']}")).json()
-    assert detail["markdown"].startswith("# Report")
+    assert detail["comparison"] == saved["comparison"]
+    assert detail["markdown"] == saved["markdown"]
     asset = await http.get(f"/api/agent/v1/reports/{saved['id']}/assets/output_tps.png")
     assert asset.status_code == 200 and asset.headers["content-type"] == "image/png"
     assert asset.content.startswith(b"\x89PNG")

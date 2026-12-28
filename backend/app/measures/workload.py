@@ -1,8 +1,8 @@
 """What a benchmark sends, said in measure terms, for whoever reads its results.
 
 A policy that is told only a benchmark slug has to guess what the numbers
-mean: that a replay runs at one fixed concurrency (so "the level it settled
-on" means nothing), that a sweep picks its operating point by an SLO, how
+mean: whether a replay follows timestamps or uses fixed concurrency,
+how a sweep picks its operating point, how
 long the prompts are. This lifts that from the benchmark's own locked module
 params — a whitelist of the ones that shape the results, never a credential.
 """
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.measures.adapters import FAMILIES, family_of
+from app.measures.names import FAMILIES, family_of
 
 # Per family: the params that decide what the numbers describe.
 _PARAMS: dict[str, tuple[str, ...]] = {
@@ -22,13 +22,15 @@ _PARAMS: dict[str, tuple[str, ...]] = {
         "min_ttft_coverage", "min_usage_coverage", "min_cache_usage_coverage",
     ),
     "perf_guidellm_sweep": (
-        "search_mode", "concurrencies", "input_tokens", "output_tokens", "max_seconds",
+        "search_mode", "report_level", "fixed_level", "concurrencies", "input_tokens",
+        "output_tokens", "max_seconds",
         "requests_per_concurrency", "slo_min_request_output_tps", "slo_max_ttft_ms",
         "slo_ttft_percentile", "search_max_concurrency",
     ),
     "perf_guidellm": ("concurrency", "input_tokens", "output_tokens", "max_seconds"),
     "replay": (
-        "concurrency", "max_samples", "max_seconds", "max_generation_tokens",
+        "schedule", "steady_state_only", "concurrency", "max_samples", "max_seconds",
+        "max_generation_tokens",
         "dataset_profile", "judge_enable",
     ),
 }
@@ -41,16 +43,15 @@ _SAYS: dict[str, str] = {
         "Compare identical task sets, case counts, concurrency and retry policies."
     ),
     "perf_guidellm_sweep": (
-        "Synthetic prompts at several concurrency levels. Its measures describe the "
-        "level with the highest total throughput that met the sweep's SLO "
-        "(per-request output speed floor and TTFT cap); every level is also "
-        "addressable (`:c8`)."
+        "Synthetic prompts at several concurrency levels. Auto uses only the final "
+        "confirmation. Grid uses the configured reporting rule. Missing evidence "
+        "can leave the sweep without an operating point."
     ),
     "perf_guidellm": "Synthetic prompts at one concurrency; its measures describe that run.",
     "replay": (
-        "Recorded production requests, replayed at one fixed concurrency: there are no "
-        "levels and nothing to settle on. Its measures describe the whole replay; "
-        "prompts are as long and as cache-friendly as real traffic."
+        "Recorded traffic. Closed replay runs at fixed concurrency and reports rates "
+        "for the configured window. Timed replay follows request timestamps and "
+        "reports equivalent throughput."
     ),
 }
 

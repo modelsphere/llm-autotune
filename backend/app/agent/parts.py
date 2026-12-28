@@ -34,6 +34,7 @@ from app.core.config import get_settings
 from app.db.models import RunStatus
 from app.evaluation.gate import Gate
 from app.evaluation.llmbench import _keyed_runs, module_reports
+from app.evaluation.point_values import MACHINE_GPUS, SWEEP, legacy_auto, normalized_tps, ref_key
 from app.evaluation.scenarios import (
     is_bfcl,
     is_replay,
@@ -151,15 +152,13 @@ def _snapshot(b: RunBundle) -> dict[str, Any]:
 
 
 def cards_of(b: RunBundle, cfg: LaunchConfig | None = None) -> int:
-    """The cards the config occupies (tp×dp×pp), else the count a plugin
-    recorded for the run, else the cards the run was given."""
-    cfg = cfg or launch_config_of(b)
-    derived = cfg.cards
-    if derived:
-        return derived
+    """Use the same measured deployment size as the board, including all machines."""
     if b.overlay is not None and b.overlay.cards:
         return int(b.overlay.cards)
-    return len(b.run.gpu_indices or []) or 1
+    cfg = cfg or launch_config_of(b)
+    if cfg.engine_args:
+        return cfg.cards
+    return len(getattr(b.run, "gpu_indices", None) or []) or 1
 
 
 def _engine_command(b: RunBundle, cfg: LaunchConfig) -> str:
@@ -480,6 +479,11 @@ def highest_slo_concurrency(b: RunBundle) -> int | None:
             continue
         if scenario.kind != "sweep":
             continue
+        if scenario.summary.get("search_mode") == "auto":
+            confirmed = _number(scenario.best_level.get("concurrency"))
+            if confirmed is not None and confirmed > 0 and confirmed.is_integer():
+                passing.append(int(confirmed))
+            continue
         reported = _number(scenario.summary.get("concurrency"))
         if (
             scenario.summary.get("meets_gate") is True
@@ -493,98 +497,41 @@ def highest_slo_concurrency(b: RunBundle) -> int | None:
     return max(passing, default=None)
 
 
-# The machine every throughput is normalized to: LLMBench's card-norm metrics
-# are "as if on 8 cards" (a replay's tpm_card_norm / 480 = per GPU per second),
-# and a report compares configs on one such machine, whatever cards each used.
-MACHINE_GPUS = 8
-
-
-def _per_machine(level: dict[str, Any]) -> dict[str, Any]:
-    """Add each per-GPU rate scaled to one MACHINE_GPUS-GPU machine — the
-    number a report quotes as total serving throughput, so the agent never
-    multiplies anything itself."""
-    for kind in ("total", "output", "input"):
-        v = level.get(f"{kind}_tps_per_gpu")
-        level[f"{kind}_tps_per_machine"] = v * MACHINE_GPUS if v is not None else None
-    return level
-
-
 def best_level_of(
-    scenario: ScenarioOut,
-    *,
-    cards: int,
-    ttft_percentile: str,
-    gate: Gate | None,
-    selected: dict | None = None,
+    scenario: ScenarioOut, *, cards: int, ttft_percentile: str, gate: Gate | None = None,
 ) -> dict[str, Any]:
-    """The level a reader would pick: the highest total throughput among the
-    levels that met the SLO — not necessarily the one the sweep reported,
-    which its search confirms at the highest passing concurrency even when a
-    lower one served more tokens. Per-GPU rates are the server's rates over
-    its cards. A replay has one level, the one it ran at. {} when no level
-    passed."""
-    per_gpu = max(1, int(cards or 1))
-    if scenario.kind == "bfcl":
-        m = scenario.metrics
-        if m.get("sweep_canceled") in (1, True, "1", "true"):
-            return {}
-        if scenario.levels:
-            passing = [lv for lv in scenario.levels if lv.metrics.get("eligible") == 1]
-            chosen = next((lv for lv in passing if lv.concurrency ==
-                           scenario.summary.get("case_concurrency")), None)
-            if chosen is None:
-                return {}
-            m = chosen.metrics
-        total, output = _number(m.get("total_tpm")), _number(m.get("output_tpm"))
-        return _per_machine({
-            "total_tps_per_gpu": total / 60 / per_gpu if total is not None else None,
-            "output_tps_per_gpu": output / 60 / per_gpu if output is not None else None,
-            "input_tps_per_gpu": (total - output) / 60 / per_gpu
-                if total is not None and output is not None else None,
-            "case_concurrency": _number(scenario.summary.get("case_concurrency")),
-            "passed_cases_per_hour": _number(m.get("passed_cases_per_hour")),
-            "accuracy": _number(m.get("accuracy")),
-            "ttft_ms": _number(m.get(f"ttft_{ttft_percentile}_ms")),
-        })
-    if scenario.kind == "replay":
-        total = _number(scenario.summary.get("tpm_card_norm"))
-        output = _number(scenario.summary.get("output_tpm_card_norm"))
-        if total is None:
-            return {}
-        return _per_machine({
-            "concurrency": _number(scenario.summary.get("concurrency")),
-            "total_tps_per_gpu": total / 480.0,
-            "output_tps_per_gpu": output / 480.0 if output is not None else None,
-            "input_tps_per_gpu": (total - output) / 480.0 if output is not None else None,
-            "ttft_ms": _number(scenario.summary.get("ttft_ms")),
-            "request_output_tps": _number(scenario.summary.get("request_output_tps")),
-        })
-    passing = [
-        lv
-        for lv in scenario.levels
-        if (
-            lv.concurrency == selected.get("concurrency")
-            if selected is not None
-            else _meets(lv.metrics, gate, ttft_percentile)
-        )
-        and _number(lv.metrics.get("total_tps_mean")) is not None
-    ]
-    if not passing:
+    """Format the chosen scalars. Never search the diagnostic levels for a substitute."""
+    pct = ttft_percentile
+    m, summary = scenario.metrics, scenario.summary
+    if summary.get("selection_status") in ("insufficient_evidence", "failed", "cancelled"):
         return {}
-    best = max(passing, key=lambda lv: (_number(lv.metrics["total_tps_mean"]), -lv.concurrency))
-    m = best.metrics
-    total = _number(m.get("total_tps_mean"))
-    output = _number(m.get("output_tps_mean"))  # the guidellm sweep's name
-    if output is None:
-        output = _number(m.get("output_tps"))
-    return _per_machine({
-        "concurrency": best.concurrency,
-        "total_tps_per_gpu": total / per_gpu,
-        "output_tps_per_gpu": output / per_gpu if output is not None else None,
-        "input_tps_per_gpu": (total - output) / per_gpu if output is not None else None,
-        "ttft_ms": _number(m.get(f"ttft_{ttft_percentile}_ms")),
-        "request_output_tps": _number(m.get("request_output_tps")),
-    })
+    if scenario.kind == "sweep" and (
+        summary.get("selected_point_id") is None or summary.get("meets_gate") is False
+    ):
+        return {}
+    if scenario.kind == "bfcl" and m.get("sweep_canceled") in (1, True, "1", "true"):
+        return {}
+    if scenario.kind == "bfcl" and scenario.levels and summary.get("case_concurrency") is None:
+        return {}
+
+    rates = {}
+    for key in ("total", "input", "output"):
+        rate = normalized_tps(m, key + "_tpm", cards)
+        rates[key + "_tps_per_machine"] = rate
+        rates[key + "_tps_per_gpu"] = rate / MACHINE_GPUS if rate is not None else None
+    if scenario.kind == "bfcl":
+        return {
+            **rates, "case_concurrency": _number(summary.get("case_concurrency")),
+            "passed_cases_per_hour": _number(m.get("passed_cases_per_hour")),
+            "accuracy": _number(m.get("accuracy")), "ttft_ms": _number(m.get(f"ttft_{pct}_ms")),
+        }
+    if rates["total_tps_per_gpu"] is None:
+        return {}
+    return {
+        **rates, "concurrency": _number(summary.get("concurrency")),
+        "ttft_ms": _number(summary.get("ttft_ms")),
+        "request_output_tps": _number(summary.get("request_output_tps")),
+    }
 
 
 def _levels(metrics_json: dict[str, Any]) -> list[ScenarioLevel]:
@@ -723,7 +670,25 @@ def results_part(b: RunBundle) -> ResultsPart:
             q["task"]: q["floor"] for q in pin.get("quality", []) if q.get("floor") is not None
         }
     rules = b.overlay.metric_rules if b.overlay else pin.get("metric_rules")
-    decision = evaluate_track(metrics, reports, cards_of(b), "", floors, rules)
+    objective = ranking_objective_of(b)
+    ranking_metric = target_metric(objective) if b.campaign is not None or objective else ""
+    if not ranking_metric and pin:
+        ranking_metric = ref_key((pin.get("objective") or {}).get("metric") or "")
+    auto_modules = {
+        key for r in reports if (key := r.get("module") or r.get("module_name"))
+        and legacy_auto(r.get("params") or {}, metrics, key + ".")
+    }
+    # Existing report documents are served from their snapshots. Only a newly
+    # generated comparison reads live evidence and the current evaluation.
+    current = bool(auto_modules) or any(r.get("measurement") is not None for r in reports)
+    cards = cards_of(b)
+    decision = (b.overlay.evaluation if b.overlay else None) or evaluate_track(
+        metrics, reports, cards, ranking_metric, floors, rules,
+        redlines=(pin.get("redlines") or ()) if b.overlay is None else (),
+    )
+    # Legacy grids can carry separate campaign feasibility constraints. Keep
+    # those constraints, but never quote an objective from a different level.
+    judged_grid = any(key.split("#")[0] == SWEEP for key in decision["rejected"])
     metrics = decision["metrics"]
     # Legacy flat fields may mention other modules. Only the report instances
     # declared by the run or its overlay can influence a published route.
@@ -773,23 +738,20 @@ def results_part(b: RunBundle) -> ResultsPart:
             summary = dict(summaries.get(key) or {})
             for drop in ("key", "kind", "label", "input_tokens", "output_tokens"):
                 summary.pop(drop, None)
-            # The flat dict under the raw payload's own scalars: the raw one is
-            # what LLMBench sent, the flat one also carries what the harvest
-            # derived from it (a replay's `score_card_norm`), and it is all
-            # there is when the raw payload was not kept.
-            module_scalars = {
-                **{
-                    k.split(".", 1)[1]: v
-                    for k, v in metrics.items()
-                    if k.startswith(f"{key}.") and k.count(".") == 1
-                },
-                **_scalars(metrics_json),
-            }
-            if is_bfcl(report) or report.get("measurement"):
-                module_scalars = ({
-                    k[len(key) + 1:]: v for k, v in metrics.items()
-                    if k.startswith(f"{key}.") and k.count(".") == 1
-                } or _scalars(metrics_json))
+            chosen = decision["selected"].get(key)
+            if chosen:
+                summary["selected_point_id"] = chosen["point_id"]
+            if key in auto_modules:
+                summary["search_mode"] = "auto"
+            if key in decision["failures"]:
+                summary["selection_status"] = decision["status"]
+            # When a judgement was attempted, even an empty projection is authoritative.
+            module_scalars = {k[len(key) + 1:]: v for k, v in metrics.items()
+                              if k.startswith(key + ".") and k.count(".") == 1}
+            if key not in decision["rejected"] and report.get("measurement") is None:
+                for name, value in _scalars(metrics_json).items():
+                    if name not in ("cached_tpm", "uncached_tpm"):
+                        module_scalars.setdefault(name, value)
             scenarios.append(
                 ScenarioOut(
                     key=key,
@@ -807,7 +769,6 @@ def results_part(b: RunBundle) -> ResultsPart:
                 )
             )
             if is_bfcl(report) and scenarios[-1].levels:
-                chosen = decision["selected"].get(key)
                 rejected = {p["level"] for p in decision["rejected"].get(key,[])}
                 for level in scenarios[-1].levels:
                     level.metrics["eligible"] = int(
@@ -817,11 +778,7 @@ def results_part(b: RunBundle) -> ResultsPart:
                     chosen["concurrency"] if chosen else None
                 )
             scenarios[-1].best_level = best_level_of(
-                scenarios[-1],
-                cards=cards_of(b),
-                ttft_percentile=pct,
-                gate=gate,
-                selected=decision["selected"].get(key, {}) if report.get("measurement") else None,
+                scenarios[-1], cards=cards, ttft_percentile=pct,
             )
         if not is_scenario(report) or is_bfcl(report):
             scores = {
@@ -846,17 +803,17 @@ def results_part(b: RunBundle) -> ResultsPart:
                 )
             )
 
-    reader = Reader(metrics, reports, cards_of(b))
+    reader = Reader(metrics, reports, cards)
     verdicts.extend(_floor_verdicts(b, reader))
 
     first = scenarios[0] if scenarios else None
-    objective = ranking_objective_of(b)
-    ranking_metric = target_metric(objective) if b.campaign is not None or objective else ""
     ranking_value = _number(reader.get(ranking_metric)) if ranking_metric else None
     if ranking_value is None and not scenarios:
         # Older measurements may have the literal target key but no module report.
         ranking_value = _number(metrics.get(ranking_metric))
-    if b.overlay is not None and b.overlay.ranking_value is not None:
+    if current or judged_grid:
+        ranking_value = _number(decision["value"])
+    elif b.overlay is not None and b.overlay.ranking_value is not None:
         ranking_value = b.overlay.ranking_value
     headline = ResultsHeadline(
         ranking_metric=ranking_metric,
@@ -880,26 +837,37 @@ def results_part(b: RunBundle) -> ResultsPart:
     result = b.result
     kept = dict(b.overlay.verdict if b.overlay is not None else {})
     scan_overlay = b.overlay is not None and any(s.kind == "bfcl" and s.levels for s in scenarios)
+    if current or (judged_grid and decision["status"] != "qualified"):
+        passed = feasible = decision["status"] == "qualified"
+    elif scan_overlay:
+        passed = kept.get("passed", result.passed if result else None)
+        feasible = kept.get("feasible", result.feasible if result else None)
+    else:
+        passed = result.passed if result else kept.get("passed")
+        feasible = bool(result.feasible) if result else kept.get("feasible")
+    objective_value = headline.ranking_value
+    if not (current or judged_grid or scan_overlay):
+        objective_value = (result.objective_value if result and result.objective_value is not None
+                           else kept.get("objective_value"))
+    # A plugin can attach additional diagnostics to a native run without
+    # replacing its evidence. These fields are display-only, after judgement.
+    display = metrics
+    if b.overlay and not b.overlay.module_reports and not current and not decision["failures"]:
+        display = {**b.overlay.metrics, **metrics}
     return ResultsPart(
         run_id=b.run.id,
         status=status,  # type: ignore[arg-type]
-        passed=(kept.get("passed", result.passed if result else None) if scan_overlay
-                else result.passed if result is not None else kept.get("passed")),
-        feasible=(kept.get("feasible", result.feasible if result else None) if scan_overlay
-                  else bool(result.feasible) if result is not None else kept.get("feasible")),
+        passed=passed,
+        feasible=feasible,
         score=result.score if result is not None else kept.get("score"),
-        objective_value=(headline.ranking_value if scan_overlay else
-            result.objective_value
-            if result is not None and result.objective_value is not None
-            else kept.get("objective_value")
-        ),
+        objective_value=objective_value,
         headline=headline,
         scenarios=scenarios,
         measures=_measures(b, metrics, reports),
         quality=quality,
         verdicts=verdicts,
         modules=modules,
-        metrics=metrics,
+        metrics=display,
         failure=failure,
         links={"raw": links["raw"], "log": links["log"]},
     )

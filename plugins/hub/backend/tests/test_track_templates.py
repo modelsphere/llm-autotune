@@ -321,7 +321,10 @@ def test_a_replay_reads_as_a_scenario_on_the_board_and_not_as_quality():
     (s,) = board.scenarios_of(metrics, reports, "p50")
     assert (s["kind"], s["label"], s["concurrency"], s["request_output_tps"]) == (
         "replay", "replay", 8.0, 42.0)
-    assert s["input_tpm_card_norm"] == 800.0 and s["ttft_ms"] == 800.0
+    # The renderer cannot reconstruct a missing measurement from two summary cells.
+    assert s["input_tpm_card_norm"] is None and s["ttft_ms"] == 800.0
+    metrics["replay_tencent.input_tpm_card_norm"] = 800.0
+    assert board.scenarios_of(metrics, reports, "p50")[0]["input_tpm_card_norm"] == 800.0
     assert s["meets_gate"] is None
     assert [q["key"] for q in board.quality_of(metrics, reports)] == ["opencompass"]
 

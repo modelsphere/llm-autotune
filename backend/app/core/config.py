@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     # LLMBench; set it only for a build of LLMBench that names it otherwise.
     llmbench_replay_module: str = "replay"
     # A build of LLMBench whose modules go by other names maps each onto the
-    # family whose metrics it reports (app/measures/adapters.py), as JSON:
+    # family whose metrics it reports (app/measures/names.py), as JSON:
     # {"my_sweep": "perf_guidellm_sweep"}. Families: perf_guidellm_sweep,
     # perf_guidellm, replay, agentic, opencompass, functional_acceptance,
     # tool_call_success, hallucination, case_truncation.

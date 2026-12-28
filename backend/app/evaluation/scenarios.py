@@ -144,14 +144,7 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
             "output_tokens": params.get("output_tokens"),
             "tpm_card_norm": total,
             "output_tpm_card_norm": output,
-            # Input is what is LEFT of the total, deliberately not the sweep's
-            # own `input_tpm_card_norm`: that one is a mean over each request's
-            # prefill window, so overlapping requests count the same second
-            # more than once. `total` is tokens over wall clock, which is the
-            # rate a day of serving is actually made of.
-            "input_tpm_card_norm": (
-                max(total - output, 0.0) if total is not None and output is not None else None
-            ),
+            "input_tpm_card_norm": as_number(metrics.get(f"{key}.input_tpm_card_norm")),
             "concurrency": concurrency,
             "request_output_tps": request_tps,
             "ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),

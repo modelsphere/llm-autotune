@@ -88,6 +88,8 @@ def kind_of(module_name: str, params: dict[str, Any]) -> str | None:
     kind = SCENARIO_MODULES.get(module_name.split("#", 1)[0])
     if kind != "sweep":
         return kind
+    if params.get("search_mode") == "auto":
+        return "sweep"
     if str(params.get("report_level") or "") == "fixed" or len(_concurrencies(params)) == 1:
         return "point"
     return "sweep"

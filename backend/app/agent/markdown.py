@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.evaluation.point_values import MACHINE_GPUS, normalized_tps
 from app.schemas.agent import ComparisonDocument, ComparisonRun, Delta
 
 _SUMMARY_COLUMNS = (
-    ("tpm_card_norm", "Total tok/min/GPU"),
-    ("output_tpm_card_norm", "Output tok/min/GPU"),
+    ("tpm_card_norm", f"Total tok/min ({MACHINE_GPUS} GPUs)"),
+    ("output_tpm_card_norm", f"Output tok/min ({MACHINE_GPUS} GPUs)"),
     ("concurrency", "Concurrency"),
     ("request_output_tps", "Per-request tok/s"),
     ("ttft_ms", "TTFT (ms)"),
@@ -91,14 +92,6 @@ def headline_table(doc: ComparisonDocument) -> str:
     return table(headers, rows)
 
 
-def per_gpu_tps(tpm_card_norm: Any) -> float | None:
-    """Tokens per second per GPU from a card-normalized TPM (which is per
-    minute, scaled to an 8-card machine)."""
-    if not isinstance(tpm_card_norm, int | float) or isinstance(tpm_card_norm, bool):
-        return None
-    return float(tpm_card_norm) / 60.0 / 8.0
-
-
 def _pct_note(d: Delta | None) -> str:
     if d is None or d.pct is None:
         return ""
@@ -125,7 +118,8 @@ def summary_table(doc: ComparisonDocument) -> str:
             if s is None or r.results.status != "measured":
                 cells.append("—")
                 continue
-            tps = per_gpu_tps(s.summary.get("tpm_card_norm"))
+            rate = normalized_tps(s.summary, "tpm", r.launch.cards)
+            tps = rate / MACHINE_GPUS if rate is not None else None
             conc = s.summary.get("concurrency")
             level = f" @ c{conc:g}" if isinstance(conc, int | float) else ""
             d = delta_of(r, lambda ds, k=base_s.key: next(
@@ -212,7 +206,9 @@ _REPLAY_ROWS = (
     "total_tpm_card_norm",
     "output_tpm_card_norm",
     "uncached_input_tpm",
-    "cached_tpm",
+    "cached_input_tpm",
+    "input_tpm",
+    "total_tpm",
     "output_tpm",
     "cache_hit_rate",
     "output_tps_mean",
@@ -225,6 +221,7 @@ _REPLAY_ROWS = (
         for stat in ("p50", "p90")
     ),
     "total_time_p50_ms",
+    "total_time_p90_ms",
     "total_time_p99_ms",
     "uptime",
     "unfinished_rate",

@@ -110,7 +110,8 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         )
         name = sub.name
         overlay.label = f"{name} v{sub.version}" if (sub.version or 1) > 1 else name
-        overlay.cards = int(sub.gpu_count or 0) or None
+        if not sub.engine_args:
+            overlay.cards = board.measurement_cards(sub)
     if measurement is not None:
         bfcl_keys = {
             r.get("module") or r.get("module_name") for r in measurement.module_reports or []
@@ -137,8 +138,11 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
             # Results and board cells must use the stale scan's frozen bounds.
             floors = {k: v for k, v in floors.items() if k.partition(".")[0] not in bfcl_keys}
         elif bfcl_keys or any(r.get("measurement") for r in measurement.module_reports or []):
+            rules = track.metric_rules if track else {}
+            metric = (track.ranking_metric if track else None) or measurement.target_metric or ""
+            overlay.evaluation = board.decision(measurement, metric, floors, rules)
             measurement = board.rejudge_bfcl(
-                measurement, floors, track.metric_rules if track else {},
+                measurement, floors, rules, verdict=overlay.evaluation,
             )
         if track and bfcl_keys:
             metric = track.ranking_metric or ""
@@ -150,6 +154,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
                 accepted_hashes=track.benchmark_config_hashes,
                 origins=track.benchmark_origins,
                 quality_floors=floors, metric_rules=None if stale else track.metric_rules,
+                verdict=overlay.evaluation,
             )
             reason = failure.message if failure else ""
             if metric:
@@ -173,7 +178,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         port = int((sub.service_port if sub else 0) or run.service_port or 0)
         overlay.launch = cfg.model_copy(update={"service_port": port})
         if measurement.gpu_count:
-            overlay.cards = int(measurement.gpu_count)
+            overlay.cards = board.measurement_cards(measurement)
         overlay.launch_command = measurement.launch_command or ""
         overlay.env_snapshot = dict(measurement.env_snapshot or {})
         overlay.machine_name = measurement.machine_name or ""

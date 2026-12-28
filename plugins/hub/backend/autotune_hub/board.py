@@ -39,6 +39,7 @@ from app.plugin_api import (
     bfcl_levels,
     comparison,
     evaluate_track,
+    normalized_tpm,
     scenarios,
     sort_key,
 )
@@ -83,8 +84,8 @@ def scenarios_of(
             for level in scenario["levels"]:
                 point = level["metrics"]
                 if as_number(point.get("total_tpm_card_norm")) is None:
-                    point["total_tpm_card_norm"] = _normalize_bfcl_tpm(
-                        measurement, point.get("total_tpm"),
+                    point["total_tpm_card_norm"] = normalized_tpm(
+                        as_number(point.get("total_tpm")), measurement_cards(measurement),
                     )
     return out
 
@@ -315,16 +316,14 @@ def quality_of(
     return out
 
 
-def _normalize_bfcl_tpm(m: Any, total_tpm: Any) -> float | None:
-    total = as_number(total_tpm)
-    cards = as_number(getattr(m, "gpu_count", None))
-    machine_count = getattr(m, "machine_count", None)
-    machines = 1 if machine_count is None else as_number(machine_count)
-    if (total is not None and isfinite(total)
-            and cards is not None and isfinite(cards) and cards > 0
-            and machines is not None and isfinite(machines) and machines > 0):
-        return total * 8 / (cards * machines)
-    return None
+def measurement_cards(m: Any) -> int | None:
+    """The measurement records GPUs per machine. A missing machine count predates clusters."""
+    gpu = as_number(getattr(m, "gpu_count", None))
+    count = getattr(m, "machine_count", None)
+    machines = 1 if count is None else as_number(count)
+    if not all(n and n > 0 and isfinite(n) and int(n) == n for n in (gpu, machines)):
+        return None
+    return int(gpu) * int(machines)
 
 
 def value_of(m: Any, ranking_metric: str) -> float | None:
@@ -335,8 +334,7 @@ def value_of(m: Any, ranking_metric: str) -> float | None:
         # A raw LLMBench key reads straight off the metrics, exactly as
         # before; a measure name (total_tpm_per_gpu, ttft_ms@p90) is read
         # through the platform's measures, per card of what the row ran.
-        cards = (as_number(getattr(m, "gpu_count", None)) or 0) * (
-            as_number(getattr(m, "machine_count", None)) or 1)
+        cards = measurement_cards(m)
         reader = MeasureReader(metrics, list(getattr(m, "module_reports", None) or []) or None,
                                cards or None)
         value = as_number(reader.get(ranking_metric))
@@ -345,7 +343,7 @@ def value_of(m: Any, ranking_metric: str) -> float | None:
         module, _, metric = ranking_metric.partition(".")
         if module.split("#")[0] == "bfcl_v4":
             if metric == "total_tpm_card_norm":
-                return _normalize_bfcl_tpm(m, metrics.get(f"{module}.total_tpm"))
+                return normalized_tpm(as_number(metrics.get(f"{module}.total_tpm")), cards)
             return None  # Missing telemetry must not silently rank by accuracy/score.
     if m.objective_value is not None:
         return float(m.objective_value)
@@ -465,7 +463,7 @@ def _ranking_failure(
 
 
 def decision(m, metric, floors, rules, direction=None, unit=None, required_instances=()):
-    cards = (getattr(m, "gpu_count", 0) or 0) * (getattr(m, "machine_count", 1) or 1)
+    cards = measurement_cards(m)
     return evaluate_track(
         m.metrics or {},
         m.module_reports or [],
@@ -488,14 +486,14 @@ def rejudge_bfcl(
     if not structured and not any(
         is_bfcl(r) and bfcl_levels(m.metrics or {}, r.get("module") or r.get("module_name"))
         for r in m.module_reports or []
-    ):
+    ) and not (verdict and verdict["rejected"]):
         return m
     if any(
         is_bfcl(r) and (r.get("error") or r.get("status") == "failed")
         for r in m.module_reports or []
     ):
         return m
-    cards = (getattr(m, "gpu_count", 0) or 0) * (getattr(m, "machine_count", 1) or 1)
+    cards = measurement_cards(m)
     verdict = verdict or evaluate_track(
         m.metrics or {}, m.module_reports or [], cards, "", floors or {}, rules,
     )

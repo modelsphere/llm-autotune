@@ -5,16 +5,19 @@
     value("replay/success_rate", scenarios)
     value("replay.output_tpm_card_norm", metrics=result.metrics)   # a raw key, verbatim
 
-See `catalog` for the measures, `refs` for how one is named and `adapters`
-for how each LLMBench module's keys become them.
+The evaluation layer owns conversion and point selection. This view only exposes
+the recorded operating point and explicitly requested diagnostic points.
 """
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass, field
 from typing import Any
 
-from app.measures.adapters import Scenario, adapt
+from app.evaluation.point_values import cards_from_card_norm, finite, legacy_auto, point_fields
 from app.measures.catalog import BY_NAME, MEASURES, Measure, lookup
+from app.measures.names import KINDS, family_of, measure_names
 from app.measures.refs import MeasureRef, RefError, is_measure_ref, label, parse
 
 __all__ = [
@@ -24,7 +27,6 @@ __all__ = [
     "MeasureRef",
     "RefError",
     "Scenario",
-    "adapt",
     "is_measure_ref",
     "label",
     "lookup",
@@ -36,12 +38,40 @@ __all__ = [
     "value",
 ]
 
+@dataclass
+class Scenario:
+    """What one module run measured, as measures."""
+
+    key: str  # the module's instance key in a run's metrics: `replay`, `perf_guidellm_sweep#2`
+    module: str  # the module's name without the instance suffix
+    family: str
+    kind: str  # sweep | single | replay | quality
+    # Measures per point: "operating" always (possibly empty), plus "peak" and
+    # each "c<N>" for a sweep.
+    points: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Which level the operating point is (`c16`), for a sweep.
+    operating_level: str = ""
+    # How the operating point was chosen, in words, for a report or an agent.
+    operating_rule: str = ""
+    supports: frozenset[str] = frozenset()
+
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def operating(self) -> dict[str, float]:
+        return self.points.get("operating", {})
+
+    @property
+    def is_throughput(self) -> bool:
+        return self.kind in ("sweep", "single", "replay", "bfcl")
+
+
 # Keys at the top of a run's metrics that belong to no module.
 _SUBMISSION_KEYS = {"score_total"}
 
 
 def _module_field(key: str) -> tuple[str, str | None]:
-    """A legacy instance.field feeds an adapter. An instance/ref identifies
+    """A legacy instance.field identifies a stored field. An instance/ref identifies
     the same module, but dots in its metric ID or dimensions belong to the ref."""
     head, dot, field = key.partition(".")
     instance, slash, _ = head.partition("/")
@@ -63,6 +93,59 @@ def _split(metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _scenario(key, fields, report, cards, replay_names, aliases, *, projected=False):
+    module = key.split("#")[0]
+    family = family_of(module, replay_names, aliases)
+    params = dict(report.get("params") or {})
+    names = measure_names(family, params)
+    view = Scenario(key, module, family, KINDS.get(family, "quality"), params=params,
+                    supports=frozenset(names))
+    structured = report.get("measurement") is not None
+    if not structured and not cards:
+        cards = cards_from_card_norm(fields)
+
+    def named(row):
+        values = point_fields(row, family, params, cards, structured=structured or projected)
+        return {name: values[source] for name, source in names.items()
+                if finite(values.get(source))}
+
+    levels = {}
+    scalars = {}
+    for name, value in fields.items():
+        match = re.fullmatch(r"(c[0-9]+)(?:\.(.+))?", name)
+        if not match:
+            scalars[name] = value
+        elif match[2]:
+            levels.setdefault(match[1], {})[match[2]] = value
+        elif isinstance(value, dict):
+            levels.setdefault(match[1], {}).update(value)
+    for level, row in levels.items():
+        view.points[level] = named({**row, "reported_concurrency": int(level[1:])})
+    # :peak is an explicitly requested diagnostic. It never supplies the operating point.
+    if view.kind == "sweep":
+        candidates = [p for p in view.points.values() if "total_tpm" in p]
+        if candidates:
+            view.points["peak"] = max(candidates, key=lambda p: p["total_tpm"])
+    level = scalars.get("reported_concurrency")
+    if finite(level) and view.kind in ("sweep", "bfcl"):
+        view.operating_level = f"c{int(level)}"
+    if view.kind == "sweep" and levels:
+        # Only the recorded level may contribute. An empty decision stays empty.
+        row = levels.get(view.operating_level)
+        if row is None or (not structured and legacy_auto(params, scalars)
+                           and not row.get("confirmed")):
+            view.operating_level = ""
+            scalars = {}
+        else:
+            flag = scalars.get("reported_level_meets_slo")
+            scalars = {**row, "reported_concurrency": level}
+            if flag is not None:
+                scalars["meets_slo"] = int(bool(flag))
+    view.points["operating"] = named(scalars) if scalars else {}
+    view.operating_rule = ("recorded operating point" if view.operating else "no operating point")
+    return view
+
+
 def measures_of(
     metrics: dict[str, Any] | None,
     reports: list[dict[str, Any]] | None = None,
@@ -78,11 +161,11 @@ def measures_of(
     without it per-GPU measures are recovered from LLMBench's card-normalized
     pairs, or left out.
     """
-    params_by_key: dict[str, dict[str, Any]] = {}
+    reports_by_key: dict[str, dict[str, Any]] = {}
     for report in reports or []:
         if isinstance(report, dict):
             key = str(report.get("module") or report.get("module_name") or "")
-            params_by_key[key] = dict(report.get("params") or {})
+            reports_by_key[key] = report
     if replay_names is None or aliases is None:
         from app.core.config import get_settings
 
@@ -92,8 +175,12 @@ def measures_of(
             replay_names = (configured,) if configured else ()
         if aliases is None:
             aliases = dict(settings.llmbench_module_families or {})
+    # Readers of stored metric maps may not have a module report. Canonical refs
+    # still identify the projections whose missing readings must stay missing.
+    projected = {k.partition("/")[0] for k in metrics or {} if "/" in k}
     return [
-        adapt(key, raw, params_by_key.get(key), cards, replay_names, aliases)
+        _scenario(key, raw, reports_by_key.get(key, {}), cards, replay_names, aliases,
+                  projected=key in projected)
         for key, raw in _split(metrics or {}).items()
     ]
 
@@ -170,6 +257,11 @@ class Reader:
     def get(self, name: str, default: Any = None) -> Any:
         if name in self.metrics:
             return self.metrics[name]
+        # Old stored rules may still reference the pre-directional cache names.
+        if name and (cache := re.fullmatch(
+            r"(replay(?:#\d+)?\.(?:un)?cached)(_tpm(?:_full_run|_card_norm)?)", name
+        )):
+            return self.metrics.get(cache[1] + "_input" + cache[2], default)
         if name and is_measure_ref(name):
             try:
                 found = resolve(parse(name), self.scenarios)
@@ -248,7 +340,6 @@ def problem_with(
     """Why a benchmark running `modules` (in order) can never report `name`,
     or None when it can. A raw key is the caller's business."""
     from app.evaluation.llmbench import instance_keys
-    from app.measures.adapters import adapt
 
     if not is_measure_ref(name):
         return None
@@ -263,7 +354,7 @@ def problem_with(
         replay_names = (settings.llmbench_replay_module,) if replay_names is None else replay_names
         aliases = dict(settings.llmbench_module_families or {}) if aliases is None else aliases
     scenarios = [
-        adapt(key, {}, None, None, replay_names, aliases) for key in instance_keys(modules)
+        _scenario(key, {}, {}, None, replay_names, aliases) for key in instance_keys(modules)
     ]
     scenario = main_scenario(scenarios, ref.scenario)
     if scenario is None:

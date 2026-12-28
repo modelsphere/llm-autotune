@@ -54,6 +54,7 @@ def _levels(base_tps: float) -> dict:
             "ttft_p99_ms": 500 + 80 * c,
             "tpot_p50_ms": 15.0,
             "http_status_200": 20,
+            "uptime": 1.0,
         }
     return out
 
@@ -185,7 +186,7 @@ async def _seed_submission(
     factory, *, sid: int, name: str, engine_args: dict, base_tps: float,
     notes: str = "", supersedes: int | None = None, failed: bool = False,
     running: bool = False, params: dict | None = None, extra_env: dict | None = None,
-    gsm8k: float = 0.93, replay_concurrency: int | None = None,
+    gsm8k: float = 0.93, replay_concurrency: int | None = None, machines: int = 1,
 ) -> int:
     """One submission = hidden campaign + candidate + run (+ result + measurement)."""
     run_id = 100 + sid
@@ -234,7 +235,7 @@ async def _seed_submission(
                 id=sid, submission_id=sid, campaign_id=sid, run_id=run_id, track_id=1,
                 name=name, served_model_name="glm-5.2", engine="sglang", image=IMAGE,
                 engine_args=engine_args, extra_env=extra_env or {}, gpu_type="H100",
-                gpu_count=2, machine_name="gpu-5", benchmark_slug=SLUG,
+                gpu_count=2, machine_count=machines, machine_name="gpu-5", benchmark_slug=SLUG,
                 benchmark_config_hash="abc12345", target_metric=f"{SWEEP}.output_tpm_card_norm",
                 metrics=metrics, score=1.4,
                     objective_value=metrics[f"{SWEEP}.output_tpm_card_norm"],
@@ -262,7 +263,7 @@ async def _seed_five(factory) -> dict[str, int]:
                                     base_tps=75.0, notes="plus fp8 kv cache", supersedes=3,
                                     extra_env={"SGLANG_X": "1"}, gsm8k=0.95),
         "E": await _seed_submission(factory, sid=5, name="E ignored", engine_args={"tp": 4},
-                                    base_tps=90.0),
+                                    base_tps=90.0, machines=2),
     }
 
 
@@ -343,6 +344,17 @@ async def test_benchmark_keeps_frozen_params_and_the_platform_overlay_apart(stac
     assert platform["quality_floors"] == {"opencompass.gsm8k": 0.9}
 
 
+async def test_report_uses_measured_cluster_size_even_if_config_omits_parallelism(stack):
+    http, factory = stack
+    run_id = await _seed_submission(factory, sid=9, name="two nodes", engine_args={},
+                                    base_tps=50, machines=2)
+    doc = (await http.get(f"/api/agent/v1/runs/{run_id}")).json()
+    assert doc["launch"]["cards"] == 4
+    results = doc["results"]
+    assert results["headline"]["total_tpm_card_norm"] == 200 * 60 * 8 / 4
+    assert results["scenarios"][0]["best_level"]["total_tps_per_gpu"] == 50
+
+
 async def test_results_come_at_four_resolutions(stack):
     http, factory = stack
     ids = await _seed_five(factory)
@@ -355,10 +367,11 @@ async def test_results_come_at_four_resolutions(stack):
     assert head["quality"] == {"opencompass.gsm8k": 0.93}
     (scenario,) = res["scenarios"]
     assert scenario["label"] == "8k + 1k" and scenario["input_tokens"] == 8000
-    assert scenario["summary"]["concurrency"] == 8 and scenario["summary"]["meets_gate"] is True
+    assert scenario["summary"]["concurrency"] == 4 and scenario["summary"]["meets_gate"] is True
+    assert head["reported_concurrency"] == scenario["best_level"]["concurrency"] == 4
     assert [lv["concurrency"] for lv in scenario["levels"]] == [1, 2, 4, 8]
     assert scenario["levels"][0]["metrics"]["ttft_p50_ms"] == 340
-    assert scenario["metrics"]["reported_concurrency"] == 8
+    assert scenario["metrics"]["reported_concurrency"] == 4
     assert res["quality"][0]["scores"] == {"gsm8k": 0.93}
     roles = {(v["module"], v["metric"]): v for v in res["verdicts"]}
     assert roles[(SWEEP, "uptime")]["ok"] is True and roles[(SWEEP, "uptime")]["min"] == 0.99
@@ -366,6 +379,7 @@ async def test_results_come_at_four_resolutions(stack):
     assert roles[("opencompass", "gsm8k")]["ok"] is True
     assert res["failure"] is None
     raw = (await http.get(f"/api/agent/v1/runs/{ids['A']}/results/raw")).json()
+    assert raw["runs"][0]["metrics_json"]["reported_concurrency"] == 8
     assert raw["runs"][0]["metrics_json"]["c1"]["output_tps"] == 45.0
 
 
@@ -506,7 +520,7 @@ async def test_submission_selectors_and_markdown_rendering(stack):
     assert "--tp-size 2" in launch and "docker" not in launch
     summary = rendered["summary"]
     assert summary.startswith("|  | A default | C mem | D kv fp8 |")
-    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c8" in summary
+    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c4" in summary
     assert "(+50.0%)" in summary and "| quality: gsm8k |" in summary
     assert "| ranked by: " in summary
 
@@ -945,7 +959,10 @@ async def test_a_scenario_the_raw_payload_lacks_is_rebuilt_from_the_harvested_me
     assert rebuilt["label"] == "50k + 1.5k"
     assert [lv["concurrency"] for lv in rebuilt["levels"]] == [1, 2]
     assert rebuilt["levels"][1]["metrics"]["output_tps"] == 18.0
-    assert res["metrics"][f"{SWEEP}#2.total_tpm_card_norm"] == 9000.0
+    # The old representative had no matching per-level total or uptime evidence.
+    assert f"{SWEEP}#2.total_tpm_card_norm" not in res["metrics"]
+    assert not rebuilt["best_level"]
+    assert rebuilt["summary"]["selection_status"] == "insufficient_evidence"
     # The raw payload is untouched: still the one sweep LLMBench actually ran.
     raw = (await http.get(f"/api/agent/v1/runs/{run_id}/results/raw")).json()
     assert [r["module_name"] for r in raw["runs"]] == ["perf_guidellm_sweep", "opencompass"]

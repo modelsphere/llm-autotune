@@ -251,7 +251,7 @@ export function agenticChart(doc: Comparison, lang: Lang, labels: Map<number, st
   const narrow = width < 720
   const tput: [string, string][] = [
     ['uncached_input_tpm', tr(lang, 'inputUncached')],
-    ['cached_tpm', tr(lang, 'inputCached')],
+    ['cached_input_tpm', tr(lang, 'inputCached')],
     ['output_tpm', tr(lang, 'output')],
   ]
   const ttft: [string, string][] = [['ttft_p50_ms', 'p50'], ['ttft_p90_ms', 'p90'], ['ttft_p99_ms', 'p99']]
@@ -267,8 +267,11 @@ export function agenticChart(doc: Comparison, lang: Lang, labels: Map<number, st
     const bar = (keys: [string, string][], scale: number, axis: number) => ({
       type: 'bar', name, xAxisIndex: axis, yAxisIndex: axis, barMaxWidth: 44,
       data: keys.map(([k]) => {
-        const v = metrics[k]
-        const d = i ? deltas[k] : undefined
+        // Frozen reports predate the directional cache names. Preserve explicit nulls.
+        const old = k === 'cached_input_tpm' ? 'cached_tpm'
+          : k === 'uncached_input_tpm' ? 'uncached_tpm' : k
+        const v = metrics[k in metrics ? k : old]
+        const d = i ? deltas[k in deltas ? k : old] : undefined
         return { value: v == null ? null : Number(v) / scale, label: { show: i > 0 && !!d, formatter: pctLabel(d) } }
       }),
       label: { position: 'top', fontWeight: 600, fontSize: 11 },

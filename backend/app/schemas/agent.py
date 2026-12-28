@@ -215,8 +215,8 @@ class ScenarioOut(BaseModel):
     # Module-level (not per-concurrency) metrics of this scenario.
     metrics: dict[str, Any] = Field(default_factory=dict)
     levels: list[ScenarioLevel] = Field(default_factory=list)
-    # The highest-throughput level that met the SLO (a replay: the level it ran
-    # at): concurrency, total/input/output tok/s per GPU, TTFT at the gate's
+    # The operating point chosen by Core (a replay: the level it ran at).
+    # Concurrency, total/input/output tok/s per GPU, TTFT at the gate's
     # percentile, per-request output tok/s. {} when no level passed.
     best_level: dict[str, Any] = Field(default_factory=dict)
 

@@ -28,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from autotune_autoreport import bfcl, bfcl_chart, checks, facts, jobs, llm, pipeline
-from autotune_autoreport.shape import kind_of
+from autotune_autoreport.shape import kind_of, shape_of
 from tests.db import create_all
 
 _counter = count()
@@ -180,6 +180,41 @@ def test_a_fixed_level_is_a_point_whatever_was_measured():
     assert kind_of(SWEEP, {**LONG, "concurrencies": "4"}) == "point"
     assert kind_of("replay", {}) == "replay"
     assert kind_of("agentic", {}) is None
+
+
+def test_report_facts_cannot_substitute_a_probe_or_the_first_level():
+    params = dict(POINT)
+    summary = {"selection_status": "insufficient_evidence"}
+    scenario = {
+        "key": SWEEP, "summary": summary, "metrics": {"total_tpm": 999},
+        "levels": [{"concurrency": 1, "metrics": {"total_tps_mean": 20, "meets_slo": 1}}],
+    }
+    doc = {
+        "benchmark": {"modules": [{"key": SWEEP, "module_name": SWEEP, "params": params}]},
+        "baseline": {
+            "run_id": 1, "launch": {"cards": 2, "config": {}},
+            "results": {"status": "measured", "scenarios": [scenario]},
+        },
+    }
+
+    def row(kind):
+        data = facts.build(doc, shape_of(doc), {1: "reference"}, {}, "en", {})
+        return data["slots"][f"{kind}:{SWEEP}"]["configs"][0]
+
+    assert row("point") == {"config": "reference", "status": "fixed concurrency unavailable"}
+    params["search_mode"] = summary["search_mode"] = "auto"
+    assert row("sweep") == {
+        "config": "reference", "note": "no usable final confirmation",
+        "best_concurrency_within_slo": None,
+    }
+    summary.clear()
+    params.pop("search_mode")
+    summary.update(selected_point_id=2, concurrency=4, meets_gate=False)
+    scenario["metrics"] = {"total_tpm": 3000, "output_tpm": 0}
+    selected = row("point")
+    assert selected["concurrency"] == 4 and selected["meets_slo"] is False
+    assert selected["normalized_throughput"] == facts.tput(200)
+    assert selected["normalized_output_throughput"] == facts.tput(0)
 
 
 def test_numbers_are_formatted_the_way_the_report_prints_them():

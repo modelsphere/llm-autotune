@@ -48,8 +48,7 @@ class MeasureRef:
 
     @property
     def key(self) -> str:
-        """The name of this number inside one scenario at one point — what an
-        adapter's output is keyed by."""
+        """The name of this number inside one scenario at one point."""
         out = self.measure
         if self.stat:
             out += f"@{self.stat}"
