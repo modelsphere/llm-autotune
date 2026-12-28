@@ -9,6 +9,7 @@ from copy import deepcopy
 from app.evaluation.bfcl_sweep import BFCL_SCAN_METRIC_KEYS
 from app.evaluation.point_values import (
     BFCL,
+    LEGACY_OPENCOMPASS_TASKS,
     OPENCOMPASS_TASKS,
     SWEEP,
     derived,
@@ -71,7 +72,7 @@ def _get(reader, key, rule=None, *, selected=None):
         module, _, task = key.partition(".")
         if (
             module.split("#")[0] == "opencompass"
-            and task in OPENCOMPASS_TASKS
+            and task in (*OPENCOMPASS_TASKS, *LEGACY_OPENCOMPASS_TASKS)
             and rule
             and 1 < value <= 100
             and max(rule.get("min", 0), rule.get("max", 0)) <= 1

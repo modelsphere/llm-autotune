@@ -1,6 +1,12 @@
 """Spellings for pre-catalogue objectives. No arithmetic or operating-point selection."""
 
-from app.evaluation.point_values import BFCL, OPENCOMPASS_TASKS, SWEEP, TOKEN_DIRECTIONS
+from app.evaluation.point_values import (
+    BFCL,
+    LEGACY_OPENCOMPASS_TASKS,
+    OPENCOMPASS_TASKS,
+    SWEEP,
+    TOKEN_DIRECTIONS,
+)
 from app.measures.catalog import PROMPT_BUCKETS
 
 FAMILIES = (
@@ -174,12 +180,15 @@ _NAMES = {
 }
 
 
-def measure_names(family, params):
+def measure_names(family, params, fields):
     names = {"score": "score", **_NAMES.get(family, {})}
     if family == "replay" and params.get("schedule") == "timed":
         names = {k: v for k, v in names.items() if "_tpm" not in k and k != "concurrency"}
         names["e2e_latency_ms@p90"] = "e2e_p90_ms"
     if family == "opencompass":
-        for task in params.get("selected_benchmarks") or params.get("datasets") or []:
+        # An archived task is only available when recorded or explicitly declared.
+        declared = params.get("selected_benchmarks") or params.get("datasets") or []
+        legacy = (task for task in LEGACY_OPENCOMPASS_TASKS if task in fields)
+        for task in (*declared, *legacy):
             names[f"accuracy[{task}]"] = f"accuracy[{task}]"
     return names

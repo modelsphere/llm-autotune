@@ -13,6 +13,7 @@ SWEEP = "perf_guidellm_sweep"
 BFCL = "bfcl_v4"
 MACHINE_GPUS = 8
 TOKEN_DIRECTIONS = ("total", "input", "output", "cached_input", "uncached_input")
+LEGACY_OPENCOMPASS_TASKS = ("gpqa",)
 OPENCOMPASS_TASKS = (
     "aime2025",
     "gpqa_diamond",
@@ -283,7 +284,7 @@ def point_fields(fields, family, params, cards, *, structured):
             out["output_tpm"] = out["service_tps"] * 60
     if family == "opencompass":
         tasks = params.get("selected_benchmarks") or params.get("datasets") or ()
-        for task in (*OPENCOMPASS_TASKS, *tasks):
+        for task in (*OPENCOMPASS_TASKS, *LEGACY_OPENCOMPASS_TASKS, *tasks):
             n = out.get(task)
             if finite(n) and 0 <= n <= 100:
                 out[f"accuracy[{task}]"] = n / 100 if n > 1 else n

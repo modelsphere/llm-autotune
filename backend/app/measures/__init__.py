@@ -97,7 +97,7 @@ def _scenario(key, fields, report, cards, replay_names, aliases, *, projected=Fa
     module = key.split("#")[0]
     family = family_of(module, replay_names, aliases)
     params = dict(report.get("params") or {})
-    names = measure_names(family, params)
+    names = measure_names(family, params, fields)
     view = Scenario(key, module, family, KINDS.get(family, "quality"), params=params,
                     supports=frozenset(names))
     structured = report.get("measurement") is not None

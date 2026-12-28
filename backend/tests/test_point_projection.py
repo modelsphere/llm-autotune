@@ -107,6 +107,18 @@ def test_sweep_summary_preserves_structured_input_and_explicit_gaps():
     assert scenarios_of(raw, [r], "p50")[0]["input_tpm_card_norm"] == 12
 
 
+@pytest.mark.parametrize("score", [0.65, 65.0])
+def test_legacy_gpqa_floor_uses_its_own_task_only(score):
+    raw = {"opencompass.gpqa": score, "opencompass.gpqa_diamond": 0.95}
+    ref = "opencompass/accuracy[gpqa]"
+    assert Reader(raw).get(ref) == 0.65
+    assert evaluate_track(raw, [], 1, ref, {"gpqa": 0.6})["status"] == "qualified"
+    assert evaluate_track(raw, [], 1, ref, {"gpqa": 0.7})["status"] == "unqualified"
+    del raw["opencompass.gpqa"]
+    assert "accuracy[gpqa]" not in Reader(raw).scenarios[0].supports
+    assert evaluate_track(raw, [], 1, ref, {"gpqa": 0.6})["status"] == "insufficient_evidence"
+
+
 def test_auto_with_only_a_native_summary_has_no_confirmation():
     params = dict(search_mode="auto", input_tokens=10, output_tokens=5)
     r = dict(module=SWEEP, module_name=SWEEP, params=params, status="done", passed=True)
