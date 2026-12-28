@@ -2,6 +2,7 @@
 
     GET/PUT /settings                    external platforms' addresses, the catalog key,
                                          and the endpoint report writing uses (admin)
+    GET     /settings/about              API version and image build metadata (admin)
     POST    /settings/check              can this platform reach VictoriaLogs / the catalog
     GET     /llm-endpoints               the registered endpoints, without keys (anyone)
     POST    /llm-endpoints               register one (admin)
@@ -16,11 +17,12 @@ the chart's values are defaults, not the only way to point at a platform.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +32,7 @@ from app.core.config import get_settings
 from app.db.base import get_async_session
 from app.db.models import Cluster, Event, LlmEndpoint, Policy, User
 from app.schemas.settings import (
+    AboutOut,
     AgentHostingSettingsIn,
     AgentHostingSettingsOut,
     ArenaSettingsIn,
@@ -206,6 +209,26 @@ def _check_repo(repo: str) -> str:
             status.HTTP_422_UNPROCESSABLE_ENTITY, f"{repo!r} is not a GitHub owner/name"
         )
     return repo
+
+
+@router.get("/settings/about")
+async def get_about(
+    request: Request, response: Response, _admin: User = Depends(require_admin)
+) -> AboutOut:
+    """Identify the API answering this request, including during a rolling update."""
+
+    def commit(value: str) -> str | None:
+        return value.lower() if re.fullmatch(r"[a-fA-F0-9]{7,40}", value) else None
+
+    env = get_settings()
+    valid_tag = re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", env.image_tag)
+    response.headers["Cache-Control"] = "no-store"
+    return AboutOut(
+        version=request.app.version,
+        git_sha=commit(env.git_sha),
+        dist_sha=commit(env.dist_sha),
+        image_tag=env.image_tag if valid_tag else None,
+    )
 
 
 @router.get("/settings", response_model=SettingsOut)

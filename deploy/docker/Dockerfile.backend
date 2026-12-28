@@ -56,6 +56,10 @@ ENV PATH="/app/.venv/bin:$PATH" \
 RUN mkdir -p /app/runs
 ENV AUTOTUNE_RUN_LOG_DIR=/app/runs
 
+ARG GIT_SHA
+ARG IMAGE_TAG
+ENV AUTOTUNE_GIT_SHA=${GIT_SHA} AUTOTUNE_IMAGE_TAG=${IMAGE_TAG}
+
 EXPOSE 8000
 # Default role: the API. The worker and migrator override the command.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

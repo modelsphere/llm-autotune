@@ -24,5 +24,6 @@ export async function guardSession(
   if (auth.user?.role === 'contestant' && to.path !== '/account' &&
       to.path !== '/arena' && !to.path.startsWith('/arena/') &&
       router.resolve('/arena').matched.length) return '/arena'
+  if (to.path === '/about' && auth.user?.role !== 'admin') return '/account'
   if (to.path === '/login') return '/runs'
 }

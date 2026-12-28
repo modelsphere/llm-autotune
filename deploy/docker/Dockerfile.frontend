@@ -21,7 +21,8 @@ COPY package.json package-lock.json ./
 # ci, not install: the lockfile is the build, reproducibly.
 RUN npm ci
 COPY . .
-RUN npm run build
+ARG GIT_SHA
+RUN VITE_GIT_SHA="$GIT_SHA" npm run build
 
 FROM ${NGINX_IMAGE}
 COPY --from=build /app/dist /usr/share/nginx/html

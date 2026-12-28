@@ -9,7 +9,7 @@ function setup(role, slow = false) {
   const events = []
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: ['/login', '/runs', '/account', '/arena', '/arena/agents', '/arena/tournaments/:slug']
+    routes: ['/login', '/runs', '/account', '/about', '/arena', '/arena/agents', '/arena/tournaments/:slug']
       .map(path => ({ path, component: async () => {
         events.push(path)
         return {}
@@ -48,6 +48,14 @@ test('only contestants are redirected before loading non-Arena pages', async () 
     const { router, events } = setup(role)
     await router.push('/runs')
     assert.deepEqual(events, ['session', role === 'contestant' ? '/arena' : '/runs'])
+  }
+})
+
+test('only admins load the About page, including from a bookmarked URL', async () => {
+  for (const [role, path] of [['admin', '/about'], ['user', '/account'], ['contestant', '/arena'], [null, '/login']]) {
+    const { router, events } = setup(role)
+    await router.push('/about')
+    assert.deepEqual(events, ['session', path])
   }
 })
 

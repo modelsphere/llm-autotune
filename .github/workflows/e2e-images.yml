@@ -72,6 +72,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.IMAGE }}
+          build-args: |
+            GIT_SHA=${{ needs.revision.outputs.sha }}
+            IMAGE_TAG=${{ needs.revision.outputs.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.revision.outputs.sha }}

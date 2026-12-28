@@ -7,6 +7,13 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class AboutOut(BaseModel):
+    version: str
+    git_sha: str | None
+    dist_sha: str | None
+    image_tag: str | None
+
+
 class UrlRewrite(BaseModel):
     """One catalog link rule: a link starting with `from` gets `to` in its
     place. Both are http(s) prefixes."""

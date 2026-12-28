@@ -34,6 +34,7 @@ export const router = createRouter({
     { path: '/api-keys', component: () => import('../views/ApiKeysView.vue') },
     // Admins only (its API refuses anyone else); reached from the user menu.
     { path: '/settings', component: () => import('../views/SettingsView.vue') },
+    { path: '/about', component: () => import('../views/AboutView.vue') },
     // Agent-written reports: off unless built with VITE_AGENT_REPORTS=1, as the
     // backend's agent API is off unless enabled.
     ...(AGENT_REPORTS

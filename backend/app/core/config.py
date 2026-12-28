@@ -6,6 +6,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AUTOTUNE_", env_file=".env", extra="ignore")
 
+    # Image build metadata. A distribution can wrap a different public commit.
+    git_sha: str = ""
+    dist_sha: str = ""
+    image_tag: str = ""
+
     database_url: str = "postgresql+asyncpg://autotune:autotune@127.0.0.1:28432/autotune"
     sync_database_url: str = "postgresql+psycopg2://autotune:autotune@127.0.0.1:28432/autotune"
 
