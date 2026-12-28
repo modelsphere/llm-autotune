@@ -9,6 +9,7 @@ row, whether the candidate beat production.
 from itertools import count
 
 import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -274,3 +275,43 @@ async def test_no_card_evidence_means_no_ratio(client):
     ])
     board = (await client.get("/api/campaigns/1/leaderboard")).json()
     assert len(board) == 3 and all(e["vs_baseline"] is None for e in board)
+
+
+@pytest.mark.parametrize(("change", "card", "ratio"), [
+    ({}, "RTX3090", 1.2),
+    ({"env_snapshot": {"card_type": "H100"}}, "H100", None),
+    ({"env_snapshot": {}}, "", None),
+    ({"candidate_id": 1}, "", None),
+    ({"policy_session_id": 8}, "", None),
+    ({"campaign_id": 2}, "", None),
+    ({"machine_id": 2}, "", None),
+    ({"kind": RunKind.EXPERIMENT.value}, "", None),
+])
+async def test_legacy_policy_benchmarks_use_only_their_own_launch(client, change, card, ratio):
+    await _seed_cards(client.factory, [
+        (CandidateKind.BASELINE.value, 100.0, ""),
+        (CandidateKind.SEARCH.value, 120.0, ""),
+    ])
+    async with client.factory() as db:
+        for i in (1, 2):
+            run = await db.get(Run, i)
+            run.kind = RunKind.EXTERNAL.value
+            run.policy_session_id = 7
+            run.machine_id = 1
+            launch = Run(
+                campaign_id=1, candidate_id=i, machine_id=1, policy_session_id=7,
+                kind=RunKind.POLICY_LAUNCH.value, status=RunStatus.SUCCEEDED.value,
+                env_snapshot={"machine_gpu_type": "RTX3090"},
+            )
+            if i == 2:
+                for key, value in change.items():
+                    setattr(launch, key, value)
+            db.add(launch)
+            await db.flush()
+            run.launch_run_id = launch.id
+        await db.commit()
+    rows = (await client.get("/api/campaigns/1/leaderboard")).json()
+    board = {row["run_id"]: row for row in rows}
+    assert board[1]["card_type"] == "RTX3090"
+    assert board[2]["card_type"] == card
+    assert board[2]["vs_baseline"] == ratio

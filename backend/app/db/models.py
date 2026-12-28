@@ -843,6 +843,7 @@ class Run(Base):
     launch_run_id: Mapped[int | None] = mapped_column(
         ForeignKey("runs.id"), nullable=True, index=True
     )
+    launch: Mapped["Run | None"] = relationship(remote_side=[id], viewonly=True)
     # A probe: a benchmark the policy described itself, instead of the
     # campaign's own (app/staging.py). "" for every other run. Its result is
     # kept and answered to the policy, and never judged or ranked with the
