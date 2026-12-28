@@ -16,6 +16,7 @@ import { SVGRenderer } from 'echarts/renderers'
 import {
   cardsOf,
   concurrencyText,
+  isTimed,
   hardwareText,
   num,
   pctText,
@@ -75,7 +76,7 @@ export function summaryChart(doc: Comparison, lang: Lang, labels: Map<number, st
   if (allScenarios.length && allScenarios.every((s) => s.kind === 'bfcl')) {
     return bfclChart(doc, lang, labels, allScenarios[0].key)
   }
-  const scenarios = allScenarios.filter((s) => s.kind !== 'bfcl')
+  const scenarios = allScenarios.filter((s) => s.kind !== 'bfcl' && !isTimed(doc, s))
   const runs = runsOf(doc)
   const hardware = ` (${hardwareText(doc)})`
   return {

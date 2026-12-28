@@ -185,7 +185,7 @@ def build(doc: dict[str, Any], shape: Shape, lang: str, text: dict[str, Any],
                 o.assets.append(asset)
     if shape.bfcl_only and diagnostic:
         o.items.append(Item("table", bfcl.summary_table(bfcl_scenarios, bfcl_labels)))
-    if (sweeps or replays) and not diagnostic:
+    if (sweeps or any(s.schedule != "timed" for s in replays)) and not diagnostic:
         chart("summary chart", type="summary")
     if best is not None:
         if bfcl_scenarios:
@@ -246,11 +246,12 @@ def build(doc: dict[str, Any], shape: Shape, lang: str, text: dict[str, Any],
             slot(f"sweep:{s.key}", "diagnostic" if diagnostic else "sweep")
         for s in replays:
             k += 1
-            heading(4, f"{sub}.{k} " + h["agentic"].format(
+            heading(4, f"{sub}.{k} " + h["timed" if s.schedule == "timed" else "agentic"].format(
                 n="", scenario=f"{{scenario:{s.key}}}", concurrency=s.concurrency or "?").strip())
             if not diagnostic:
                 chart(f"{s.key} chart", type="agentic", scenario=s.key)
-            slot(f"replay:{s.key}", "diagnostic" if diagnostic else "replay")
+            slot(f"replay:{s.key}", "diagnostic" if diagnostic else
+                 "timed" if s.schedule == "timed" else "replay")
     for s in points:
         heading(3, h["point"].format(
             n=number(), scenario=f"{{scenario:{s.key}}}", concurrency=s.concurrency or "?"))
@@ -259,11 +260,12 @@ def build(doc: dict[str, Any], shape: Shape, lang: str, text: dict[str, Any],
         slot(f"point:{s.key}", "diagnostic" if diagnostic else "point")
     if not sweeps:
         for s in replays:
-            heading(3, h["agentic"].format(
+            heading(3, h["timed" if s.schedule == "timed" else "agentic"].format(
                 n=number(), scenario=f"{{scenario:{s.key}}}", concurrency=s.concurrency or "?"))
             if not diagnostic:
                 chart(f"{s.key} chart", type="agentic", scenario=s.key)
-            slot(f"replay:{s.key}", "diagnostic" if diagnostic else "replay")
+            slot(f"replay:{s.key}", "diagnostic" if diagnostic else
+                 "timed" if s.schedule == "timed" else "replay")
     for s in shape.of("bfcl"):
         heading(3, h["bfcl"].format(n=number(), scenario=f"{{scenario:{s.key}}}"))
         scenario = facts[f"bfcl:{s.key}"]

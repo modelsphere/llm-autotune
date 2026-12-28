@@ -8,7 +8,9 @@ from __future__ import annotations
 from typing import Any
 
 TTFT = {
-    f"ttft_{stat}_ms": f"TTFT {stat}" for stat in ("mean", "p50", "p90", "p99")
+    f"{key}_{stat}_ms": f"{phase} TTFT {stat}"
+    for key, phase in (("ttft", "Answer"), ("first_token", "Generation"))
+    for stat in ("mean", "p50", "p90", "p99")
 }
 PROTOCOL_FIELDS = (
     "task_set", "case_selection", "cases_per_category", "concurrency", "concurrency_grid",

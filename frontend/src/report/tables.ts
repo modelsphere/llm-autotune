@@ -7,6 +7,7 @@ import {
   cardsOf,
   concurrencyText,
   heldQuality,
+  isTimed,
   num,
   pctText,
   perMachine,
@@ -60,6 +61,24 @@ function table(headers: string[], rows: string[][], numericFrom = 1, cls = ''): 
     + `<tbody>${body}</tbody></table></div>`
 }
 
+export function timedTable(doc: Comparison, lang: Lang, labels: Map<number, string>, key?: string): string {
+  const rows: string[][] = []
+  for (const base of doc.baseline.results.scenarios) {
+    if (!isTimed(doc, base) || (key && key !== base.key)) continue
+    for (const run of runsOf(doc)) {
+      const scenario = scenarioOf(run, base.key)
+      const values = { ...scenario?.metrics, ...scenario?.summary }
+      const late = values.fell_behind
+      const pacing = late === true || late === 1 ? tr(lang, 'behind')
+        : late === false || late === 0 ? tr(lang, 'onTime') : '—'
+      rows.push([esc(base.key), esc(labels.get(run.run_id) ?? run.label), esc(num(values.equivalent_tpm)),
+        esc(num(values.schedule_lag_p99_s)), esc(pacing)])
+    }
+  }
+  return rows.length ? table([tr(lang, 'timed'), tr(lang, 'config'), tr(lang, 'equivalent'),
+    tr(lang, 'sendLag'), tr(lang, 'pacing')], rows, 2) + note(tr(lang, 'timedNote')) : ''
+}
+
 export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, string>,
   names: ScenarioLabels = {}): string {
   const runs = runsOf(doc)
@@ -67,7 +86,7 @@ export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, st
   const showSelection = runs.some((r) => r.results.scenarios.some((s) =>
     s.kind === 'sweep' && selectedConcurrency(s) != null))
   const rows: string[][] = []
-  for (const base of doc.baseline.results.scenarios.filter((s) => s.kind !== 'bfcl')) {
+  for (const base of doc.baseline.results.scenarios.filter((s) => s.kind !== 'bfcl' && !isTimed(doc, s))) {
     for (const r of runs) {
       const scenario = scenarioOf(r, base.key)
       const best = scenario?.best_level ?? {}
@@ -95,7 +114,7 @@ export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, st
   ], rows, 2) + note(tr(lang, 'capacityNote'))
   const bfcl = doc.baseline.results.scenarios.some((s) => s.kind === 'bfcl')
     ? bfclTable(doc, lang, labels) : ''
-  return (rows.length ? normal : '') + bfcl
+  return (rows.length ? normal : '') + timedTable(doc, lang, labels) + bfcl
 }
 
 /** A quality score read as a percentage when it is a 0–1 accuracy, which is
@@ -209,12 +228,18 @@ export function scenariosTable(doc: Comparison, lang: Lang, names: ScenarioLabel
       esc(`${params.task_set ?? 'BFCL V4'} · ${params.cases_per_category ?? '?'} cases/category`),
       esc(given ?? tr(lang, 'bfclNote')),
     ]
+    if (isTimed(doc, s)) return [
+      `<b>${esc(names[s.key]?.name ?? tr(lang, 'timed'))}</b>`,
+      esc(tr(lang, 'workloadAgentic', { n: String(params.max_samples ?? '?') })),
+      esc(tr(lang, 'timedNote')),
+    ]
     if (s.kind === 'replay') {
-      const c = String(params.concurrency ?? s.best_level?.concurrency ?? '?')
+      const c = String(s.summary?.concurrency ?? s.best_level?.concurrency ?? params.concurrency ?? '?')
+      const window = s.summary?.window ?? (params.steady_state_only ? 'steady_state' : 'full_run')
       return [
         `<b>${esc(scenarioName(s, lang, names))}</b>`,
         esc(tr(lang, 'workloadAgentic', { n: String(params.max_samples ?? '?') })),
-        esc(given ?? tr(lang, 'defaultAgentic', { c })),
+        esc(given ?? tr(lang, 'defaultAgentic', { c })) + ' ' + tr(lang, window === 'steady_state' ? 'steadyState' : 'fullRun'),
       ]
     }
     return [
@@ -235,7 +260,7 @@ export function scenariosTable(doc: Comparison, lang: Lang, names: ScenarioLabel
   const kinds = new Set(doc.baseline.results.scenarios.map((s) => s.kind))
   const notes = [
     ...(kinds.has('sweep') ? [tr(lang, 'randomNote')] : []),
-    ...(kinds.has('replay') ? [tr(lang, 'agenticNote')] : []),
+    ...(doc.baseline.results.scenarios.some((s) => s.kind === 'replay' && !isTimed(doc, s)) ? [tr(lang, 'agenticNote')] : []),
   ]
   return table([tr(lang, 'scenario'), tr(lang, 'ioTokens'), tr(lang, 'stands')], rows, 3,
     'ar-table-defs ar-table-scenarios')
@@ -244,6 +269,8 @@ export function scenariosTable(doc: Comparison, lang: Lang, names: ScenarioLabel
 
 /** The chart's throughput basis can differ from the ranking metric. */
 export function sloTable(doc: Comparison, lang: Lang): string {
+  const scenarios = doc.baseline.results.scenarios
+  if (scenarios.length && scenarios.every((s) => isTimed(doc, s))) return note(tr(lang, 'timedNote'))
   const slo = doc.benchmark.platform.slo ?? {}
   const pct = slo.ttft_percentile ?? 'p50'
   const rows: string[][] = []
@@ -263,7 +290,7 @@ export function sloTable(doc: Comparison, lang: Lang): string {
       esc(tr(lang, 'otpsDefinition')),
     ])
   }
-  const scaled = doc.baseline.results.scenarios.some((s) => s.kind !== 'bfcl')
+  const scaled = doc.baseline.results.scenarios.some((s) => s.kind !== 'bfcl' && !isTimed(doc, s))
   if (scaled) {
     rows.push([
       esc(tr(lang, 'chartMeasure')),
@@ -326,7 +353,7 @@ export function bfclTable(doc: Comparison, lang: Lang, labels: Map<number, strin
         rows.push([
           esc(scenarioName(s, lang)), esc(labels.get(r.run_id) ?? r.label),
           esc(score(m.accuracy as number | undefined, true)), esc(num(m.passed_cases_per_hour)),
-          esc(num(m.ttft_p90_ms)), esc(num(level.concurrency)), esc(num(m.total_tpm)),
+          esc(num(m.first_token_p90_ms)), esc(num(m.ttft_p90_ms)), esc(num(level.concurrency)), esc(num(m.total_tpm)),
           esc(score(m.ttft_coverage as number | undefined, true)),
           esc(score(m.input_usage_coverage as number | undefined, true)),
           esc(score(m.output_usage_coverage as number | undefined, true)),
@@ -341,8 +368,8 @@ export function bfclTable(doc: Comparison, lang: Lang, labels: Map<number, strin
     }
   }
   return table([tr(lang, 'scenario'), tr(lang, 'config'), tr(lang, 'accuracy'),
-    tr(lang, 'bfclPassed'), 'TTFT p90 (ms)', tr(lang, 'bfclConcurrency'),
+    tr(lang, 'bfclPassed'), tr(lang, 'firstToken'), tr(lang, 'firstAnswer'), tr(lang, 'bfclConcurrency'),
     tr(lang, 'totalTpm'), 'TTFT coverage', 'Input usage coverage', 'Output usage coverage', 'Cache usage coverage',
     tr(lang, 'bfclStatus'), tr(lang, 'bfclScanStatus')], rows, 2)
-    + note(tr(lang, 'bfclNote'))
+    + note(tr(lang, 'bfclNote') + ' ' + tr(lang, 'bfclTiming'))
 }

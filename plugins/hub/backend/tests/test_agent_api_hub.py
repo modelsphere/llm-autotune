@@ -694,6 +694,64 @@ async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack
     assert missing.status_code == 404
 
 
+@pytest.mark.parametrize("change", ["reference", "threshold", "batch"])
+async def test_historical_report_keeps_provenance_but_cannot_publish_after_revision(stack, change):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    async with factory() as session:
+        m = await session.get(BaselineMeasurement, 3)
+        m.source = {"track_revision": "measured", "workspace": {
+            "id": 17, "track_revision": "tuned", "start_config_id": 22,
+        }}
+        m.config_id = 23
+        await session.commit()
+    url = "/api/agent/v1/reports"
+    saved = (await http.post(url, json={
+        "baseline_run_id": ids["A"], "attempt_run_ids": [ids["C"]],
+        "title": "Test revision", "markdown": "Frozen report",
+    })).json()
+    provenance = saved["comparison"]["attempts"][0]["launch"]["origin"]["extensions"][
+        "track_evaluation"
+    ]
+    assert provenance["scoring_revision"] and provenance["measurement_revision"] == "measured"
+    assert provenance["workspace_id"] == 17 and provenance["tuning_revision"] == "tuned"
+    assert provenance["reference_measurement_id"] == 1
+    assert provenance["measurement_id"] == 3 and provenance["config_id"] == 23
+    assert provenance["start_config_id"] == 22 and provenance["points"][SWEEP] == "c4"
+    assert provenance["evaluation_version"] == 1
+    detail = f"{url}/{saved['id']}"
+    pair = {"current_baseline": ids["A"], "current_attempt": ids["C"]}
+    assert (await http.get(detail + "/compatibility")).json()["matches"]
+    assert len((await http.get(url, params=pair)).json()) == 1
+    async with factory() as session:
+        track = await session.get(BaselineTrack, 1)
+        if change == "reference":
+            track.reference = {"measurement_id": 2}
+        elif change == "batch":
+            track.measurement_batch = 1
+        else:
+            track.quality_floors = {"opencompass.gsm8k": 0.89}
+        await session.commit()
+    status = (await http.get(detail + "/compatibility")).json()
+    assert not status["matches"] and status["saved_revision"] != status["current_revision"]
+    assert status["saved_reference"] == 1
+    assert status["current_reference"] == (2 if change == "reference" else 1)
+    assert not (await http.get(url, params=pair)).json()
+    assert (await http.get(detail)).json()["comparison"] == saved["comparison"]
+    assert len((await http.get(url)).json()) == 1
+    if change == "batch":
+        diagnostic = await http.post(url, json={
+            "baseline_run_id": ids["A"], "attempt_run_ids": [ids["C"]],
+            "title": "Archived batch", "markdown": "Diagnostic report",
+        })
+        assert diagnostic.is_success, diagnostic.text
+        archived = diagnostic.json()
+        evidence = archived["comparison"]["baseline"]["launch"]["origin"]["extensions"]
+        assert evidence["track_evaluation"]["scoring_revision"] is None
+        check = await http.get(f"{url}/{archived['id']}/compatibility")
+        assert check.json()["matches"] is False
+
+
 async def test_a_report_over_incomparable_runs_must_say_so(stack):
     http, factory = stack
     ids = await _seed_five(factory)

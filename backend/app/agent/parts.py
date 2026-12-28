@@ -503,6 +503,8 @@ def best_level_of(
     """Format the chosen scalars. Never search the diagnostic levels for a substitute."""
     pct = ttft_percentile
     m, summary = scenario.metrics, scenario.summary
+    if summary.get("schedule") == "timed":
+        return {}
     if summary.get("selection_status") in ("insufficient_evidence", "failed", "cancelled"):
         return {}
     if scenario.kind == "sweep" and (
@@ -522,6 +524,8 @@ def best_level_of(
     if scenario.kind == "bfcl":
         return {
             **rates, "case_concurrency": _number(summary.get("case_concurrency")),
+            "generation_ttft_ms": _number(m.get(f"first_token_{pct}_ms")),
+            "answer_ttft_ms": _number(m.get(f"ttft_{pct}_ms")),
             "passed_cases_per_hour": _number(m.get("passed_cases_per_hour")),
             "accuracy": _number(m.get("accuracy")), "ttft_ms": _number(m.get(f"ttft_{pct}_ms")),
         }

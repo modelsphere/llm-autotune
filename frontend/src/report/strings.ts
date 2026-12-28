@@ -6,6 +6,18 @@
 export type Lang = 'en' | 'zh'
 
 const en = {
+  timed: 'Timed replay',
+  timedNote: 'Requests follow recorded timestamps. Equivalent TPM is an estimate for the deployment. A late client can distort latency.',
+  equivalent: 'Equivalent TPM',
+  sendLag: 'Send lag p99 (s)',
+  pacing: 'Schedule',
+  behind: 'Behind',
+  onTime: 'On time',
+  fullRun: 'Full run',
+  steadyState: 'Steady state',
+  firstToken: 'First generated token p90 (ms)',
+  firstAnswer: 'First answer token p90 (ms)',
+  bfclTiming: 'Generation includes reasoning. Answer latency ends at the first answer text or tool call. Passed cases/hour excludes grading time.',
   bfclScanStatus: 'Scan status', bfclPartial: 'Partial ({completed}/{planned} valid points)',
   bfclComplete: 'Complete', bfclCanceled: 'Canceled',
   bfclStatus: 'Point status', bfclSelected: 'Selected', bfclMeasured: 'Measured',
@@ -128,6 +140,18 @@ const en = {
 type Strings = typeof en
 
 const zh: Strings = {
+  timed: '按时间戳回放',
+  timedNote: '请求按录制时间戳发送。等效 TPM 为整个部署的估算值。发送落后时，延迟可能失真。',
+  equivalent: '等效 TPM',
+  sendLag: '发送延迟 p99（秒）',
+  pacing: '发送进度',
+  behind: '落后',
+  onTime: '按计划',
+  fullRun: '全程窗口',
+  steadyState: '稳态窗口',
+  firstToken: '生成首 token p90（毫秒）',
+  firstAnswer: '回答首 token p90（毫秒）',
+  bfclTiming: '生成首 token 可包含推理内容。回答首 token 以首次回答文本或工具调用为准。每小时通过用例数不计评分耗时。',
   bfclScanStatus: '扫描状态', bfclPartial: '部分完成（有效点 {completed}/{planned}）',
   bfclComplete: '完整', bfclCanceled: '已取消',
   bfclStatus: '点状态', bfclSelected: '已选定', bfclMeasured: '已测量',

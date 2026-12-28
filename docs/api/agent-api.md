@@ -93,7 +93,9 @@ Write:
 |---|---|
 | `POST /api/agent/v1/reports` | saves markdown + assets against the run ids it was built from; returns a viewer URL |
 | `GET /api/agent/v1/reports?campaign_id=ID` | saved reports, newest first |
+| `GET /api/agent/v1/reports?current_baseline=B&current_attempt=A` | reusable reports for this exact pair under the current rules |
 | `GET /api/agent/v1/reports/{id}` | the saved report, its markdown and the frozen comparison |
+| `GET /api/agent/v1/reports/{id}/compatibility` | compare the saved evidence with a fresh evaluation without modifying the report |
 | `GET /api/agent/v1/reports/{id}/assets/{name}` | one chart, with its content type |
 | `GET /api/agent/v1/reports/{id}/export.html` | the report as one self-contained HTML file |
 | `GET /api/agent/v1/reports/{id}/bundle.zip` | the markdown, the data and the renderer, to edit offline |
@@ -474,15 +476,32 @@ time. `GET /api/agent/v1/reports/{id}`
 returns all of it. The frontend renders markdown at `/reports/{id}` and
 serves the assets by relative name.
 
+Track reports record `launch.origin.extensions.track_evaluation` on each run.
+It links the workspace, tuning revision and start configuration to the measured
+configuration, measurement, measurement revision and selected points. The
+scoring revision, evaluation version, reference measurement and reference
+configuration describe the decision that produced the report. Missing historical
+fields are unknown. Opening an archive does not rescore it.
+
+Supply both `current_baseline` and `current_attempt` to find a reusable report.
+An unfiltered list still includes historical reports. The compatibility endpoint
+returns `matches`, the run IDs, the track slug, and the saved and current scoring
+revision and reference measurement IDs. A change to the snapshot can invalidate
+reuse even if both run IDs and the final score stay the same. Recheck before
+publication and on retries. If the check fails, keep the archive and regenerate
+the current comparison from eligible measurements.
+
 A report may also carry `scenario_labels`: for each scenario key of its
 comparison, `{name, description}` in the report's language, used by every
 chart and table in place of the token shape ("Input 50k / output 1.5k").
 A key the comparison does not have is refused (`422 bad_scenario_labels`).
 
-The renderer leads with whole-server throughput, not per GPU: the summary
-chart and the sweep throughput panels plot the measured server totals, and
-the `summary` table has one row per scenario and config (best concurrency
-within SLO, total, per GPU). A `table` block of `type: slo` defines the SLO
+Sweep and fixed-concurrency summaries show the comparison point and
+throughput normalized to eight GPUs. Closed replay also names the effective
+measurement window. Timed replay shows deployment-wide equivalent TPM,
+p99 send lag in seconds and whether the trace fell behind. BFCL reports
+distinguish generation TTFT (including reasoning) from time to the first
+answer text or tool call. A `table` block of `type: slo` defines the SLO
 metrics and the objective; `quality` gives both scores with the absolute
 (percentage points) and relative change. Captions are the renderer's: every
 chart and the `summary` and `quality` tables get a numbered caption in fixed

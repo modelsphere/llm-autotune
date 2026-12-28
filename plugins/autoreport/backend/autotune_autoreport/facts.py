@@ -270,6 +270,10 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                 f"{tokens_label(s.input_tokens)} in / {tokens_label(s.output_tokens)} out")
         if s.concurrency is not None:
             row["concurrency"] = s.concurrency
+        if s.schedule:
+            row["schedule"] = s.schedule
+            if s.window:
+                row["window"] = s.window
         if s.kind == "bfcl":
             params = benchmark_modules.get(s.key, {}).get("params") or {}
             if task_set := params.get("task_set"):
@@ -281,7 +285,8 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
         "card": card,
         **({"precision": group["precision"]} if group.get("precision") else {}),
         "configs": [name(r) for r in runs_of(doc)],
-        "normalized_to": (f"{MACHINE_GPUS} GPUs" if any(s.kind != "bfcl" for s in shape.scenarios)
+        "normalized_to": (f"{MACHINE_GPUS} GPUs" if any(
+            s.kind != "bfcl" and s.schedule != "timed" for s in shape.scenarios)
                           else None),
         "slo": {
             "ttft": f"TTFT {p} ≤ {latency(slo.get('ttft_ms'))}" if slo.get("ttft_ms") else None,
@@ -420,6 +425,19 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                 row["status"] = "did not finish"
                 rows.append(row)
                 continue
+            if s.schedule == "timed":
+                summary = sc.get("summary") or {}
+                row.update({key: summary.get(key, m.get(key)) for key in (
+                    "equivalent_tpm", "schedule_lag_p99_s", "fell_behind",
+                )})
+                if row["fell_behind"] is None:
+                    row["status"] = "unknown lag"
+                else:
+                    row["fell_behind"] = bool(row["fell_behind"])
+                    if row["fell_behind"]:
+                        row["status"] = "behind schedule"
+                rows.append(row)
+                continue
             row.update({
                 label: tput(normalized_tps(m, key, _cards(r))) if key.endswith("_tpm")
                 else latency(m.get(key))
@@ -432,7 +450,10 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                     for label, key in REPLAY_METRICS
                 }
             rows.append(row)
-        return {"scenario": s.key, "concurrency": s.concurrency, "configs": rows}
+        if s.schedule == "timed":
+            return {"scenario": s.key, "schedule": "timed", "configs": rows}
+        return {"scenario": s.key, "schedule": "closed", "window": s.window,
+                "concurrency": s.concurrency, "configs": rows}
 
     per_scenario: dict[str, dict[str, Any]] = {}
     for s in shape.scenarios:
@@ -513,6 +534,8 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                     **({"concurrency": f.get("concurrency")} if s.kind != "sweep" else {}),
                     **({"meets_slo": row.get("meets_slo")} if s.kind == "point" else {}),
                 })
+            elif s.schedule == "timed":
+                headline.append({"scenario": s.key, "schedule": "timed", **row})
             elif s.kind == "replay" and "changes_vs_baseline_pct" in row:
                 headline.append({
                     "scenario": s.key, "kind": s.kind, "config": row["config"],

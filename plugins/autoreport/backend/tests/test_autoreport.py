@@ -182,6 +182,30 @@ def test_a_fixed_level_is_a_point_whatever_was_measured():
     assert kind_of("agentic", {}) is None
 
 
+@pytest.mark.parametrize("lang", ["en", "zh"])
+def test_timed_replay_report_does_not_inherit_closed_concurrency(lang):
+    metrics = {"equivalent_tpm": 8123, "schedule_lag_p99_s": 0.25, "fell_behind": False}
+    scenario = {"key": "replay", "kind": "replay", "metrics": metrics,
+                "summary": {**metrics, "schedule": "timed", "concurrency": None}}
+    doc = {
+        "benchmark": {"platform": {}, "modules": [{"key": "replay", "module_name": "replay",
+                       "params": {"concurrency": 4, "schedule": "timed"}}]},
+        "baseline": {"run_id": 1, "launch": {"cards": 2, "config": {}},
+                     "results": {"status": "measured", "scenarios": [scenario]}},
+        "attempts": [],
+    }
+    shape = shape_of(doc)
+    assert shape.scenarios[0].concurrency is None
+    outline, data, *_ = pipeline.request_for(doc, shape, lang, [])
+    assert "timestamp" in outline.skeleton() or "时间戳" in outline.skeleton()
+    assert "concurrency 4" not in outline.skeleton() and "并发 4" not in outline.skeleton()
+    slot = data["slots"]["replay:replay"]
+    assert "concurrency" not in slot and slot["schedule"] == "timed"
+    assert slot["configs"][0]["equivalent_tpm"] == 8123
+    assert slot["configs"][0]["fell_behind"] is False
+    assert slot["configs"][0]["schedule_lag_p99_s"] == 0.25
+
+
 def test_report_facts_cannot_substitute_a_probe_or_the_first_level():
     params = dict(POINT)
     summary = {"selection_status": "insufficient_evidence"}
@@ -690,7 +714,7 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
             "metrics_json": {"accuracy": accuracy, "total_tpm": rate,
                              "accuracy_multi_turn_long_context": 0.72,
                              "passed_cases_per_hour": 100, "case_concurrency": 2,
-                             "ttft_p90_ms": 120, "ttft_p99_ms": 180,
+                             "ttft_p90_ms": 120, "ttft_p99_ms": 180, "first_token_p90_ms": 30,
                              "request_output_tps": 18, "uptime": 0.995, "ttft_coverage": 1.0,
                              "input_usage_coverage": 1.0, "output_usage_coverage": 1.0},
             "metric_configs_json": [
@@ -720,7 +744,7 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
                 sweep_points_planned=len(grid), reported_concurrency=grid[-1],
                 **{f"c{c}": {"accuracy": accuracy, "total_tpm": rate * c / grid[-1],
                              "accuracy_multi_turn_long_context": 0.72,
-                             "ttft_p90_ms": 120, "ttft_p99_ms": 180,
+                             "ttft_p90_ms": 120, "ttft_p99_ms": 180, "first_token_p90_ms": 30,
                              "request_output_tps": 18, "uptime": 0.995, "ttft_coverage": 1.0,
                              "valid": 1, "eligible": 1}
                    for c in grid})
@@ -790,8 +814,12 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
                     assert "TTFT p50 (ms)" in skeleton
                 assert "bfcl-v4-tool-use-v1" in skeleton
                 header = next(line for line in skeleton.splitlines() if "TTFT p99 (ms)" in line)
-                expected_telemetry = "| 180 | — | 18 tok/s | 99.50% |" if scan else (
-                    "| 180 | 18 tok/s | 99.50% |")
+                generation = "生成" if language["lang"] == "zh" else "Generation"
+                answer = "回答" if language["lang"] == "zh" else "Answer"
+                assert f"{generation} TTFT p90" in header
+                assert f"{answer} TTFT p90" in header
+                expected_telemetry = "| 180 | — | 30 | 120 | 18 tok/s | 99.50% |" if scan else (
+                    "| 180 | 30 | 120 | 18 tok/s | 99.50% |")
                 assert expected_telemetry in skeleton
                 assert "TTFT coverage ≥" not in skeleton and "TTFT 覆盖率 ≥" not in skeleton
                 if language["lang"] == "zh":
@@ -811,6 +839,7 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
                     "# Optimizing qwen3.5-35b-a3b Inference on H800: Experimental Evaluation"
                 )
         prompt = language["messages"][1]["content"]
+        assert not re.search(r'"config": "(?:ttft|first_token)_p\d+_ms"', prompt)
         for field in ("normalized_tpm_value", "uptime_value", "min_value"):
             assert f'"{field}"' not in prompt
         assert '"ttft_coverage"' in prompt
@@ -1076,7 +1105,7 @@ def test_bfcl_report_preserves_frozen_gate_and_reads_hub_columns():
     assert shape.bfcl_only
     text, *_ = pipeline.request_for(doc, shape, "en", [])
     skeleton = text.skeleton()
-    assert "| TTFT p50 | ≤ 200 ms | 120 ms | Passed |" in skeleton
+    assert "| Answer TTFT p50 | ≤ 200 ms | 120 ms | Passed |" in skeleton
     assert "TTFT p99" in skeleton and "1,500 ms" in skeleton
     assert "| Parallel accuracy | 75.00% |" in skeleton
     assert "| Missing metric | — |" in skeleton

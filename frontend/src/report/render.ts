@@ -22,13 +22,13 @@ import {
   sweepLatencyChart, sweepThroughputChart, type Percentile,
 } from './charts'
 import {
-  hardwareText, labelsFor, scenarioName, scenarioOf, type Comparison, type ScenarioLabels,
+  hardwareText, isTimed, labelsFor, scenarioName, scenarioOf, type Comparison, type ScenarioLabels,
 } from './data'
 import css from './report.css?inline'
 import { tr, type Lang } from './strings'
 import { highlightShell } from './shell'
 import {
-  bfclTable, diffTable, esc, qualityTable, scenariosTable, setupTable, sloTable, summaryTable,
+  bfclTable, diffTable, esc, qualityTable, scenariosTable, setupTable, sloTable, summaryTable, timedTable,
 } from './tables'
 
 // On first use, not on import, for the same reason as the charts' (charts.ts).
@@ -208,6 +208,14 @@ export function renderReport(root: HTMLElement, input: ReportInput): () => void 
         el.innerHTML = title ? caption(tr(lang, title, { n: ++tables })) + html : html
       } else if (kind === 'chart') {
         const type = params.type
+        if (type === 'agentic' && isTimed(doc, scenarioOf(doc.baseline, params.scenario))) {
+          el.innerHTML = timedTable(doc, lang, labels, params.scenario)
+          return
+        }
+        if (type === 'summary' && doc.baseline.results.scenarios.every((s) => isTimed(doc, s))) {
+          el.innerHTML = timedTable(doc, lang, labels)
+          return
+        }
         const figure = (build: (w: number) => ReturnType<typeof summaryChart>) => {
           const div = document.createElement('div')
           div.className = 'ar-chart'

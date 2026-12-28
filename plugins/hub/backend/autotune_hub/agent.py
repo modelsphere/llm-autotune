@@ -118,8 +118,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
             if isinstance(r, dict) and board.is_bfcl(r)
         }
         stale = bool(
-            bfcl_keys
-            and track
+            track
             and (
                 board.benchmark_slug_differs(
                     measurement,
@@ -137,13 +136,39 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         if stale:
             # Results and board cells must use the stale scan's frozen bounds.
             floors = {k: v for k, v in floors.items() if k.partition(".")[0] not in bfcl_keys}
-        elif bfcl_keys or any(r.get("measurement") for r in measurement.module_reports or []):
+        else:
             rules = track.metric_rules if track else {}
             metric = (track.ranking_metric if track else None) or measurement.target_metric or ""
             overlay.evaluation = board.decision(measurement, metric, floors, rules)
+        if overlay.evaluation and (
+            bfcl_keys or any(r.get("measurement") for r in measurement.module_reports or [])
+        ):
             measurement = board.rejudge_bfcl(
                 measurement, floors, rules, verdict=overlay.evaluation,
             )
+        if track:
+            source = measurement.source or {}
+            workspace = source.get("workspace") or {}
+            if not isinstance(workspace, dict):
+                workspace = {}
+            reference = track.reference or {}
+            evaluation = overlay.evaluation or {}
+            # Keep evidence identities separate from mutable labels and operator notes.
+            overlay.origin["track_evaluation"] = {
+                "track_id": track.id,
+                "workspace_id": workspace.get("id"),
+                "tuning_revision": workspace.get("track_revision"),
+                "start_config_id": workspace.get("start_config_id"),
+                "measurement_revision": source.get("track_revision"),
+                "measurement_id": measurement.id,
+                "config_id": measurement.config_id,
+                "scoring_revision": None if stale else track.current_revision_id,
+                "stale_benchmark": stale,
+                "evaluation_version": evaluation.get("version"),
+                "reference_measurement_id": reference.get("measurement_id"),
+                "reference_config_id": reference.get("config_id"),
+                "points": {k: p["point_id"] for k, p in evaluation.get("selected", {}).items()},
+            }
         if track and bfcl_keys:
             metric = track.ranking_metric or ""
             _, value, failure = board.ranking_for(

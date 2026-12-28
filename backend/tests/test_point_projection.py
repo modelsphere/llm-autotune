@@ -175,6 +175,7 @@ def test_timed_replay_keeps_equivalent_throughput_separate():
         {"schedule": "timed", "concurrency": 4},
         [
             dict(id="equivalent_token_rate", value=30),
+            dict(id="schedule_lag", stat="p99", value=250),
             dict(id="e2e_latency", stat="p90", value=100),
             dict(id="replay.fell_behind", value=False),
         ],
@@ -186,6 +187,31 @@ def test_timed_replay_keeps_equivalent_throughput_separate():
     view = Reader(d["metrics"], d["reports"], 2)
     assert view.get("replay/e2e_latency_ms@p90") == 100
     assert view.get("replay/total_tpm") is view.get("replay/concurrency") is None
+    part = results_part(bundle(r, "replay.equivalent_tpm", {}))
+    sc, = part.scenarios
+    assert part.headline.reported_concurrency is sc.summary["concurrency"] is None
+    assert sc.summary["schedule"] == "timed" and not sc.best_level
+    assert sc.summary["equivalent_tpm"] == 1800 and sc.summary["schedule_lag_p99_s"] == 0.25
+    assert sc.summary["fell_behind"] is False and part.feasible
+    r["measurement"]["points"][0]["readings"][-1]["value"] = True
+    assert not results_part(bundle(r, "replay.equivalent_tpm", {})).feasible
+
+
+def test_bfcl_rate_and_distinct_first_token_times_are_preserved():
+    r = report("bfcl_v4", {}, [
+        dict(id="ttft", stat="p90", value=381),
+        dict(id="bfcl.answer_ttft", stat="p90", value=29755),
+        dict(id="bfcl.passed_cases_per_hour", value=0),
+    ])
+    point = r["measurement"]["points"][0]
+    point["axes"] = {"case_concurrency": 4}
+    verdict = evaluate_track({}, [r], 1, "bfcl_v4.passed_cases_per_hour", {})
+    assert verdict["value"] == 0 and verdict["status"] == "qualified"
+    assert verdict["metrics"]["bfcl_v4.first_token_p90_ms"] == 381
+    assert verdict["metrics"]["bfcl_v4.ttft_p90_ms"] == 29755
+    point["readings"].pop()
+    assert evaluate_track({"bfcl_v4.passed_cases_per_hour": 9}, [r], 1,
+                          "bfcl_v4.passed_cases_per_hour", {})["value"] is None
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

@@ -28,6 +28,7 @@ headings:
   scaling: "{n} Concurrency scaling and latency trade-offs"
   point: "{n} {scenario} at concurrency {concurrency}"
   agentic: "{n} {scenario} (concurrency {concurrency})"
+  timed: "{n} {scenario} (timestamp schedule)"
   bfcl: "{n} {scenario} · BFCL V4"
   quality: "{n} Answer quality"
   failed: "{n} {config}: did not finish"
@@ -96,6 +97,8 @@ bfcl_labels:
   request_output_tps: "Per-request output speed"
   uptime: "Request uptime"
   ttft_coverage: "TTFT coverage"
+  generation_ttft: "Generation TTFT"
+  answer_ttft: "Answer TTFT"
   input_usage_coverage: "Input usage coverage"
   output_usage_coverage: "Output usage coverage"
   cache_usage_coverage: "Cache usage coverage"
@@ -158,8 +161,8 @@ system: |
   Keep measured total TPM distinct from the supplied ranking metric. A fixed BFCL run measures one case concurrency.
   For a scan, use only the recorded points and selected eligible point. Concurrency counts cases.
 
-  For sweep, point and replay scenarios, three ideas every number rests on:
-  1. The only throughput is normalized throughput: every configuration's
+  For sweep, point and closed replay scenarios, use these definitions.
+  1. Each configuration's
      throughput is scaled to one 8-GPU machine, whatever number of GPUs it
      serves on. Call it "normalized throughput" and add "(8 GPUs)" the first
      time it appears in the report, nowhere else. Never say "per GPU", "total
@@ -170,9 +173,12 @@ system: |
   3. In a sweep, each configuration is read at its own best concurrency within
      SLO: among the levels that met the SLO, the one with the highest
      normalized throughput. The two configurations usually land on different
-     concurrencies. A point scenario and the agentic dataset run at one fixed
+     concurrencies. A point scenario and closed replay run at one fixed
      concurrency, so the SLO does not choose their level: never call a fixed
      level a "best concurrency" or a "capacity".
+
+  Timed replay follows timestamps. Its equivalent TPM is a deployment estimate.
+  Never normalize it or quote a fixed concurrency.
 
   Rules:
   - Every number you write is copied exactly as it appears in the facts:
@@ -243,8 +249,10 @@ slots:
     State the effective gate results and missing telemetry. For scans, use the recorded points and selection.
     For a partial scan, disclose valid/planned point counts and failures; choose only valid eligible points. A canceled scan has no ranked best point, even if earlier points qualified.
   conclusion: |
-    One paragraph: what was compared, on what model and card, under what SLO,
-    and the change in normalized throughput for every scenario, in bold. If a
+    In one paragraph, identify the configurations, model, card and applicable SLO.
+    Bold normalized throughput changes where provided. For timed replay, only
+    describe equivalent TPM, send lag and pacing. Never claim improvement
+    when pacing is behind schedule or unknown. If a
     configuration's per-request generation speed or TTFT gets worse at its best
     concurrency, say so in one clause, with the change from the facts. For a
     point scenario, say it is one fixed concurrency and whether each
@@ -274,6 +282,9 @@ slots:
     changes, and whether each met the SLO at this level (if one missed, which
     limit and its value against the limit). This is a single measured level,
     not a capacity: never write "best concurrency" or "capacity".
+  timed: |
+    Quote equivalent TPM and p99 send lag in seconds, with the schedule status.
+    If lag is unknown or the client fell behind, do not claim a performance gain.
   replay: |
     One paragraph on the Agentic dataset at its fixed concurrency: input
     throughput (uncached and cached), output throughput, and TTFT p50/p90/p99,

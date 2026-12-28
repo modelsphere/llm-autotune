@@ -119,6 +119,7 @@ export function pctText(pct: number): string {
 }
 
 export function concurrencyText(c: unknown): string {
+  if (c == null) return '—'
   const v = Number(c)
   return Number.isFinite(v) ? String(Number(v.toPrecision(6))) : '?'
 }
@@ -129,11 +130,17 @@ export function concurrencyText(c: unknown): string {
 export interface ScenarioLabel { name?: string; description?: string }
 export type ScenarioLabels = Record<string, ScenarioLabel>
 
+export function isTimed(doc: Comparison, s?: Scenario): boolean {
+  return s?.kind === 'replay' && (s.summary?.schedule
+    ?? doc.benchmark?.modules?.find((m) => m.key === s.key)?.params?.schedule) === 'timed'
+}
+
 export function scenarioName(s: Scenario, lang: Lang, names: ScenarioLabels = {}): string {
   const given = names[s.key]?.name
   if (given) return given
   if (s.kind === 'bfcl') return s.label || 'BFCL V4'
   if (s.kind === 'replay') {
+    if (s.summary?.schedule === 'timed') return tr(lang, 'timed')
     const c = s.best_level?.concurrency ?? (s.summary?.concurrency as number | undefined)
     return tr(lang, 'agentic', { c: concurrencyText(c) })
   }

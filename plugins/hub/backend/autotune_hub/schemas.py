@@ -561,9 +561,15 @@ class TrackQualityCell(BaseModel):
 
 
 class TrackScenario(BaseModel):
+    schedule: Literal["closed", "timed"] | None = None
+    window: Literal["full_run", "steady_state"] | None = None
+    equivalent_tpm: float | None = None
+    schedule_lag_p99_s: float | None = None
+    fell_behind: bool | None = None
+    generation_ttft_ms: float | None = None
+    answer_ttft_ms: float | None = None
     key: str
-    # "sweep" (synthetic prompts over a concurrency search) or "replay"
-    # (recorded traffic at one concurrency, no token counts).
+    # Replay follows the configured concurrency or the trace timestamps.
     kind: Literal["sweep", "replay", "bfcl"] = "sweep"
     label: str
     input_tokens: int | None = None
@@ -877,6 +883,7 @@ class TrackTemplateModule(BaseModel):
     max_concurrency: int | None = None
     concurrencies: str = ""
     # replay
+    schedule: Literal["closed", "timed"] | None = None
     dataset: str = ""
     concurrency: int | None = None
     max_samples: int | None = None

@@ -12,6 +12,7 @@ import PageLoading from '../components/PageLoading.vue'
 import { useI18n } from '../i18n'
 import type { Comparison } from '../report/data'
 import { renderReport } from '../report/render'
+import ReportProvenance from '../report/ReportProvenance.vue'
 import { apiErrorText } from '../utils/apiError'
 import { reportErrorCode } from '../utils/reportError'
 import { exactTime } from '../utils/time'
@@ -182,6 +183,7 @@ onBeforeUnmount(cleanup)
       </div>
     </div>
 
+    <ReportProvenance v-if="report?.group?.kind === 'track'" :key="report.id" :report="report" />
     <el-alert v-if="report && !report.comparable" type="warning" :closable="false" show-icon
       :title="t('reports.notComparableHint')" class="warn" />
     <el-alert v-if="report && rendererMissing" type="warning" :closable="false" show-icon

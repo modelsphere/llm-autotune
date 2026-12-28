@@ -19,7 +19,6 @@ import zipfile
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -526,17 +525,7 @@ def _public(report: AgentReport) -> AgentReport:
 
 
 def _matches_snapshot(report: AgentReport, digest: str | None) -> bool:
-    if digest is None:
-        return False
-    # The frozen copy is re-hashed rather than trusting the digest stored with
-    # it: that one was taken before Postgres stored the document, and JSONB
-    # does not keep every float as written (no negative zero).
-    frozen = report.comparison or {}
-    try:
-        comparison = ComparisonDocument.model_validate(frozen)
-    except ValidationError:
-        return False
-    return cmp.comparison_digest(comparison) == digest
+    return cmp.matches_snapshot(report.comparison or {}, digest)
 
 
 async def _report_for(

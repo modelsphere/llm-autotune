@@ -115,9 +115,24 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
         output = as_number(metrics.get(f"{key}.output_tpm_card_norm"))
         concurrency = as_number(metrics.get(f"{key}.reported_concurrency"))
         request_tps = as_number(metrics.get(f"{key}.request_output_tps"))
+        replay_fields = {}
         if replay:
-            concurrency = as_number(params.get("concurrency"))
-            request_tps = as_number(metrics.get(f"{key}.output_tps_mean"))
+            timed = params.get("schedule") == "timed"
+            replay_fields["schedule"] = "timed" if timed else "closed"
+            if timed:
+                concurrency = request_tps = total = output = None
+                replay_fields.update(
+                    equivalent_tpm=as_number(metrics.get(f"{key}.equivalent_tpm")),
+                    schedule_lag_p99_s=as_number(metrics.get(f"{key}.schedule_lag_p99_s")),
+                    fell_behind=as_flag(metrics.get(f"{key}.fell_behind")),
+                )
+            else:
+                if concurrency is None:
+                    concurrency = as_number(params.get("concurrency"))
+                request_tps = as_number(metrics.get(f"{key}.output_tps_mean"))
+                replay_fields["window"] = (
+                    "steady_state" if params.get("steady_state_only") else "full_run"
+                )
         if is_bfcl(report):
             out.append({
                 "key": key, "kind": "bfcl", "label": scenario_label(report),
@@ -131,6 +146,10 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
                 "sweep_stop_reason": metrics.get(f"{key}.sweep_stop_reason") or "",
                 "task_set": params.get("task_set"),
                 "passed_cases_per_hour": as_number(metrics.get(f"{key}.passed_cases_per_hour")),
+                "generation_ttft_ms": as_number(
+                    metrics.get(f"{key}.first_token_{ttft_percentile}_ms")
+                ),
+                "answer_ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),
                 "accuracy": as_number(metrics.get(f"{key}.accuracy")),
                 "ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),
                 "passed": report.get("passed"),
@@ -139,12 +158,14 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
         out.append({
             "key": key,
             "kind": "replay" if replay else "sweep",
+            **replay_fields,
             "label": scenario_label(report),
             "input_tokens": params.get("input_tokens"),
             "output_tokens": params.get("output_tokens"),
             "tpm_card_norm": total,
             "output_tpm_card_norm": output,
-            "input_tpm_card_norm": as_number(metrics.get(f"{key}.input_tpm_card_norm")),
+            "input_tpm_card_norm": None if replay_fields.get("schedule") == "timed"
+                else as_number(metrics.get(f"{key}.input_tpm_card_norm")),
             "concurrency": concurrency,
             "request_output_tps": request_tps,
             "ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),

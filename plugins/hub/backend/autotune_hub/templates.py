@@ -289,7 +289,9 @@ def summarize_doc(name: str, doc: dict[str, Any]) -> dict[str, Any]:
             out |= {
                 "dataset": Path(str(params["dataset_path"])).name if fixed
                 else str(params.get("dataset_profile") or ""),
-                "concurrency": params.get("concurrency"),
+                "schedule": params.get("schedule", "closed"),
+                "concurrency": None if params.get("schedule") == "timed"
+                else params.get("concurrency"),
                 "max_samples": params.get("max_samples"),
             }
         elif kind == "bfcl":

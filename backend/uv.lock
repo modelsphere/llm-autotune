@@ -925,7 +925,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "jsonschema", specifier = ">=4.21" },
     { name = "kubernetes", specifier = ">=36.0.3" },
-    { name = "llm-metric-schema", path = "vendor/llm_metric_schema-0.3.0-py3-none-any.whl" },
+    { name = "llm-metric-schema", path = "vendor/llm_metric_schema-0.3.1-py3-none-any.whl" },
     { name = "psycopg2-binary", specifier = ">=2.9" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.3" },
@@ -941,13 +941,13 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "llm-metric-schema"
-version = "0.3.0"
-source = { path = "vendor/llm_metric_schema-0.3.0-py3-none-any.whl" }
+version = "0.3.1"
+source = { path = "vendor/llm_metric_schema-0.3.1-py3-none-any.whl" }
 dependencies = [
     { name = "pydantic" },
 ]
 wheels = [
-    { filename = "llm_metric_schema-0.3.0-py3-none-any.whl", hash = "sha256:5ee411a7bc7ca4a5580fc6155f43d3ddb05c573e454da6c659a30fae8d6b92c7" },
+    { filename = "llm_metric_schema-0.3.1-py3-none-any.whl", hash = "sha256:3746823bd4d3c42ac23f1472c3e9fcdc681b697e531d28997566aa8a1af07f19" },
 ]
 
 [package.metadata]
