@@ -18,7 +18,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError, IdempotencyKey
+from app.api.v1 import ApiError, IdempotencyKey, PageCursor
 from app.api.v1.benchmarks import check_target_metrics
 from app.control.orchestrator import jobs as job_book
 from app.core.auth import Principal, get_principal, job_stop_denial
@@ -582,7 +582,7 @@ async def list_jobs(
     config: str | None = None,
     origin: str | None = None,
     limit: int = Query(50, ge=1, le=500),
-    cursor: str | None = None,
+    cursor: PageCursor = None,
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
@@ -706,7 +706,7 @@ async def job_log(
 async def job_events(
     job_id: int,
     limit: int = Query(100, ge=1, le=500),
-    cursor: str | None = None,
+    cursor: PageCursor = None,
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):

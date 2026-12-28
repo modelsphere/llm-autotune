@@ -213,7 +213,8 @@ async def create_handoff(
 
 @router.get("", summary="Hand-offs, newest first")
 async def list_handoffs(config: str | None = None, workspace: int | None = None,
-                        cursor: int | None = None, limit: int = Query(50, ge=1, le=500),
+                        cursor: int | None = Query(None, ge=0, le=2**31 - 1),
+                        limit: int = Query(50, ge=1, le=500),
                         db: AsyncSession = Depends(get_async_session),
                         principal: Principal = Depends(get_principal)):
     query = _visible_handoffs(principal).order_by(Handoff.id.desc()).limit(limit + 1)

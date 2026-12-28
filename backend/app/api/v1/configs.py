@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app import plugins
-from app.api.v1 import ApiError
+from app.api.v1 import ApiError, PageCursor
 from app.control.catalog_export import catalog_index
 from app.control.recipe.importer import NotARecipe, parse
 from app.core import platform_settings
@@ -120,7 +120,7 @@ async def list_configs(
     benchmark_hash: str | None = None,
     method: str = DEFAULT_METHOD,
     limit: int = Query(50, ge=1, le=500),
-    cursor: str | None = None,
+    cursor: PageCursor = None,
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
@@ -148,10 +148,7 @@ async def list_configs(
             measured = measured.where(Result.run_id.in_(ws_runs or {-1}))
         query = query.where(ConfigRecord.id.in_(measured))
     if cursor:
-        try:
-            query = query.where(ConfigRecord.id < int(cursor))
-        except ValueError as exc:
-            raise ApiError(422, "invalid", "cursor is not one this API gave") from exc
+        query = query.where(ConfigRecord.id < int(cursor))
     rows = (await db.execute(query.limit(limit + 1))).scalars().all()
     page, more = rows[:limit], len(rows) > limit
     if page:

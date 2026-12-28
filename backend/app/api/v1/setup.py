@@ -26,7 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError, IdempotencyKey
+from app.api.v1 import ApiError, IdempotencyKey, PageCursor
 from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
@@ -48,7 +48,7 @@ def _person(principal: Principal) -> None:
 
 
 def _page(items: list[dict[str, Any]], limit: int, cursor: str | None) -> dict[str, Any]:
-    start = int(cursor) if cursor and cursor.isdigit() else 0
+    start = int(cursor or 0)
     page = items[start:start + limit]
     more = start + limit < len(items)
     return {"items": page, "next_cursor": str(start + limit) if more else None}
@@ -58,7 +58,7 @@ def _page(items: list[dict[str, Any]], limit: int, cursor: str | None) -> dict[s
 
 
 @router.get("/models", summary="Models the platform knows")
-async def list_models(limit: int = Query(100, ge=1, le=1000), cursor: str | None = None,
+async def list_models(limit: int = Query(100, ge=1, le=1000), cursor: PageCursor = None,
                       db: AsyncSession = Depends(get_async_session),
                       principal: Principal = Depends(get_principal)):
     _person(principal)
@@ -68,7 +68,7 @@ async def list_models(limit: int = Query(100, ge=1, le=1000), cursor: str | None
 @router.get("/endpoints", summary="Production replicas serving a model")
 async def list_endpoints(model: str = Query(..., min_length=1), hours: float = Query(24, gt=0,
                                                                                     le=168),
-                         limit: int = Query(100, ge=1, le=500), cursor: str | None = None,
+                         limit: int = Query(100, ge=1, le=500), cursor: PageCursor = None,
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
     _person(principal)
@@ -100,7 +100,7 @@ def _dataset_refused(exc: dataset_book.DatasetRefused) -> ApiError:
 
 @router.get("/datasets", summary="Datasets")
 async def list_datasets(model: str = "", status: str = "",
-                        limit: int = Query(100, ge=1, le=1000), cursor: str | None = None,
+                        limit: int = Query(100, ge=1, le=1000), cursor: PageCursor = None,
                         db: AsyncSession = Depends(get_async_session),
                         _: Principal = Depends(get_principal)):
     def _list(session: Session) -> dict[str, Any]:
@@ -109,7 +109,7 @@ async def list_datasets(model: str = "", status: str = "",
             query = query.where(DatasetRecord.model == model)
         if status:
             query = query.where(DatasetRecord.status == status)
-        if cursor and cursor.isdigit():
+        if cursor:
             query = query.where(DatasetRecord.id < int(cursor))
         rows = list(session.scalars(query.limit(limit + 1)))
         more = len(rows) > limit

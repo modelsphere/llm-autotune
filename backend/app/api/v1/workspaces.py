@@ -27,7 +27,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError, IdempotencyKey
+from app.api.v1 import ApiError, IdempotencyKey, PageCursor
 from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
 from app.api.v1.jobs import check_retry_config, config_ref, retry_conflict
 from app.api.v1.jobs import out as job_out
@@ -508,7 +508,7 @@ async def create_workspace(body: dict[str, Any] = Body(...),
 @router.get("/workspaces", summary="Workspaces, newest first")
 async def list_workspaces(status: str | None = None, label: str | None = None,
                           track: str | None = None, owner: str | None = None,
-                          limit: int = Query(50, ge=1, le=500), cursor: str | None = None,
+                          limit: int = Query(50, ge=1, le=500), cursor: PageCursor = None,
                           db: AsyncSession = Depends(get_async_session),
                           principal: Principal = Depends(get_principal)):
     _person(principal)
@@ -524,7 +524,7 @@ async def list_workspaces(status: str | None = None, label: str | None = None,
         if track:
             query = query.join(Target, Target.id == Workspace.target_id).where(
                 Target.track == track)
-        if cursor and cursor.isdigit():
+        if cursor:
             query = query.where(Workspace.id < int(cursor))
         rows = [w for w in session.scalars(query.limit(limit + 1))
                 if not label or label in (w.labels or [])]
@@ -823,12 +823,12 @@ _message_out = core.message_out
 
 @router.get("/workspaces/{workspace_id}/agent/inbox", tags=["Agent hosting"],
             summary="Agent: messages and notices since the last one seen")
-async def inbox(workspace_id: int, after: str | None = None,
+async def inbox(workspace_id: int, after: PageCursor = None,
                 wait_seconds: int = Query(0, ge=0, le=60),
                 db: AsyncSession = Depends(get_async_session),
                 principal: Principal = Depends(get_principal)):
     _agent_only(principal, workspace_id)
-    after_id = int(after) if after and after.isdigit() else 0
+    after_id = int(after or 0)
 
     def _read(session: Session) -> list[dict[str, Any]]:
         _visible(session, workspace_id, principal)
@@ -1254,12 +1254,22 @@ async def workspace_vitals(workspace_id: int, db: AsyncSession = Depends(get_asy
 # -- the message thread, events, summary ------------------------------------------------------
 
 
+def _thread_position(after: str | None, cursor: str | None) -> int:
+    # Older API docs advertised cursor for both feeds. Never silently restart
+    # a poll at page one or skip messages when the two positions disagree.
+    if after and cursor and int(after) != int(cursor):
+        raise ApiError(422, "invalid", "send a single position for this feed",
+                       [{"path": "/cursor", "message": "cursor and after must agree"}])
+    return int(after or cursor or 0)
+
+
 @router.get("/workspaces/{workspace_id}/messages", summary="The message thread, oldest first")
-async def list_messages(workspace_id: int, open: bool = False, after: str | None = None,
+async def list_messages(workspace_id: int, open: bool = False, after: PageCursor = None,
                         limit: int = Query(100, ge=1, le=500),
+                        cursor: PageCursor = None,
                         db: AsyncSession = Depends(get_async_session),
                         principal: Principal = Depends(get_principal)):
-    after_id = int(after) if after and after.isdigit() else 0
+    after_id = _thread_position(after, cursor)
 
     def _list(session: Session) -> dict[str, Any]:
         _visible(session, workspace_id, principal)
@@ -1320,11 +1330,12 @@ def _event_out(e: Event) -> dict[str, Any]:
 
 @router.get("/workspaces/{workspace_id}/events",
             summary="Everything that happens on the workspace, in order")
-async def workspace_events(workspace_id: int, after: str | None = None,
+async def workspace_events(workspace_id: int, after: PageCursor = None,
                            kind: str | None = None, limit: int = Query(200, ge=1, le=1000),
+                           cursor: PageCursor = None,
                            db: AsyncSession = Depends(get_async_session),
                            principal: Principal = Depends(get_principal)):
-    after_id = int(after) if after and after.isdigit() else 0
+    after_id = _thread_position(after, cursor)
 
     def _list(session: Session) -> dict[str, Any]:
         _visible(session, workspace_id, principal)

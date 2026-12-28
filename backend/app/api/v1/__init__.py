@@ -12,13 +12,25 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import AfterValidator
 
 V1_PREFIX = "/api/v1"
 
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)]
+
+
+def _page_cursor(value: str | None) -> str | None:
+    """The API emits decimal row IDs or offsets. Keep an empty first-page request valid."""
+    if value and (len(value) > 10 or not value.isascii() or not value.isdecimal()
+                  or int(value) > 2**31 - 1):
+        raise ValueError("use the position returned by the previous page")
+    return value
+
+
+PageCursor = Annotated[str | None, Query(), AfterValidator(_page_cursor)]
 
 
 class ApiError(Exception):

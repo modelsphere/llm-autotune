@@ -215,6 +215,19 @@ times out, refresh and check the latest status before retrying. In a managed
 Arena workspace, the tournament controls the lifecycle and disables human
 steering.
 
+### Resume messages and events over the API
+
+Poll `GET /api/v1/workspaces/{id}/messages` and `GET /api/v1/workspaces/{id}/events`
+separately. Save the last processed ID for each feed. While `next_cursor` is
+present, pass it as `after` to get the next page. After the last page, keep
+the last processed ID for your next poll. An empty page does not reset it.
+Both routes accept `cursor` as an alias for older clients. Conflicting
+positions return HTTP 422. Keep filters constant while resuming a feed.
+
+Job events use `GET /api/v1/jobs/{id}/events?cursor=...`. Each endpoint
+returns JSON. The workspace results endpoint accepts a `dataset` filter.
+Sort the returned results and apply any minimum run count in your client.
+
 ## Retry a measurement request
 
 When writing an agent, send a distinct `Idempotency-Key` of up to 128 characters

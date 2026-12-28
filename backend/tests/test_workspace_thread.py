@@ -176,3 +176,71 @@ async def test_agent_events_compare_and_the_model(stack):  # noqa: F811
 
     model = (await http.get(f"{base}/model", headers=agent)).json()
     assert model["model_path"] == "/models/qwen" and model["status"] == "not read"
+
+
+async def test_event_page_cursors_resume_without_replaying_or_skipping(stack):  # noqa: F811
+    http, sup, _, configs = stack
+    wid, agent = await _running(http, sup, configs, capabilities=("steer",))
+    w = f"/workspaces/{wid}"
+    for name in ("first", "second", "third"):
+        made = await http.post(w + "/messages", json={"kind": "steer", "text": name})
+        assert made.status_code == 201, made.text
+    for suffix in ("/messages", "/events"):
+        path = w + suffix
+        items = (await http.get(path)).json()["items"]
+        assert len(items) >= 3
+        first = (await http.get(path, params={"limit": 2})).json()
+        cursor = first["next_cursor"]
+        assert cursor == first["items"][-1]["id"]
+        for params in ({"after": cursor}, {"cursor": cursor}, {"cursor": cursor, "after": cursor}):
+            page = (await http.get(path, params=params)).json()
+            assert first["items"] + page["items"] == items
+            assert page["next_cursor"] is None
+        last = (await http.get(path, params={"after": items[-1]["id"]})).json()
+        assert last["items"] == []
+        bad = await http.get(path, params={"after": cursor, "cursor": "0"})
+        assert bad.status_code == 422
+        assert bad.json()["error"]["problems"][0]["path"] == "/cursor"
+
+    inbox = (await http.get(w + "/agent/inbox", headers=agent)).json()
+    page = await http.get(w + "/agent/inbox", params={"after": inbox["next"]}, headers=agent)
+    assert page.json() == {"items": [], "next": inbox["next"]}
+
+
+async def test_job_events_reject_bad_cursor_and_page_over_all_events(stack):  # noqa: F811
+    http, sup, _, configs = stack
+    wid, agent = await _running(http, sup, configs)
+    made = await http.post(f"/workspaces/{wid}/jobs", json={"config": configs[0]}, headers=agent)
+    _ticks(sup, 10)
+    path = f"/jobs/{made.json()['id']}/events"
+    items = (await http.get(path)).json()["items"]
+    assert len(items) > 1
+    first = (await http.get(path, params={"limit": 1})).json()
+    rest = (await http.get(path, params={"cursor": first["next_cursor"]})).json()
+    assert first["items"] + rest["items"] == items
+    refused = await http.get(path, params={"cursor": "bad-position"})
+    assert refused.status_code == 422
+    assert refused.json()["error"]["problems"][0]["path"] == "/cursor"
+
+
+async def test_malformed_positions_are_never_silently_read_as_page_one(stack):  # noqa: F811
+    http, sup, _, configs = stack
+    wid, agent = await _running(http, sup, configs)
+    w = f"/workspaces/{wid}"
+    targets = [(path, "cursor", {}) for path in (
+        "/jobs", "/workspaces", "/datasets", "/configs", "/models",
+        "/endpoints", "/handoffs",
+    )] + [
+        (w + "/events", "after", {}),
+        (w + "/messages", "after", {}),
+        (w + "/agent/inbox", "after", agent),
+    ]
+    for path, name, headers in targets:
+        for cursor in ("bad-position", "-1", "2147483648", "9" * 50, "²"):
+            params = {name: cursor}
+            if path == "/endpoints":
+                params["model"] = "qwen"
+            response = await http.get(path, params=params, headers=headers)
+            assert response.status_code == 422, (path, name, response.status_code)
+            assert response.json()["error"]["problems"][0]["path"] == "/" + name
+            assert "bad-position" not in response.text
