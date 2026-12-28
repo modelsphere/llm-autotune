@@ -25,6 +25,7 @@ from app.db.models import (
     AgentKindRow,
     Allocation,
     Cluster,
+    ConfigRecord,
     Job,
     Node,
     NodeState,
@@ -357,6 +358,65 @@ async def test_one_candidate_budget_shared_by_jobs_and_deployments(stack, mode):
         r = await http.post(root + "/jobs", json={"config": config}, headers=agent)
         assert r.status_code == 202, r.text
     assert (await http.get(root)).json()["grant"]["used"]["candidates"] == 1
+
+
+@pytest.mark.parametrize("mode", ["jobs", "deployments"])
+async def test_keyed_retry_checks_effective_workspace_config_without_recording_edits(stack, mode):
+    http, _, factory, configs = stack
+    root, agent = await _capped(stack, 1)
+    path = f"{root}/{mode}"
+    headers = {**agent, "Idempotency-Key": "trial"}
+
+    def change(value):
+        return {"from": configs[0], "changes": {"mem-fraction-static": value}}
+
+    first = await http.post(path, json={"config": change(0.9)}, headers=headers)
+    assert first.status_code == 202, first.text
+    equivalent = {"config": {"id": configs[1]}}
+    if mode == "deployments":
+        equivalent["cards"] = 2
+    else:
+        equivalent["dataset"] = "validation"
+    again = await http.post(path, json=equivalent, headers=headers)
+    assert again.status_code == 202 and again.json()["id"] == first.json()["id"]
+    changed = "cards" if mode == "deployments" else "dataset"
+    for patch, field in [
+        ({"config": configs[0]}, "config"),
+        ({"config": change(0.8)}, "config"),
+        ({"config": change(0.77)}, "config"),
+        ({"config": {"from": configs[1], "files": {"data.txt": "new"}}}, "config"),
+        ({changed: 1 if mode == "deployments" else "other"}, changed),
+    ]:
+        response = await http.post(path, json={**equivalent, **patch}, headers=headers)
+        assert response.status_code == 409, response.text
+        error = response.json()["error"]
+        assert error["code"] == "state_conflict"
+        assert error["problems"][0]["path"] == f"/{field}"
+        assert "Idempotency-Key" in error["message"]
+    assert (await http.get(root)).json()["grant"]["used"]["candidates"] == 1
+    with factory() as db:
+        assert len(db.scalars(select(ConfigRecord)).all()) == len(configs)
+        assert len(db.scalars(select(Job)).all()) == 1
+
+
+async def test_workspace_retry_still_checks_isolation_and_works_after_cancellation(stack):
+    from app.db.models import Workspace
+
+    http, _, factory, configs = stack
+    root, agent = await _capped(stack, 0)
+    headers = {**agent, "Idempotency-Key": "baseline"}
+    with factory.begin() as db:
+        db.scalar(select(Workspace)).isolated = True
+    first = await http.post(root + "/jobs", json={"config": configs[0]}, headers=headers)
+    assert first.status_code == 202, first.text
+    cancelled = await http.post("/jobs/" + first.json()["id"] + "/cancel")
+    assert cancelled.status_code == 202
+    hidden = await http.post(root + "/jobs", json={"config": configs[2]}, headers=headers)
+    assert hidden.status_code == 404
+    ref = {"config_hash": first.json()["config"]["config_hash"]}
+    retry = await http.post(root + "/jobs", json={"config": ref}, headers=headers)
+    assert retry.status_code == 202 and retry.json()["id"] == first.json()["id"]
+    assert retry.json()["status"] == "cancelled"
 
 
 async def test_the_main_flow_end_to_end(stack, monkeypatch):

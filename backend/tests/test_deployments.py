@@ -68,6 +68,13 @@ async def test_deployments_are_kept_up_and_benchmarked_on_the_allocation(stack):
                          headers={**agent, "Idempotency-Key": "b1"})
     assert b1.status_code == 202, b1.text
     assert b1.json()["mode"] == "bench" and b1.json()["deployment"] == d1["id"]
+    retry = await http.post(f"{base}/{d1['id']}/benchmarks", json={"dataset": "validation"},
+                            headers={**agent, "Idempotency-Key": "b1"})
+    assert retry.json()["id"] == b1.json()["id"]
+    changed = await http.post(f"{base}/{d1['id']}/benchmarks", json={"dataset": "other"},
+                              headers={**agent, "Idempotency-Key": "b1"})
+    assert changed.status_code == 409
+    assert changed.json()["error"]["problems"][0]["path"] == "/dataset"
     b2 = (await http.post(f"{base}/{d1['id']}/benchmarks", headers=agent)).json()
     _ticks(sup, 1)
     with factory() as s:

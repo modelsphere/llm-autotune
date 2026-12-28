@@ -362,6 +362,31 @@ async def test_a_job_is_made_read_and_cancelled_over_the_api(http):
         "job_created", "job_cancel_requested", "job_cancelled"]
 
 
+async def test_keyed_retry_checks_standalone_inputs_locally(http, monkeypatch):
+    client, factory, cid = http
+    headers = {"Idempotency-Key": "first"}
+    body = {"config": cid, "benchmark": "track-bench", "nodes": ["node-1"]}
+    first = await client.post("/api/v1/jobs", json=body, headers=headers)
+    assert first.status_code == 202, first.text
+    monkeypatch.setattr(route, "_locked", lambda *_: pytest.fail("retried a remote lookup"))
+    ref = {"from": cid, "changes": {}}
+    retry = await client.post("/api/v1/jobs", json=dict(body, config=ref), headers=headers)
+    assert retry.status_code == 202 and retry.json()["id"] == first.json()["id"]
+    for field, value in [
+        ("config", {"from": cid, "changes": {"mem-fraction-static": 0.95}}),
+        ("benchmark", "different"),
+        ("model_path", "/other/weights"),
+        ("max_minutes", 7),
+        ("share_machine", True),
+    ]:
+        conflict = await client.post("/api/v1/jobs", json={**body, field: value}, headers=headers)
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.json()["error"]["problems"][0]["path"] == f"/{field}"
+    async with factory() as db:
+        assert len((await db.scalars(select(Job))).all()) == 1
+        assert len((await db.scalars(select(ConfigRecord))).all()) == 1
+
+
 async def test_retry_that_started_while_the_first_job_was_pinning(http, monkeypatch):
     import asyncio
     import threading

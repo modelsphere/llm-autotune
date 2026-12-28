@@ -222,6 +222,13 @@ for each new measurement or deployment. If the response is lost, repeat the same
 request with the same key and credentials to retrieve the original job. Use a
 fresh key for an intentional repeat, even with an identical configuration.
 
+HTTP 409 with `state_conflict` and a problem at `/config`, `/dataset` or
+`/cards` means the key already refers to a different launch, search dataset
+or deployment size. Check the original job before submitting again. A rejected
+edit uses no candidate slot. An ID and an inline edit that resolve to the same
+saved configuration count as the same launch. Each kept deployment has its
+own benchmark keys. A retry never updates annotations on the original job.
+
 If the response to a final declaration was lost, read the result first. A repeat
 for the same running check or the current verified final returns that check.
 Declaring a failed result as `final` again starts a fresh check and consumes

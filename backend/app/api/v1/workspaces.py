@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey
 from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
-from app.api.v1.jobs import config_ref
+from app.api.v1.jobs import check_retry_config, config_ref, retry_conflict
 from app.api.v1.jobs import out as job_out
 from app.control.engines import references
 from app.control.launch import MachineInfo, get_driver
@@ -651,6 +651,22 @@ async def workspace_jobs(workspace_id: int, db: AsyncSession = Depends(get_async
     return await db.run_sync(_list)
 
 
+def _check_job_retry(session: Session, ws: Workspace, job: Job, body: dict[str, Any]) -> None:
+    # Replaying a receipt must work after release or budget exhaustion. Use
+    # only the recorded job and workspace, without a new admission check.
+    if job.mode != JobMode.BENCH.value:
+        from app.api.v1.configs import check_workspace_ref
+
+        ref = body.get("config")
+        check_workspace_ref(session, ws, ref)
+        check_retry_config(session, job, ref)
+    if job.mode == JobMode.DEPLOY.value:
+        if body.get("cards") is not None and body["cards"] != job_book.cards_of(job):
+            raise retry_conflict("cards")
+    elif core.search_dataset_label(ws, body.get("dataset")) != (job.dataset or core.VALIDATION):
+        raise retry_conflict("dataset")
+
+
 @router.post("/workspaces/{workspace_id}/jobs", status_code=202,
              summary="Agent: measure one config on the allocation")
 async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
@@ -665,6 +681,7 @@ async def add_workspace_job(workspace_id: int, body: dict[str, Any] = Body(...),
                 Job.workspace_id == ws.id, Job.mode == JobMode.MEASURE.value,
                 Job.final.is_(False), Job.idempotency_key == idempotency_key)).first()
             if again is not None:
+                _check_job_retry(session, ws, again, body)
                 return again.id
         config = _config_of(session, body.get("config"), ws, principal.actor)
         try:
@@ -1004,6 +1021,7 @@ async def create_deployment(workspace_id: int, body: dict[str, Any] = Body(...),
                 Job.workspace_id == ws.id, Job.mode == JobMode.DEPLOY.value,
                 Job.idempotency_key == idempotency_key)).first()
             if again is not None:
+                _check_job_retry(session, ws, again, body)
                 return again.id
         config = _config_of(session, body.get("config"), ws, principal.actor)
         try:
@@ -1068,6 +1086,7 @@ async def benchmark_deployment(workspace_id: int, deployment_id: str,
                 Job.workspace_id == ws.id, Job.deployment_id == row.id,
                 Job.idempotency_key == idempotency_key)).first()
             if again is not None:
+                _check_job_retry(session, ws, again, body)
                 return again.id
         try:
             job = core.add_benchmark(session, ws, row, actor=principal.actor,

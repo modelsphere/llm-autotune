@@ -115,7 +115,11 @@ configuration or placement and submit again. A compatible node that is
 currently busy can still accept queued work.
 
 Provide an `Idempotency-Key` when submitting. If the response is lost, retry
-the same request with the same key. Use a new key for a new measurement.
+the same request with the same key. A change to the saved config, benchmark,
+model path, time limit, sharing setting, target revision or BFCL grid can
+return HTTP 409. Check the field in `error.problems` and inspect the original
+job. Use a new key for any new measurement, including a change of pool or
+nodes. Retrying a key never edits the original job.
 For a returned job ID of 42, open `/runs?job=42` or select **Job #42** on
 a run. The summary above the attempts uses `GET /api/v1/jobs/42`.
 

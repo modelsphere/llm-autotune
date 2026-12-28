@@ -47,6 +47,7 @@ from app.evaluation.benchmark_pin import (
 )
 from app.evaluation.bfcl_sweep import BFCLSweepPlan
 from app.evaluation.llmbench import LLMBenchClient, module_reports
+from app.ledger import configs as ledger
 from app.ledger import refs
 from app.measures import measures_of
 from app.reporting.run_log import read_run_log
@@ -284,6 +285,26 @@ def config_ref(session: Session, ref: Any, *, actor: str = "", origin_kind: str 
 _config_ref = config_ref
 
 
+def retry_conflict(field: str) -> ApiError:
+    return ApiError(
+        409, "state_conflict",
+        "This Idempotency-Key is already in use. Use a new key for a different job.",
+        [{"path": f"/{field}", "message": "This value differs from the original job."}],
+    )
+
+
+def check_retry_config(session: Session, job: Job, ref: Any) -> None:
+    """Match the launch, including files, without writing a rejected inline config."""
+    try:
+        recipe, files, row = refs.build(session, ref)
+        if row is None:
+            _, row = ledger.identify(session, recipe, files)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        raise retry_conflict("config") from None
+    if row is None or row.id != job.config_id:
+        raise retry_conflict("config")
+
+
 def _resolve_job_placement(
     session: Session, body: dict[str, Any], config: ConfigRecord, placement: dict,
 ) -> tuple[int, list[int], int, str]:
@@ -432,6 +453,8 @@ def _check_replay(
     if grid != pin.get("bfcl_concurrency_grid"):
         raise _target_error("/bfcl_sweep", "use a new Idempotency-Key for a different grid", 409)
     if ref is None and not pin.get("target_id"):
+        if slug != job.benchmark_slug:
+            raise retry_conflict("benchmark")
         return
     if (not ref or slug != job.benchmark_slug
             or ref[:2] != (pin.get("target_id"), pin.get("target_revision"))
@@ -508,6 +531,13 @@ async def create_job(
                            "a previous submission has no verified owner; check it before retrying")
         if existing is not None:
             _check_replay(existing, slug, target, grid)
+            check_retry_config(session, existing, body["config"])
+            if existing.model_path != str(body.get("model_path") or ""):
+                raise retry_conflict("model_path")
+            if existing.max_minutes != minutes:
+                raise retry_conflict("max_minutes")
+            if existing.share_machine != bool(body.get("share_machine", False)):
+                raise retry_conflict("share_machine")
         return existing
 
     again = await db.run_sync(_again)

@@ -512,10 +512,14 @@ def held_out(ws: Workspace) -> bool:
     return search_datasets(ws) != [VALIDATION]
 
 
+def search_dataset_label(ws: Workspace, dataset: Any) -> str:
+    return str(dataset) if dataset not in (None, "") else search_datasets(ws)[0]
+
+
 def search_benchmark(session: Session, ws: Workspace, dataset: Any) -> tuple[str, dict]:
     """(dataset label, benchmark {id, benchmark_hash}) a search job replays."""
     names = search_datasets(ws)
-    label = str(dataset) if dataset not in (None, "") else names[0]
+    label = search_dataset_label(ws, dataset)
     if label == VALIDATION and held_out(ws):
         raise WorkspaceRefused(
             "the validation dataset is held out for the final check; search on "
