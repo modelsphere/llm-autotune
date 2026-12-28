@@ -20,7 +20,7 @@ import pytest
 import pytest_asyncio
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Campaign, Candidate, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, Cluster, Node, Pool, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics
 from app.main import app
 from app.plugin_api import RunOverlay
@@ -28,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from autotune_autoreport import bfcl, bfcl_chart, checks, facts, jobs, llm, pipeline
-from autotune_autoreport.shape import kind_of
+from autotune_autoreport.shape import kind_of, shape_of
 from tests.db import create_all
 
 _counter = count()
@@ -52,7 +52,8 @@ def _levels(base: float, concurrencies=(1, 2, 4, 8)) -> dict:
     return {
         f"c{c}": {
             "total_tps_mean": round(base * c, 1), "output_tps": round(base * c * 0.9, 1),
-            "meets_slo": 1.0 if c <= 4 else 0.0,
+            # The uptime floor is evaluated on each level before selecting the report point.
+            "uptime": 1.0, "meets_slo": 1.0 if c <= 4 else 0.0,
             "request_output_tps": round(base * 0.9 / (1 + c / 8), 1),
             "ttft_p50_ms": 300 + 40 * c, "ttft_p99_ms": 500 + 80 * c,
         }
@@ -107,7 +108,13 @@ async def stack():
     app.dependency_overrides[get_async_session] = _session
     async with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="node-5", host="10.0.0.5", gpu_type="H800", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        s.add(cl)
+        await s.flush()
+        pool = Pool(id=1, name="pool-h800", cluster_id=cl.id, gpu_type="H800")
+        s.add(pool)
+        await s.flush()
+        s.add(Node(id=1, name="node-5", pool_id=pool.id, host="10.0.0.5", gpu_count=8))
         for cid in (1, 2):
             s.add(Campaign(
                 id=cid, owner_id=1, name=f"c{cid}", engine="sglang", image=IMAGE,
@@ -129,7 +136,7 @@ async def _seed(factory, rid: int, campaign: int, args: dict, base: float, *,
     async with factory() as s:
         s.add(Candidate(id=rid, campaign_id=campaign, config=args, config_hash=f"h{rid}",
                         is_baseline=rid in (101, 201)))
-        s.add(Run(id=rid, campaign_id=campaign, candidate_id=rid, machine_id=1,
+        s.add(Run(id=rid, campaign_id=campaign, candidate_id=rid, node_id=1, pool_id=1,
                   status="succeeded", gpu_indices=[0, 1, 2, 3], service_port=28200,
                   launch_command=f"docker run {IMAGE}",
                   env_snapshot={"card_type": "H800", "gpu_name": "NVIDIA H800"}))
@@ -174,6 +181,65 @@ def test_a_fixed_level_is_a_point_whatever_was_measured():
     assert kind_of(SWEEP, {**LONG, "concurrencies": "4"}) == "point"
     assert kind_of("replay", {}) == "replay"
     assert kind_of("agentic", {}) is None
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+def test_timed_replay_report_does_not_inherit_closed_concurrency(lang):
+    metrics = {"equivalent_tpm": 8123, "schedule_lag_p99_s": 0.25, "fell_behind": False}
+    scenario = {"key": "replay", "kind": "replay", "metrics": metrics,
+                "summary": {**metrics, "schedule": "timed", "concurrency": None}}
+    doc = {
+        "benchmark": {"platform": {}, "modules": [{"key": "replay", "module_name": "replay",
+                       "params": {"concurrency": 4, "schedule": "timed"}}]},
+        "baseline": {"run_id": 1, "launch": {"cards": 2, "config": {}},
+                     "results": {"status": "measured", "scenarios": [scenario]}},
+        "attempts": [],
+    }
+    shape = shape_of(doc)
+    assert shape.scenarios[0].concurrency is None
+    outline, data, *_ = pipeline.request_for(doc, shape, lang, [])
+    assert "timestamp" in outline.skeleton() or "时间戳" in outline.skeleton()
+    assert "concurrency 4" not in outline.skeleton() and "并发 4" not in outline.skeleton()
+    slot = data["slots"]["replay:replay"]
+    assert "concurrency" not in slot and slot["schedule"] == "timed"
+    assert slot["configs"][0]["equivalent_tpm"] == 8123
+    assert slot["configs"][0]["fell_behind"] is False
+    assert slot["configs"][0]["schedule_lag_p99_s"] == 0.25
+
+
+def test_report_facts_cannot_substitute_a_probe_or_the_first_level():
+    params = dict(POINT)
+    summary = {"selection_status": "insufficient_evidence"}
+    scenario = {
+        "key": SWEEP, "summary": summary, "metrics": {"total_tpm": 999},
+        "levels": [{"concurrency": 1, "metrics": {"total_tps_mean": 20, "meets_slo": 1}}],
+    }
+    doc = {
+        "benchmark": {"modules": [{"key": SWEEP, "module_name": SWEEP, "params": params}]},
+        "baseline": {
+            "run_id": 1, "launch": {"cards": 2, "config": {}},
+            "results": {"status": "measured", "scenarios": [scenario]},
+        },
+    }
+
+    def row(kind):
+        data = facts.build(doc, shape_of(doc), {1: "reference"}, {}, "en", {})
+        return data["slots"][f"{kind}:{SWEEP}"]["configs"][0]
+
+    assert row("point") == {"config": "reference", "status": "fixed concurrency unavailable"}
+    params["search_mode"] = summary["search_mode"] = "auto"
+    assert row("sweep") == {
+        "config": "reference", "note": "no usable final confirmation",
+        "best_concurrency_within_slo": None,
+    }
+    summary.clear()
+    params.pop("search_mode")
+    summary.update(selected_point_id=2, concurrency=4, meets_gate=False)
+    scenario["metrics"] = {"total_tpm": 3000, "output_tpm": 0}
+    selected = row("point")
+    assert selected["concurrency"] == 4 and selected["meets_slo"] is False
+    assert selected["normalized_throughput"] == facts.tput(200)
+    assert selected["normalized_output_throughput"] == facts.tput(0)
 
 
 def test_numbers_are_formatted_the_way_the_report_prints_them():
@@ -286,6 +352,10 @@ async def test_the_mock_writes_and_saves_both_languages(stack, seed):
 async def test_job_rejects_a_snapshot_changed_while_the_model_writes(stack, monkeypatch):
     http, factory = stack
     baseline, attempt = await _three_module(factory)
+    comparison = await http.get("/api/agent/v1/comparison",
+                                params={"baseline": baseline, "attempts": str(attempt)})
+    assert comparison.status_code == 200, comparison.text
+    assert comparison.json()["attempts"][0]["results"]["feasible"] is True
     await http.put("/api/autoreport/settings",
                    json={"base_url": "http://llm.test/v1", "model": "m"})
     calls = 0
@@ -649,7 +719,7 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
             "metrics_json": {"accuracy": accuracy, "total_tpm": rate,
                              "accuracy_multi_turn_long_context": 0.72,
                              "passed_cases_per_hour": 100, "case_concurrency": 2,
-                             "ttft_p90_ms": 120, "ttft_p99_ms": 180,
+                             "ttft_p90_ms": 120, "ttft_p99_ms": 180, "first_token_p90_ms": 30,
                              "request_output_tps": 18, "uptime": 0.995, "ttft_coverage": 1.0,
                              "input_usage_coverage": 1.0, "output_usage_coverage": 1.0},
             "metric_configs_json": [
@@ -679,7 +749,7 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
                 sweep_points_planned=len(grid), reported_concurrency=grid[-1],
                 **{f"c{c}": {"accuracy": accuracy, "total_tpm": rate * c / grid[-1],
                              "accuracy_multi_turn_long_context": 0.72,
-                             "ttft_p90_ms": 120, "ttft_p99_ms": 180,
+                             "ttft_p90_ms": 120, "ttft_p99_ms": 180, "first_token_p90_ms": 30,
                              "request_output_tps": 18, "uptime": 0.995, "ttft_coverage": 1.0,
                              "valid": 1, "eligible": 1}
                    for c in grid})
@@ -749,8 +819,12 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
                     assert "TTFT p50 (ms)" in skeleton
                 assert "bfcl-v4-tool-use-v1" in skeleton
                 header = next(line for line in skeleton.splitlines() if "TTFT p99 (ms)" in line)
-                expected_telemetry = "| 180 | — | 18 tok/s | 99.50% |" if scan else (
-                    "| 180 | 18 tok/s | 99.50% |")
+                generation = "生成" if language["lang"] == "zh" else "Generation"
+                answer = "回答" if language["lang"] == "zh" else "Answer"
+                assert f"{generation} TTFT p90" in header
+                assert f"{answer} TTFT p90" in header
+                expected_telemetry = "| 180 | — | 30 | 120 | 18 tok/s | 99.50% |" if scan else (
+                    "| 180 | 30 | 120 | 18 tok/s | 99.50% |")
                 assert expected_telemetry in skeleton
                 assert "TTFT coverage ≥" not in skeleton and "TTFT 覆盖率 ≥" not in skeleton
                 if language["lang"] == "zh":
@@ -770,6 +844,7 @@ async def test_bfcl_preview_and_bilingual_report_use_case_metrics(stack, combine
                     "# Optimizing qwen3.5-35b-a3b Inference on H800: Experimental Evaluation"
                 )
         prompt = language["messages"][1]["content"]
+        assert not re.search(r'"config": "(?:ttft|first_token)_p\d+_ms"', prompt)
         for field in ("normalized_tpm_value", "uptime_value", "min_value"):
             assert f'"{field}"' not in prompt
         assert '"ttft_coverage"' in prompt
@@ -1035,7 +1110,7 @@ def test_bfcl_report_preserves_frozen_gate_and_reads_hub_columns():
     assert shape.bfcl_only
     text, *_ = pipeline.request_for(doc, shape, "en", [])
     skeleton = text.skeleton()
-    assert "| TTFT p50 | ≤ 200 ms | 120 ms | Passed |" in skeleton
+    assert "| Answer TTFT p50 | ≤ 200 ms | 120 ms | Passed |" in skeleton
     assert "TTFT p99" in skeleton and "1,500 ms" in skeleton
     assert "| Parallel accuracy | 75.00% |" in skeleton
     assert "| Missing metric | — |" in skeleton

@@ -1,0 +1,72 @@
+schema_version: '2'
+kind: example-tuner
+version: 1.0.0
+contract: '1'
+hosting: hosted
+capabilities:
+- steer
+- query
+- review
+- ask
+- events
+- brief
+params:
+  llm_thinking:
+    default: medium
+    choices:
+    - 'off'
+    - minimal
+    - low
+    - medium
+    - high
+  llm_context: 32768
+  llm_max_tokens:
+    default: 4096
+    min: 1
+    max: 32768
+pod:
+  containers:
+  - name: runtime
+    image: registry.example.org/autotune/tuning-agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    command:
+    - node
+    - /app/runtime/src/main.ts
+    cpu: '1'
+    memory: 2Gi
+    env:
+      TA_URL: '{api}'
+      TA_WORKSPACE: '{workspace}'
+      TA_TOKEN: '{token}'
+      TA_SANDBOX_URL: http://127.0.0.1:7070
+      TA_WORKSPACE_DIR: /ws
+      TA_STATE_DIR: /runtime
+      TA_LLM_BASE_URL: '{llm.base_url}'
+      TA_LLM_MODEL: '{llm.model}'
+      TA_LLM_API_KEY: '{llm.api_key}'
+      TA_LLM_CONTEXT: '{params.llm_context}'
+      TA_LLM_MAX_TOKENS: '{params.llm_max_tokens}'
+      TA_LLM_THINKING: '{params.llm_thinking}'
+    mounts:
+      /ws: ws
+      /runtime: runtime
+  - name: sandbox
+    image: registry.example.org/autotune/tuning-agent-sandbox@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    command:
+    - node
+    - /app/sandbox/exec-server.ts
+    workdir: /ws
+    cpu: '1'
+    memory: 4Gi
+    env:
+      TA_URL: '{api}'
+      TA_WORKSPACE: '{workspace}'
+      TA_TOKEN: '{token}'
+      SANDBOX_CWD: /ws
+      HOME: /ws
+    mounts:
+      /ws: ws
+extensions:
+  example.org/source: internal-build
+values:
+  llm_thinking: high
+  llm_max_tokens: 8192

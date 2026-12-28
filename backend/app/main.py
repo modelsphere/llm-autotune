@@ -16,9 +16,6 @@ from app.api import (
     catalog_export,
     clusters,
     datasets,
-    leases,
-    machine_groups,
-    machines,
     runs,
     settings,
     v1,
@@ -27,6 +24,9 @@ from app.api.v1 import benchmarks as v1_benchmarks
 from app.api.v1 import configs as v1_configs
 from app.api.v1 import handoffs as v1_handoffs
 from app.api.v1 import jobs as v1_jobs
+from app.api.v1 import llm_proxy as v1_llm_proxy
+from app.api.v1 import nodes as v1_nodes
+from app.api.v1 import pools as v1_pools
 from app.api.v1 import setup as v1_setup
 from app.api.v1 import workspaces as v1_workspaces
 from app.core.config import get_settings
@@ -52,12 +52,12 @@ Measures and tunes LLM serving (sglang, vLLM) on GPU cards the platform holds.
 
 ### Integrating a fleet manager
 
-The **machine leases** section is the surface built for external callers:
+Lease an existing node after registering its cluster and pool.
 
 ```
-POST /api/machines/lease           {"name": "node-24", "host": "...", "due_at": ...}
-GET  /api/machines/node-24/lease     -> readiness: busy | idle | returnable
-POST /api/machines/node-24/lease/end {"mode": "polite"}
+POST /api/v1/nodes/node-24/lease     {"due_at": "2027-03-01T00:00:00Z"}
+GET  /api/v1/nodes/node-24           -> readiness, pool_id, live_runs
+POST /api/v1/nodes/node-24/lease/end {"mode": "polite"}
 ```
 
 Ending a lease is asynchronous. The machine is yours when `readiness` reads
@@ -132,7 +132,7 @@ class SpaStaticFiles(StaticFiles):
 
 app = FastAPI(
     title="LLM AutoTune",
-    version="0.4.0",
+    version="0.5.0-rc.1",
     description=DESCRIPTION,
     openapi_tags=TAGS,
     # The interactive docs are the integration guide for the lease API, so they
@@ -152,13 +152,7 @@ app.add_middleware(
 
 api_prefix = "/api"
 app.include_router(auth.router, prefix=api_prefix)
-# Before machines: both mount under /machines, and the lease routes use literal
-# path segments ("/lease") that must not be swallowed by an id parameter.
-app.include_router(leases.router, prefix=api_prefix)
 app.include_router(api_keys.router, prefix=api_prefix)
-app.include_router(machines.router, prefix=api_prefix)
-app.include_router(machine_groups.router, prefix=api_prefix)
-app.include_router(clusters.router, prefix=api_prefix)
 app.include_router(runs.router, prefix=api_prefix)
 app.include_router(datasets.router, prefix=api_prefix)
 app.include_router(benchmarks.router, prefix=api_prefix)
@@ -171,6 +165,9 @@ app.include_router(settings.router, prefix=api_prefix)
 
 # The product API (docs/rework/openapi.yaml), with its own error shape.
 v1.install(app)
+app.include_router(clusters.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_pools.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_nodes.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_setup.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_configs.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_configs.engine_router, prefix=v1.V1_PREFIX)
@@ -178,6 +175,7 @@ app.include_router(v1_benchmarks.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_jobs.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_workspaces.router, prefix=v1.V1_PREFIX)
 app.include_router(v1_handoffs.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_llm_proxy.router, prefix=v1.V1_PREFIX)
 # After the platform's own, so a plugin cannot shadow a platform route.
 plugins.mount(app, plugins.enabled(), api_prefix)
 

@@ -744,3 +744,25 @@ def test_an_engine_that_restarts_before_it_is_ready_has_crashed():
     api.pods = pods("True", restarted)
     assert driver.state(handle) == DeploymentState.READY
     assert driver.failure_reason(handle) is None
+
+
+def test_gpu_deployment_keeps_in_cluster_dns_private_and_model_read_only():
+    settings = _clone(
+        k8s_workload_kind="deployment", k8s_in_cluster=True, k8s_endpoint="dns",
+        k8s_namespace="runs", k8s_node_host="", k8s_service_nodeport=0,
+    )
+    spec = _spec(volumes={"/scratch": "/cache", "/data": "/dataset:ro"})
+    deployment, svc = render_workload(spec, settings)
+    assert svc["spec"]["type"] == "ClusterIP"
+    assert "nodePort" not in svc["spec"]["ports"][0]
+    assert _driver(settings)._deployment_endpoint(spec) == "http://autotune-run-7.runs.svc:28200"
+    pod = deployment["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+    assert mounts["/model"]["readOnly"]
+    assert mounts["/dataset"]["readOnly"]
+    assert not mounts["/cache"].get("readOnly")
+    for override in ({"k8s_endpoint": "nodeport"}, {"k8s_service_nodeport": 30200},
+                     {"k8s_node_host": "gpu.example.org"}, {"k8s_in_cluster": False}):
+        _, svc = render_workload(spec, settings.model_copy(update=override))
+        assert svc["spec"]["type"] == "NodePort"

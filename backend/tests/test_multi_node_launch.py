@@ -24,10 +24,9 @@ from app.db.base import Base
 from app.db.models import (
     Candidate,
     LeaseState,
-    Machine,
-    MachineGroup,
-    MachineGroupMember,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Run,
     RunNode,
     RunStatus,
@@ -35,6 +34,7 @@ from app.db.models import (
 )
 from app.ledger import configs as ledger_configs
 from tests.fakes import StubEvaluator
+from tests.resources import resource_pool
 
 
 class _Result:
@@ -246,20 +246,17 @@ def _db():
 def _seed(factory, *, pinned_group: bool, tp_values: list[int]) -> None:
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
-        for machine_id, name in ((1, "node-1"), (2, "node-2")):
-            session.add(Machine(
-                id=machine_id, name=name, host=f"10.0.0.{machine_id}",
+        pool = resource_pool("A100")
+        pool.gang_groups = [{"name": "pair", "nodes": ["node-1", "node-2"]}]
+        for node_id, name in ((1, "node-1"), (2, "node-2")):
+            session.add(Node(pool=pool,
+                id=node_id, name=name, host=f"10.0.0.{node_id}",
                 # The master has a rail address; the worker does not, so its
                 # interior host falls back to `host`.
-                data_host="192.168.9.1" if machine_id == 1 else "",
-                state=MachineState.AVAILABLE.value, gpu_count=8, gpu_type="A100",
+                data_host="192.168.9.1" if node_id == 1 else "",
+                state=NodeState.AVAILABLE.value, gpu_count=8,
                 lease_state=LeaseState.ACTIVE.value,
             ))
-        group = MachineGroup(id=1, name="pair", driver="")
-        session.add(group)
-        session.flush()
-        session.add(MachineGroupMember(group_id=1, machine_id=1, rank=0))
-        session.add(MachineGroupMember(group_id=1, machine_id=2, rank=1))
         session.flush()
         for tp in tp_values:
             recipe = from_fields(engine="sglang", image="img", served_model_name="m",
@@ -268,8 +265,9 @@ def _seed(factory, *, pinned_group: bool, tp_values: list[int]) -> None:
                                            origin_kind="recipe")
             job_book.create_job(
                 session, config=config, benchmark_slug="bench",
-                node_group="pair" if pinned_group else "",
-                machine_names=[] if pinned_group else ["node-1", "node-2"],
+                gang_name="pair" if pinned_group else "",
+                pool_id=pool.id, nodes_count=2 if pinned_group else 1,
+                node_ids=[] if pinned_group else [1, 2],
                 model_path="/models/m", actor="u", origin_kind="api",
             )
         session.commit()
@@ -297,9 +295,9 @@ def test_a_group_campaign_places_a_gang_on_every_member_and_launches_it():
         run = session.scalars(select(Run)).one()
         nodes = list(session.scalars(select(RunNode).order_by(RunNode.rank)))
         assert [n.rank for n in nodes] == [0, 1]
-        assert [n.machine_id for n in nodes] == [1, 2]
-        assert run.machine_id == 1  # the master
-        assert run.node_group == "pair"
+        assert [n.node_id for n in nodes] == [1, 2]
+        assert run.node_id == 1  # the master
+        assert run.gang_name == "pair"
         assert run.dist_port >= 29500
         assert run.status == RunStatus.LAUNCHING.value
         # Each rank got its own cards and its own command on its own row.
@@ -309,8 +307,8 @@ def test_a_group_campaign_places_a_gang_on_every_member_and_launches_it():
         assert "--node-rank 1" in nodes[1].launch_command
         assert nodes[1].container_name == f"autotune-run-{run.id}-r1"
         # Both boxes are reserved for the gang.
-        assert session.get(Machine, 1).state == MachineState.RESERVED.value
-        assert session.get(Machine, 2).state == MachineState.RESERVED.value
+        assert session.get(Node, 1).state == NodeState.RESERVED.value
+        assert session.get(Node, 2).state == NodeState.RESERVED.value
 
     # And both containers were actually started, master first.
     assert ssh.index("docker run", "--name autotune-run-1") < ssh.index(
@@ -327,7 +325,7 @@ def test_a_gang_copies_the_nccl_socket_interface_to_gloo():
     factory = _db()
     _seed(factory, pinned_group=True, tp_values=[16])
     with factory() as session:
-        session.get(MachineGroup, 1).nccl_env = {"NCCL_SOCKET_IFNAME": "enp86s0f0np0"}
+        session.get(Pool, 1).nccl_env = {"NCCL_SOCKET_IFNAME": "enp86s0f0np0"}
         session.commit()
     driver, _ = _driver()
     supervisor = _supervisor(factory, driver)
@@ -346,7 +344,7 @@ def test_an_explicit_gloo_interface_is_left_alone():
     factory = _db()
     _seed(factory, pinned_group=True, tp_values=[16])
     with factory() as session:
-        session.get(MachineGroup, 1).nccl_env = {
+        session.get(Pool, 1).nccl_env = {
             "NCCL_SOCKET_IFNAME": "enp86s0f0np0",
             "GLOO_SOCKET_IFNAME": "enp83s0np0",
         }
@@ -376,7 +374,7 @@ def test_a_gang_waits_while_any_member_is_busy():
         ))
         session.flush()
         session.add(Run(
-            campaign_id=1, candidate_id=1, machine_id=2,
+            campaign_id=1, candidate_id=1, node_id=2,
             status=RunStatus.SUCCEEDED.value, teardown_pending=True,
             gpu_indices=[0, 1],
         ))
@@ -405,8 +403,8 @@ def test_a_group_member_still_takes_single_node_work():
         run = session.scalars(select(Run)).one()
         nodes = list(session.scalars(select(RunNode)))
         assert len(nodes) == 1  # single-node
-        assert run.node_group == ""
-        assert run.machine_id in (1, 2)
+        assert run.gang_name == ""
+        assert run.node_id in (1, 2)
 
 
 def test_a_lone_handle_teardown_is_unchanged():
@@ -443,8 +441,8 @@ def test_a_finished_gang_returns_every_member_to_the_fleet():
     with factory() as session:
         run = session.scalars(select(Run)).one()
         assert run.status == RunStatus.SUCCEEDED.value
-        assert session.get(Machine, 1).state == MachineState.AVAILABLE.value
-        assert session.get(Machine, 2).state == MachineState.AVAILABLE.value
+        assert session.get(Node, 1).state == NodeState.AVAILABLE.value
+        assert session.get(Node, 2).state == NodeState.AVAILABLE.value
 
 
 def test_a_group_member_is_released_even_when_the_master_is_not_named():
@@ -465,5 +463,5 @@ def test_a_group_member_is_released_even_when_the_master_is_not_named():
         session.commit()
 
     with factory() as session:
-        assert session.get(Machine, 1).state == MachineState.AVAILABLE.value
-        assert session.get(Machine, 2).state == MachineState.AVAILABLE.value
+        assert session.get(Node, 1).state == NodeState.AVAILABLE.value
+        assert session.get(Node, 2).state == NodeState.AVAILABLE.value

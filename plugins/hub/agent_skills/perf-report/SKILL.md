@@ -109,9 +109,10 @@ For prose only — never tabulate these; the blocks do that.
 | cards per server | `baseline.launch.cards` |
 | what changed vs baseline | `attempts[].diff_vs_baseline` (spell a knob as `launch.rendered.engine_flags` does) |
 | the person's intent for an attempt | `attempts[].launch.origin.extensions.notes` |
-| per scenario, at the best concurrency within SLO | `*.results.scenarios[].best_level` (`concurrency`, `total_tps_per_machine`, `request_output_tps`, `ttft_ms`, …), change in `attempts[].deltas.scenarios[].best_level` — each change is `{baseline, attempt, pct, better, improved}` |
+| recorded selection | `*.results.scenarios[].metrics.reported_concurrency` for that module, when present |
+| per scenario, at the chart concurrency | `*.results.scenarios[].best_level` (`concurrency`, `total_tps_per_machine`, `request_output_tps`, `ttft_ms`, …), change in `attempts[].deltas.scenarios[].best_level` — each change is `{baseline, attempt, pct, better, improved}` |
 | normalized throughput | `best_level.total_tps_per_machine`, its change in `deltas…best_level.total_tps_per_machine.pct` — the numbers `compare` prints. Never a `*_per_gpu` field |
-| where the SLO stops a sweep | `*.results.scenarios[].levels[]` — `concurrency`, `metrics.meets_slo` and the metric that failed (`ttft_<pct>_ms`, `request_output_tps`); quote latency and per-request speed from here, never a `levels[]` throughput (it is unnormalized) |
+| individual sweep measurements, when available | `*.results.scenarios[].levels[]` — `concurrency`, `metrics.meets_slo` and the metric that failed (`ttft_<pct>_ms`, `request_output_tps`); quote latency and per-request speed from here, never a `levels[]` throughput (it is unnormalized) |
 | GPUs per instance | `*.launch.cards` — for the 1.2 sentence only, never to scale a number |
 | the Agentic dataset (`scenarios[].kind == "replay"`) | `*.results.scenarios[].metrics`, changes in `attempts[].deltas.scenarios[].metrics` |
 | BFCL (`scenarios[].kind == "bfcl"`) | Scenario `metrics`, `summary` and `best_level` for accuracy, measured TPM, passed cases/hour and selected case concurrency. Read actual limits from `results.verdicts` and board ranking from `launch.origin.extensions.bfcl_report_ranking` when supplied. |

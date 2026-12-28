@@ -91,8 +91,15 @@ An entry can also send:
 The server freezes `[1, 3, 5, 6, 8]` using endpoint-inclusive linear sampling and
 round-half-up integer rounding (sampling version 1). A range of 4–18 resolves to
 `[4, 8, 11, 15, 18]`. There must be enough distinct integers; concurrency is 1–128,
-with 2–16 points. Resubmitting inherits the plan; `bfcl_sweep: null` restores fixed
-concurrency. Each model can use a different range without modifying its track.
+with 2–16 points. Each model can use a different range without modifying its track.
+
+On a first submission, omitting `bfcl_sweep` uses the published benchmark's
+concurrency settings. When resubmitting, omitting it inherits the previous
+entry's override. Pass `"bfcl_sweep": null` to remove that override. An empty
+`bfcl_sweep: {}` in the receipt means there is no entry-level override. A
+benchmark with a preset `concurrency_grid` will still scan those points. Only
+a benchmark without a grid will run at its fixed `concurrency`. Check the
+effective parameters and actual measurement points before comparing runs.
 
 One deployment, one platform run and one LLMBench module execution measure every
 point in ascending order. The shared endpoint cache is not reset between points;
@@ -119,10 +126,10 @@ leaderboard and automatic report apply the effective accuracy floor and
 benchmark redlines before choosing the eligible point with the highest
 measured total TPM.
 
-A standalone AutoTune campaign applies any accuracy floor set only in its
-objective after benchmark point selection. If that point misses the campaign
-floor, the run can fail campaign qualification even when another measured
-point meets the floor.
+For a standalone AutoTune job, attach a matching Target to have Core
+evaluate its rules and select a qualifying point. A measurement-only job
+without a Target can finish without a qualification decision. See the
+[BFCL job and track examples](../../../docs/guide/bfcl.md).
 
 The queued entry carries the expected benchmark hash. A changed benchmark or an
 old LLMBench worker silently ignoring the grid fails the entry, rather than

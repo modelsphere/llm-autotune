@@ -6,6 +6,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AUTOTUNE_", env_file=".env", extra="ignore")
 
+    # Image build metadata. A distribution can wrap a different public commit.
+    git_sha: str = ""
+    dist_sha: str = ""
+    image_tag: str = ""
+
     database_url: str = "postgresql+asyncpg://autotune:autotune@127.0.0.1:28432/autotune"
     sync_database_url: str = "postgresql+psycopg2://autotune:autotune@127.0.0.1:28432/autotune"
 
@@ -17,6 +22,7 @@ class Settings(BaseSettings):
     # Whether anyone who can open the UI may create an account on the sign-in
     # page. Off: an admin adds users on the Account page.
     allow_signup: bool = True
+    contestant_signup: bool = False
 
     # Installed plugins to enable, comma-separated entry-point names
     # (app/plugins.py, docs/plugins.md). Installed but unlisted ones stay off.
@@ -48,7 +54,7 @@ class Settings(BaseSettings):
     # LLMBench; set it only for a build of LLMBench that names it otherwise.
     llmbench_replay_module: str = "replay"
     # A build of LLMBench whose modules go by other names maps each onto the
-    # family whose metrics it reports (app/measures/adapters.py), as JSON:
+    # family whose metrics it reports (app/measures/names.py), as JSON:
     # {"my_sweep": "perf_guidellm_sweep"}. Families: perf_guidellm_sweep,
     # perf_guidellm, replay, agentic, opencompass, functional_acceptance,
     # tool_call_success, hallucination, case_truncation.
@@ -71,10 +77,12 @@ class Settings(BaseSettings):
     # Run LLMBench's own endpoint probe before submitting (near-free, and it
     # tests reachability from the benchmark platform's network position).
     llmbench_preflight: bool = True
-    # Ride out a flaky intranet: every LLMBench call retries transient faults
-    # (connect/read timeouts, resets, DNS failures, and 502/504 from a gateway
-    # in front of it) before giving up. Generous by design — a blip should never
-    # fail an otherwise-good run. Backoff is exponential: 2s, 4s, 8s, 16s, capped
+    # Use only with a fully drained, older LLMBench. Never switch protocols
+    # while a run can be retried, including after a supervisor restart.
+    llmbench_legacy_submit: bool = False
+    # Reads and keyed writes retry transient network faults and HTTP 502/504.
+    # An ambiguous legacy POST stops the run for manual reconciliation.
+    # Backoff is exponential: 2s, 4s, 8s, 16s, capped
     # at 20s, so five attempts wait ~30s in total before conceding.
     llmbench_max_attempts: int = 5
     llmbench_retry_backoff_seconds: float = 2.0

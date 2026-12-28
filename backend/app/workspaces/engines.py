@@ -12,7 +12,7 @@ from app.control.engines import references, vocabulary
 from app.control.recipe import Recipe
 from app.control.recipe.campaign import with_image
 from app.control.recipe.legacy import split_image
-from app.db.models import Allocation, ConfigRecord, EngineVocabulary, Job, Machine, Workspace
+from app.db.models import Allocation, ConfigRecord, EngineVocabulary, Job, Node, Pool, Workspace
 from app.hardware import hardware_tags, normalize_gpu_type
 from app.workspaces import core, insights
 
@@ -41,11 +41,17 @@ def hardware(session: Session, ws: Workspace) -> dict:
     card = normalize_gpu_type(core.target_document(session, ws).get("card_type", ""))
     allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
     held = (allocation.held_cards or {}) if allocation else {}
+    if allocation and (allocation.annotations or {}).get("cpu_only"):
+        held = {}
     types = (
         sorted(
             {
                 normalize_gpu_type(t) or "unknown"
-                for t in session.scalars(select(Machine.gpu_type).where(Machine.name.in_(held)))
+                for t in session.scalars(
+                    select(Pool.gpu_type)
+                    .join(Node, Node.pool_id == Pool.id)
+                    .where(Node.name.in_(held))
+                )
             }
         )
         if held
@@ -67,6 +73,9 @@ def hardware(session: Session, ws: Workspace) -> dict:
 def placement_error(session: Session, job: Job, snapshot: dict) -> str:
     ws = session.get(Workspace, job.workspace_id)
     card = normalize_gpu_type(core.target_document(session, ws).get("card_type", ""))
+    allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+    if allocation and (allocation.annotations or {}).get("cpu_only"):
+        return ""
     actual = normalize_gpu_type(snapshot.get("card_type", ""))
     if "ascend" not in hardware_tags(card) | hardware_tags(actual):
         return ""

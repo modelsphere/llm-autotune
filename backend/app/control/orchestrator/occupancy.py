@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 
 from app.control.orchestrator.lifecycle import live_runs_on, teardown_pending_on
 from app.control.orchestrator.node_ports import port_busy_reason
-from app.db.models import Machine
+from app.db.models import Node
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +47,9 @@ class Reservation:
 
 
 def reservations_on(
-    session: Session, machine: Machine, *, exclude_campaign: int | None = None
+    session: Session, node: Node, *, exclude_campaign: int | None = None
 ) -> list[Reservation]:
-    """Every reservation on this machine, from every enabled plugin."""
+    """Every reservation on this node, from every enabled plugin."""
     from app import plugins
 
     out: list[Reservation] = []
@@ -57,7 +57,7 @@ def reservations_on(
         if plugin.reservations is None:
             continue
         try:
-            found = list(plugin.reservations(session, machine))
+            found = list(plugin.reservations(session, node))
         except Exception:
             logger.exception("plugin %s: reading reservations failed", plugin.name)
             continue
@@ -65,37 +65,30 @@ def reservations_on(
     return out
 
 
-def holds(session: Session, machine: Machine, campaign_id: int) -> bool:
-    """Does this campaign hold a reservation on this machine? An admitted
-    campaign is first in line for the machine it was admitted to — the queue's
-    "held for an older waiter" never applies to it there, or a waiter that is
-    itself blocked by the reservation would lock the owner out of it."""
-    return any(r.campaign_id == campaign_id for r in reservations_on(session, machine))
+def holds(session: Session, node: Node, campaign_id: int) -> bool:
+    return any(r.campaign_id == campaign_id for r in reservations_on(session, node))
 
 
 def busy_reason(
     session: Session,
-    machine: Machine,
+    node: Node,
     *,
     cards: int,
     share: bool,
     campaign_id: int | None = None,
 ) -> str | None:
-    """Why a run of `cards` per node cannot go on this machine right now, or
-    None if it can. Only occupancy: whether the machine is usable at all
-    (leased, cleared, the right hardware) is the caller's question."""
     from app.control.orchestrator import allocations
     from app.control.orchestrator.jobs import shares
 
-    if (port := port_busy_reason(session, machine, campaign_id=campaign_id)) is not None:
+    if (port := port_busy_reason(session, node, campaign_id=campaign_id)) is not None:
         return port
     live = [
-        r for r in live_runs_on(session, machine)
+        r for r in live_runs_on(session, node)
         if campaign_id is None or r.campaign_id != campaign_id
     ]
-    dying = teardown_pending_on(session, machine)
-    held = reservations_on(session, machine, exclude_campaign=campaign_id)
-    allocated = allocations.held_on(session, machine)
+    dying = teardown_pending_on(session, node)
+    held = reservations_on(session, node, exclude_campaign=campaign_id)
+    allocated = allocations.held_on(session, node)
     if not share:
         if live or dying:
             return "a run is using it"
@@ -113,10 +106,10 @@ def busy_reason(
     if unshared is not None:
         return f"held for allocation #{unshared.id}"
     if any(not (r.gpu_indices or []) for r in live + dying):
-        return "a run of unknown width holds the whole machine"
+        return "a run of unknown width holds the whole node"
     taken = {i for r in live + dying for i in (r.gpu_indices or [])}
-    taken |= allocations.taken_on(session, machine)
-    free = machine.gpu_count - len(taken) - sum(r.cards for r in held)
+    taken |= allocations.taken_on(session, node)
+    free = node.gpu_count - len(taken) - sum(r.cards for r in held)
     if free < cards:
-        return f"only {max(free, 0)} card(s) free of {machine.gpu_count}, needs {cards}"
+        return f"only {max(free, 0)} card(s) free of {node.gpu_count}, needs {cards}"
     return None

@@ -3,11 +3,12 @@ submit an entry, follow its job, read the board — with nothing else."""
 
 from __future__ import annotations
 
-from app.plugin_api import ConfigRecord, create_job
+import pytest
+from app.plugin_api import Cluster, ConfigRecord, create_job
 from sqlalchemy import select
 
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission
-from tests.test_baseline_tracks_api import IMAGE, _open_track, stack  # noqa: F401
+from tests.test_baseline_tracks_api import IMAGE, _open_track, managed_bfcl, stack  # noqa: F401
 from tests.test_entry_recipes import BASE, _variant
 
 V1 = "/api/v1/hub/tracks"
@@ -28,9 +29,12 @@ async def test_a_track_reads_as_its_target(stack):  # noqa: F811
     assert [t["slug"] for t in listed["items"]] == ["qwen-a100"]
     assert listed["next_cursor"] is None
     track = (await http.get(f"{V1}/qwen-a100")).json()
+    assert track["has_registered_machine"] is True
     target = track["target"]
     assert target["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and target["card_type"] == "A100"
-    assert target["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}
+    assert target["benchmark"] == {
+        "id": "bh-qwen-a100", "benchmark_hash": "abc12345", "benchmark_id": 64,
+    }
     assert target["objective"]["metric"] == "perf_guidellm_sweep.total_tpm_card_norm"
     assert {r["metric"] for r in target["redlines"]} == {"ttft_ms@p50", "request_output_tps"}
     assert target["images"][0]["tag"] == IMAGE
@@ -60,8 +64,12 @@ async def test_an_entry_is_submitted_by_config_and_followed_through_its_job(stac
     async with factory() as session:
         def admit(s):
             sub = s.get(BaselineSubmission, int(entry["id"]))
+            assert sub.benchmark_pin["benchmark_id"] == 64
+            assert sub.benchmark_pin["benchmark_hash"] == "abc12345"
+            assert sub.benchmark_pin["track_revision"]
             job = create_job(s, config=s.get(ConfigRecord, int(config_id)),
-                             benchmark_slug="bh-qwen-a100", machine_names=["gpu-5"],
+                             benchmark_pin=sub.benchmark_pin,
+                             benchmark_slug="bh-qwen-a100", pool_id=1, node_ids=[1],
                              origin_kind="hub_entry", origin_ref=f"entry {sub.id}")
             sub.job_id, sub.status = job.id, "running"
         await session.run_sync(admit)
@@ -71,6 +79,9 @@ async def test_an_entry_is_submitted_by_config_and_followed_through_its_job(stac
     job = (await http.get(f"{V1}/qwen-a100/entries/{entry['id']}/job")).json()
     assert job["id"] == read["job"] and job["config"]["id"] == config_id
     assert job["benchmark"] == "bh-qwen-a100" and job["status"] == "queued"
+    target = (await http.get(f"{V1}/qwen-a100")).json()["target"]
+    assert job["target_revision"] == target["revision"] == 1
+    assert str(job["benchmark_pin"]["target_id"]) == target["id"]
 
     listed = (await http.get(f"{V1}/qwen-a100/entries", params={"status": "measuring"})).json()
     assert [e["id"] for e in listed["items"]] == [entry["id"]]
@@ -117,8 +128,80 @@ async def test_the_board_ranks_as_the_hub_page_does(stack):  # noqa: F811
     assert wrong.status_code == 422
 
 
+async def _k8s(session, kind="llmservice"):
+    cluster = await session.get(Cluster, 1)
+    cluster.driver = "k8s"
+    cluster.workload_kind = kind
+    await session.flush()
+
+
+@pytest.mark.parametrize(
+    "driver,kind,files,accepted",
+    [
+        ("ssh_docker", "", {}, False),
+        ("k8s", "deployment", {"/opt/config.json": "{}"}, False),
+        ("k8s", "deployment", {}, True),
+        ("k8s", "llmservice", {"/opt/config.json": "{}"}, True),
+    ],
+)
+async def test_handoff_checks_pinned_runtime_before_creating_an_entry(
+    stack, driver, kind, files, accepted,  # noqa: F811
+):
+    from app.plugin_api import Node, Pool, recipe_from_fields
+
+    http, factory, _ = stack
+    track = await _open_track(http, pool_id=1, pinned_node_ids=[1])
+    async with factory() as session:
+        if driver == "k8s":
+            await _k8s(session, kind)
+        # A compatible cluster outside this Track cannot make the transfer runnable.
+        session.add(Cluster(id=2, name="other", driver="k8s", workload_kind="llmservice"))
+        await session.flush()
+        session.add(Pool(id=2, name="other", cluster_id=2, gpu_type="A100"))
+        await session.flush()
+        session.add(Node(id=2, name="other", pool_id=2, gpu_count=8, state="available"))
+        # No live capacity is required. The Track's own node is still away.
+        assert (await session.get(Node, 1)).state == "away"
+        recipe = recipe_from_fields(
+            engine="sglang", image=IMAGE, served_model_name="Qwen3.8-27B", engine_args={"tp": 2},
+        )
+        config = ConfigRecord(config_hash="sha256:handoff", recipe=recipe.model_dump(), files=files)
+        session.add(config)
+        await session.flush()
+
+        def measured(sync):
+            job = create_job(sync, config=config, benchmark_pin={"benchmark_hash": "abc12345"},
+                             benchmark_slug="bh-qwen-a100", pool_id=1, node_ids=[1],
+                             origin_kind="workspace", origin_ref="test")
+            job.status = "done"
+            return str(job.id)
+
+        job_id = await session.run_sync(measured)
+        await session.commit()
+    body = {"config": str(config.id), "evidence": {"job": job_id}, "to": {"track": track["slug"]}}
+    headers = {"Idempotency-Key": "transfer"}
+    response = await http.post("/api/v1/handoffs", json=body, headers=headers)
+    assert response.status_code == 202, response.text
+    result = response.json()
+    assert result["status"] == ("done" if accepted else "failed"), result
+    if not accepted:
+        assert not result.get("outcome")
+        message = result["problems"][0]["message"]
+        assert "LLMService" in message and "administrator" in message
+        assert ("Deployment" in message) is (not files)
+    repeated = await http.post("/api/v1/handoffs", json=body, headers=headers)
+    assert repeated.json()["id"] == result["id"]
+    async with factory() as session:
+        entries = (await session.scalars(select(BaselineSubmission))).all()
+        assert len(entries) == int(accepted)
+        if accepted:
+            assert entries[0].status == "queued"
+            assert entries[0].files == files
+            assert entries[0].benchmark_pin["track_revision"] == track["current_revision_id"]
+
+
 async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
-    from app.plugin_api import ConfigRecord, Principal, User
+    from app.plugin_api import ConfigRecord, Principal, User, Workspace
 
     from autotune_hub.api.v1_hub import handoff_to_track, track_target
 
@@ -126,8 +209,12 @@ async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
     await _open_track(http)
     config_id = await _known_config(http)
     async with factory() as session:
+        await _k8s(session)
         doc = await session.run_sync(lambda s: track_target(s, "qwen-a100"))
-        assert doc["benchmark"] == {"id": "bh-qwen-a100", "benchmark_hash": "abc12345"}
+        assert doc["benchmark"] == {
+            "id": "bh-qwen-a100", "benchmark_hash": "abc12345", "benchmark_id": 64,
+        }
+        assert doc["track_revision"]
         assert doc["model"]["hf_id"] == "Qwen/Qwen3.8-27B" and doc["card_type"] == "A100"
         assert doc["model_path"] == "/mnt/disk0/models/Qwen3.8-27B-FP8"
         assert await session.run_sync(lambda s: track_target(s, "nope")) is None
@@ -140,6 +227,18 @@ async def test_a_track_is_a_target_and_takes_a_hand_off(stack):  # noqa: F811
         sub = await session.get(BaselineSubmission, int(out["entry"]))
         assert sub.config_id == config.id and sub.source["kind"] == "handoff"
         assert sub.source["job"] == "5" and sub.status == "queued"
+        ws = Workspace(owner_id=1, track_revision_id="previous", target_revision=3,
+                       search={"start": 54}, agent={"kind": "agent", "version": "2"})
+        session.add(ws)
+        await session.flush()
+        evidence = {"workspace": {"id": str(ws.id), "result": "52"}}
+        posted = await handoff_to_track(session, principal, config, evidence, {"slug": "qwen-a100"})
+        received = await session.get(BaselineSubmission, int(posted["entry"]))
+        assert received.source["workspace"] == {
+            **evidence["workspace"], "track_revision": "previous",
+            "target_id": None, "target_revision": 3, "start_config_id": 54,
+        }
+        assert received.benchmark_pin["track_revision"] == doc["track_revision"] != "previous"
         try:
             await handoff_to_track(session, principal, config, {}, {"slug": "nope"})
         except ValueError as exc:
@@ -200,6 +299,82 @@ async def test_a_new_version_comes_from_an_entry(stack):  # noqa: F811
     assert bad.status_code == 422 and bad.json()["error"]["problems"][0]["path"] == "/from"
 
 
+async def test_v1_freezes_and_replays_bfcl_sweeps(stack, managed_bfcl):  # noqa: F811
+    http, factory, user = stack
+    await _open_track(http, template="bfcl-v4-tool-use-v1", ranking_metric="bfcl_v4.total_tpm")
+    config = await _known_config(http)
+    path = f"{V1}/qwen-a100/entries"
+    grid = {"mode": "linear", "min": 1, "max": 8, "points": 5}
+
+    async def submit(body, expected, key):
+        headers = {**user, "Idempotency-Key": key}
+        made = await http.post(path, json=body, headers=headers)
+        assert made.status_code == 202, made.text
+        item = made.json()
+        ident = item["id"]
+        sweep = item["bfcl_sweep"]
+        assert sweep.get("resolved_concurrencies") == expected
+        if expected is None:
+            assert sweep == {}
+        read = await http.get(f"{path}/{ident}", headers=user)
+        assert read.json()["bfcl_sweep"] == sweep
+        again = await http.post(path, json=body, headers=headers)
+        assert again.json()["id"] == ident and again.json()["bfcl_sweep"] == sweep
+        async with factory() as session:
+            sub = await session.get(BaselineSubmission, int(ident))
+            assert sub.benchmark_pin.get("bfcl_concurrency_grid") == expected
+            assert sub.benchmark_pin["evaluation"]["objective"]["metric"] == "bfcl_v4.total_tpm"
+        return ident
+
+    levels = [1, 3, 5, 6, 8]
+    original = await submit({"config": config, "bfcl_sweep": grid}, levels, "new")
+    conflict = await http.post(
+        path, json={"config": config, "bfcl_sweep": None},
+        headers={**user, "Idempotency-Key": "new"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["problems"][0]["path"] == "/bfcl_sweep"
+    evolve = {"from": {"entry": original}}
+    await submit(evolve, levels, "inherit")
+    changed = {"bfcl_sweep": {**grid, "max": 12}}
+    await submit({**evolve, **changed, "config": config}, [1, 4, 7, 9, 12], "change")
+    await submit({**evolve, "bfcl_sweep": None}, None, "clear")
+    await submit({"config": config, "bfcl_sweep": None}, None, "fixed")
+    assert (await http.post("/api/baseline-hub/tracks/qwen-a100/retire")).is_success
+    assert await submit({"config": config, "bfcl_sweep": grid}, levels, "new") == original
+
+
+async def test_v1_rejects_invalid_or_unsupported_sweep_inputs_before_queueing(stack):  # noqa: F811
+    http, factory, user = stack
+    await _open_track(http, template="sweep-bfcl-v1")
+    config = await _known_config(http)
+    path = f"{V1}/qwen-a100/entries"
+    grid = {"min": 1, "max": 8, "points": 5}
+    async with factory() as session:
+        original = await session.scalar(select(BaselineSubmission.id))
+    for fields, problem in [
+        ({"bfcl_sweep": {**grid, "points": True}}, "/bfcl_sweep/points"),
+        ({"bfcl_sweep": {**grid, "max": 2}}, "/bfcl_sweep"),
+        ({"bfcl_sweep": {**grid, "step": 1}}, "/bfcl_sweep/step"),
+        ({"bfcl_concurrency_grid": [1, 8]}, "/bfcl_concurrency_grid"),
+        ({"concurrency_grid": [1, 8]}, "/concurrency_grid"),
+        ({"extra_params": {"bfcl_concurrency_grid": [1, 8]}}, "/extra_params"),
+    ]:
+        for ref in ({"config": config}, {"from": {"entry": original}}):
+            for endpoint in (path, path + "/check"):
+                response = await http.post(endpoint, json={**ref, **fields}, headers=user)
+                assert response.status_code == 422, response.text
+                assert response.json()["error"]["problems"][0]["path"] == problem
+                if "bfcl_sweep" not in fields:
+                    assert "bfcl_sweep" in response.json()["error"]["message"]
+    for endpoint in (path, path + "/check"):
+        invalid = await http.post(endpoint, json={"config": config, "bfcl_sweep": grid},
+                                  headers=user)
+        assert invalid.status_code == 422 and "standalone BFCL" in invalid.text
+    async with factory() as session:
+        assert (await session.scalars(select(BaselineSubmission.id))).all() == [original]
+
+
 async def test_an_entry_is_checked_without_submitting(stack, monkeypatch):  # noqa: F811
     from app.plugin_api import preflight as pf
 
@@ -217,11 +392,20 @@ async def test_an_entry_is_checked_without_submitting(stack, monkeypatch):  # no
         "key": "benchmark", "label": "Benchmark", "status": "pass", "detail": "ok",
         "hint": "", "group": ""})
     monkeypatch.setattr(tracks_api, "get_driver", lambda *a, **k: Node())
-    http, _, _ = stack
+    http, factory, _ = stack
     await _open_track(http)
     config_id = await _known_config(http)
-    for body in ({"config": config_id}, {}):
-        checked = await http.post(f"{V1}/qwen-a100/entries/check", json=body)
+    check = f"{V1}/qwen-a100/entries/check"
+    # A previous entry can carry a scan from before a change of benchmark.
+    async with factory() as session:
+        entry = await session.scalar(select(BaselineSubmission))
+        entry.bfcl_sweep = {"mode": "linear", "min": 1, "max": 8, "points": 5}
+        previous = {"from": {"entry": entry.id}}
+        await session.commit()
+    refused = await http.post(check, json=previous)
+    assert refused.status_code == 422 and "standalone BFCL" in refused.text
+    for body in ({"config": config_id}, {}, None, {**previous, "bfcl_sweep": None}):
+        checked = await http.post(check, json=body)
         assert checked.status_code == 200, checked.text
         out = checked.json()
         assert out["event"] == "done" and out["steps"][0]["key"] == "entry"
@@ -297,7 +481,7 @@ async def test_narrow_hub_metadata_and_v1_admin_routes(stack):  # noqa: F811
     v1_machines = (await http.get("/api/v1/hub/machines")).json()["items"]
     legacy_machines = (await http.get("/api/baseline-hub/pinnable-machines")).json()
     assert v1_machines == legacy_machines and v1_machines
-    assert set(v1_machines[0]) == {"id", "name", "gpu_type"}
+    assert set(v1_machines[0]) == {"id", "name", "gpu_type", "pool_id"}
 
     # Canonical card types via Hub plugin API.
     cards = (await http.get("/api/v1/hub/card-types", headers=as_user)).json()["card_types"]
@@ -352,9 +536,40 @@ async def test_track_target_document_matches_core_target_contract(stack):  # noq
     http, factory, _ = stack
     await _open_track(http)
     async with factory() as session:
+        await _k8s(session)
         doc = await session.run_sync(lambda s: track_target(s, "qwen-a100"))
     assert set(doc) == set(TARGET_DOCUMENT_KEYS)
     r = await http.get("/api/v1/hub/tracks/qwen-a100")
     assert r.status_code == 200
     assert r.json()["allow_custom_image"] is False
     assert "allow_custom_image" not in r.json()["target"]
+
+
+async def test_handoff_tracks_the_receiver_and_rolls_back_with_approval(
+    stack, monkeypatch,  # noqa: F811
+):
+    from app.plugin_api import Principal, User
+
+    from autotune_hub.api.v1_hub import handoff_to_track
+    from autotune_hub.models import TrackAddress
+
+    http, factory, _ = stack
+    track = await _open_track(http)
+    cid = await _known_config(http)
+    monkeypatch.setenv("AUTOTUNE_HUB_PUBLIC_URL", "https://hub.test/site/")
+    async with factory() as session:
+        await _k8s(session)
+        session.add(TrackAddress(slug="old-address", track_id=track["id"]))
+        await session.flush()
+        principal = Principal(user=await session.get(User, 1), actor="admin")
+        config = await session.get(ConfigRecord, int(cid))
+        dest = {"slug": "old-address", "track_id": track["id"]}
+        with pytest.raises(ValueError, match="destination"):
+            await handoff_to_track(session, principal, config, {}, {**dest, "track_id": -1})
+        receipt = await handoff_to_track(session, principal, config, {}, dest)
+        assert receipt["track"] == "qwen-a100" and receipt["track_id"] == track["id"]
+        assert receipt["track_revision"] == track["current_revision_id"]
+        assert receipt["entry_url"] == f"https://hub.test/site/baseline-hub/{receipt['entry']}"
+        await session.rollback()
+    async with factory() as session:
+        assert await session.get(BaselineSubmission, int(receipt["entry"])) is None

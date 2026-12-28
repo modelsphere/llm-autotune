@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { createRouter, createWebHistory, type RouteLocationNormalized } from 'vue-router'
 import { pluginRoutes } from '../plugins'
 import { useAuthStore } from '../stores/auth'
+import { guardSession } from './session'
 
 export const AGENT_REPORTS = import.meta.env.VITE_AGENT_REPORTS === '1'
 
@@ -11,7 +12,6 @@ export const router = createRouter({
     { path: '/login', component: () => import('../views/LoginView.vue') },
     { path: '/', redirect: '/runs' },
     { path: '/datasets', component: () => import('../views/DatasetsView.vue') },
-    { path: '/baselines', component: () => import('../views/BaselinesView.vue') },
     { path: '/workspaces', component: () => import('../views/WorkspacesView.vue') },
     { path: '/workspaces/new', component: () => import('../views/WorkspaceCreateView.vue') },
     { path: '/workspaces/:id(\\d+)', component: () => import('../views/WorkspaceDetailView.vue') },
@@ -34,6 +34,7 @@ export const router = createRouter({
     { path: '/api-keys', component: () => import('../views/ApiKeysView.vue') },
     // Admins only (its API refuses anyone else); reached from the user menu.
     { path: '/settings', component: () => import('../views/SettingsView.vue') },
+    { path: '/about', component: () => import('../views/AboutView.vue') },
     // Agent-written reports: off unless built with VITE_AGENT_REPORTS=1, as the
     // backend's agent API is off unless enabled.
     ...(AGENT_REPORTS
@@ -49,18 +50,6 @@ export const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
-  const auth = useAuthStore()
-  // Keep the page they were after: links into the app arrive from outside
-  // (a benchmark submission pointing back at its run), and dropping the path
-  // at the login door strands them on the runs list.
-  if (to.path !== '/login' && !auth.isAuthenticated) {
-    return { path: '/login', query: { redirect: to.fullPath } }
-  }
-  if (to.path === '/login' && auth.isAuthenticated) return '/runs'
-
-})
-
 // -- feedback while a page is on its way -------------------------------------
 // Every page is a lazily loaded chunk. On a slow network a click on the nav
 // used to look like it did nothing until that chunk arrived; this flag drives
@@ -72,6 +61,7 @@ router.beforeEach(() => {
   window.clearTimeout(navTimer)
   navTimer = window.setTimeout(() => (navigating.value = true), 120)
 })
+router.beforeEach(to => guardSession(router, to, useAuthStore()))
 function navDone() {
   window.clearTimeout(navTimer)
   navigating.value = false

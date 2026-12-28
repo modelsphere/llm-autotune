@@ -7,7 +7,8 @@ import { ElMessage } from 'element-plus'
  *  actually use it, the modern API is simply `undefined`. The old
  *  `execCommand('copy')` path still works there.
  */
-export async function copyText(text: string, what = 'Copied'): Promise<boolean> {
+export async function copyText(text: string, what = 'Copied',
+  failure = 'Copy failed — select the text manually'): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
@@ -24,16 +25,19 @@ export async function copyText(text: string, what = 'Copied'): Promise<boolean> 
     scratch.style.position = 'fixed'
     scratch.style.opacity = '0'
     document.body.appendChild(scratch)
-    scratch.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(scratch)
-    if (ok) {
-      ElMessage.success(what)
-      return true
+    try {
+      scratch.select()
+      if (document.execCommand('copy')) {
+        ElMessage.success(what)
+        return true
+      }
+    } finally {
+      scratch.value = ''
+      scratch.remove()
     }
   } catch {
     /* reported below */
   }
-  ElMessage.error('Copy failed — select the text manually')
+  ElMessage.error(failure)
   return false
 }

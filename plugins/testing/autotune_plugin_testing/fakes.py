@@ -44,6 +44,11 @@ class NullDriver(DeploymentDriver):
         # has something to read (a real `docker logs` on a crashed container).
         self.workload_logs: dict[str, str] = {}
 
+    def probe_capacity(self, machine):
+        return {"supported": True, "node_count": 1, "gpu_count": machine.gpu_count,
+                "gpu_free": machine.gpu_count, "node_gpu_max": machine.gpu_count,
+                "gpu_type": machine.gpu_type}
+
     def launch(self, spec):
         self._gone.discard(spec.container_name)  # a relaunch resurrects it
         self.launched.append(spec.container_name)

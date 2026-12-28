@@ -116,7 +116,8 @@ CONFIG_FAILURES = frozenset(
 #                      the config, but observed often enough for unrelated
 #                      reasons (a wedged tokenizer worker) that condemning the
 #                      parameters would be guessing.
-#   bench_preflight    the benchmark platform could not reach the endpoint.
+#   bench_preflight    the benchmark platform rejected the request or endpoint.
+#   submission_unknown LLMBench may have accepted it. Check before retrying.
 #   terminated         a clean SIGTERM: a stop, a window cutoff, a redeploy.
 #   released           we took the run back (pause); see RELEASED above.
 #   unknown            by definition unclassified.

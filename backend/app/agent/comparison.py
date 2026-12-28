@@ -13,6 +13,8 @@ import hashlib
 import json
 from typing import Any
 
+from pydantic import ValidationError
+
 from app import metrics_catalog, plugins
 from app.agent.loader import RunBundle
 from app.agent.parts import (
@@ -404,6 +406,9 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
                 known = (is_bfcl and field in _BFCL_PROTOCOL_FIELDS) or (
                     bv is not None and av is not None
                 )
+                # JSON stores the same numeric threshold as e.g. 0 or 0.0.
+                if type(bv) in (int, float) and type(av) in (int, float) and bv == av:
+                    continue
                 if known and str(bv) != str(av):
                     reasons.append(NotComparableReason(
                         code="module_params_differ", run_id=rid, module=key, field=field,
@@ -736,3 +741,19 @@ def comparison_digest(doc: ComparisonDocument) -> str:
     _strip_volatile_fields(snapshot)
     payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def matches_snapshot(frozen: dict, digest: str | None) -> bool:
+    """Recompute after JSONB storage. Do not trust a copied snapshot_digest."""
+    if not digest:
+        return False
+    try:
+        doc = ComparisonDocument.model_validate(frozen)
+    except ValidationError:
+        return False
+    for run in [doc.baseline, *doc.attempts]:
+        evidence = run.launch.origin.extensions.get("track_evaluation")
+        if isinstance(evidence, dict) and evidence.get("stale_benchmark"):
+            # Even a fresh diagnostic report over retired measurements is historical.
+            return False
+    return comparison_digest(doc) == digest

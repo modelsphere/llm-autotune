@@ -6,7 +6,7 @@
  *  every few seconds, and the log stays pinned to its end unless the reader
  *  scrolled up to read something. The runs list, the Hub's entry page and the
  *  embeddable runs table all open runs here. */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   downloadText,
@@ -15,6 +15,7 @@ import {
   type RunLaunch,
 } from '../api/client'
 import { useI18n } from '../i18n'
+import { apiErrorText } from '../utils/apiError'
 import { usePoll } from '../utils/poll'
 import { failureLabel, isLive, runLabel, runStatus } from '../utils/status'
 import { duration, exactTime, relativeTime } from '../utils/time'
@@ -34,6 +35,7 @@ const run = ref<RunDetail | null>(null)
 const launch = ref<RunLaunch | null>(null)
 const log = ref('')
 const logBusy = ref(false)
+const logError = ref('')
 const loadError = ref('')
 const launchTab = ref('applied')
 const logBox = ref<HTMLElement | null>(null)
@@ -41,6 +43,8 @@ const logBox = ref<HTMLElement | null>(null)
 /** Bumped per load: on a slow network the answer for a run opened earlier
  *  must not replace the one opened since. */
 let seq = 0
+let logSeq = 0
+let refreshing = false
 
 async function load() {
   const id = props.runId
@@ -49,9 +53,13 @@ async function load() {
   run.value = null
   launch.value = null
   log.value = ''
+  logSeq++
+  logBusy.value = false
+  logError.value = ''
   loadError.value = ''
   try {
     const detail = (await api.get(`/runs/${id}`)).data as RunDetail
+    if (mine !== seq) return
     // A benchmark of a policy's launch owns no engine: its launch is the
     // engine run it measured. No launch record is not an error.
     const launchOf = detail.launch_run_id ?? detail.id
@@ -62,8 +70,8 @@ async function load() {
     launch.value = how
     launchTab.value = tabs.value[0]?.name ?? 'applied'
     await reloadLog(true)
-  } catch {
-    if (mine === seq) loadError.value = t('runs.loadFailed')
+  } catch (error) {
+    if (mine === seq) loadError.value = apiErrorText(error, t('runs.loadFailed'))
   }
 }
 
@@ -76,20 +84,22 @@ function atEnd(): boolean {
 async function reloadLog(jump = false) {
   const r = run.value
   if (!r) return
+  const mine = ++logSeq
   const follow = jump || atEnd()
   logBusy.value = true
   try {
     const text = await fetchRunLog(r.id)
-    if (run.value?.id !== r.id) return
+    if (mine !== logSeq) return
     log.value = text
+    logError.value = ''
     if (follow) {
       await nextTick()
-      if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+      if (mine === logSeq && logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
     }
-  } catch {
-    // Keep what is shown; the next refresh tries again.
+  } catch (error) {
+    if (mine === logSeq) logError.value = apiErrorText(error, t('runs.logFailed'))
   } finally {
-    logBusy.value = false
+    if (mine === logSeq) logBusy.value = false
   }
 }
 
@@ -97,18 +107,33 @@ async function reloadLog(jump = false) {
  *  The tick that sees it finish fetches the final log too. */
 async function follow() {
   const r = run.value
-  if (!open.value || !r || !isLive(r.status)) return
-  const fresh = (await api.get(`/runs/${r.id}`)).data as RunDetail
-  if (run.value?.id !== r.id) return
-  run.value = fresh
-  await reloadLog()
+  if (!open.value || !r || !isLive(r.status) || refreshing) return
+  const mine = seq
+  refreshing = true
+  try {
+    const fresh = (await api.get(`/runs/${r.id}`)).data as RunDetail
+    if (mine !== seq) return
+    run.value = fresh
+    loadError.value = ''
+    await reloadLog()
+  } catch (error) {
+    if (mine === seq) loadError.value = apiErrorText(error, t('runs.loadFailed'))
+  } finally {
+    if (mine === seq) refreshing = false
+  }
 }
 const poll = usePoll(follow, 5_000)
-poll.start()
-
-watch(() => [open.value, props.runId] as const, ([isOpen, id], before) => {
+function close() {
+  poll.stop()
+  seq++
+  logSeq++
+  refreshing = false
+}
+onBeforeUnmount(close)
+watch([open, () => props.runId], ([isOpen, id]) => {
+  close()
   if (!isOpen || id == null) return
-  if (before && before[0] && before[1] === id && run.value) return
+  poll.start()
   void load()
 }, { immediate: true })
 
@@ -120,6 +145,8 @@ function downloadLog() {
 // -- how it was launched, each view copyable as-is ----------------------------
 const serveCommand = computed(() =>
   launch.value?.rendered.serve_command || run.value?.serve_command || '')
+const fullConfig = computed(() =>
+  !!run.value?.job_id && !Object.keys(launch.value?.config.engine_args ?? {}).length)
 const engineArgsJson = computed(() => {
   const args = launch.value?.config.engine_args
   return JSON.stringify(args && Object.keys(args).length ? args : run.value?.config ?? {}, null, 2)
@@ -146,7 +173,7 @@ const weights = computed(() => launch.value?.config.model_path || run.value?.mod
 const tabs = computed(() => [
   ...(serveCommand.value ? [{ name: 'serve', label: t('runs.serveTab') }] : []),
   { name: 'applied', label: t('runs.appliedTab') },
-  { name: 'args', label: t('runs.engineArgsTab') },
+  { name: 'args', label: t(fullConfig.value ? 'runs.config' : 'runs.engineArgsTab') },
   ...(launchYaml.value ? [{ name: 'yaml', label: t('runs.launchConfigTab') }] : []),
 ])
 
@@ -164,34 +191,39 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
 <template>
   <el-drawer v-model="open" :title="`${t('runs.run')} ${runId ?? ''}`" size="50%"
     :with-header="true" class="run-drawer">
-    <p v-if="loadError" class="muted">{{ loadError }}</p>
-    <div v-else-if="!run" v-loading="true" class="loading" />
-    <template v-else>
+    <el-alert v-if="loadError" :title="loadError" type="error" :closable="false">
+      <el-button size="small" @click="run ? follow() : load()">{{ t('common.retry') }}</el-button>
+    </el-alert>
+    <div v-if="!run && !loadError" v-loading="true" class="loading" />
+    <template v-if="run">
       <div class="facts">
         <div><span class="muted">{{ t('runs.status') }}</span>
-          <el-tag :type="runStatus(run.status).type" size="small">{{ runLabel(run.status) }}</el-tag>
+          <el-tag :type="runStatus(run.status).type" size="small">{{ run.status === 'health_check' ? t('workspaces.jobStatus.gating') : runLabel(run.status) }}</el-tag>
           <span v-if="run.failure_class" class="mono muted"> · {{ failureLabel(run.failure_class) }}</span>
         </div>
         <div v-if="run.job_id"><span class="muted">{{ t('runs.of') }}</span>
-          {{ t('runs.job', { id: run.job_id }) }}</div>
+          <router-link :to="{ path: '/runs', query: { job: run.job_id } }">
+            {{ t('runs.job', { id: run.job_id }) }}
+          </router-link></div>
         <div v-else-if="run.campaign_id"><span class="muted">{{ t('runs.of') }}</span>
           {{ run.campaign_name || t('runs.campaignN', { id: run.campaign_id }) }}</div>
         <div v-if="run.endpoint_url"><span class="muted">{{ t('runs.endpoint') }}</span>
           <span class="mono">{{ run.endpoint_url }}</span></div>
         <div v-if="run.container_name"><span class="muted">{{ t('runs.container') }}</span>
           <span class="mono">{{ run.container_name }}</span></div>
-        <div v-if="run.node"><span class="muted">{{ t('runs.node') }}</span>
-          <span class="mono">{{ run.node }}</span>
-          <span class="muted"> · {{ t('runs.cards', { n: run.gpu_indices?.length ?? 0 }) }}</span></div>
-        <div v-else-if="run.gpu_indices?.length"><span class="muted">{{ t('runs.gpus') }}</span>
+        <div v-if="run.node || run.node_id"><span class="muted">{{ t('runs.node') }}</span>
+          <span class="mono">{{ run.node || '#' + run.node_id }}</span>
+          <span v-if="run.gpu_indices?.length" class="muted"> · {{ t('runs.cards', { n: run.gpu_indices.length }) }}</span></div>
+        <div v-if="!run.node && run.gpu_indices?.length"><span class="muted">{{ t('runs.gpus') }}</span>
           <span class="mono">{{ run.gpu_indices.join(',') }}</span></div>
         <div><span class="muted">{{ t('runs.started') }}</span>
           <span :title="exactTime(run.started_at)">{{ relativeTime(run.started_at) }}</span>
           <span class="muted"> · {{ t('runs.took') }} </span>
-          {{ duration(run.started_at, run.finished_at) }}
+          {{ duration(run.started_at, run.finished_at ?? (isLive(run.status) ? new Date().toISOString() : null)) }}
         </div>
         <div v-if="run.llmbench_submission_id"><span class="muted">LLMBench</span>
           <span class="mono">#{{ run.llmbench_submission_id }}</span></div>
+        <div v-if="run.status === 'health_check'" class="wide muted">{{ t('runs.gateHint') }}</div>
         <div v-if="run.waiting_since && isLive(run.status)" class="wide waiting">
           <div>
             <el-tag size="small" type="warning" effect="plain">{{ waitingLabel }}</el-tag>
@@ -220,8 +252,9 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
             {{ t('common.download') }}</el-button>
         </span>
       </div>
-      <p v-if="isLive(run.status)" class="muted tiny">{{ t('runs.logWhileLive') }}</p>
-      <pre ref="logBox" class="mono block log">{{ log || t('runs.logEmpty') }}</pre>
+      <el-alert v-if="logError" :title="logError" type="warning" :closable="false" />
+      <p v-else-if="isLive(run.status) && !loadError" class="muted tiny">{{ t('runs.logWhileLive') }}</p>
+      <pre v-if="log || !logError" ref="logBox" class="mono block log">{{ log || (logBusy ? t('common.loading') : t('runs.logEmpty')) }}</pre>
 
       <h3>{{ t('runs.launchConfig') }}</h3>
       <el-tabs v-model="launchTab" type="border-card" class="launch-tabs">
@@ -247,7 +280,7 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
           <template v-else-if="tab.name === 'args'">
             <div class="tab-head">
               <span class="muted tiny">{{ t('runs.engineArgsNote') }}</span>
-              <CopyButton :value="engineArgsJson" :label="t('runs.engineArgsCopied')" />
+              <CopyButton :value="engineArgsJson" :label="t(fullConfig ? 'runs.launchConfigCopied' : 'runs.engineArgsCopied')" />
             </div>
             <pre class="mono block">{{ engineArgsJson }}</pre>
           </template>
@@ -262,6 +295,7 @@ function metricCount(metrics: Record<string, unknown> | undefined): number {
       </el-tabs>
 
       <h3>{{ t('runs.results') }}</h3>
+      <p v-if="run.job_id && run.results.length" class="muted tiny">{{ t('runs.jobResultNote') }}</p>
       <el-table v-if="run.results.length" :data="run.results" size="small">
         <el-table-column prop="source" :label="t('runs.source')" width="110" />
         <el-table-column :label="t('runs.passed')" width="90">

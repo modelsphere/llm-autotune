@@ -81,12 +81,13 @@ def available(doc: ComparisonDocument) -> list[ReportBlock]:
                                description=description, markdown=_snippet(kind, params)))
 
     add("chart", {"type": "summary"},
-        "Bars: normalized throughput (8 GPUs) at the best concurrency within SLO, per scenario, "
-        "baseline next to each attempt, change on the bar.")
+        "Normalized total throughput (8 GPUs) at the chart concurrency for each workload, "
+        "or the BFCL chart for a BFCL-only comparison.")
     for s in doc.baseline.results.scenarios:
         if s.kind == "bfcl":
             add("chart", {"type": "bfcl", "scenario": s.key},
-                "BFCL: case accuracy and passed cases/hour, baseline next to each attempt.")
+                "Case accuracy with total TPM by concurrency for grids or passed cases/hour "
+                "for fixed concurrency.")
             add("table", {"type": "bfcl"},
                 "BFCL accuracy, passed cases/hour, TTFT, telemetry coverage and case concurrency.")
         elif s.kind == "replay":
@@ -96,14 +97,14 @@ def available(doc: ComparisonDocument) -> list[ReportBlock]:
         else:
             add("chart", {"type": "sweep", "scenario": s.key},
                 f"Sweep {s.label}: two figures — total and output throughput against "
-                "concurrency (best concurrency within SLO marked), then TTFT (with the SLO "
+                "concurrency (chart point marked), then TTFT (with the SLO "
                 "line) and TPOT at a percentile the reader can switch.")
     add("table", {"type": "setup"}, "Model, precision, hardware, image, SLO.")
     add("table", {"type": "slo"},
-        "What the SLO constrains and what is maximized within it, each metric defined.")
+        "SLO limits and the chart's throughput normalization.")
     add("table", {"type": "summary"},
-        "One row per scenario and config: the best concurrency within SLO and the normalized "
-        "throughput measured there, with the change.")
+        "Chart concurrency, normalized total throughput and its change, with selected "
+        "concurrency when recorded. BFCL shows the measured cases and scan status.")
     add("table", {"type": "quality"},
         "Quality scores held to a floor: both values, the absolute and the relative change.")
     for a in doc.attempts:

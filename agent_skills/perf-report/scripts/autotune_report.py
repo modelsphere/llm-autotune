@@ -146,20 +146,26 @@ def cmd_compare(args: argparse.Namespace) -> None:
     for a in doc["attempts"]:
         print(f"attempt {a['position']}: {a['label']} (run {a['run_id']}) "
               f"status={a['results']['status']}")
-    # The numbers a report leads with: normalized throughput (8 GPUs) at each
-    # config's best concurrency within SLO, and its change.
-    print("\nnormalized throughput (8 GPUs) at the best concurrency within SLO:")
+    print("\nChart values (8-GPU normalized tok/s for serving, measured total TPM for BFCL)")
     runs = [doc["baseline"], *doc["attempts"]]
     for s0 in doc["baseline"]["results"]["scenarios"]:
+        bfcl = s0["kind"] == "bfcl"
+        section = "metrics" if bfcl else "best_level"
+        metric = "total_tpm" if bfcl else "total_tps_per_machine"
         parts = []
         for r in runs:
-            s = next((x for x in r["results"]["scenarios"] if x["key"] == s0["key"]), None)
-            best = (s or {}).get("best_level") or {}
-            v = best.get("total_tps_per_machine")
-            text = f"{v:,.0f} tok/s @ c{best.get('concurrency'):g}" if v is not None else "—"
-            if r is not doc["baseline"]:
+            s = next((x for x in r["results"]["scenarios"] if x["key"] == s0["key"]), {})
+            best = s.get("best_level") or {}
+            v = (s.get(section) or {}).get(metric)
+            c = best.get("case_concurrency" if bfcl else "concurrency")
+            text = "—"
+            if v is not None:
+                text = f"{v:,.0f} {'TPM' if bfcl else 'tok/s'}"
+                if c is not None:
+                    text += f" @ case concurrency {c:g}" if bfcl else f" @ c{c:g}"
+            if doc["comparable"] and v is not None and r is not doc["baseline"]:
                 d = next((x for x in r["deltas"]["scenarios"] if x["key"] == s0["key"]), {})
-                pct = ((d.get("best_level") or {}).get("total_tps_per_machine") or {}).get("pct")
+                pct = ((d.get(section) or {}).get(metric) or {}).get("pct")
                 text += f" ({pct:+.2f}%)" if pct is not None else ""
             parts.append(text)
         print(f"  {s0['key']} ({s0['label']}): " + "  →  ".join(parts))

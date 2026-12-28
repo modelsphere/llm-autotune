@@ -45,23 +45,33 @@ def _by_id(session: Session, ref: Any, path: str) -> ConfigRecord:
     return row
 
 
+def _stored(row: ConfigRecord, path: str) -> tuple[Recipe, dict[str, str], ConfigRecord]:
+    try:
+        return Recipe.model_validate(row.recipe or {}), dict(row.files or {}), row
+    except (TypeError, ValueError) as exc:
+        # Keep the historical record readable. Its contents may include
+        # deployment parameters that do not belong in an error response.
+        raise RefRefused(422, "invalid", "saved config is incompatible with this recipe schema",
+                         path) from exc
+
+
 def build(session: Session, ref: Any, *, path: str = "/config") -> tuple[Recipe, dict[str, str],
                                                                        ConfigRecord | None]:
     """The recipe and files a reference names, without storing anything, and
     the record when it names one that exists."""
     if not isinstance(ref, dict):
         row = _by_id(session, ref, path)
-        return Recipe.model_validate(row.recipe or {}), dict(row.files or {}), row
+        return _stored(row, path)
     if "id" in ref:
         row = _by_id(session, ref["id"], f"{path}/id")
-        return Recipe.model_validate(row.recipe or {}), dict(row.files or {}), row
+        return _stored(row, path)
     if "config_hash" in ref:
         row = session.scalars(select(ConfigRecord).where(
             ConfigRecord.config_hash == str(ref["config_hash"]))).first()
         if row is None:
             raise RefRefused(404, "not_found", f"no config with hash {ref['config_hash']}",
                              f"{path}/config_hash")
-        return Recipe.model_validate(row.recipe or {}), dict(row.files or {}), row
+        return _stored(row, path)
     if "document" in ref:
         doc = ref["document"]
         if not isinstance(doc, dict):
@@ -92,7 +102,7 @@ def build(session: Session, ref: Any, *, path: str = "/config") -> tuple[Recipe,
         return recipe, {str(k): str(v) for k, v in files.items()}, None
     if "from" in ref:
         base = _by_id(session, ref["from"], f"{path}/from")
-        recipe = Recipe.model_validate(base.recipe or {})
+        recipe, files, _ = _stored(base, f"{path}/from")
         changes = ref.get("changes") or {}
         if not isinstance(changes, dict):
             raise RefRefused(422, "invalid", "changes is {address: value}", f"{path}/changes")
@@ -103,7 +113,6 @@ def build(session: Session, ref: Any, *, path: str = "/config") -> tuple[Recipe,
                              f"{path}/changes") from exc
         if ref.get("image"):
             recipe = with_image(recipe, str(ref["image"]))
-        files = dict(base.files or {})
         if not isinstance(ref.get("files") or {}, dict):
             raise RefRefused(422, "invalid", "files must be an object", f"{path}/files")
         for name, content in (ref.get("files") or {}).items():

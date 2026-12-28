@@ -178,7 +178,7 @@ onMounted(first.run)
             {{ me?.created_at ? relativeTime(me.created_at) : '—' }}
           </dd>
         </dl>
-        <router-link to="/api-keys" class="keys-link">{{ t('account.manageKeys') }} →</router-link>
+        <router-link v-if="me?.role !== 'contestant'" to="/api-keys" class="keys-link">{{ t('account.manageKeys') }} →</router-link>
       </el-card>
 
       <el-card class="password">
@@ -204,7 +204,7 @@ onMounted(first.run)
         </el-form>
       </el-card>
 
-      <el-card class="publish">
+      <el-card v-if="me?.role !== 'contestant'" class="publish">
         <h3>{{ t('account.publish.title') }}
           <InfoHint>{{ t('account.publish.note') }} {{ t('account.publish.nameNote') }}</InfoHint></h3>
         <el-form label-position="top" @submit.prevent="saveContributor">
@@ -258,10 +258,11 @@ onMounted(first.run)
             <el-tooltip :disabled="!lockedReason(row)" :content="lockedReason(row)"
               placement="top">
               <span>
-                <el-button size="small" plain :disabled="!!lockedReason(row)"
-                  @click="setRole(row, row.role === 'admin' ? 'user' : 'admin')">
-                  {{ row.role === 'admin' ? t('account.demote') : t('account.promote') }}
-                </el-button>
+                <el-select :model-value="row.role" size="small" :disabled="!!lockedReason(row)"
+                  @change="setRole(row, $event)">
+                  <el-option v-for="role in ['contestant', 'user', 'admin']" :key="role"
+                    :label="role" :value="role" />
+                </el-select>
               </span>
             </el-tooltip>
           </template>
@@ -280,6 +281,7 @@ onMounted(first.run)
         </el-form-item>
         <el-form-item :label="t('account.role')">
           <el-radio-group v-model="newUser.role">
+            <el-radio value="contestant">contestant</el-radio>
             <el-radio value="user">user</el-radio>
             <el-radio value="admin">admin</el-radio>
           </el-radio-group>

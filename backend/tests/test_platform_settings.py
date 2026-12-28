@@ -59,6 +59,34 @@ async def stack():
     await engine.dispose()
 
 
+async def test_about_is_admin_only_and_identifies_the_serving_api(stack, monkeypatch):
+    http, plain, _ = stack
+    path = "/api/settings/about"
+    assert (await plain.get(path)).status_code == 403
+    assert (await plain.get(path, headers={"Authorization": ""})).status_code == 401
+
+    env = get_settings()
+    monkeypatch.setattr(env, "git_sha", "ABCD0123" * 5)
+    monkeypatch.setattr(env, "dist_sha", "0123456")
+    monkeypatch.setattr(env, "image_tag", "d-0123456-abcd012")
+    res = await http.get(path)
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
+    assert res.json() == {
+        "version": (await http.get("/api/openapi.json")).json()["info"]["version"],
+        "git_sha": "abcd0123" * 5,
+        "dist_sha": "0123456",
+        "image_tag": "d-0123456-abcd012",
+    }
+
+    monkeypatch.setattr(env, "git_sha", "")
+    monkeypatch.setattr(env, "dist_sha", "HEAD")
+    monkeypatch.setattr(env, "image_tag", "private.example/image:latest")
+    assert (await http.get(path)).json() == {
+        "version": app.version, "git_sha": None, "dist_sha": None, "image_tag": None,
+    }
+
+
 # -- external platforms --------------------------------------------------------------
 
 

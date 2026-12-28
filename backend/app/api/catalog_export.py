@@ -19,7 +19,6 @@ import zipfile
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,7 +59,7 @@ from app.db.models import (
     Candidate,
     CatalogEnvCategory,
     Event,
-    Machine,
+    Node,
     Policy,
     RecipeOutput,
     Result,
@@ -137,9 +136,9 @@ async def _latest_result(session: AsyncSession, run_id: int) -> Result | None:
 async def _card_type(session: AsyncSession, run: Run) -> str:
     snap = run.env_snapshot or {}
     card = snap.get("card_type") or snap.get("machine_gpu_type") or ""
-    if not card and run.machine_id:
-        machine = await session.get(Machine, run.machine_id)
-        card = machine.gpu_type if machine is not None else ""
+    if not card and run.node_id:
+        node = await session.get(Node, run.node_id)
+        card = node.gpu_type if node is not None else ""
     return normalize_gpu_type(card or "")
 
 
@@ -526,17 +525,7 @@ def _public(report: AgentReport) -> AgentReport:
 
 
 def _matches_snapshot(report: AgentReport, digest: str | None) -> bool:
-    if digest is None:
-        return False
-    # The frozen copy is re-hashed rather than trusting the digest stored with
-    # it: that one was taken before Postgres stored the document, and JSONB
-    # does not keep every float as written (no negative zero).
-    frozen = report.comparison or {}
-    try:
-        comparison = ComparisonDocument.model_validate(frozen)
-    except ValidationError:
-        return False
-    return cmp.comparison_digest(comparison) == digest
+    return cmp.matches_snapshot(report.comparison or {}, digest)
 
 
 async def _report_for(

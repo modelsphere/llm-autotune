@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from app.evaluation.point_values import cards_from_card_norm
 from app.measures import MEASURES, RefError, measures_of, parse, value
-from app.measures.adapters import adapt, cards_from_card_norm
 from app.measures.refs import is_measure_ref
 
 DATA = Path(__file__).parent / "data" / "measures"
@@ -153,12 +153,12 @@ def test_cards_are_recovered_from_card_norm_when_not_given():
     metrics, _ = _replay()
     raw = {k.split(".", 1)[1]: v for k, v in metrics.items() if k.startswith("replay.")}
     assert cards_from_card_norm(raw) == 2
-    assert adapt("replay", raw).operating["output_tpm_per_gpu"] == pytest.approx(
+    assert measures_of(metrics)[0].operating["output_tpm_per_gpu"] == pytest.approx(
         raw["output_tpm"] / 2
     )
 
 
-def test_a_module_mapped_onto_a_family_uses_its_adapter():
+def test_a_module_mapped_onto_a_family_uses_its_names():
     metrics, _ = _replay()
     renamed = {k.replace("replay.", "traffic_replay.", 1): v for k, v in metrics.items()}
     assert measures_of(renamed, cards=2, aliases={"traffic_replay": "replay"})[0].kind == "replay"
@@ -180,7 +180,7 @@ def _sweep_metrics(levels: dict[int, dict], **top) -> dict:
     return out
 
 
-def test_a_sweep_operates_at_the_highest_throughput_level_that_met_the_slo():
+def test_only_the_judge_changes_the_recorded_level():
     metrics = _sweep_metrics(
         {
             1: {"total_tps_mean": 100.0, "output_tps_mean": 10.0, "meets_slo": 1.0},
@@ -198,7 +198,14 @@ def test_a_sweep_operates_at_the_highest_throughput_level_that_met_the_slo():
         },
         reported_concurrency=16.0,
     )
-    sc = measures_of(metrics, cards=2)[0]
+    from app.evaluation.track_metrics import evaluate_track
+
+    # The recorded representative remains readable without a second selection.
+    assert measures_of(metrics, cards=2)[0].operating_level == "c16"
+    report = {"module": "perf_guidellm_sweep", "params": {"concurrencies": "1,8,16,32"}}
+    decision = evaluate_track(metrics, [report], 2, "output_tpm", {})
+    sc = measures_of(decision["metrics"], decision["reports"], cards=2)[0]
+    assert decision["selected"][sc.key]["concurrency"] == 8
     assert sc.operating_level == "c8"
     assert value("output_tpm_per_gpu", [sc]) == pytest.approx(80.0 * 60 / 2)
     assert value("meets_slo", [sc]) == 1.0
@@ -207,22 +214,25 @@ def test_a_sweep_operates_at_the_highest_throughput_level_that_met_the_slo():
     assert value("concurrency:c1", [sc]) == 1
 
 
-def test_a_sweep_with_no_passing_level_reports_its_lowest_level_as_failing_the_slo():
+def test_a_sweep_without_a_selection_exposes_diagnostics_only():
     metrics = _sweep_metrics({4: {"meets_slo": 0.0}, 8: {"meets_slo": 0.0}})
     sc = measures_of(metrics, cards=2)[0]
-    assert sc.operating_level == "c4" and value("meets_slo", [sc]) == 0.0
+    assert not sc.operating_level and not sc.operating
+    assert value("meets_slo:c4", [sc]) == 0.0 and value("meets_slo:c8", [sc]) == 0.0
 
 
 def test_an_auto_sweep_operates_at_its_confirmed_level_not_a_short_probe():
     metrics = _sweep_metrics(
         {
-            8: {"total_tps_mean": 900.0, "meets_slo": 1.0},
+            8: {"total_tps_mean": 900.0, "meets_slo": 1.0, "confirmed": 1},
             12: {"total_tps_mean": 950.0, "meets_slo": 1.0},  # a short probe that happened to pass
         },
         reported_concurrency=8.0,
         search_probes=5.0,
     )
     assert measures_of(metrics, cards=2)[0].operating_level == "c8"
+    del metrics["perf_guidellm_sweep.c8.confirmed"]
+    assert not measures_of(metrics, cards=2)[0].operating
 
 
 def test_a_sweep_from_before_levels_were_flagged_uses_the_level_llmbench_reported():
@@ -233,17 +243,23 @@ def test_a_sweep_from_before_levels_were_flagged_uses_the_level_llmbench_reporte
     assert sc.operating_level == "c8" and value("meets_slo", [sc]) == 1.0
 
 
-def test_sweep_input_is_total_minus_output_not_guidellms_overlapping_input_rate():
+@pytest.mark.parametrize("old_input", [None, 5000.0])
+def test_legacy_prefill_rate_does_not_override_deployment_input(old_input):
     metrics = _sweep_metrics(
         {
             4: {
                 "total_tps_mean": 1000.0,
                 "output_tps_mean": 100.0,
-                "input_tps_mean": 5000.0,
                 "meets_slo": 1.0,
             }
-        }
+        },
+        reported_concurrency=4,
     )
+    key = "perf_guidellm_sweep.c4.input_tps_mean"
+    if old_input is None:
+        del metrics[key]
+    else:
+        metrics[key] = old_input
     assert value("input_tpm", measures_of(metrics, cards=2)) == pytest.approx(900.0 * 60)
 
 
@@ -262,7 +278,7 @@ def test_sweep_latency_statistics_are_the_ones_guidellm_reports():
 
 
 def test_sweep_configured_lengths_are_its_workload():
-    metrics = _sweep_metrics({4: {"meets_slo": 1.0}})
+    metrics = _sweep_metrics({4: {"meets_slo": 1.0}}, reported_concurrency=4)
     sc = measures_of(
         metrics,
         [{"module": "perf_guidellm_sweep", "params": {"input_tokens": 2048, "output_tokens": 512}}],
@@ -306,6 +322,27 @@ def test_quality_modules_and_an_unknown_module_keep_their_score():
     scenarios = measures_of(metrics)
     assert value("functional_acceptance/pass_rate", scenarios) == 0.98
     assert value("brand_new_module/score", scenarios) == 3.0
+
+
+def test_metric_refs_are_owned_by_instance_and_never_parsed_as_legacy_fields():
+    from app.evaluation.point_values import ref_key
+    from app.measures import Reader
+
+    answer = "bfcl_v4#2/bfcl.answer_ttft@p99"
+    first = "bfcl_v4#2/ttft@p99"
+    task = ref_key({"instance": "opencompass", "id": "accuracy", "dimensions": {"task": "a.b"}})
+    reader = Reader({
+        answer: 400, first: 100, "bfcl_v4#2.ttft_p99_ms": 400,
+        task: 0.71, "opencompass.gpqa_diamond": 0.7,
+        "custom/custom.quality@mean": 0.9,
+    })
+    bfcl, quality, custom = reader.scenarios
+    assert [s.key for s in reader.scenarios] == ["bfcl_v4#2", "opencompass", "custom"]
+    assert reader.scenario_for(answer) is reader.scenario_for(first) is bfcl
+    assert reader.get(answer) == 400 and reader.get(first) == 100
+    assert reader.scenario_for(task) is quality and reader.get(task) == 0.71
+    assert reader.get("opencompass/accuracy[gpqa_diamond]") == 0.7
+    assert reader.scenario_for("custom/custom.quality@mean") is custom
 
 
 def test_the_main_scenario_is_the_first_throughput_one():

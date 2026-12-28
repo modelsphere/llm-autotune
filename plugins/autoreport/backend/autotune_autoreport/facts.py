@@ -5,10 +5,8 @@ is here, already normalized, rounded and formatted the way the report prints
 it (`65,000 → 93,700 tok/s (+44.2%)`). The checks then hold the prose to this
 set — a number that is not in the facts is a number the model made up.
 
-Numbers come from the comparison document (the agent API's), where the
-platform has already normalized throughput to one 8-GPU machine and computed
-each change; the only thing done here is reading a point's level, which the
-comparison has no `best_level` for when it missed the SLO.
+The comparison document supplies the selected point and measured rates.
+Diagnostic levels can explain a missed SLO but never supply a substitute.
 """
 
 from __future__ import annotations
@@ -17,16 +15,17 @@ import math
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from app.plugin_api import MACHINE_GPUS, normalized_tps
+
 from autotune_autoreport.bfcl import accuracy_change, accuracy_score, quality_comparable
 from autotune_autoreport.bfcl import report_facts as bfcl_facts
 from autotune_autoreport.shape import Scenario, Shape
 
-MACHINE_GPUS = 8
 MINUS = "−"
 # What the agentic chart draws, in its order: (what the facts call it, metric).
 REPLAY_METRICS = (
     ("uncached_input_throughput", "uncached_input_tpm"),
-    ("cached_input_throughput", "cached_tpm"),
+    ("cached_input_throughput", "cached_input_tpm"),
     ("output_throughput", "output_tpm"),
     ("ttft_p50", "ttft_p50_ms"),
     ("ttft_p90", "ttft_p90_ms"),
@@ -201,19 +200,6 @@ def _miss(metrics: dict[str, Any], slo: dict[str, Any]) -> tuple[bool, list[dict
     return met, missed if not met else []
 
 
-def _level(scenario: dict[str, Any], concurrency: int | None) -> dict[str, Any]:
-    levels = scenario.get("levels") or []
-    for lv in levels:
-        if concurrency is None or lv.get("concurrency") == concurrency:
-            return lv
-    return levels[0] if levels else {}
-
-
-def _normalized(metrics: dict[str, Any], cards: int, name: str) -> float | None:
-    v = _num(metrics.get(name))
-    return None if v is None else v / cards * MACHINE_GPUS
-
-
 # -- the facts, slot by slot ---------------------------------------------------------
 
 
@@ -284,6 +270,10 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                 f"{tokens_label(s.input_tokens)} in / {tokens_label(s.output_tokens)} out")
         if s.concurrency is not None:
             row["concurrency"] = s.concurrency
+        if s.schedule:
+            row["schedule"] = s.schedule
+            if s.window:
+                row["window"] = s.window
         if s.kind == "bfcl":
             params = benchmark_modules.get(s.key, {}).get("params") or {}
             if task_set := params.get("task_set"):
@@ -295,7 +285,8 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
         "card": card,
         **({"precision": group["precision"]} if group.get("precision") else {}),
         "configs": [name(r) for r in runs_of(doc)],
-        "normalized_to": (f"{MACHINE_GPUS} GPUs" if any(s.kind != "bfcl" for s in shape.scenarios)
+        "normalized_to": (f"{MACHINE_GPUS} GPUs" if any(
+            s.kind != "bfcl" and s.schedule != "timed" for s in shape.scenarios)
                           else None),
         "slo": {
             "ttft": f"TTFT {p} ≤ {latency(slo.get('ttft_ms'))}" if slo.get("ttft_ms") else None,
@@ -315,6 +306,8 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
             sc = _scenario(r, s.key)
             best = sc.get("best_level") or {}
             levels = sorted(sc.get("levels") or [], key=lambda lv: lv.get("concurrency") or 0)
+            if (sc.get("summary") or {}).get("search_mode") == "auto":
+                levels = []
             stop = None
             for lv in levels:
                 met, missed = _miss(lv.get("metrics") or {}, slo)
@@ -326,7 +319,18 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                 row["status"] = "did not finish"
             elif not best:
                 row["best_concurrency_within_slo"] = None
-                row["note"] = "no measured concurrency met the SLO"
+                summary = sc.get("summary") or {}
+                reason = summary.get("selection_status")
+                if reason == "insufficient_evidence":
+                    row["note"] = ("no usable final confirmation" if
+                                   summary.get("search_mode") == "auto" else
+                                   "insufficient measurement evidence")
+                elif reason in ("failed", "cancelled"):
+                    row["note"] = "measurement " + reason
+                elif summary.get("meets_gate") is False:
+                    row["note"] = "the selected level missed the SLO"
+                else:
+                    row["note"] = "no eligible operating point"
             else:
                 row["best_concurrency_within_slo"] = best.get("concurrency")
                 row["normalized_throughput"] = tput(best.get("total_tps_per_machine"))
@@ -335,7 +339,7 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                 row["per_request_speed"] = speed(best.get("request_output_tps"))
             if stop:
                 row["slo_stops_search"] = stop
-            elif levels:
+            elif levels and best:
                 row["slo_stops_search"] = {
                     "note": "every measured concurrency met the SLO",
                     "highest_measured_concurrency": levels[-1].get("concurrency"),
@@ -363,31 +367,37 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
         values: dict[int, dict[str, Any]] = {}
         for r in runs_of(doc):
             sc = _scenario(r, s.key)
-            lv = _level(sc, s.concurrency)
-            m = lv.get("metrics") or {}
+            m = sc.get("metrics") or {}
+            summary = sc.get("summary") or {}
             row: dict[str, Any] = {"config": name(r)}
-            if r["results"].get("status") != "measured" or not m:
+            if r["results"].get("status") != "measured":
                 row["status"] = "did not finish"
                 rows.append(row)
                 continue
+            if (summary.get("selected_point_id") is None
+                    or summary.get("concurrency") != s.concurrency):
+                row["status"] = "fixed concurrency unavailable"
+                rows.append(row)
+                continue
             met, missed = _miss(m, slo)
+            if summary.get("meets_gate") is not None:
+                met = summary["meets_gate"]
             v = {
-                "tput": _normalized(m, _cards(r), "total_tps_mean"),
-                "out": _normalized(m, _cards(r), "output_tps_mean")
-                or _normalized(m, _cards(r), "output_tps"),
+                "tput": normalized_tps(m, "total_tpm", _cards(r)),
+                "out": normalized_tps(m, "output_tpm", _cards(r)),
                 "ttft": _num(m.get(f"ttft_{p}_ms")),
                 "otps": _num(m.get("request_output_tps")),
             }
             values[r["run_id"]] = v
             row.update({
-                "concurrency": lv.get("concurrency"),
+                "concurrency": s.concurrency,
                 "normalized_throughput": tput(v["tput"]),
                 "normalized_output_throughput": tput(v["out"]),
                 f"ttft_{p}": latency(v["ttft"]),
                 "per_request_speed": speed(v["otps"]),
                 "meets_slo": met,
             })
-            if missed:
+            if missed and not met:
                 row["missed"] = missed
             rows.append(row)
         bv = values.get(base["run_id"])
@@ -415,14 +425,22 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                 row["status"] = "did not finish"
                 rows.append(row)
                 continue
-            per_s = 60 * _cards(r) / MACHINE_GPUS  # tokens/min on N cards → tok/s on 8
-
-            def rate(key: str, m: dict[str, Any] = m, per_s: float = per_s) -> str | None:
-                v = _num(m.get(key))
-                return None if v is None else tput(v / per_s)
-
+            if s.schedule == "timed":
+                summary = sc.get("summary") or {}
+                row.update({key: summary.get(key, m.get(key)) for key in (
+                    "equivalent_tpm", "schedule_lag_p99_s", "fell_behind",
+                )})
+                if row["fell_behind"] is None:
+                    row["status"] = "unknown lag"
+                else:
+                    row["fell_behind"] = bool(row["fell_behind"])
+                    if row["fell_behind"]:
+                        row["status"] = "behind schedule"
+                rows.append(row)
+                continue
             row.update({
-                label: rate(key) if key.endswith("_tpm") else latency(m.get(key))
+                label: tput(normalized_tps(m, key, _cards(r))) if key.endswith("_tpm")
+                else latency(m.get(key))
                 for label, key in REPLAY_METRICS
             })
             if r is not base:
@@ -432,7 +450,10 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                     for label, key in REPLAY_METRICS
                 }
             rows.append(row)
-        return {"scenario": s.key, "concurrency": s.concurrency, "configs": rows}
+        if s.schedule == "timed":
+            return {"scenario": s.key, "schedule": "timed", "configs": rows}
+        return {"scenario": s.key, "schedule": "closed", "window": s.window,
+                "concurrency": s.concurrency, "configs": rows}
 
     per_scenario: dict[str, dict[str, Any]] = {}
     for s in shape.scenarios:
@@ -513,6 +534,8 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
                     **({"concurrency": f.get("concurrency")} if s.kind != "sweep" else {}),
                     **({"meets_slo": row.get("meets_slo")} if s.kind == "point" else {}),
                 })
+            elif s.schedule == "timed":
+                headline.append({"scenario": s.key, "schedule": "timed", **row})
             elif s.kind == "replay" and "changes_vs_baseline_pct" in row:
                 headline.append({
                     "scenario": s.key, "kind": s.kind, "config": row["config"],

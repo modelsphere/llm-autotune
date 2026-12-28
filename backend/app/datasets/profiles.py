@@ -44,6 +44,10 @@ METRIC_SHA_LENGTH = 16
 class DatasetProfileError(RuntimeError):
     """The profile API said no in a way worth repeating to a human."""
 
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
 
 class BuildInFlight(DatasetProfileError):
     """409 — this profile is already building. Not an error; wait for it."""
@@ -176,7 +180,7 @@ class DatasetProfileClient:
         if response.status_code >= 400:
             raise DatasetProfileError(
                 f"could not read build {build_row_id} "
-                f"({response.status_code}): {response.text[:200]}"
+                f"({response.status_code}): {response.text[:200]}", status=response.status_code,
             )
         return response.json()
 
@@ -219,7 +223,9 @@ class DatasetProfileClient:
     def delete(self, profile_id: int) -> None:
         response = self._request("DELETE", f"/replay-datasets/profiles/{profile_id}")
         if response.status_code >= 400 and response.status_code != 404:
-            raise DatasetProfileError(_refusal("delete the dataset", response))
+            raise DatasetProfileError(
+                _refusal("delete the dataset", response), status=response.status_code,
+            )
 
     def probe(self, body: dict[str, Any]) -> dict[str, Any]:
         """How many records an unsaved source and filters match."""
@@ -256,7 +262,21 @@ class DatasetProfileClient:
         """Delete a frozen dataset this platform froze. A missing one is gone."""
         response = self._request("DELETE", f"/replay-datasets/frozen/{name}")
         if response.status_code not in (204, 404) and response.status_code >= 400:
-            raise DatasetProfileError(_refusal("delete the frozen dataset", response))
+            raise DatasetProfileError(
+                _refusal("delete the frozen dataset", response), status=response.status_code,
+            )
+
+    def release_frozen(self, name: str, *, profile: str, build: str, sha256: str,
+                       benchmarks: list[dict[str, Any]]) -> None:
+        """Release only our sealed Setup definitions. Missing APIs are not a deletion."""
+        response = self._request("POST", f"/replay-datasets/frozen/{name}/release", json={
+            "source_profile": profile, "source_build_id": build, "sha256": sha256,
+            "benchmarks": benchmarks,
+        })
+        if response.status_code >= 400:
+            raise DatasetProfileError(
+                _refusal("release the frozen dataset", response), status=response.status_code,
+            )
 
     def frozen_content(self, name: str) -> bytes:
         """A frozen dataset's requests, one per line (decompressed)."""
@@ -279,7 +299,9 @@ class DatasetProfileClient:
     def _json(self, method: str, path: str, what: str, **kwargs) -> Any:
         response = self._request(method, path, **kwargs)
         if response.status_code >= 400:
-            raise DatasetProfileError(_refusal(what, response))
+            raise DatasetProfileError(
+                _refusal(what, response), status=response.status_code,
+            )
         return response.json()
 
 

@@ -20,16 +20,18 @@ from __future__ import annotations
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.api.v1 import ApiError
+from app.api.v1 import ApiError, IdempotencyKey, PageCursor
+from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
 from app.core.auth import Principal, get_principal
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
+from app.evaluation.benchmark_pin import reference
 from app.workspaces import brief as brief_book
 from app.workspaces import core, discovery
 from app.workspaces import datasets as dataset_book
@@ -46,7 +48,7 @@ def _person(principal: Principal) -> None:
 
 
 def _page(items: list[dict[str, Any]], limit: int, cursor: str | None) -> dict[str, Any]:
-    start = int(cursor) if cursor and cursor.isdigit() else 0
+    start = int(cursor or 0)
     page = items[start:start + limit]
     more = start + limit < len(items)
     return {"items": page, "next_cursor": str(start + limit) if more else None}
@@ -56,7 +58,7 @@ def _page(items: list[dict[str, Any]], limit: int, cursor: str | None) -> dict[s
 
 
 @router.get("/models", summary="Models the platform knows")
-async def list_models(limit: int = Query(100, ge=1, le=1000), cursor: str | None = None,
+async def list_models(limit: int = Query(100, ge=1, le=1000), cursor: PageCursor = None,
                       db: AsyncSession = Depends(get_async_session),
                       principal: Principal = Depends(get_principal)):
     _person(principal)
@@ -66,7 +68,7 @@ async def list_models(limit: int = Query(100, ge=1, le=1000), cursor: str | None
 @router.get("/endpoints", summary="Production replicas serving a model")
 async def list_endpoints(model: str = Query(..., min_length=1), hours: float = Query(24, gt=0,
                                                                                     le=168),
-                         limit: int = Query(100, ge=1, le=500), cursor: str | None = None,
+                         limit: int = Query(100, ge=1, le=500), cursor: PageCursor = None,
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
     _person(principal)
@@ -80,21 +82,6 @@ async def list_endpoints(model: str = Query(..., min_length=1), hours: float = Q
                            str(exc)) from exc
 
     return _page(await db.run_sync(_read), limit, cursor)
-
-
-@router.get("/machines", summary="Machines a grant's cards can come from")
-async def list_machines(card_type: str = "", limit: int = Query(100, ge=1, le=1000),
-                        cursor: str | None = None, db: AsyncSession = Depends(get_async_session),
-                        principal: Principal = Depends(get_principal)):
-    _person(principal)
-    return _page(await db.run_sync(lambda s: discovery.machines(s, card_type)), limit, cursor)
-
-
-@router.get("/pools", summary="Pools of machines")
-async def list_pools(db: AsyncSession = Depends(get_async_session),
-                     principal: Principal = Depends(get_principal)):
-    _person(principal)
-    return {"items": await db.run_sync(discovery.pools), "next_cursor": None}
 
 
 # -- datasets -----------------------------------------------------------------------
@@ -113,7 +100,7 @@ def _dataset_refused(exc: dataset_book.DatasetRefused) -> ApiError:
 
 @router.get("/datasets", summary="Datasets")
 async def list_datasets(model: str = "", status: str = "",
-                        limit: int = Query(100, ge=1, le=1000), cursor: str | None = None,
+                        limit: int = Query(100, ge=1, le=1000), cursor: PageCursor = None,
                         db: AsyncSession = Depends(get_async_session),
                         _: Principal = Depends(get_principal)):
     def _list(session: Session) -> dict[str, Any]:
@@ -122,7 +109,7 @@ async def list_datasets(model: str = "", status: str = "",
             query = query.where(DatasetRecord.model == model)
         if status:
             query = query.where(DatasetRecord.status == status)
-        if cursor and cursor.isdigit():
+        if cursor:
             query = query.where(DatasetRecord.id < int(cursor))
         rows = list(session.scalars(query.limit(limit + 1)))
         more = len(rows) > limit
@@ -135,15 +122,17 @@ async def list_datasets(model: str = "", status: str = "",
 
 @router.post("/datasets", status_code=202, summary="S2: build a dataset and freeze it")
 async def create_dataset(body: dict[str, Any] = Body(...),
-                         idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+                         idempotency_key: IdempotencyKey = None,
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
     _person(principal)
 
     def _create(session: Session) -> int:
         try:
-            return dataset_book.create(session, body, actor=principal.actor,
-                                       idempotency_key=idempotency_key).id
+            return dataset_book.create(
+                session, body, actor=principal.actor, submitted_by_id=principal.user.id,
+                idempotency_key=idempotency_key or None,
+            ).id
         except dataset_book.DatasetRefused as exc:
             raise _dataset_refused(exc) from exc
 
@@ -154,7 +143,11 @@ async def create_dataset(body: dict[str, Any] = Body(...),
 
 @router.get("/datasets/{dataset_id}", summary="A dataset's metadata")
 async def get_dataset(dataset_id: str, db: AsyncSession = Depends(get_async_session),
-                      _: Principal = Depends(get_principal)):
+                      principal: Principal = Depends(get_principal)):
+    if principal.is_agent:
+        ws = await db.get(Workspace, principal.workspace_id)
+        if not ws or (ws.isolated and dataset_id not in (ws.search.get("search_datasets") or [])):
+            raise ApiError(404, "not_found", "unknown workspace dataset")
     return await db.run_sync(lambda s: dataset_book.out(_dataset(s, dataset_id)))
 
 
@@ -235,6 +228,7 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
     if unknown:
         raise ApiError(422, "invalid", f"a target patch changes {', '.join(sorted(allowed))}",
                        [{"path": f"/{k}", "message": "not changeable"} for k in unknown])
+    held = None
     held_hash = None
     if isinstance(body.get("benchmark"), str):
         from app.evaluation.llmbench import LLMBenchClient
@@ -262,14 +256,18 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
                   "quality": body.get("quality", doc.get("quality")),
                   "checkpoints": body.get("checkpoints", doc.get("checkpoints")),
                   "images": body.get("images", [i.get("tag") for i in doc.get("images") or []])}
+        check_target_thresholds(merged)
         try:
             new = target_book.document_from_input(
                 merged, held_hash if held_hash is not None else doc["benchmark"]["benchmark_hash"])
         except target_book.TargetRefused as exc:
             raise ApiError(422, "invalid", str(exc), exc.problems) from exc
+        new["benchmark"] = (reference({**held, "slug": body["benchmark"]})
+                            if held_hash is not None else doc["benchmark"])
         for key in ("final_benchmark", "validation_dataset"):
             if doc.get(key) is not None:
                 new[key] = doc[key]
+        check_target_metrics(held, new)
         accepted = list(doc.get("accepted_benchmark_hashes") or [])
         for h in new["accepted_benchmark_hashes"]:
             if h not in accepted:
@@ -290,8 +288,10 @@ async def revise_target(target_id: int, body: dict[str, Any] = Body(...),
 # -- a draft's steps, and Brief ------------------------------------------------------
 
 
-def _visible(session: Session, workspace_id: int, principal: Principal) -> Workspace:
-    ws = session.get(Workspace, workspace_id)
+def _visible(session: Session, workspace_id: int, principal: Principal, *,
+             for_update: bool = False) -> Workspace:
+    ws = session.get(Workspace, workspace_id, with_for_update=for_update,
+                     populate_existing=for_update)
     allowed = ws is not None and (
         principal.for_workspace(workspace_id)
         or (not principal.is_agent and (ws.owner_id == principal.user.id
@@ -345,9 +345,9 @@ async def start_brief(workspace_id: int, db: AsyncSession = Depends(get_async_se
     _person(principal)
 
     def _start(session: Session) -> dict[str, Any]:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
-            brief_book.start(session, ws, actor=principal.actor)
+            brief_book.start(session, ws, actor=principal.actor, requester_id=principal.user.id)
         except core.WorkspaceRefused as exc:
             raise _refused(exc) from exc
         return brief_book.out(session, ws)
@@ -374,7 +374,7 @@ async def submit_plan(workspace_id: int, body: dict[str, Any] = Body(...),
         raise ApiError(403, "forbidden", "the workspace's agent hands in its plan")
 
     def _submit(session: Session) -> dict[str, Any]:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
             brief_book.submit(session, ws, body, actor=principal.actor)
         except core.WorkspaceRefused as exc:

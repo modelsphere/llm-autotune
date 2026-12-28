@@ -8,7 +8,7 @@ from app.db.models import Cluster, Job, Run
 from sqlalchemy import select
 
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineSubmissionStatus
-from tests.test_baseline_hub_controller import _advance, _machine, _stack
+from tests.test_baseline_hub_controller import _advance, _machine, _stack, _submission
 from tests.test_baseline_tracks_api import IMAGE, _open_track, stack  # noqa: F401
 
 BASE = "/api/baseline-hub/tracks/qwen-a100/submissions"
@@ -157,11 +157,8 @@ def _recipe_submission() -> BaselineSubmission:
                          "extraArgs": ["--tp-size=2"],
                          "startupProbe": {"failureThreshold": 310}},
               "image_digest": ""}
-    return BaselineSubmission(
-        id=1, name="recipe", served_model_name="glm-5", model_path="/m", engine="sglang",
-        image="img:v1", engine_args={"tp": 2}, gpu_type="A100", gpu_count=2,
-        benchmark_slug="bench-v1", objective={"target_metric": "perf_mock.output_tps"},
-        status=BaselineSubmissionStatus.QUEUED.value, created_by=1,
+    return _submission(
+        name="recipe", image="img:v1", engine_args={"tp": 2},
         recipe=recipe, recipe_source="glm/sglang-tp2@1.0.0",
     )
 
@@ -240,6 +237,48 @@ def test_a_measurement_records_what_its_run_ran_and_where_the_entry_came_from():
         assert m.config_hash.startswith("sha256:")
 
 
+def test_lossless_command_import_can_run_on_deployment():
+    from app.plugin_api import recipe_from_fields
+
+    recipe = recipe_from_fields(
+        engine="vllm", image="img:v1", served_model_name="glm-5",
+        engine_args={"tp": 1, "max_model_len": 2048, "max_num_seqs": 4, "enforce_eager": True},
+        extra_env={"FOO": "bar"}, extra_volumes={"/input": "/data:ro"},
+    )
+    sub = _recipe_submission()
+    sub.recipe, sub.engine, sub.gpu_count = recipe.model_dump(), "vllm", 1
+    sub.engine_args = recipe.flags()
+    ctrl, factory = _stack([_llmservice_cluster("deployment"), _pool(), sub])
+    _advance(ctrl, factory)
+    with factory() as s:
+        sub = s.get(BaselineSubmission, 1)
+        assert sub.status == BaselineSubmissionStatus.RUNNING.value, sub.error
+        job = s.get(Job, sub.job_id)
+        assert job.config.recipe == sub.recipe
+        run = s.scalars(select(Run).where(Run.job_id == job.id)).one()
+        spec = ctrl.sup._spec_for(s, run)
+        assert spec.engine_args == {**recipe.flags(), "max_model_len": "2048"}
+        assert spec.env["FOO"] == "bar"
+        assert spec.volumes == {"/input": "/data:ro"}
+
+
+def test_command_deployment_does_not_silently_discard_chart_settings():
+    from app.plugin_api import command_recipe, recipe_from_fields
+
+    recipe = recipe_from_fields(
+        engine="sglang", image="img:v1", served_model_name="glm", engine_args={"tp": 2}
+    ).model_dump()
+    assert command_recipe(recipe)
+    assert not command_recipe(recipe, {"/opt/special": "value"})
+    for setting in (
+        {"commandOverride": "run-custom"},
+        {"startupProbe": {"failureThreshold": 310}},
+        {"env": [{"name": "EXTRA", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}]},
+        {"lws": {"enabled": True, "size": 2}},
+    ):
+        assert not command_recipe({**recipe, "values": {**recipe["values"], **setting}})
+
+
 def test_a_recipe_entry_waits_for_an_llmservice_cluster():
     """Anywhere else only its flags, env and volumes would reach the engine."""
     for rows in ([_machine()], [_llmservice_cluster("deployment"), _pool()]):
@@ -261,7 +300,7 @@ def test_a_leader_worker_recipe_runs_on_one_pool_that_holds_every_pod():
         sub = s.get(BaselineSubmission, 1)
         assert sub.status == BaselineSubmissionStatus.RUNNING.value, sub.error
         job = s.get(Job, sub.job_id)
-        assert job.machine_names == ["gpu-1"] and job.node_group == ""
+        assert job.node_ids == [1] and job.gang_name == ""
 
     small = _recipe_submission()
     small.machine_count, small.gpu_count = 2, 8
@@ -298,8 +337,14 @@ async def test_an_ascend_script_recipe_enters_as_written(stack):  # noqa: F811
     http, _, _ = stack
     await _open_track(http, images=[{"engine": "vllm", "image": ASCEND_IMAGE}])
     async with stack[1]() as s:
-        from app.db.models import Machine
-        s.add(Machine(name="ascend-pool", host="-", gpu_type="A100", gpu_count=16))
+        from app.db.models import Cluster, Node, Pool
+        cl = Cluster(name="ssh-ascend", driver="ssh_docker")
+        s.add(cl)
+        await s.flush()
+        p = Pool(name="ascend-pool", cluster_id=cl.id, gpu_type="A100")
+        s.add(p)
+        await s.flush()
+        s.add(Node(name="ascend-pool", pool_id=p.id, host="-", gpu_count=16))
         await s.commit()
     r = await http.post(BASE, json={"name": "as published", "image": ASCEND_IMAGE,
                                     "recipe_text": yaml.safe_dump(ASCEND)})

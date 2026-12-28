@@ -16,13 +16,22 @@ carries a default.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import WorkspaceMessage, WorkspaceStatus
-from app.workspaces.core import WorkspaceRefused, _event, message_out, now, search_datasets
+from app.workspaces.core import (
+    WorkspaceRefused,
+    _event,
+    llm_budget_error,
+    message_out,
+    now,
+    search_datasets,
+    total_llm_tokens,
+)
 
 DRAFTING, WAITING, SKIPPED, CONFIRMED = "drafting", "waiting_for_user", "skipped", "confirmed"
 # While the agent works on its plan, its pod runs (app/workspaces/hosting.py).
@@ -34,15 +43,58 @@ def in_brief(ws) -> bool:
         "status") in POD_WANTED
 
 
-def start(session: Session, ws, *, actor: str) -> dict[str, Any]:
+# A ready workspace has no allocation deadline. Limit pre-allocation
+# inference to one planning window and one default TuningAgent context.
+DRAFT_WINDOW = timedelta(minutes=15)
+DRAFT_TOKENS = 128_000
+
+
+def inference(ws) -> dict[str, Any] | None:
+    """Shared by the owner's plan view and the proxy. No new token allowance."""
+    plan = ws.brief or {}
+    agent = ws.agent or {}
+    if (ws.status != WorkspaceStatus.READY.value or plan.get("status") != DRAFTING
+            or ws.isolated or ws.hands_off or "arena" in (ws.labels or [])
+            or ws.stop_requested_at or ws.allocation_id or agent.get("hosting") != "hosted"
+            or "brief" not in (agent.get("capabilities") or [])
+            or not (agent.get("llm") or {}).get("metered")):
+        return None
+    used = total_llm_tokens(ws)
+    cap = ((ws.grant or {}).get("llm") or {}).get("tokens")
+    limit = DRAFT_TOKENS if cap is None else min(DRAFT_TOKENS, int(cap))
+    try:
+        started = datetime.fromisoformat(plan.get("started_at"))
+        expires = started + DRAFT_WINDOW
+    except (ValueError, TypeError, OverflowError):
+        started = expires = None
+    status = "available"
+    moment = now()
+    if (plan.get("requested_by_id") != ws.owner_id or not started
+            or started.tzinfo is None or started > moment):
+        status = "unauthorized"
+    elif llm_budget_error(ws):
+        status = "budget_exhausted"
+    elif moment >= expires:
+        status = "expired"
+    elif used >= limit:
+        status = "token_limit"
+    return {"status": status, "expires_at": expires.isoformat() if expires else None,
+            "tokens_used": used, "token_limit": limit}
+
+
+def start(session: Session, ws, *, actor: str, requester_id: int) -> dict[str, Any]:
     if ws.status != WorkspaceStatus.READY.value:
         raise WorkspaceRefused(f"workspace is {ws.status}; Brief starts once it is ready",
                                code="state_conflict", status=409)
+    if ws.agent.get("hosting") == "hosted" and requester_id != ws.owner_id:
+        raise WorkspaceRefused("only the owner can request a hosted plan",
+                               code="forbidden", status=403)
     current = (ws.brief or {}).get("status")
     if current in POD_WANTED:
         return ws.brief
     status = DRAFTING if "brief" in (ws.agent.get("capabilities") or []) else SKIPPED
-    ws.brief = {"status": status, "plan": "", "levers": dict(ws.search.get("levers") or {}),
+    ws.brief = {"status": status, "requested_by_id": requester_id, "plan": "",
+                "levers": dict(ws.search.get("levers") or {}),
                 "search_datasets": search_datasets(ws), "started_at": now().isoformat()}
     ws.updated_at = now()
     _event(session, ws, "brief_" + status, actor=actor)
@@ -88,6 +140,11 @@ def blocking_open(session: Session, ws) -> list[WorkspaceMessage]:
     return [m for m in open_questions(session, ws) if (m.annotations or {}).get("blocking")]
 
 
+def _out_of_budget(ws) -> bool:
+    metered = (ws.agent.get("llm") or {}).get("metered")
+    return bool(in_brief(ws) and metered and llm_budget_error(ws))
+
+
 def out(session: Session, ws) -> dict[str, Any]:
     from app.workspaces import setup
 
@@ -98,7 +155,13 @@ def out(session: Session, ws) -> dict[str, Any]:
         q = message_out(m)
         q["blocking"] = bool((m.annotations or {}).get("blocking"))
         questions.append(q)
+    planning = inference(ws)
+    # The last answer may use the remaining budget before the plan is submitted.
+    # Review stays available, but the owner cannot request cards with that grant.
+    if not planning and _out_of_budget(ws):
+        planning = {"status": "budget_exhausted"}
     return {
+        **({"inference": planning} if planning else {}),
         "status": brief.get("status") or ("confirmed" if ws.status not in (
             WorkspaceStatus.DRAFT.value, WorkspaceStatus.READY.value) else "not_started"),
         "plan": brief.get("plan") or "",
@@ -112,6 +175,9 @@ def out(session: Session, ws) -> dict[str, Any]:
 def confirm(session: Session, ws, body: dict[str, Any], *, actor: str) -> None:
     """Before the allocation is asked for: no blocking question open; the
     plan as the user edited it, and the levers it settles, kept."""
+    if _out_of_budget(ws):
+        raise WorkspaceRefused("planning exhausted the workspace LLM budget",
+                               code="budget_exceeded", status=409)
     blocking = blocking_open(session, ws)
     if blocking:
         raise WorkspaceRefused(

@@ -268,3 +268,28 @@ def test_sync_keeps_the_tracks_own_floor_and_params_and_says_so():
     assert params == {}
     assert any("gpqa_diamond" in n and "kept" in n for n in notes)
     assert any("probe_seconds" in n and "kept" in n for n in notes)
+
+
+async def test_template_ranking_is_a_hub_default_and_can_be_overridden(stack):
+    http, _, _ = stack
+    metric = "perf_guidellm_sweep.uptime"
+    text = f"ranking_metric: {metric}\n" + _sweep_yaml()
+    root = "/api/baseline-hub"
+    saved = await http.put(f"{root}/track-templates/ranked", json={"yaml": text, "default": True})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["template"]["ranking_metric"] == metric
+    assert (await http.get(f"{root}/track-defaults")).json()["ranking_metric"] == metric
+    track = await _open_track(http, template="ranked")
+    assert track["ranking_metric"] == metric
+    assert "ranking_metric" not in yaml.safe_load(FakeBinder.created[-1][2])
+    override = "perf_guidellm_sweep.total_tpm_card_norm"
+    manual = await _open_track(http, slug="manual", template="ranked", ranking_metric=override)
+    assert manual["ranking_metric"] == override
+
+
+@pytest.mark.parametrize("metric", ["foo", "missing.uptime", "[]", "null", "x" * 129])
+async def test_template_rejects_invalid_ranking(stack, metric):
+    http, _, _ = stack
+    text = f"ranking_metric: {metric}\n" + _sweep_yaml()
+    r = await http.put("/api/baseline-hub/track-templates/bad-ranking", json={"yaml": text})
+    assert r.status_code == 422 and "ranking_metric" in r.text

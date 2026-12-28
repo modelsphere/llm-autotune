@@ -6,20 +6,22 @@ Each measure has the same unit, direction and meaning whichever LLMBench
 module reported it. Objectives, redlines, reports and policies all use these
 names, so nobody needs to know what each module calls a number internally.
 
-LLMBench names a number after the module that produced it, and the names
-collide:
+Core reads typed LLMBench measurements using each module's metric catalogue.
+Older native keys can mean different things in different modules.
 
 | LLMBench key | in a guidellm sweep | in a replay | in opencompass |
 |---|---|---|---|
 | `output_tps_mean` | aggregate output rate of the level | output speed of **one request** | — |
 | `output_tps` | aggregate output rate | — | output speed of **one request** |
-| `input_tps_*` | aggregate prompt rate (counts overlapping requests twice) | prefill speed of **one request** | — |
+| `input_tps_*` | ambiguous in older results | prefill speed of **one request** | — |
 | `uptime` | 1 − errored ÷ measured | succeeded ÷ dispatched | — |
 | `*_card_norm` | rate × 8 ÷ cards (**per 8 cards**) | same | — |
 
-Raw keys are still stored with every result and can still be used. An
-objective written with a raw key (`replay.output_tpm_card_norm`) gives exactly
-the same value it always did.
+Core projects readings and derives rates in `app/evaluation/point_values.py`.
+New reports and rankings use that projection. A raw name such as
+`replay.output_tpm_card_norm` retains its unit. The value can change if the
+rules select a different point. Opening a saved report reads the archived
+comparison and Markdown without recalculating the result.
 
 ## Naming a measure
 
@@ -43,7 +45,7 @@ replay/success_rate             a named scenario (a module, `name#2` for its sec
   statistic is used only if the module itself reports it; it is never
   interpolated from neighbouring values or filled with 0. The platform refuses
   a reference to a statistic the benchmark never reports when the objective is
-  written, not after a night of runs scores `None`. No module reports p95.
+  written. Check the catalogue of the specific benchmark for supported statistics.
 - **Missing values.** A value missing from a run (an empty prompt bucket, a
   judge that was turned off) is absent. An absent value fails any redline on
   it, because a limit that was not measured cannot be certified.
@@ -97,27 +99,44 @@ See [the policy contract](policy-contract.md#benchmarks).
 
 ## The operating point
 
-A scenario's measures describe one operating point unless a reference names
-another point:
+Core's `evaluate_track` selects a point per module instance. The report,
+measure references and leaderboard use the selected result. A missing
+selection stays empty.
 
-- **Sweep, grid mode:** the level with the **highest total throughput** among
-  the levels that met the sweep's own SLO (per-request output-speed floor plus
-  TTFT cap). That is not always the highest passing concurrency. Past the
-  knee, a higher level can pass the SLO while delivering less. If no level met
-  the SLO, the lowest level is used, with `meets_slo` = 0, which is the same
-  fallback LLMBench reports. A result from an LLMBench too old to flag each
-  level uses the level LLMBench reported.
-- **Sweep, auto mode:** the level the search confirmed at full length. The
-  search's other levels are short probes, too noisy to choose between.
-- **One-level modules and replays:** the run itself.
+- **GuideLLM Grid** defaults to the highest total throughput among eligible
+  levels, preferring lower concurrency on ties. A configured fixed level or
+  peak can still have a measured value while failing a limit.
+- **GuideLLM Auto** requires a completed confirmation matching
+  `final_confirmation_point_id`. Historical flat results must identify
+  the reported concurrency and mark that level as confirmed. A faster probe
+  cannot replace a missing confirmation.
+- **BFCL Grid** compares eligible points by total throughput. Concurrency
+  counts active cases. A single BFCL run has one point.
+- **Explicit diagnostic references** such as `:c8` and `:peak` read the
+  requested level or the maximum throughput among recorded levels. They do
+  not change the operating point.
 
-`:peak` is the level with the highest total throughput, ignoring the SLO.
-`:c8` is level 8 of a sweep.
+## Token rates
+
+The deployment rates `input_tpm`, `output_tpm` and `total_tpm` have the
+same time basis. A per-request rate such as Replay's `output_tps_mean`
+cannot supply deployment throughput. GuideLLM's typed input rate is used
+as measured, including when it is missing. For older GuideLLM results with
+ambiguous prefill speeds, Core can recover input from deployment total and
+output rates measured over the same interval.
+
+Closed Replay derives total from input plus output within one window. A
+missing input or output leaves that total unavailable. Full-run readings
+cannot fill a missing steady-state rate. `cached_input_tpm` and
+`uncached_input_tpm` describe parts of the input already counted in the
+total. A saved chart may still carry the old names `cached_tpm` and
+`uncached_tpm`. Timed Replay's `equivalent_tpm` is a separate estimate.
 
 ## Per GPU
 
-`*_per_gpu` divides by the GPUs the config occupies (tp × dp × pp), so tp=2
-and tp=4 are compared on what one card delivers. LLMBench's `*_card_norm` is
+`*_per_gpu` divides by the total GPU count of the measured deployment.
+For Hub measurements this is GPUs per machine × machine count.
+LLMBench's `*_card_norm` is
 the same rate **per eight cards**. A `*_per_gpu` value is one eighth of the
 matching `*_card_norm`.
 

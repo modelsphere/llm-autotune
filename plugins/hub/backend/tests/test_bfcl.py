@@ -251,9 +251,8 @@ def test_scan_reselection_preserves_module_execution_failures(failure, monkeypat
         "bfcl_v4.c1.valid": 1,
     })
     m.module_reports[0].update({"status": "done", "error": None, **failure})
-    # The Hub must also be safe with a platform selector lacking this guard.
-    monkeypatch.setattr(board, "select_bfcl_level",
-                        lambda *_: board.bfcl_levels(m.metrics, "bfcl_v4")[0])
+    # Even if the platform were to claim qualification, an execution failure is final.
+    monkeypatch.setattr(board, "evaluate_track", lambda *_: pytest.fail("unexpected re-selection"))
     before = copy.deepcopy(vars(m))
     selected = board.rejudge_bfcl(m, {"bfcl_v4.accuracy": 0.9})
     assert not selected.passed and not selected.feasible

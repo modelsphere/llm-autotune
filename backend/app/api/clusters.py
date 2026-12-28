@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.control.launch.base import MachineInfo
 from app.control.launch.clusters import K8sClusterSettings, invalidate_cluster
 from app.control.launch.k8s import K8sDriver, _node_takes_pods
 from app.control.launch.k8s_api import forget_transport, get_k8s_api
@@ -38,18 +39,21 @@ from app.db.models import (
     Campaign,
     Cluster,
     Event,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     PolicySession,
+    Pool,
     Run,
+    RunNode,
     User,
 )
-from app.hardware import normalize_gpu_type
+from app.hardware import normalize_gpu_type, record_capacity
 from app.schemas.clusters import (
     ClusterIn,
     ClusterOut,
     LocalityIn,
     LocalityOut,
+    MachineScope,
     RegisterNodes,
     RegisterPools,
 )
@@ -75,20 +79,25 @@ def _kubeconfig_namespace(kubeconfig: str, context: str = "") -> str:
     return ""
 
 
-def _out(row: Cluster, machine_count: int = 0) -> ClusterOut:
+def _out(row: Cluster, pool_count: int = 0, node_count: int = 0) -> ClusterOut:
     out = ClusterOut.model_validate(row)
     return out.model_copy(
         update={
             "has_kubeconfig": bool(row.kubeconfig_enc),
-            "machine_count": machine_count,
-            "same_cluster": same_cluster(K8sClusterSettings.from_row(row, get_settings())),
+            "pool_count": pool_count,
+            "node_count": node_count,
+            "same_cluster": (
+                same_cluster(K8sClusterSettings.from_row(row, get_settings()))
+                if (row.driver or "k8s") == "k8s"
+                else None
+            ),
         }
     )
 
 
 def _refuse_unreachable(row: Cluster) -> None:
-    """Runs named by Service DNS on a cluster that is not AutoTune's own would
-    each load their model and then fail their health check: refuse the save."""
+    if (row.driver or "k8s") != "k8s":
+        return
     if unreachable_by_name(K8sClusterSettings.from_row(row, get_settings())):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -96,19 +105,22 @@ def _refuse_unreachable(row: Cluster) -> None:
         )
 
 
-async def _counts(session: AsyncSession) -> dict[int, int]:
-    rows = (
+async def _counts(session: AsyncSession) -> tuple[dict[int, int], dict[int, int]]:
+    pool_rows = (
+        await session.execute(select(Pool.cluster_id, func.count()).group_by(Pool.cluster_id))
+    ).all()
+    node_rows = (
         await session.execute(
-            select(Machine.cluster_id, func.count())
-            .where(Machine.cluster_id.is_not(None))
-            .group_by(Machine.cluster_id)
+            select(Pool.cluster_id, func.count(Node.id))
+            .join(Node, Node.pool_id == Pool.id)
+            .group_by(Pool.cluster_id)
         )
     ).all()
-    return {cid: n for cid, n in rows}
+    return ({cid: n for cid, n in pool_rows}, {cid: n for cid, n in node_rows})
 
 
-async def _get(cluster_id: int, session: AsyncSession) -> Cluster:
-    row = await session.get(Cluster, cluster_id)
+async def _get(cluster_id: int, session: AsyncSession, *, lock: bool = False) -> Cluster:
+    row = await session.get(Cluster, cluster_id, with_for_update=lock)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such cluster")
     return row
@@ -119,11 +131,9 @@ async def list_clusters(
     _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Every configured cluster. Authenticated (not admin-only) because the
-    Add-machine form needs it; the kubeconfig is never part of the response."""
     rows = (await session.execute(select(Cluster).order_by(Cluster.id))).scalars().all()
-    counts = await _counts(session)
-    return [_out(row, counts.get(row.id, 0)) for row in rows]
+    p_counts, n_counts = await _counts(session)
+    return [_out(row, p_counts.get(row.id, 0), n_counts.get(row.id, 0)) for row in rows]
 
 
 @router.post("", response_model=ClusterOut, status_code=status.HTTP_201_CREATED)
@@ -142,18 +152,19 @@ async def create_cluster(
     if clash is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "cluster name taken")
     data = body.model_dump(exclude={"kubeconfig"})
-    data["namespace"] = body.namespace or _kubeconfig_namespace(body.kubeconfig, body.context)
-    if not data["namespace"]:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "the kubeconfig's context names no namespace: give the namespace engine "
-            "pods should run in",
-        )
-    row = Cluster(**data, kubeconfig_enc=encrypt_secret(body.kubeconfig))
+    if body.driver == "k8s":
+        data["namespace"] = body.namespace or _kubeconfig_namespace(body.kubeconfig, body.context)
+        if not data["namespace"]:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "the kubeconfig's context names no namespace: give the namespace engine "
+                "pods should run in",
+            )
+    row = Cluster(**data, kubeconfig_enc=encrypt_secret(body.kubeconfig) if body.kubeconfig else "")
     _refuse_unreachable(row)
     session.add(row)
     await session.flush()
-    if check:
+    if check and body.driver == "k8s":
         from datetime import datetime
 
         cluster = K8sClusterSettings.from_row(row, get_settings())
@@ -228,28 +239,26 @@ async def update_cluster(
     await session.refresh(row)
     invalidate_cluster(cluster_id)
     forget_transport(cluster_id)
-    return _out(row, (await _counts(session)).get(row.id, 0))
+    p_counts, n_counts = await _counts(session)
+    return _out(row, p_counts.get(row.id, 0), n_counts.get(row.id, 0))
 
 
 async def _live_work(session: AsyncSession, cluster_id: int) -> dict:
-    """What the platform still runs on this cluster: runs not finished or not
-    yet torn down, and policy sessions still going, with what a person needs to
-    tell a stuck one from a busy one."""
-    machines = dict(
+    nodes = dict(
         (await session.execute(
-            select(Machine.id, Machine.name).where(Machine.cluster_id == cluster_id)
+            select(Node.id, Node.name)
+            .join(Pool, Pool.id == Node.pool_id)
+            .where(Pool.cluster_id == cluster_id)
         )).all()
     )
-    if not machines:
+    if not nodes:
         return {"runs": [], "sessions": []}
     done = [s.value for s in TERMINAL_RUN_STATES]
-    # A job's run has no campaign: an inner join hid it, and with it the very
-    # work that makes a namespace or kind change strand pods.
     runs = (
         await session.execute(
             select(Run, Campaign.name)
             .outerjoin(Campaign, Campaign.id == Run.campaign_id)
-            .where(Run.machine_id.in_(machines),
+            .where(Run.node_id.in_(nodes),
                    or_(Run.status.not_in(done), Run.teardown_pending.is_(True)))
             .order_by(Run.id)
         )
@@ -258,7 +267,7 @@ async def _live_work(session: AsyncSession, cluster_id: int) -> dict:
         await session.execute(
             select(PolicySession, Campaign.name)
             .join(Campaign, Campaign.id == PolicySession.campaign_id)
-            .where(PolicySession.machine_id.in_(machines),
+            .where(PolicySession.node_id.in_(nodes),
                    PolicySession.status.not_in([s.value for s in TERMINAL_SESSION_STATES]))
             .order_by(PolicySession.id)
         )
@@ -267,14 +276,14 @@ async def _live_work(session: AsyncSession, cluster_id: int) -> dict:
         "runs": [
             {"id": r.id, "campaign_id": r.campaign_id, "job_id": r.job_id,
              "campaign": name or (f"job {r.job_id}" if r.job_id is not None else ""),
-             "machine": machines.get(r.machine_id, ""), "status": r.status,
+             "node": nodes.get(r.node_id, ""), "status": r.status,
              "teardown_pending": bool(r.teardown_pending),
              "started_at": r.started_at.isoformat() if r.started_at else None}
             for r, name in runs
         ],
         "sessions": [
             {"id": p.id, "campaign_id": p.campaign_id, "campaign": name,
-             "machine": machines.get(p.machine_id, ""), "status": p.status,
+             "node": nodes.get(p.node_id, ""), "status": p.status,
              "started_at": p.started_at.isoformat() if p.started_at else None}
             for p, name in sessions
         ],
@@ -287,7 +296,6 @@ async def cluster_live_work(
     _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """The runs and policy sessions still live on this cluster."""
     await _get(cluster_id, session)
     return await _live_work(session, cluster_id)
 
@@ -299,12 +307,13 @@ async def delete_cluster(
     session: AsyncSession = Depends(get_async_session),
 ):
     row = await _get(cluster_id, session)
-    in_use = (await _counts(session)).get(row.id, 0)
+    p_counts, _ = await _counts(session)
+    in_use = p_counts.get(row.id, 0)
     if in_use:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            f"cannot remove {row.name}: {in_use} machine(s) still name it. "
-            "Re-point or remove them first.",
+            f"cannot remove {row.name}: {in_use} pool(s) still belong to it. "
+            "Remove its pools first.",
         )
     name = row.name
     await session.delete(row)
@@ -439,7 +448,8 @@ async def probe_cluster(
 
 
 async def _cluster_out(session: AsyncSession, row: Cluster) -> ClusterOut:
-    return _out(row, (await _counts(session)).get(row.id, 0))
+    p_counts, n_counts = await _counts(session)
+    return _out(row, p_counts.get(row.id, 0), n_counts.get(row.id, 0))
 
 
 # -- the cluster's GPU nodes, as machines ------------------------------------------
@@ -484,9 +494,9 @@ def _gpu_nodes(cluster: K8sClusterSettings) -> list[dict]:
     return sorted(out, key=lambda n: n["node"])
 
 
-def _pinned_hostname(machine: Machine) -> str:
+def _pinned_hostname(node: Node) -> str:
     pairs = dict(
-        p.split("=", 1) for p in (machine.node_selector or "").split(",") if "=" in p
+        p.split("=", 1) for p in (node.node_selector or "").split(",") if "=" in p
     )
     return pairs.get(_HOSTNAME_LABEL, "").strip() if len(pairs) == 1 else ""
 
@@ -498,62 +508,57 @@ def _forbidden(text: str) -> bool:
 
 async def _nodes_view(row: Cluster, session: AsyncSession) -> dict:
     cluster = K8sClusterSettings.from_row(row, get_settings())
-    machines = (
-        await session.execute(select(Machine).where(Machine.cluster_id == row.id))
+    cluster_pools = (
+        await session.execute(select(Pool).where(Pool.cluster_id == row.id))
+    ).scalars().all()
+    existing_nodes = (
+        await session.execute(
+            select(Node)
+            .join(Pool, Pool.id == Node.pool_id)
+            .where(Pool.cluster_id == row.id)
+        )
     ).scalars().all()
     try:
         nodes = await anyio.to_thread.run_sync(_gpu_nodes, cluster)
-    except Exception as exc:  # noqa: BLE001 — the page says why
+    except Exception as exc:  # noqa: BLE001
         text = str(exc)
         if _forbidden(text):
-            # A namespace-scoped credential: no nodes to list, but the
-            # namespace's GPU quota can still be one pool.
             limit = await anyio.to_thread.run_sync(K8sDriver(settings=cluster)._quota_limit)
             return {
                 "cluster": row.name, "namespace": row.namespace, "nodes_readable": False,
                 "nodes": [], "pools": [], "gone": [],
                 "quota": None if limit is None else {"gpus": limit[0], "used": limit[1]},
-                "namespace_machine": next(
-                    ({"id": m.id, "name": m.name} for m in machines if not m.node_selector),
+                "namespace_pool": next(
+                    ({"id": p.id, "name": p.name} for p in cluster_pools if not p.node_selector),
                     None,
                 ),
             }
-        hint = ""
-        if "NameResolutionError" in text or "Failed to resolve" in text:
-            hint = (" The platform resolves names through its own cluster's DNS, which does "
-                    "not know this API server's name. Use a kubeconfig whose server is an "
-                    "address it can reach: deploy/gpu-cluster.sh writes one (--api-server "
-                    "https://<address>:6443), then Clusters ▸ More ▸ Edit to replace it.")
-        elif "timed out" in text or "Connection refused" in text or "Max retries" in text:
-            hint = (" The platform's pods cannot reach this API server; check the network "
-                    "path from the platform's cluster to it.")
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
-            f"could not read the cluster's nodes: {text[:300]}.{hint}",
+            f"could not read the cluster's nodes: {text[:300]}",
         ) from exc
-    by_host = {_pinned_hostname(m): m for m in machines if _pinned_hostname(m)}
+    by_host = {_pinned_hostname(n): n for n in existing_nodes if _pinned_hostname(n)}
     present = {n["hostname"] for n in nodes}
-    pools = _pools_of(nodes, machines, cluster.k8s_gpu_product_label)
-    pool_of = {p["product"]: p["machine"] for p in pools if p["machine"]}
+    pools = _pools_of(nodes, cluster_pools, cluster.k8s_gpu_product_label)
+    by_product = {n.effective_node_selector: n for n in existing_nodes if not _pinned_hostname(n)}
     for n in nodes:
-        m = by_host.get(n["hostname"])
-        n["machine"] = {"id": m.id, "name": m.name} if m else None
-        # Already inside a registered pool: registering it alone too would
-        # count its cards twice.
-        n["pool"] = pool_of.get(n["gpu_product"])
+        reg = by_host.get(n["hostname"])
+        shared = by_product.get(_pool_selector(n["gpu_product"], cluster.k8s_gpu_product_label))
+        n["shared_node"] = {"id": shared.id, "name": shared.name} if shared else None
+        n["registered_node"] = (
+            {"id": reg.id, "name": reg.name, "pool_id": reg.pool_id} if reg else None
+        )
     for p in pools:
-        p["single_nodes"] = [
-            n["machine"]["name"] for n in nodes
-            if n["gpu_product"] == p["product"] and n["machine"]
-        ]
+        members = [n for n in nodes if n["gpu_product"] == p["product"]]
+        p["unregistered"] = sum(not (n["registered_node"] or n["shared_node"]) for n in members)
     gone = [
-        {"id": m.id, "name": m.name, "hostname": host}
-        for host, m in by_host.items() if host not in present
+        {"id": n.id, "name": n.name, "hostname": host}
+        for host, n in by_host.items() if host not in present
     ]
     return {
         "cluster": row.name, "namespace": row.namespace, "nodes_readable": True,
         "nodes": nodes, "gone": gone, "pools": pools, "quota": None,
-        "namespace_machine": None,
+        "namespace_pool": None,
     }
 
 
@@ -562,11 +567,9 @@ def _pool_selector(product: str, product_label: str = _GPU_PRODUCT_LABEL) -> str
 
 
 def _pools_of(
-    nodes: list[dict], machines: list[Machine], product_label: str = _GPU_PRODUCT_LABEL,
+    nodes: list[dict], existing_pools: list[Pool], product_label: str = _GPU_PRODUCT_LABEL,
 ) -> list[dict]:
-    """The cluster's GPU products, each as the pool it could be registered as:
-    its nodes, their cards, and the machine already spanning them, if any."""
-    by_selector = {(m.node_selector or "").replace(" ", ""): m for m in machines}
+    by_selector = {(p.node_selector or "").replace(" ", ""): p for p in existing_pools}
     pools: dict[str, dict] = {}
     for n in nodes:
         if not n["gpu_product"]:
@@ -577,16 +580,47 @@ def _pools_of(
         })
         pool["nodes"].append(n["node"])
         pool["gpu_total"] += n["gpu_count"]
-        # Capacity is what our pods can land on: cordoned or not-Ready nodes'
-        # cards are shown, not counted.
         if n.get("takes_pods", n["ready"] and n["schedulable"]):
             pool["gpu_count"] += n["gpu_count"]
             pool["nodes_usable"] += 1
             pool["node_gpu_max"] = max(pool["node_gpu_max"], n["gpu_count"])
     for pool in pools.values():
-        m = by_selector.get(_pool_selector(pool["product"], product_label))
-        pool["machine"] = {"id": m.id, "name": m.name} if m else None
+        p = by_selector.get(_pool_selector(pool["product"], product_label))
+        pool["pool"] = {"id": p.id, "name": p.name} if p else None
     return sorted(pools.values(), key=lambda p: p["product"])
+
+
+async def _ensure_pool(
+    session: AsyncSession,
+    row: Cluster,
+    gpu_type: str,
+    product: str = "",
+    node_selector: str = "",
+    actor: str = "",
+) -> Pool:
+    existing = (
+        await session.execute(
+            select(Pool).where(Pool.cluster_id == row.id, Pool.gpu_type == gpu_type,
+                               Pool.node_selector == node_selector)
+        )
+    ).scalars().first()
+    if existing is not None:
+        return existing
+    taken = set((await session.execute(select(Pool.name))).scalars().all())
+    base = f"{row.name}-{(gpu_type or _slug(product) or 'default').lower()}"[:120]
+    name = base if base not in taken else f"{row.name}-{_slug(product) or 'default'}"[:120]
+    if name in taken:
+        name = next(f"{base}-{i}" for i in range(2, len(taken) + 3) if f"{base}-{i}" not in taken)
+    pool = Pool(
+        cluster_id=row.id,
+        name=name,
+        gpu_type=gpu_type,
+        node_selector=node_selector,
+        created_by=actor[:128],
+    )
+    session.add(pool)
+    await session.flush()
+    return pool
 
 
 @router.get("/{cluster_id}/nodes")
@@ -595,9 +629,79 @@ async def cluster_nodes(
     _: User = Depends(require_admin),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """The cluster's GPU nodes, each with the machine it is registered as (if
-    any), and registered machines whose node has left the cluster."""
     return await _nodes_view(await _get(cluster_id, session), session)
+
+
+@router.put("/{cluster_id}/nodes/{node_id}/scope")
+async def change_node_scope(
+    cluster_id: int,
+    node_id: int,
+    body: MachineScope,
+    user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Retarget a registered machine in place, keeping its identity and lease."""
+
+    from app.control.pools import _busy_by_node
+
+    # Registration and scope changes must agree on who owns each node.
+    row = await _get(cluster_id, session, lock=True)
+    machine = await session.scalar(select(Node).where(Node.id == node_id).with_for_update(of=Node))
+    if not machine or machine.cluster_id != cluster_id or machine.driver != "k8s":
+        raise HTTPException(404, "no such Kubernetes machine on this cluster")
+    if machine.node_selector != body.current_selector:
+        raise HTTPException(409, "machine scope changed, refresh the cluster and try again")
+    if machine.state == NodeState.RESERVED:
+        raise HTTPException(409, "a live run holds this node")
+    if await session.run_sync(lambda db: _busy_by_node(db, [node_id]).get(node_id)):
+        raise HTTPException(409, "cannot change the scope of a busy node")
+    live = await session.scalar(
+        select(Run.id).join(RunNode, RunNode.run_id == Run.id).where(
+            RunNode.node_id == node_id,
+            or_(Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]), Run.teardown_pending),
+        ).limit(1)
+    )
+    policy = await session.scalar(select(PolicySession.id).where(
+        PolicySession.node_id == node_id,
+        PolicySession.status.not_in([s.value for s in TERMINAL_SESSION_STATES]),
+    ).limit(1))
+    if live or policy:
+        raise HTTPException(409, "finish the machine's runs, cleanup and policy sessions first")
+
+    view = await _nodes_view(row, session)
+    members = [n for n in view["nodes"] if n["gpu_product"] == body.product]
+    if not any((n["registered_node"] or n["shared_node"] or {}).get("id") == node_id
+               for n in members):
+        raise HTTPException(409, "machine no longer belongs to this product, refresh the cluster")
+    targets = [n for n in members if body.hostname is None or n["hostname"] == body.hostname]
+    if not targets:
+        raise HTTPException(422, "choose a node of the same GPU product")
+    for node in targets:
+        owner = node["registered_node"] or node["shared_node"]
+        if owner and owner["id"] != node_id:
+            raise HTTPException(409, f"{node['node']} already belongs to {owner['name']}")
+    if not any(n["takes_pods"] and n["gpu_count"] for n in targets):
+        raise HTTPException(409, "no schedulable cards in the selected scope")
+    settings = K8sClusterSettings.from_row(row, get_settings())
+    selector = (f"{_HOSTNAME_LABEL}={body.hostname}" if body.hostname else
+                _pool_selector(body.product, settings.k8s_gpu_product_label))
+    info = MachineInfo.of(machine).model_copy(update={"node_selector": selector})
+    driver = K8sDriver(api=get_k8s_api(settings), settings=settings)
+    probe = await anyio.to_thread.run_sync(driver.probe_capacity, info)
+    if not probe.get("node_count") or not probe.get("gpu_count"):
+        raise HTTPException(409, "could not confirm capacity on the selected nodes")
+    if {n["node"] for n in probe["nodes"]} != {n["node"] for n in targets}:
+        raise HTTPException(409, "cluster nodes changed, refresh and try again")
+    if machine.gpu_type and probe["gpu_type"] != machine.gpu_type:
+        raise HTTPException(409, "cannot change the machine's GPU type")
+    machine.node_selector = selector
+    record_capacity(machine, probe)
+    session.add(Event(actor=user.username, kind="machine_scope_changed", payload={
+        "cluster": row.name, "machine": machine.name, "before": body.current_selector,
+        "after": selector, "gpu_count": machine.gpu_count,
+    }))
+    await session.commit()
+    return {"id": node_id, "selector": selector, "gpu_count": machine.gpu_count}
 
 
 @router.post("/{cluster_id}/nodes")
@@ -607,10 +711,8 @@ async def register_nodes(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Register GPU nodes as machines: one per node, pinned by hostname, with
-    its card count and type, not yet leased. A node already registered is
-    skipped."""
-    row = await _get(cluster_id, session)
+    """Register discovered K8s GPU nodes into homogeneous Pools inside this Cluster."""
+    row = await _get(cluster_id, session, lock=True)
     view = await _nodes_view(row, session)
     nodes = {n["hostname"]: n for n in view["nodes"]}
     unknown = sorted(set(body.nodes) - set(nodes))
@@ -619,44 +721,37 @@ async def register_nodes(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"not GPU nodes of {row.name}: {', '.join(unknown)}",
         )
-    pooled = sorted(f"{h} (in {nodes[h]['pool']['name']})" for h in body.nodes
-                    if nodes[h]["pool"] and not nodes[h]["machine"])
-    if pooled:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            f"already part of a registered pool, so their cards would count twice: "
-            f"{', '.join(pooled)}",
-        )
-    taken = set((await session.execute(select(Machine.name))).scalars().all())
+    taken = set((await session.execute(select(Node.name))).scalars().all())
     registered = []
     for hostname in dict.fromkeys(body.nodes):
         node = nodes[hostname]
-        if node["machine"]:
+        if node["registered_node"] or node["shared_node"]:
             continue
-        # The node's own name, unless another machine (of another cluster, or an
-        # ssh box) already has it.
+        pool = await _ensure_pool(
+            session, row, node["gpu_type"], product=node["gpu_product"],
+            node_selector=(_pool_selector(node["gpu_product"], row.gpu_product_label)
+                           if node["gpu_product"] else ""),
+            actor=user.username,
+        )
         name = node["node"] if node["node"] not in taken else f"{row.name}-{node['node']}"
         if name in taken or len(name) > 64:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                f"no free machine name for node {node['node']}: rename the machine "
-                f"called {name}",
+                f"no free node name for {node['node']}: rename {name}",
             )
         taken.add(name)
-        session.add(Machine(
+        session.add(Node(
+            pool_id=pool.id,
             name=name,
-            host="",  # placed by its node selector, never by address
-            driver="k8s",
-            cluster_id=row.id,
+            host="",
             node_selector=f"{_HOSTNAME_LABEL}={hostname}",
             gpu_count=node["gpu_count"],
-            gpu_type=node["gpu_type"],
-            state=MachineState.AWAY.value,
+            state=NodeState.AWAY.value,
         ))
         registered.append(name)
     session.add(Event(
         actor=user.username, kind="cluster_nodes_registered",
-        payload={"cluster": row.name, "machines": registered},
+        payload={"cluster": row.name, "nodes": registered},
     ))
     await session.commit()
     return {"registered": registered, **(await _nodes_view(row, session))}
@@ -669,15 +764,11 @@ async def register_pools(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Register GPU products as node pools: one machine per product, selecting
-    every node with that configured product label, not yet leased. A run
-    on it goes to whichever of those nodes has room. A product already
-    registered as a pool is skipped."""
-    row = await _get(cluster_id, session)
+    """Register GPU products as Pools (and their K8s nodes as Nodes inside each Pool)."""
+    row = await _get(cluster_id, session, lock=True)
     view = await _nodes_view(row, session)
-    taken = set((await session.execute(select(Machine.name))).scalars().all())
     if body.namespace:
-        return await _register_namespace_pool(row, view, taken, user, session)
+        return await _register_namespace_pool(row, view, user, session)
     if not body.products:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "name at least one product")
     pools = {p["product"]: p for p in view["pools"]}
@@ -687,51 +778,47 @@ async def register_pools(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"no GPU nodes of {row.name} have the product: {', '.join(unknown)}",
         )
-    split = sorted(f"{p} ({', '.join(pools[p]['single_nodes'])})" for p in body.products
-                   if pools[p]["single_nodes"] and not pools[p]["machine"])
-    if split:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "some of these nodes are already registered on their own, so a pool would "
-            f"count their cards twice: {'; '.join(split)}",
-        )
+    taken_nodes = set((await session.execute(select(Node.name))).scalars().all())
     registered = []
+    registered_nodes = []
     for product in dict.fromkeys(body.products):
-        pool = pools[product]
-        if pool["machine"]:
-            continue
-        kind = (pool["gpu_type"] or product).lower()
-        # Two products can share a card type (two H100 variants): the second
-        # takes the product's own name.
-        candidates = [f"{row.name}-{kind}"[:64],
-                      f"{row.name}-{_slug(product)}"[:64]]
-        name = next((c for c in candidates if c not in taken), "")
-        if not name:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"no free machine name for the {product} pool: rename the machine "
-                f"called {candidates[0]}",
-            )
-        taken.add(name)
-        session.add(Machine(
-            name=name,
-            host="",  # placed by its node selector, never by address
-            driver="k8s",
-            cluster_id=row.id,
+        info = pools[product]
+        pool = await _ensure_pool(
+            session,
+            row,
+            info["gpu_type"],
+            product=product,
             node_selector=_pool_selector(product, row.gpu_product_label),
-            gpu_count=pool["gpu_count"],
-            gpu_type=pool["gpu_type"],
-            node_count=len(pool["nodes"]),
-            node_gpu_max=pool["node_gpu_max"],
-            state=MachineState.AWAY.value,
-        ))
-        registered.append(name)
+            actor=user.username,
+        )
+        before = len(registered_nodes)
+        for disc in view["nodes"]:
+            if disc["gpu_product"] != product or disc["registered_node"] or disc["shared_node"]:
+                continue
+            nname = (
+                disc["node"] if disc["node"] not in taken_nodes else f"{row.name}-{disc['node']}"
+            )
+            if nname in taken_nodes or len(nname) > 64:
+                raise HTTPException(409, f"no free node name for {disc['node']}")
+            taken_nodes.add(nname)
+            registered_nodes.append(nname)
+            session.add(Node(
+                pool_id=pool.id,
+                name=nname,
+                host="",
+                node_selector=f"{_HOSTNAME_LABEL}={disc['hostname']}",
+                gpu_count=disc["gpu_count"],
+                state=NodeState.AWAY.value,
+            ))
+        if len(registered_nodes) > before:
+            registered.append(pool.name)
     session.add(Event(
         actor=user.username, kind="cluster_pools_registered",
-        payload={"cluster": row.name, "machines": registered},
+        payload={"cluster": row.name, "pools": registered},
     ))
     await session.commit()
-    return {"registered": registered, **(await _nodes_view(row, session))}
+    return {"registered": registered, "registered_nodes": registered_nodes,
+            **(await _nodes_view(row, session))}
 
 
 def _slug(text: str) -> str:
@@ -739,10 +826,8 @@ def _slug(text: str) -> str:
 
 
 async def _register_namespace_pool(
-    row: Cluster, view: dict, taken: set[str], user: User, session: AsyncSession
+    row: Cluster, view: dict, user: User, session: AsyncSession
 ) -> dict:
-    """With no node access: one machine for the whole namespace, no node
-    selector, sized by the namespace's GPU quota. The cluster places each pod."""
     if view["nodes_readable"]:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -751,32 +836,29 @@ async def _register_namespace_pool(
     if view["quota"] is None:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"{row.namespace} has no readable GPU quota to size a pool by; add the "
-            "machine by hand with its card count",
+            f"{row.namespace} has no readable GPU quota to size a pool by",
         )
-    others = (
-        await session.execute(select(Machine.name).where(Machine.cluster_id == row.id))
-    ).scalars().all()
-    if others:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            f"{row.name} already has machines ({', '.join(others)}); a namespace-wide "
-            "pool would count their cards twice",
-        )
-    name = next((c for c in (row.name, f"{row.name}-pool") if c not in taken), "")
-    if not name:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, f"no free machine name: rename the machine called {row.name}"
-        )
-    session.add(Machine(
-        name=name, host="", driver="k8s", cluster_id=row.id, node_selector="",
-        gpu_count=view["quota"]["gpus"],
-        gpu_free=max(view["quota"]["gpus"] - view["quota"]["used"], 0),
-        state=MachineState.AWAY.value,
-    ))
+    if view.get("namespace_pool"):
+        raise HTTPException(409, "this namespace already has a quota pool")
+    pool = await _ensure_pool(session, row, "", actor=user.username)
+    taken_nodes = set((await session.execute(select(Node.name))).scalars().all())
+    nname = next((c for c in (f"{row.name}-ns", f"{row.name}-quota") if c not in taken_nodes), "")
+    if not nname:
+        raise HTTPException(409, "no free node name for this namespace")
+    if nname:
+        session.add(Node(
+            pool_id=pool.id,
+            name=nname,
+            host="",
+            node_selector="",
+            gpu_count=view["quota"]["gpus"],
+            gpu_free=max(view["quota"]["gpus"] - view["quota"]["used"], 0),
+            state=NodeState.AWAY.value,
+        ))
     session.add(Event(
         actor=user.username, kind="cluster_pools_registered",
-        payload={"cluster": row.name, "machines": [name], "namespace": True},
+        payload={"cluster": row.name, "pools": [pool.name], "namespace": True},
     ))
     await session.commit()
-    return {"registered": [name], **(await _nodes_view(row, session))}
+    return {"registered": [pool.name], "registered_nodes": [nname] if nname else [],
+            **(await _nodes_view(row, session))}

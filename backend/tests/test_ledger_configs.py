@@ -16,10 +16,11 @@ from app.control.recipe.campaign import config_hash
 from app.control.recipe.model import Recipe
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, ConfigRecord, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, ConfigRecord, Node, Result, Run, User
 from app.ledger import configs as ledger
 from app.ledger.backfill import link_results
 from app.main import app
+from tests.resources import resource_pool
 
 _counter = itertools.count()
 
@@ -84,7 +85,7 @@ def _campaign_run(db, run_id=11, mem=0.88, image=""):
     if db.get(Campaign, 1) is None:
         if db.get(User, 1) is None:
             db.add(User(id=1, username="u", password_hash="x", role="admin"))
-        db.add(Machine(id=1, name="gpu-a", host="10.0.0.1", gpu_type="H100", gpu_count=8))
+        db.add(Node(pool=resource_pool(), id=1, name="gpu-a", host="10.0.0.1",  gpu_count=8))
         db.add(Campaign(
             id=1, owner_id=1, name="c", engine="sglang", image="lmsysorg/sglang:v0.5.22",
             model_path="/models/qwen3", served_model_name="qwen3",
@@ -92,7 +93,7 @@ def _campaign_run(db, run_id=11, mem=0.88, image=""):
         ))
     db.add(Candidate(id=run_id, campaign_id=1, config_hash=f"c{run_id}",
                      config={"mem_fraction_static": mem}))
-    db.add(Run(id=run_id, campaign_id=1, candidate_id=run_id, machine_id=1, image=image))
+    db.add(Run(id=run_id, campaign_id=1, candidate_id=run_id, node_id=1, image=image))
     db.flush()
     return db.get(Run, run_id)
 

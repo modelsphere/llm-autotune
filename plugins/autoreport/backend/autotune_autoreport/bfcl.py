@@ -124,6 +124,11 @@ def _scenario_facts(run: dict, key: str, name: str, labels: dict) -> tuple[dict,
     ttft_keys = [name for name in verdicts if name in TTFT] or ["ttft_p90_ms"]
     if scan and "ttft_p50_ms" not in ttft_keys:
         ttft_keys.append("ttft_p50_ms")
+    for stat in dict.fromkeys(["p90", *(k.split("_")[-2] for k in ttft_keys)]):
+        for field in ("first_token", "ttft"):
+            metric = f"{field}_{stat}_ms"
+            if metric in metrics or any(metric in p["metrics"] for p in levels):
+                ttft_keys.append(metric)
     check_keys = dict.fromkeys([*ttft_keys, "request_output_tps", "uptime", *COVERAGE, *verdicts])
     grid = summary.get("concurrency_grid") or []
     planned = _count(summary.get("sweep_points_planned"))
@@ -246,7 +251,8 @@ def _table(headers: list[str], rows: list[list[Any]], *, numeric_from: int | Non
 
 def metric_label(name: str, labels: dict) -> str:
     if name in TTFT:
-        return TTFT[name]
+        phase = "generation_ttft" if name.startswith("first_token_") else "answer_ttft"
+        return f"{labels[phase]} {name.split('_')[-2]}" if phase in labels else TTFT[name]
     if name in labels:
         return labels[name]
     if name.startswith("accuracy_"):
@@ -409,7 +415,7 @@ def results_table(scenario: dict, labels: dict) -> str:
         columns.insert(0, "reason")
     table = _table([
         labels["scenario"], labels["config"], *(labels[k] for k in columns),
-        *(f"{TTFT[k]} (ms)" if k in TTFT else metric_label(k, labels) for k in metrics),
+        *(metric_label(k, labels) + (" (ms)" if k in TTFT else "") for k in metrics),
         labels["case_concurrency"], labels["total_tpm"], labels["ranking_normalized_total"],
     ], rows, numeric_from=2 + columns.index("accuracy"))
     if scan and table:
@@ -431,7 +437,8 @@ def selected_table(scenario: dict, labels: dict) -> str:
         (point["passed_cases_per_hour"] or "").removesuffix(" cases/hour")
         for _, point in selected
     )]]
-    for metric in ("ttft_p50_ms", "request_output_tps", "uptime"):
+    for metric in ("first_token_p50_ms", "ttft_p50_ms", "first_token_p90_ms", "ttft_p90_ms",
+                   "request_output_tps", "uptime"):
         values = [point["checks"].get(metric) for _, point in selected]
         if any(value is not None for value in values):
             label = metric_label(metric, labels)

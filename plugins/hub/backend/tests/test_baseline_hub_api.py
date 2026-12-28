@@ -11,8 +11,20 @@ import pytest_asyncio
 from app.core import apikeys
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import ApiKey, Baseline, Machine, MachineState, User
+from app.db.models import (
+    ApiKey,
+    Baseline,
+    Cluster,
+    ConfigRecord,
+    Event,
+    Job,
+    Node,
+    NodeState,
+    Pool,
+    User,
+)
 from app.main import app
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from autotune_hub.models import (
@@ -26,7 +38,11 @@ _counter = count()
 
 
 @pytest_asyncio.fixture
-async def stack():
+async def stack(monkeypatch):
+    monkeypatch.setattr(
+        "autotune_hub.benchmark_binding.BenchmarkBinder.get",
+        lambda self, slug: {"id": 64, "slug": slug, "config_hash": "abc12345"},
+    )
     name = f"bh_{next(_counter)}"
     db = f"sqlite+aiosqlite:///file:{name}?mode=memory&cache=shared&uri=true"
     engine = create_async_engine(db)
@@ -333,20 +349,59 @@ async def test_the_benchmark_must_be_able_to_report_the_target(stack, monkeypatc
     assert no_such_bench.status_code == 422
 
 
+async def test_free_form_measurement_only_requires_a_track_before_queueing(stack, monkeypatch):
+    http, factory = stack
+    path = "/api/baseline-hub/submissions"
+    original = (await http.post(path, json=_body())).json()
+    monkeypatch.setattr(
+        "autotune_hub.benchmark_binding.BenchmarkBinder.get",
+        lambda self, slug: {
+            "id": 66, "slug": slug, "config_hash": "new12345", "measurement_only": True,
+        },
+    )
+    monkeypatch.setattr("autotune_hub.api.submissions._benchmark_catalog", lambda: None)
+
+    async def snapshot():
+        async with factory() as session:
+            entry = await session.get(BaselineSubmission, original["id"])
+            tables = [BaselineSubmission, ConfigRecord, Job, Event]
+            ids = [(await session.scalars(select(table.id))).all() for table in tables]
+            return ids, entry.benchmark_pin, entry.status, entry.version, entry.config_id
+
+    before = await snapshot()
+    explicit = {"benchmark_slug": "managed", "target_metric": "perf_mock.output_tps"}
+    for url, body in (
+        (path, _body()),  # The installation default changed since the original entry.
+        (path, _body(**explicit)),
+        (f"{path}/{original['id']}/resubmit", {}),
+        (f"{path}/{original['id']}/resubmit", {**explicit, "engine_args": {"tp": 2, "x": 3}}),
+    ):
+        response = await http.post(url, json=body)
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"].lower()
+        assert "measurement-only" in detail and "track" in detail
+        assert await snapshot() == before
+
+
 async def test_a_queued_submission_says_why_it_is_waiting(stack):
     """A submission that cannot be placed is not an error, but "queued" with
     nothing to read is indistinguishable from a bug — and a machine leased but
     never handed over waits forever. The read surface carries the reason."""
     http, factory = stack
     created = (await http.post("/api/baseline-hub/submissions", json=_body())).json()
-    assert created["queued_reason"] == "no registered machine offers 2xA100"
+    assert created["queued_reason"] == "no registered node offers 2xA100"
 
     # A machine of the right type that cannot take it: the reason names the
     # machine and why, on both the list and the detail read.
     async with factory() as session:
-        session.add(Machine(id=1, name="gpu-84", host="k8s", driver="k8s",
-                            gpu_count=8, gpu_type="A100",
-                            state=MachineState.AVAILABLE.value, needs_attention=True))
+        cl = Cluster(id=1, name="k8s-main", driver="k8s")
+        session.add(cl)
+        await session.flush()
+        pool = Pool(id=1, name="a100-pool", cluster_id=cl.id, gpu_type="A100")
+        session.add(pool)
+        await session.flush()
+        session.add(Node(id=1, name="gpu-84", pool_id=pool.id, host="k8s",
+                         gpu_count=8, state=NodeState.AVAILABLE.value, needs_attention=True))
         await session.commit()
 
     detail = (await http.get(f"/api/baseline-hub/submissions/{created['id']}")).json()

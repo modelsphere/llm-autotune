@@ -23,6 +23,10 @@ class EvaluatorRejected(RuntimeError):
     That IS a verdict on the run: fail it instead of retrying."""
 
 
+class SubmissionUnconfirmed(RuntimeError):
+    """A submission may exist. Repeating the request could run it twice."""
+
+
 class EvalStatus(StrEnum):
     RUNNING = "running"
     PASSED = "passed"
@@ -38,6 +42,8 @@ class EvalOutcome:
     # While RUNNING: what is measured so far ({"modules": [...], "metrics":
     # {...}}), for an evaluator that can tell. Empty otherwise.
     progress: dict[str, Any] = field(default_factory=dict)
+    # A managed measurement can miss its pinned rules without a native LLMBench verdict.
+    unqualified: bool = False
 
 
 class Evaluator(ABC):

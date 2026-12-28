@@ -22,9 +22,8 @@ from app.plugin_api import (
     ApiError,
     ConfigRecord,
     Job,
-    Machine,
+    Pool,
     Principal,
-    direction,
     get_async_session,
     get_principal,
     job_out,
@@ -39,7 +38,8 @@ from autotune_hub.api import recipe_rules as recipe_rules_api
 from autotune_hub.api import submissions as submissions_api
 from autotune_hub.api import templates as templates_api
 from autotune_hub.api import tracks as tracks_api
-from autotune_hub.api.tracks import _rank_rules, _track_or_404, enter_track, gate_of
+from autotune_hub.api.tracks import _rank_rules, _track_or_404, enter_track
+from autotune_hub.api.tuning_agent_link import browser_base
 from autotune_hub.models import (
     BaselineMeasurement,
     BaselineSubmission,
@@ -51,7 +51,8 @@ from autotune_hub.schemas import (
     BaselineTrackCreate,
     BaselineTrackOut,
     BaselineTrackUpdate,
-    MachineWeights,
+    HubEntryInput,
+    NodeWeights,
     ParamsRollout,
     ParamsRolloutOut,
     RecipeRuleIn,
@@ -89,55 +90,38 @@ def _iso(moment) -> str | None:
     return moment.isoformat() if moment is not None else None
 
 
-def _redlines(track: BaselineTrack) -> list[dict[str, Any]]:
-    """The track's gate as redlines, by measure name."""
-    gate = gate_of(track)
-    out = []
-    if gate.ttft_ms:
-        out.append({"metric": f"ttft_ms@{gate.ttft_percentile}", "op": "<=",
-                    "value": gate.ttft_ms, "source": "track"})
-    if gate.min_request_output_tps:
-        out.append({"metric": "request_output_tps", "op": ">=",
-                    "value": gate.min_request_output_tps, "source": "track"})
-    return out
-
-
 def _track(track: BaselineTrack, entries: int) -> dict[str, Any]:
-    metric = track.ranking_metric or ""
-    hashes = [h for h in [*(track.benchmark_config_hashes or []),
-                          track.benchmark_config_hash] if h]
+    from autotune_hub.publications import target_document
+
+    binding = track.publication
     return {
         "slug": track.slug,
         "title": track.name,
+        "track_id": track.id,
+        "current_revision_id": track.current_revision_id,
+        "publication_no": track.publication_no,
+        "write_sequence": track.write_sequence,
+        "measurement_batch": track.measurement_batch,
+        "pool_id": track.pool_id,
+        "pinned_node_ids": list(track.pinned_node_ids or []),
+        "metric_categories": track.metric_categories,
+        "metric_choices": track.metric_choices,
+        "metric_displays": track.metric_displays,
+        "quality_sources": track.quality_sources,
+        "measurement_only": track.measurement_only,
         "status": track.status,
         "allow_custom_image": track.allow_custom_image,
         "target": {
-            # A track is its target until targets are the platform's (P3).
-            "id": f"track:{track.slug}",
-            "revision": len(hashes) or 1,
-            "model": {"hf_id": track.model_name, "served_name": track.served_model_name},
-            # Where the weights are on the track's machines: what a job
-            # launches from, and what a workspace's target is checked against.
-            "model_path": track.model_path or "",
-            "checkpoints": [],
-            "card_type": track.gpu_type,
-            "images": [{"tag": str(i.get("image") or ""), "digest": str(i.get("digest") or "")}
-                       for i in track.images or [] if isinstance(i, dict)],
-            "benchmark": {"id": track.benchmark_slug, "benchmark_hash":
-                          track.benchmark_config_hash or ""},
-            "validation_dataset": None,
-            "objective": {"metric": metric,
-                          "direction": direction({"target_metric": metric}) if metric else None},
-            "redlines": _redlines(track),
-            "quality": [{"task": task, "floor": floor}
-                        for task, floor in sorted((track.quality_floors or {}).items())],
-            "accepted_benchmark_hashes": list(dict.fromkeys(hashes)),
+            **target_document(track),
+            "id": str(binding.target_id) if binding and binding.target_id else None,
+            "revision": binding.target_revision if binding else None,
             "track": track.slug,
             "created_at": _iso(track.created_at),
         },
         "reference_entry": (
             str((track.reference or {}).get("submission_id"))
-            if (track.reference or {}).get("submission_id") else None
+            if (track.reference or {}).get("submission_id")
+            else None
         ),
         "entries": entries,
         "created_at": _iso(track.created_at),
@@ -169,6 +153,7 @@ def _entry(
         "name": sub.name,
         "config": {"id": str(sub.config_id) if sub.config_id else None,
                    "config_hash": sub.config_hash or ""},
+        "bfcl_sweep": dict(sub.bfcl_sweep or {}),
         "job": str(sub.job_id) if sub.job_id else None,
         "job_status": job_status,
         "status": _ENTRY_STATUS.get(sub.status, sub.status),
@@ -254,7 +239,10 @@ async def get_track(
     entries = (await session.execute(
         select(func.count(BaselineSubmission.id)).where(BaselineSubmission.track_id == track.id)
     )).scalar_one()
-    return _track(track, entries)
+    return {
+        **_track(track, entries),
+        "has_registered_machine": await submissions_api._has_track_machine(session, track),
+    }
 
 
 @router.get("/tracks/{slug}/entries", summary="A track's entries, newest first")
@@ -303,7 +291,10 @@ async def list_all_entries(
     elif submitted_by:
         query = query.where(BaselineSubmission.created_by_name == submitted_by)
     if track:
-        query = query.where(BaselineTrack.slug == track)
+        from autotune_hub.models import TrackAddress
+
+        query = query.where(BaselineTrack.id == select(TrackAddress.track_id)
+                            .where(TrackAddress.slug == track).scalar_subquery())
     if status:
         inner = [k for k, v in _ENTRY_STATUS.items() if v == status]
         query = query.where(BaselineSubmission.status.in_(inner or [status]))
@@ -349,44 +340,53 @@ async def _config(session: AsyncSession, ref: Any) -> ConfigRecord:
              summary="Submit a config; the Hub measures it with a job on the full benchmark")
 async def submit_entry(
     slug: str,
-    body: dict[str, Any] = Body(...),
+    body: HubEntryInput,
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
     session: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
-    if not body.get("config") and body.get("from") is None:
+    """Set expected_track_revision to the current_revision_id shown while drafting.
+    A mismatch returns 409 for a new entry. A previously accepted Idempotency-Key
+    returns its original entry, even after a revision change. On a standalone
+    BFCL track, pass bfcl_sweep to scan. On a new version omit it to inherit
+    the plan or pass null to use the benchmark defaults, including any preset grid."""
+    if not body.config and body.from_entry is None:
         raise ApiError(422, "invalid", "an entry names its config, or the entry it is a new "
                        "version of (`from`)", [{"path": "/config", "message": "required"}])
-    if body.get("machine"):
-        raise ApiError(422, "not_supported",
-                       "the Hub chooses the machine: one of the track's card type that holds "
-                       "the weights", [{"path": "/machine", "message": "not taken yet"}])
-    annotations = body.get("annotations") or {}
-    if not isinstance(annotations, dict):
-        raise ApiError(422, "invalid", "annotations is an object",
-                       [{"path": "/annotations", "message": "expected an object"}])
-    track = await _track_or_404(session, slug)
+    expected = body.expected_track_revision
+    # Serialize the replay lookup with publication and creation. A replay has
+    # already been measured or queued on its original revision.
+    track = await _track_or_404(session, slug, lock=expected is not None or bool(idempotency_key))
     if idempotency_key:
-        for sub in (await session.execute(select(BaselineSubmission).where(
+        sub = await session.scalar(select(BaselineSubmission).where(
             BaselineSubmission.track_id == track.id,
             BaselineSubmission.created_by_name == principal.actor,
-        ))).scalars():
-            if (sub.source or {}).get("idempotency_key") == idempotency_key:
-                return _entry(sub, slug, (await _latest(session, [sub])).get(sub.id))
-    note = str(body.get("note") or "")
-    if body.get("from") is not None:
-        return await _new_version(session, principal, slug, body, note, annotations,
-                                  idempotency_key)
-    config = await _config(session, body["config"])
+            BaselineSubmission.source["idempotency_key"].as_string() == idempotency_key,
+        ).order_by(BaselineSubmission.id).limit(1))
+        if sub is not None:
+            if "bfcl_sweep" in body.model_fields_set:
+                grid = body.bfcl_sweep.resolved() if body.bfcl_sweep else None
+                if grid != (sub.bfcl_sweep or {}).get("resolved_concurrencies"):
+                    raise ApiError(
+                        409, "state_conflict", "use a new Idempotency-Key for a different grid",
+                        [{"path": "/bfcl_sweep", "message": "different concurrency grid"}],
+                    )
+            return _entry(sub, slug, (await _latest(session, [sub])).get(sub.id))
+    submissions_api._require_track_revision(track, expected)
+    if body.from_entry is not None:
+        return await _new_version(session, principal, slug, body, idempotency_key)
+    config = await _config(session, body.config)
+    note = body.note or ""
     entry = TrackEntryCreate(
         name=(note[:128] or f"config {config.id}"),
         notes=note,
+        bfcl_sweep=body.bfcl_sweep,
         recipe_text=json.dumps(config.recipe or {}),
         recipe_source=f"config {config.id}",
         files=dict(config.files or {}),
     )
     source = {"kind": "config", "config_id": config.id, "config_hash": config.config_hash,
-              "annotations": annotations}
+              "annotations": body.annotations or {}}
     if idempotency_key:
         source["idempotency_key"] = idempotency_key
     out = await enter_track(slug, entry, principal, session, source=source)
@@ -410,21 +410,19 @@ def _require_owner(sub: BaselineSubmission, principal: Principal) -> None:
                    f"entry {sub.id} was submitted by {sub.created_by_name or 'someone else'}")
 
 
-async def _new_version(session, principal, slug, body, note, annotations, idempotency_key):
+async def _new_version(session, principal, slug, body: HubEntryInput, idempotency_key):
     """`from: {"entry": id}`: the next version of that entry, its config
     measured again, or `config` in its place. The old version and its
     measurement stay as they were."""
-    ref = body["from"]
-    if not isinstance(ref, dict) or not str(ref.get("entry") or "").isdigit():
-        raise ApiError(422, "invalid", "from names an entry: {\"entry\": \"<id>\"}",
-                       [{"path": "/from", "message": "expected {\"entry\": id}"}])
-    old = await _entry_or_404(session, slug, str(ref["entry"]))
+    old = await _entry_or_404(session, slug, str(body.from_entry["entry"]))
     _require_owner(old, principal)
     overrides: dict[str, Any] = {}
-    if note:
-        overrides["notes"] = note
-    if body.get("config"):
-        config = await _config(session, body["config"])
+    if body.note:
+        overrides["notes"] = body.note
+    if "bfcl_sweep" in body.model_fields_set:
+        overrides["bfcl_sweep"] = body.bfcl_sweep
+    if body.config:
+        config = await _config(session, body.config)
         if dict(config.files or {}) != dict(old.files or {}):
             raise ApiError(
                 422, "not_supported",
@@ -432,15 +430,13 @@ async def _new_version(session, principal, slug, body, note, annotations, idempo
                 "other files as an entry of its own",
                 [{"path": "/config", "message": "its files differ from the entry's"}])
         overrides["recipe_text"] = json.dumps(config.recipe or {})
-    out = await submissions_api.resubmit(old.id, BaselineResubmit(**overrides), principal,
-                                         session)
-    sub = await session.get(BaselineSubmission, out.id)
-    source = {**dict(sub.source or {}), "kind": "version", "from_entry": old.id,
-              "annotations": annotations}
+    source = {"kind": "version", "from_entry": old.id, "annotations": body.annotations or {}}
     if idempotency_key:
         source["idempotency_key"] = idempotency_key
-    sub.source = source
-    await session.commit()
+    out = await submissions_api.resubmit_entry(
+        old.id, BaselineResubmit(**overrides), principal, session, source=source,
+    )
+    sub = await session.get(BaselineSubmission, out.id)
     return _entry(sub, slug, None)
 
 
@@ -448,7 +444,7 @@ async def _new_version(session, principal, slug, body, note, annotations, idempo
              summary="Every check an entry meets on its way to a measurement, without submitting")
 async def check_entry(
     slug: str,
-    body: dict[str, Any] = Body(default={}),
+    body: HubEntryInput = Body(default_factory=HubEntryInput),
     stream: bool = False,
     session: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
@@ -457,16 +453,17 @@ async def check_entry(
     id}}` checks an entry's config again; no body checks the track itself,
     with its first verified image. `stream=true` answers as it goes, one JSON
     object per line, as the old preflight does."""
+    track = await _track_or_404(session, slug)
+    submissions_api._require_track_revision(track, body.expected_track_revision)
+    old = None
+    if body.from_entry is not None:
+        old = await _entry_or_404(session, slug, str(body.from_entry["entry"]))
+    await tracks_api.bfcl_sweep_snapshot(submissions_api._sweep_plan(body, old), track, session)
     raw: dict[str, Any] = {}
     config = None
-    if body.get("config"):
-        config = await _config(session, body["config"])
-    elif body.get("from") is not None:
-        ref = body["from"]
-        if not isinstance(ref, dict) or not str(ref.get("entry") or "").isdigit():
-            raise ApiError(422, "invalid", "from names an entry",
-                           [{"path": "/from", "message": "expected {\"entry\": id}"}])
-        old = await _entry_or_404(session, slug, str(ref["entry"]))
+    if body.config:
+        config = await _config(session, body.config)
+    elif old is not None:
         if not old.config_id:
             raise ApiError(409, "state_conflict",
                            f"entry {old.id} has no config record; check a config instead")
@@ -527,6 +524,47 @@ async def get_entry_job(
     return await session.run_sync(lambda s: job_out(s, s.get(Job, job_id)))
 
 
+@router.get("/configs/{config_id}/measurements")
+async def config_measurements(
+    config_id: int,
+    session: AsyncSession = Depends(get_async_session),
+    principal: Principal = Depends(get_principal),
+):
+    from sqlalchemy.orm import undefer
+
+    from autotune_hub.baselines import source
+
+    if principal.managed:
+        raise ApiError(404, "not_found", "No Hub measurement history")
+    rows = await session.scalars(
+        select(BaselineMeasurement)
+        .options(undefer(BaselineMeasurement.historical_evidence))
+        .where(BaselineMeasurement.config_id == config_id)
+        .order_by(BaselineMeasurement.id)
+    )
+    items = []
+    for row in rows:
+        track = await session.get(BaselineTrack, row.track_id) if row.track_id else None
+        uses = []
+        if track and track.reference.get("measurement_id") == row.id:
+            uses.append("reference")
+        if track:
+            uses.extend(
+                f"quality:{k}"
+                for k, v in track.quality_sources.items()
+                if v.get("measurement_id") == row.id
+            )
+        items.append(
+            {
+                **source(row),
+                "track": track.slug if track else None,
+                "uses": uses,
+                "historical_evidence": row.historical_evidence,
+            }
+        )
+    return {"items": items}
+
+
 @router.get("/tracks/{slug}/board", summary="The ranking of a track's entries")
 async def get_board(
     slug: str,
@@ -543,26 +581,33 @@ async def get_board(
         .order_by(BaselineMeasurement.id)
     )).scalars())
     by_id = {m.id: m for m in measurements}
-    rows = board.rank(measurements, **_rank_rules(track))
+    rows = board.rank(measurements, include_metrics=True, **_rank_rules(track))
     out = []
     for row in rows:
         m = by_id[row["measurement_id"]]
         agent = _agent(row.get("source") or {})
-        out.append({
-            "rank": row["rank"],
-            "entry": str(row["submission_id"]),
-            "config": str(row["config_id"]) if row.get("config_id") else None,
-            "objective": row["value"],
-            "metrics": dict(m.metrics or {}),
-            "verdict": "pass" if row["passed"] and row["feasible"] is not False else "fail",
-            "benchmark_hash": row["benchmark_config_hash"],
-            "stale_benchmark": row["stale_benchmark"],
-            "unranked_reason": row["unranked_reason"] or None,
-            "agent": f"{agent['kind']}@{agent['version']}" if agent else None,
-            "measurement": str(m.id),
-            "job": str(m.job_id) if m.job_id else None,
-            "run": str(m.run_id) if m.run_id else None,
-        })
+        out.append(
+            {
+                "rank": row["rank"],
+                "entry": str(row["submission_id"]),
+                "config": str(row["config_id"]) if row.get("config_id") else None,
+                "objective": row["value"],
+                "metrics": row["metrics"],
+                "judgement": row["judgement"],
+                "comparison": row["comparison"],
+                "verdict": "pass" if row["passed"] and row["feasible"] is not False else "fail",
+                "benchmark_hash": row["benchmark_config_hash"],
+                "stale_benchmark": row["stale_benchmark"],
+                "unranked_reason": row["unranked_reason"] or None,
+                "agent": f"{agent['kind']}@{agent['version']}" if agent else None,
+                "measurement": str(m.id),
+                "measurement_revision": (m.source or {}).get("track_revision"),
+                "scoring_revision": None if row["stale_benchmark"] else track.current_revision_id,
+                "workspace": (m.source or {}).get("workspace"),
+                "job": str(m.job_id) if m.job_id else None,
+                "run": str(m.run_id) if m.run_id else None,
+            }
+        )
     return {"track": track.slug, "revision": _track(track, 0)["target"]["revision"],
             "rows": out}
 
@@ -687,15 +732,18 @@ async def delete_recipe_rule(
     await recipe_rules_api.delete_recipe_rule(name, principal, session)
 
 
-@router.get("/machines", summary="Minimal machine selector list for track pinning (admins only)")
-async def list_machines(
+@router.get("/machines", include_in_schema=False)
+@router.get("/nodes", summary="Pool and node choices for track placement (admins only)")
+async def list_nodes(
     _: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
-    rows = (
-        await session.execute(select(Machine).order_by(Machine.name, Machine.id))
-    ).scalars().all()
-    return {"items": [{"id": m.id, "name": m.name, "gpu_type": m.gpu_type or ""} for m in rows]}
+    rows = await tracks_api.pinnable_machines(_, session)
+    pools = (await session.scalars(select(Pool).order_by(Pool.name, Pool.id))).all()
+    return {
+        "pools": [{"id": p.id, "name": p.name, "gpu_type": p.gpu_type} for p in pools],
+        "items": rows
+    }
 
 
 @router.get("/card-types", summary="Canonical accelerator card types offered by Hub forms")
@@ -723,6 +771,53 @@ async def create_track(
     session: AsyncSession = Depends(get_async_session),
 ):
     return await tracks_api.create_track(body, principal, session)
+
+
+@router.post("/tracks/{slug}/changes/preview")
+async def preview_change(
+    slug: str, body: dict[str, Any] = Body(...),
+    principal: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    from autotune_hub.changes import plan_change
+
+    return await plan_change(session, slug, principal, body)
+
+
+@router.post("/tracks/{slug}/changes/apply")
+async def publish_change(
+    slug: str, body: dict[str, Any] = Body(...),
+    principal: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    from autotune_hub.changes import apply_change
+
+    result = await apply_change(
+        session, slug, principal, body, preview_id=body.pop("preview_id", None)
+    )
+    await session.commit()
+    return result
+
+
+@router.get("/tracks/{slug}/publications")
+async def publications(
+    slug: str, _: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    from autotune_hub.models import TrackPublication, TrackRevision
+
+    track = await tracks_api._track_or_404(session, slug)
+    rows = await session.execute(
+        select(TrackPublication, TrackRevision.document)
+        .join(TrackRevision, TrackRevision.id == TrackPublication.revision_id)
+        .where(TrackPublication.track_id == track.id).order_by(TrackPublication.sequence.desc())
+    )
+    return {"track_id": track.id, "slug": track.slug, "items": [
+        {"revision_id": row.revision_id, "sequence": row.sequence,
+         "target_id": row.target_id, "target_revision": row.target_revision,
+         "measurement_batch": row.measurement_batch, "actor": row.actor,
+         "created_at": _iso(row.created_at), "document": doc} for row, doc in rows
+    ]}
 
 
 @router.patch("/tracks/{slug}", response_model=BaselineTrackOut,
@@ -843,7 +938,7 @@ async def adopt_submissions(
     return await tracks_api.adopt_submissions(slug, principal, session)
 
 
-@router.post("/tracks/{slug}/weights/check", response_model=list[MachineWeights],
+@router.post("/tracks/{slug}/weights/check", response_model=list[NodeWeights],
              summary="Recheck weights presence on every candidate machine for a track")
 async def recheck_weights(
     slug: str,
@@ -853,7 +948,7 @@ async def recheck_weights(
     return await tracks_api.recheck_weights(slug, principal, session)
 
 
-@router.post("/weights-check", response_model=list[MachineWeights],
+@router.post("/weights-check", response_model=list[NodeWeights],
              summary="Probe weights presence before creating a track")
 async def check_weights_now(
     body: WeightsCheckIn,
@@ -934,12 +1029,12 @@ async def get_legacy_calls(principal: Principal = Depends(get_principal)):
 def track_target(db, slug: str) -> dict[str, Any] | None:
     """`Plugin.track_targets`: the track's target document, for a workspace
     with `target: {"track": slug}`."""
-    track = db.scalars(select(BaselineTrack).where(BaselineTrack.slug == slug)).first()
+    from autotune_hub.publications import find_track, target_document
+
+    track = find_track(db, slug)
     if track is None:
         return None
-    target = _track(track, 0)["target"]
-    for key in ("id", "revision", "track", "created_at"):
-        target.pop(key, None)
+    target = target_document(track)
     return target
 
 
@@ -958,6 +1053,15 @@ async def handoff_to_track(session: AsyncSession, principal, config, evidence: d
 
         row = await session.get(Workspace, int(workspace["id"]))
         if row is not None:
+            # The receiving Track may already have moved on. The tuning pin and
+            # its start config come from the Workspace, never from today's Track.
+            source["workspace"] = {
+                **workspace,
+                "track_revision": row.track_revision_id,
+                "target_id": row.target_id,
+                "target_revision": row.target_revision,
+                "start_config_id": (row.search or {}).get("start"),
+            }
             source["agent"] = {k: (row.agent or {}).get(k) for k in ("kind", "version")}
     entry = TrackEntryCreate(
         name=str(settings.get("name") or f"config {config.id}")[:128],
@@ -967,8 +1071,19 @@ async def handoff_to_track(session: AsyncSession, principal, config, evidence: d
         files=dict(config.files or {}),
     )
     try:
-        out = await enter_track(slug, entry, principal, session, source=source)
+        track = await _track_or_404(session, slug, lock=True)
+        if "track_id" in settings and str(settings["track_id"]) != str(track.id):
+            raise ValueError("the destination no longer matches this track; reload the workspace")
+        out = await enter_track(track.slug, entry, principal, session, source=source, commit=False)
     except HTTPException as exc:
         raise ValueError(str(exc.detail)) from exc
-    return {"entry": str(out.id), "track": slug,
-            "url": f"/api/v1/hub/tracks/{slug}/entries/{out.id}"}
+    receipt = await session.get(BaselineSubmission, out.id)
+    result = {
+        "entry": str(out.id), "track": track.slug, "track_id": track.id,
+        "track_revision": receipt.benchmark_pin["track_revision"],
+        "url": f"/api/v1/hub/tracks/{track.slug}/entries/{out.id}",
+    }
+    site = browser_base("AUTOTUNE_HUB_PUBLIC_URL")
+    if site:
+        result["entry_url"] = f"{site}/baseline-hub/{out.id}"
+    return result

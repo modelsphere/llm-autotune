@@ -2,21 +2,15 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { api } from '../api/client'
+import { api, type Machine, type ResourcePool } from '../api/client'
+import { nodeCapacityHint } from '../utils/capacityHints'
+import WorkspaceIdPicker from '../components/WorkspaceIdPicker.vue'
 import { useI18n } from '../i18n'
-
-interface AgentKind {
-  kind: string
-  version: string
-  hosting: string
-  description?: string
-}
-
-interface MachineOption {
-  name: string
-  gpu_type?: string
-  gpu_count?: number
-}
+import { apiErrorText } from '../utils/apiError'
+import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar, type WorkspaceChoice } from '../utils/workspace'
+import {
+  candidateLimitInput, validCandidateLimit, workspaceFit, workspacePools, type PlacementPin,
+} from '../utils/workspaceGrant'
 
 const route = useRoute()
 const router = useRouter()
@@ -28,189 +22,283 @@ const trackParam = computed(() => String(route.query.track ?? '').trim())
 const name = ref('')
 const trackSlug = ref('')
 const targetId = ref('')
+const choice = ref<WorkspaceChoice>()
 const startConfig = ref('')
-const submitMode = ref<'auto' | 'approve' | 'off'>('approve')
-const winners = ref(1)
 const notes = ref('')
 
-const selectedMachines = ref<string[]>([])
-const cardsPerMachine = ref(2)
+const selectedNodes = ref<number[]>([])
+const poolId = ref<number>()
+const nodesCount = ref(1)
+const maxGpus = ref<number>()
+const gangName = ref('')
+const pin = ref<PlacementPin>()
+const cardsPerNode = ref(1)
 const hours = ref(4)
 const maxDeployments = ref(2)
-const llmTokensM = ref<number | null>(50)
-const agentKind = ref('tuning-agent')
+const llmTokensM = ref<number | ''>(50)
+const agentSelection = ref('')
+const params = ref<Record<string, Scalar>>({})
+const canManageAgents = router.getRoutes().some(r => r.path === '/arena/agents')
 
 // Reference lists & track prefill
 const agents = ref<AgentKind[]>([])
-const machines = ref<MachineOption[]>([])
+const selectedAgent = computed(() => agents.value.find(a => agentKey(a) === agentSelection.value))
+const inventory = ref<ResourcePool[]>([])
+const loadingOptions = ref(true)
+const agentError = ref('')
+const nodeError = ref('')
+const pools = computed(() => workspacePools(inventory.value, pin.value))
+const selectedPool = computed(() => pools.value.find(pool => pool.pool_id === poolId.value))
+const candidates = computed(() => selectedPool.value?.nodes ?? [])
+const capacity = computed(() => workspaceFit(pools.value, {
+  pool: poolId.value, nodes: selectedNodes.value, count: nodesCount.value,
+  cards: cardsPerNode.value, group: nodesCount.value > 1 ? gangName.value.trim() : '',
+}))
+function nodeLabel(m: Machine) {
+  const hint = nodeCapacityHint(m)
+  return `${m.name} (${m.gpu_count} × ${m.gpu_type})` +
+    (hint ? ' · ' + t('workspaces.' + hint, { count: m.gpus_free }) : '')
+}
+
+const sameType = computed(() => new Set(pools.value.map(p => p.gpu_type)).size === 1)
 const warnings = ref<string[]>([])
 const draftBase = ref<Record<string, any> | null>(null)
 const loadingDraft = ref(false)
+// A deliberate edit, including clearing a track default, survives a refresh.
+const editedLimit = ref<string>()
+const maxCandidates = computed({
+  get: () => editedLimit.value ?? String(draftBase.value?.grant?.max_candidates ?? ''),
+  set: (value: string) => { editedLimit.value = value },
+})
 
 // JSON editor & submission
-const jsonText = ref('')
 const manualJson = ref(false)
+const override = ref('')
+const jsonText = computed({
+  get: () => manualJson.value ? override.value : JSON.stringify(payload.value, null, 2),
+  set: (text: string) => { override.value = text; manualJson.value = true },
+})
 const submitting = ref(false)
 const errorMessage = ref('')
-const errorProblems = ref<string[]>([])
 
-function buildPayload(): Record<string, any> {
-  const base = draftBase.value ? JSON.parse(JSON.stringify(draftBase.value)) : {}
-  const target: Record<string, any> = { ...(base.target || {}) }
-  if (trackSlug.value.trim()) {
-    target.track = trackSlug.value.trim()
-    delete target.id
-  } else if (targetId.value.trim()) {
-    target.id = targetId.value.trim()
-    delete target.track
-  }
-
-  const search: Record<string, any> = {
-    ...(base.search || {}),
-    submit: submitMode.value,
-    winners: Math.max(1, Number(winners.value) || 1),
-  }
-  if (startConfig.value.trim()) {
-    search.start = { config: startConfig.value.trim() }
-  }
-  if (notes.value.trim()) {
-    search.notes = notes.value.trim()
-  }
-
-  const count = Math.max(1, Number(cardsPerMachine.value) || 1)
-  const cards = selectedMachines.value.map((m) => ({ machine: m, count }))
-  const grant: Record<string, any> = {
-    cards,
-    hours: Number(hours.value) || 1,
-    max_deployments: Math.max(1, Number(maxDeployments.value) || 1),
-  }
-  if (llmTokensM.value && llmTokensM.value > 0) {
-    grant.llm = { tokens: Math.round(llmTokensM.value * 1_000_000) }
-  }
-
-  const labels: string[] = Array.isArray(base.labels) ? [...base.labels] : []
-  if (trackSlug.value.trim()) {
-    const tag = `track:${trackSlug.value.trim()}`
-    if (!labels.includes(tag)) labels.push(tag)
-  }
-
+const payload = computed(() => {
+  const base = draftBase.value ?? {}
+  const track = trackSlug.value.trim()
+  const selected = selectedAgent.value
+  const labels = new Set<string>(base.labels ?? [])
+  if (track) labels.add('track:' + track)
   return {
     ...base,
-    name: name.value.trim() || (trackSlug.value.trim() ? `tune ${trackSlug.value.trim()}` : 'tuning workspace'),
-    ...(labels.length ? { labels } : {}),
-    target,
-    search,
-    grant,
-    agent: { kind: agentKind.value.trim() || 'tuning-agent' },
+    name: name.value.trim() || (track ? 'tune ' + track : 'tuning workspace'),
+    ...(labels.size ? { labels: [...labels] } : {}),
+    target: track ? { ...base.target, track } : { id: targetId.value.trim(), revision: choice.value?.revision },
+    search: {
+      ...base.search,
+      start: { config: startConfig.value.trim() },
+      notes: notes.value.trim() || undefined,
+    },
+    grant: {
+      ...(poolId.value ? { pool_id: poolId.value, node_ids: selectedNodes.value }
+        : { candidate_pool_ids: sameType.value ? pools.value.map(p => p.pool_id) : [] }),
+      nodes_count: nodesCount.value,
+      max_gpus: maxGpus.value ?? undefined,
+      gang_name: nodesCount.value > 1 ? gangName.value.trim() : '',
+      cards_per_node: cardsPerNode.value,
+      hours: hours.value,
+      max_deployments: maxDeployments.value,
+      max_candidates: candidateLimitInput(maxCandidates.value),
+      llm: llmTokensM.value === '' ? undefined : { tokens: Math.round(llmTokensM.value * 1_000_000) },
+    },
+    agent: selected ? { kind: selected.kind, version: selected.version, params: params.value } : undefined,
   }
-}
+})
 
-function syncJson() {
-  if (!manualJson.value) {
-    jsonText.value = JSON.stringify(buildPayload(), null, 2)
+const validLimit = computed(() => validCandidateLimit(payload.value.grant.max_candidates))
+const formError = computed(() => {
+  if (loadingOptions.value || loadingDraft.value) return ''
+  if (manualJson.value) {
+    try {
+      const grant = JSON.parse(override.value)?.grant
+      return validCandidateLimit(grant?.max_candidates) ? '' : t('workspaces.invalidCandidates')
+    } catch { return '' } // createWorkspace reports JSON syntax errors on submit.
   }
+  if (!validLimit.value) return t('workspaces.invalidCandidates')
+  if (trackSlug.value.trim()) {
+    if (!draftBase.value?.target?.track_revision) return t('workspaces.loadTrackHint')
+  } else if (!targetId.value.trim()) return t('workspaces.needTarget')
+  if (!trackSlug.value.trim() && !validWorkspaceId(targetId.value)) return t('workspaces.invalidTargetId')
+  if (!startConfig.value.trim()) return t('workspaces.needStart')
+  if (!validWorkspaceId(startConfig.value)) return t('workspaces.invalidConfigId')
+  if (!selectedAgent.value) return t('workspaces.needAgent')
+  const invalid = invalidParam(selectedAgent.value, params.value)
+  if (invalid) return t('workspaces.paramError', { key: invalid })
+  if (!pools.value.length) return t('workspaces.noNodes')
+  if (!poolId.value && !sameType.value) return t('workspaces.choosePool')
+  if (![nodesCount.value, cardsPerNode.value, maxDeployments.value].every(n => Number.isSafeInteger(n) && n > 0)
+    || !Number.isFinite(hours.value) || hours.value <= 0
+    || (llmTokensM.value !== '' && (!Number.isSafeInteger(payload.value.grant.llm?.tokens)
+      || (payload.value.grant.llm?.tokens ?? 0) < 1))
+    || (maxGpus.value != null && maxGpus.value < nodesCount.value * cardsPerNode.value)) {
+    return t('workspaces.invalidGrant')
+  }
+  if (capacity.value !== 'ready' && capacity.value !== 'busy') return t('workspaces.' + capacity.value)
+  return ''
+})
+
+// Only the target explicitly reviewed in the picker carries its revision.
+watch(targetId, () => {
+  if (choice.value?.config.id === startConfig.value) startConfig.value = ''
+  choice.value = undefined
+}, { flush: 'sync' })
+
+function useIds(picked: WorkspaceChoice) {
+  targetId.value = picked.id
+  choice.value = picked
+  startConfig.value = picked.config.id
 }
 
-watch(
-  [name, trackSlug, targetId, startConfig, submitMode, winners, notes, selectedMachines, cardsPerMachine, hours, maxDeployments, llmTokensM, agentKind],
-  syncJson,
-  { deep: true },
-)
-
-function onJsonEdit() {
-  manualJson.value = true
+function useTrack(slug: string) {
+  trackSlug.value = slug
+  void loadTrackDraft()
 }
 
-function resetJson() {
-  manualJson.value = false
-  syncJson()
-}
-
-async function loadTrackDraft(slug: string) {
-  loadingDraft.value = true
+let draftRequest = 0
+function clearDraft() {
+  ++draftRequest
+  loadingDraft.value = false
+  draftBase.value = null
+  pin.value = undefined
+  poolId.value = pools.value.length === 1 ? pools.value[0].pool_id : undefined
+  selectedNodes.value = []
+  gangName.value = ''
+  cardsPerNode.value = 1
+  nodesCount.value = 1
+  maxGpus.value = undefined
+  startConfig.value = ''
   warnings.value = []
   errorMessage.value = ''
+}
+
+// Invalidate the old revision, reference config and node pin before a new
+// slug can make it into the preview. Late responses must not restore them.
+watch(trackSlug, (_, previous) => {
+  if (name.value === 'tune ' + previous) name.value = ''
+  targetId.value = ''
+  clearDraft()
+}, { flush: 'sync' })
+
+async function loadTrackDraft() {
+  const slug = trackSlug.value.trim()
+  if (!slug) return
+  clearDraft()
+  const request = draftRequest
+  loadingDraft.value = true
   try {
-    const { data } = await api.get(`/v1/hub/tracks/${encodeURIComponent(slug)}/workspace`)
-    const ws = data?.workspace ?? {}
+    const { data } = await api.get('/v1/hub/tracks/' + encodeURIComponent(slug) + '/workspace')
+    if (request !== draftRequest) return
+    const ws = data.workspace
+    trackSlug.value = ws.target.track
     draftBase.value = ws
-    trackSlug.value = ws?.target?.track || slug
-    name.value = `tune ${trackSlug.value}`
-    if (ws?.search?.start?.config) {
-      startConfig.value = String(ws.search.start.config)
-    }
-    warnings.value = Array.isArray(data?.warnings) ? data.warnings.map(String) : []
+    pin.value = data.placement
+    poolId.value = pin.value?.pool_id ?? (pools.value.length === 1 ? pools.value[0].pool_id : undefined)
+    selectedNodes.value = [...(pin.value?.node_ids ?? [])]
+    cardsPerNode.value = ws.grant?.cards_per_node ?? 1
+    nodesCount.value = ws.grant?.nodes_count ?? 1
+    name.value ||= 'tune ' + trackSlug.value
+    startConfig.value = String(ws.search?.start?.config ?? '')
+    warnings.value = (data.warnings ?? []).map(String)
   } catch (err: any) {
-    trackSlug.value = slug
-    name.value = `tune ${slug}`
-    errorMessage.value = err?.response?.data?.error?.message || err?.message || String(err)
+    if (request === draftRequest) errorMessage.value = explain(err)
   } finally {
-    loadingDraft.value = false
-    syncJson()
+    if (request === draftRequest) loadingDraft.value = false
   }
 }
 
+function explain(err: unknown) {
+  return apiErrorText(err, t('common.loadFailed'))
+}
+
+function selectAgent(key: string) {
+  agentSelection.value = key
+  params.value = paramDefaults(selectedAgent.value)
+}
+
+async function loadOptions() {
+  loadingOptions.value = true
+  agentError.value = nodeError.value = ''
+  await Promise.all([
+    api.get('/v1/agents', { params: { status: 'active' } })
+      .then(({ data }) => {
+        agents.value = activeAgents(data.items)
+        if (agentSelection.value && !selectedAgent.value) {
+          selectAgent('')
+          agentError.value = t('workspaces.agentArchived')
+        } else if (!agentSelection.value) {
+          const standard = agents.value.find(a => a.kind === 'tuning-agent')
+          if (standard) selectAgent(agentKey(standard))
+        }
+      })
+      .catch(err => { agents.value = []; agentError.value = explain(err) }),
+    api.get<{ items: ResourcePool[] }>('/v1/pools')
+      .then(({ data }) => {
+        inventory.value = data.items
+        if (!poolId.value && pools.value.length === 1) poolId.value = pools.value[0].pool_id
+      })
+      .catch(err => { inventory.value = []; nodeError.value = explain(err) }),
+  ])
+  loadingOptions.value = false
+}
+
+let lastRequest = ''
+let key = ''
 async function createWorkspace() {
+  if (submitting.value || formError.value || loadingDraft.value || loadingOptions.value) return
   errorMessage.value = ''
-  errorProblems.value = []
-  let body: Record<string, any>
+  let body
   try {
     body = JSON.parse(jsonText.value)
   } catch (err: any) {
-    errorMessage.value = `Invalid JSON: ${err?.message || String(err)}`
+    errorMessage.value = 'JSON · ' + err.message
     return
   }
-
+  if (body?.target?.track && !body.target.track_revision) {
+    errorMessage.value = t('workspaces.loadTrackHint')
+    return
+  }
+  if (!body?.agent?.kind || !body.agent.version) {
+    errorMessage.value = t('workspaces.needAgent')
+    return
+  }
+  const request = JSON.stringify(body)
+  if (request !== lastRequest) {
+    key = crypto.getRandomValues(new Uint32Array(4)).join('-')
+    lastRequest = request
+  }
   submitting.value = true
   try {
-    const { data } = await api.post('/v1/workspaces', body)
+    const { data } = await api.post('/v1/workspaces', body, { headers: { 'Idempotency-Key': key } })
     ElMessage.success(t('workspaces.createdOk'))
     router.push(`/workspaces/${data.id}`)
   } catch (err: any) {
-    const e = err?.response?.data?.error
-    errorMessage.value = e?.message || err?.response?.data?.detail || err?.message || String(err)
-    if (Array.isArray(e?.problems)) {
-      errorProblems.value = e.problems.map((p: any) =>
-        typeof p === 'string' ? p : [p?.path, p?.message].filter(Boolean).join(': '),
-      )
-    }
+    const problems = err?.response?.data?.error?.problems
+    const has = (path: string) => Array.isArray(problems) && problems.some(p => p?.path === path)
+    const hint = has('/target/track_revision') ? t('workspaces.staleTrack')
+      : has('/agent/version') ? t('workspaces.agentArchived') : ''
+    const fallback = err?.response && err.response.status < 500
+      ? t('workspaces.createRefused') : t('workspaces.createUnconfirmed')
+    errorMessage.value = [hint, apiErrorText(err, fallback)].filter(Boolean).join(' ')
   } finally {
     submitting.value = false
   }
 }
 
-onMounted(async () => {
-  await Promise.all([
-    api.get('/v1/agents')
-      .then(({ data }) => {
-        const list: AgentKind[] = Array.isArray(data?.items) ? data.items : []
-        // Deduplicate by kind (keep latest registered entry per kind).
-        const byKind = new Map<string, AgentKind>()
-        for (const a of list) byKind.set(a.kind, a)
-        agents.value = [...byKind.values()]
-        if (agents.value.length && !agents.value.some((a) => a.kind === agentKind.value)) {
-          agentKind.value = agents.value[0].kind
-        }
-      })
-      .catch(() => { agents.value = [] }),
-    api.get('/machines')
-      .then(({ data }) => {
-        const list = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : []
-        machines.value = list.map((m: any) => ({
-          name: String(m.name ?? m.machine_name ?? ''),
-          gpu_type: m.gpu_type,
-          gpu_count: m.gpu_count,
-        })).filter((m: MachineOption) => m.name)
-      })
-      .catch(() => { machines.value = [] }),
-  ])
+watch(trackParam, (slug) => {
+  manualJson.value = false
+  trackSlug.value = slug
+  if (slug) void loadTrackDraft()
+}, { immediate: true })
 
-  if (trackParam.value) {
-    await loadTrackDraft(trackParam.value)
-  } else {
-    syncJson()
-  }
-})
+onMounted(loadOptions)
 </script>
 
 <template>
@@ -234,70 +322,86 @@ onMounted(async () => {
       class="mb"
     />
 
-    <el-alert v-if="errorMessage" :title="errorMessage" type="error" show-icon class="mb">
-      <ul v-if="errorProblems.length" class="problems">
-        <li v-for="(p, i) in errorProblems" :key="i">{{ p }}</li>
-      </ul>
-    </el-alert>
+    <el-alert v-if="errorMessage" :title="errorMessage" type="error" show-icon class="mb"
+      @close="errorMessage = ''" />
 
-    <div v-loading="loadingDraft" class="grid">
-      <div class="form-col">
+    <div v-loading="loadingDraft || loadingOptions" class="grid">
+      <div class="form-col" :inert="manualJson || submitting">
         <el-card shadow="never" class="mb">
-          <template #header><strong>{{ t('workspaces.sectionTarget') }}</strong></template>
+          <template #header>
+            <div class="json-bar">
+              <strong>{{ t('workspaces.sectionTarget') }}</strong>
+              <WorkspaceIdPicker v-if="!trackSlug.trim()" @use="useIds" @track="useTrack" />
+            </div>
+          </template>
           <el-form label-position="top">
             <el-form-item :label="t('workspaces.name')">
               <el-input v-model="name" placeholder="tune p6-v1-qwen36-h100" />
             </el-form-item>
             <div class="row">
               <el-form-item :label="t('workspaces.trackSlug')" class="grow">
-                <el-input v-model="trackSlug" placeholder="p6-v1-qwen36-h100" />
+                <el-input v-model="trackSlug" clearable placeholder="p6-v1-qwen36-h100">
+                  <template v-if="trackSlug.trim()" #append>
+                    <el-button @click="loadTrackDraft">{{ t('workspaces.loadTrack') }}</el-button>
+                  </template>
+                </el-input>
+                <span v-if="draftBase?.target?.track_revision" class="hint">
+                  {{ t('workspaces.tuningRevision') }} {{ draftBase.target.track_revision }}
+                </span>
               </el-form-item>
-              <el-form-item v-if="!trackSlug" :label="t('workspaces.targetId')" class="grow">
+              <el-form-item v-if="!trackSlug.trim()" :label="t('workspaces.targetId')" class="grow">
                 <el-input v-model="targetId" placeholder="1" />
+                <span v-if="choice" class="hint">
+                  {{ choice.model }} · {{ choice.cardType }} · {{ t('workspaces.tuningRevision') }} {{ choice.revision }}
+                </span>
               </el-form-item>
             </div>
             <div class="row">
               <el-form-item :label="t('workspaces.startConfig')" class="grow">
                 <el-input v-model="startConfig" placeholder="274" />
-              </el-form-item>
-              <el-form-item :label="t('workspaces.submitMode')" style="width: 150px">
-                <el-select v-model="submitMode">
-                  <el-option value="approve" label="approve" />
-                  <el-option value="auto" label="auto" />
-                  <el-option value="off" label="off" />
-                </el-select>
-              </el-form-item>
-              <el-form-item :label="t('workspaces.winners')" style="width: 100px">
-                <el-input-number v-model="winners" :min="1" :max="8" controls-position="right" style="width: 100%" />
+                <span v-if="choice && choice.config.id === startConfig" class="hint">{{ choice.config.label }}</span>
               </el-form-item>
             </div>
+            <p v-if="trackSlug" class="hint">{{ t('workspaces.returnHint') }}</p>
           </el-form>
         </el-card>
 
         <el-card shadow="never" class="mb">
           <template #header><strong>{{ t('workspaces.sectionGrant') }}</strong></template>
           <el-form label-position="top">
-            <el-form-item :label="t('workspaces.machines')">
-              <el-select
-                v-model="selectedMachines"
-                multiple
-                filterable
-                allow-create
-                default-first-option
-                :placeholder="t('workspaces.machinesPlaceholder')"
-                style="width: 100%"
-              >
-                <el-option
-                  v-for="m in machines"
-                  :key="m.name"
-                  :value="m.name"
-                  :label="m.gpu_type ? `${m.name} (${m.gpu_count ?? '?'}x ${m.gpu_type})` : m.name"
-                />
+            <el-alert v-if="nodeError" :title="nodeError" type="error" :closable="false" />
+            <el-form-item :label="t('workspaces.pool')">
+              <el-select v-model="poolId" filterable :disabled="!!pin?.pool_id"
+                :clearable="sameType" :placeholder="sameType ? t('workspaces.selectPool') : t('workspaces.choosePool')"
+                @change="selectedNodes = []; gangName = ''">
+                <el-option v-for="p in pools" :key="p.pool_id" :value="p.pool_id"
+                  :label="[p.cluster_name, p.name, p.gpu_type].filter(Boolean).join(' · ')" />
               </el-select>
             </el-form-item>
+            <el-form-item :label="t('workspaces.candidates')">
+              <el-select v-model="selectedNodes" multiple filterable clearable :disabled="!poolId"
+                :placeholder="t('workspaces.machinesPlaceholder')" style="width: 100%">
+                <el-option v-for="m in candidates" :key="m.id" :value="m.id"
+                  :label="nodeLabel(m)" />
+              </el-select>
+            </el-form-item>
+            <el-alert v-if="!loadingOptions && capacity === 'busy'" class="mb" type="warning"
+              :closable="false" :title="t('workspaces.busyPool')" />
             <div class="row">
-              <el-form-item :label="t('workspaces.cardsPerMachine')" class="num">
-                <el-input v-model.number="cardsPerMachine" type="number" min="1" max="64" step="1" />
+              <el-form-item :label="t('workspaces.nodesCount')" class="num">
+                <el-input-number v-model="nodesCount" :min="1" :precision="0" />
+              </el-form-item>
+              <el-form-item :label="t('workspaces.maxGpus')" class="num">
+                <el-input-number v-model="maxGpus" :min="1" :precision="0" />
+              </el-form-item>
+              <el-form-item v-if="nodesCount > 1 && (selectedPool?.gang_groups.length || gangName)" :label="t('workspaces.gangName')">
+                <el-select v-model="gangName" filterable clearable value-on-clear="">
+                  <el-option v-for="group in selectedPool?.gang_groups" :key="group.name"
+                    :value="group.name" :label="group.name + ' · ' + group.nodes.join(', ')" />
+                </el-select>
+              </el-form-item>
+              <el-form-item :label="t('workspaces.cardsPerNode')" class="num">
+                <el-input v-model.number="cardsPerNode" type="number" min="1" max="64" step="1" />
               </el-form-item>
               <el-form-item :label="t('workspaces.hours')" class="num">
                 <el-input v-model.number="hours" type="number" min="0.1" step="any" />
@@ -306,24 +410,56 @@ onMounted(async () => {
                 <el-input v-model.number="maxDeployments" type="number" min="1" max="16" step="1" />
               </el-form-item>
               <el-form-item :label="t('workspaces.llmTokensM')" class="num">
-                <el-input v-model.number="llmTokensM" type="number" min="1" step="any" />
+                <el-input v-model.number="llmTokensM" type="number" min="0.000001" step="any" />
               </el-form-item>
             </div>
+            <el-form-item :label="t('workspaces.maxCandidates')">
+              <el-input id="workspace-max-candidates" v-model="maxCandidates" inputmode="numeric"
+                name="grant.max_candidates" aria-describedby="workspace-max-candidates-help"
+                :aria-invalid="!validLimit" />
+              <span id="workspace-max-candidates-help" class="hint" :class="{ invalid: !validLimit }">
+                {{ t(validLimit ? 'workspaces.maxCandidatesHint' : 'workspaces.invalidCandidates') }}
+              </span>
+            </el-form-item>
           </el-form>
         </el-card>
 
         <el-card shadow="never">
-          <template #header><strong>{{ t('workspaces.sectionAgent') }}</strong></template>
+          <template #header>
+            <div class="json-bar">
+              <strong>{{ t('workspaces.sectionAgent') }}</strong>
+              <router-link v-if="canManageAgents" to="/arena/agents" target="_blank">
+                {{ t('workspaces.manageAgents') }} ↗
+              </router-link>
+            </div>
+          </template>
           <el-form label-position="top">
-            <el-form-item :label="t('workspaces.agent')">
-              <el-select v-model="agentKind" filterable allow-create style="width: 100%">
-                <el-option
-                  v-for="a in agents"
-                  :key="a.kind"
-                  :value="a.kind"
-                  :label="`${a.kind} (${a.hosting}, v${a.version})`"
-                />
+            <el-alert v-if="!loadingOptions && (agentError || !agents.length)" type="warning" :closable="false"
+              :title="agentError || t('workspaces.noAgents')" />
+            <el-form-item :label="t('workspaces.agentVersion')">
+              <el-select :model-value="agentSelection" filterable @change="selectAgent">
+                <el-option v-for="a in agents" :key="agentKey(a)" :value="agentKey(a)"
+                  :label="[agentKey(a), a.hosting, a.owner].filter(Boolean).join(' · ')" />
               </el-select>
+              <span v-if="selectedAgent?.description" class="hint">{{ selectedAgent.description }}</span>
+              <span v-if="selectedAgent?.hosting === 'external'" class="hint">{{ t('workspaces.externalHint') }}</span>
+            </el-form-item>
+            <el-form-item v-for="(spec, key) in selectedAgent?.params_schema?.properties" :key="key"
+              :label="key" :required="selectedAgent?.params_schema?.required?.includes(key)">
+              <el-select v-if="spec.enum || spec.type === 'boolean'" v-model="params[key]"
+                :clearable="spec.default === undefined">
+                <el-option v-for="v in (spec.enum ?? [true, false])" :key="JSON.stringify(v)"
+                  :label="String(v)" :value="v" />
+              </el-select>
+              <el-input v-else-if="spec.type === 'integer' || spec.type === 'number'" type="number"
+                :model-value="params[key]" :min="spec.minimum" :max="spec.maximum"
+                :step="spec.type === 'integer' ? 1 : 'any'"
+                @update:model-value="(v: string) => v === '' ? delete params[key] : params[key] = Number(v)" />
+              <el-input v-else v-model="params[key]" :maxlength="spec.maxLength" />
+              <span v-if="spec.description" class="hint">{{ spec.description }}</span>
+              <span v-if="spec.minimum != null || spec.maximum != null" class="hint">
+                {{ spec.minimum ?? '−∞' }} … {{ spec.maximum ?? '+∞' }}
+              </span>
             </el-form-item>
             <el-form-item :label="t('workspaces.notes')">
               <el-input v-model="notes" type="textarea" :rows="2" />
@@ -336,25 +472,31 @@ onMounted(async () => {
         <el-card shadow="never">
           <template #header>
             <div class="json-bar">
-              <strong>POST /api/v1/workspaces</strong>
+              <strong>{{ t('workspaces.requestPreview') }}</strong>
               <div class="json-actions">
-                <el-button v-if="manualJson" size="small" @click="resetJson">
+                <el-button v-if="!manualJson" size="small" :disabled="submitting" @click="loadOptions">
+                  {{ t('workspaces.refresh') }}
+                </el-button>
+                <el-button v-if="manualJson" size="small" :disabled="submitting" @click="manualJson = false">
                   {{ t('workspaces.rebuildJson') }}
                 </el-button>
-                <el-button type="primary" :loading="submitting" @click="createWorkspace">
+                <el-button type="primary" :loading="submitting" :disabled="!!formError" @click="createWorkspace">
                   {{ t('workspaces.create') }}
                 </el-button>
               </div>
             </div>
           </template>
+          <el-alert v-if="manualJson || formError" type="warning" :closable="false" class="mb"
+            :title="formError || t('workspaces.jsonOverride')" />
           <el-input
             v-model="jsonText"
             type="textarea"
             :rows="24"
             class="mono"
-            @input="onJsonEdit"
+            :readonly="submitting"
           />
           <p class="hint">{{ t('workspaces.createHint') }}</p>
+          <p class="hint"><code>POST /api/v1/workspaces</code></p>
         </el-card>
       </div>
     </div>
@@ -387,6 +529,9 @@ onMounted(async () => {
 .mb {
   margin-bottom: 12px;
 }
+.form-col[inert] { opacity: 0.6; }
+.hint.invalid { color: var(--el-color-danger); }
+.json-col { position: sticky; top: 12px; }
 .grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -394,7 +539,9 @@ onMounted(async () => {
   align-items: start;
 }
 @media (max-width: 1000px) {
-  .grid {
+  .form-col[inert] { opacity: 0.6; }
+.json-col { position: sticky; top: 12px; }
+.grid {
     grid-template-columns: 1fr;
   }
 }
@@ -413,12 +560,14 @@ onMounted(async () => {
 }
 .json-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
 .json-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
 }
 .mono :deep(textarea) {
@@ -428,11 +577,9 @@ onMounted(async () => {
 }
 .hint {
   margin: 8px 0 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-.problems {
-  margin: 6px 0 0;
-  padding-left: 18px;
+  line-height: 1.45;
+  color: var(--el-text-color-regular);
 }
 </style>

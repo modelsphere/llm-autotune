@@ -19,11 +19,13 @@ from app.control.orchestrator.supervisor import Supervisor
 from app.db.base import Base
 from app.db.models import (
     TERMINAL_RUN_STATES,
+    Cluster,
     Event,
     Job,
     JobStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
+    Pool,
     Result,
     Run,
     RunStatus,
@@ -47,6 +49,11 @@ class FakeDriver(DeploymentDriver):
         # complete (and _finish's fast path release the machine at once).
         self._gone: set[str] = set()
         self._ready: set[str] = set()
+
+    def probe_capacity(self, machine):
+        return {"supported": True, "node_count": 1, "gpu_count": machine.gpu_count,
+                "gpu_free": machine.gpu_count, "node_gpu_max": machine.gpu_count,
+                "gpu_type": machine.gpu_type}
 
     def launch(self, spec: LaunchSpec):
         self._gone.discard(spec.container_name)
@@ -148,10 +155,12 @@ def make_supervisor(crash: bool = False, instant_ready: bool = False, bench=None
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
+        session.add(Cluster(id=1, name="lab", driver="ssh_docker"))
+        session.add(Pool(id=1, name="test", cluster_id=1, gpu_type="H100"))
         session.add(
-            Machine(
-                id=1, name="gpu-01", host="10.0.0.1",
-                state=MachineState.AVAILABLE.value, gpu_count=8,
+            Node(
+                id=1, name="gpu-01", host="10.0.0.1", pool_id=1,
+                state=NodeState.AVAILABLE.value, gpu_count=8,
             )
         )
         session.flush()
@@ -159,7 +168,7 @@ def make_supervisor(crash: bool = False, instant_ready: bool = False, bench=None
                              engine_args={"tp_size": 2})
         config = ledger_configs.record(session, recipe, {}, model="m", origin_kind="recipe")
         job_book.create_job(
-            session, config=config, benchmark_slug="bench", machine_names=["gpu-01"],
+            session, config=config, benchmark_slug="bench", pool_id=1, node_ids=[1],
             model_path="/models/m", actor="u", origin_kind="api",
         )
         session.commit()
@@ -207,8 +216,8 @@ def test_happy_path_to_succeeded():
     assert supervisor.driver.torn_down == ["autotune-run-1"]
 
     with factory() as session:
-        machine = session.get(Machine, 1)
-        assert machine.state == MachineState.AVAILABLE.value
+        machine = session.get(Node, 1)
+        assert machine.state == NodeState.AVAILABLE.value
         results = session.scalars(select(Result)).all()
         assert {r.source for r in results} == {"health", "llmbench"}
         assert session.get(Job, 1).status == JobStatus.DONE.value
@@ -379,19 +388,19 @@ def test_a_job_only_uses_its_named_machines():
     supervisor, factory = make_supervisor()
     with factory() as session:
         session.add(
-            Machine(
-                id=2, name="other-box", host="10.0.0.2",
-                state=MachineState.AVAILABLE.value, gpu_count=8,
+            Node(
+                id=2, name="other-box", host="10.0.0.2", pool_id=1,
+                state=NodeState.AVAILABLE.value, gpu_count=8,
             )
         )
-        session.get(Job, 1).machine_names = ["other-box"]
+        session.get(Job, 1).node_ids = [2]
         session.commit()
 
     supervisor.tick()
     with factory() as session:
         run = session.scalars(select(Run)).first()
-        assert run.machine_id == 2, "must use the pinned machine, not the lowest id"
-        assert session.get(Machine, 1).state == MachineState.AVAILABLE.value
+        assert run.node_id == 2, "must use the pinned machine, not the lowest id"
+        assert session.get(Node, 1).state == NodeState.AVAILABLE.value
 
 
 def test_a_job_that_wants_the_machine_to_itself_waits_for_it():
@@ -420,8 +429,8 @@ def test_crash_is_classified_and_machine_released():
         run = session.scalars(select(Run)).first()
         assert run.status == RunStatus.FAILED.value
         assert run.failure_class == "oom"
-        machine = session.get(Machine, 1)
-        assert machine.state == MachineState.AVAILABLE.value
+        machine = session.get(Node, 1)
+        assert machine.state == NodeState.AVAILABLE.value
 
 
 def test_a_benchmark_failure_captures_the_engine_log(tmp_path, monkeypatch):
@@ -608,8 +617,8 @@ def test_user_stop_request_kills_run_and_releases_machine():
         run = session.scalars(select(Run)).first()
         assert run.status == RunStatus.KILLED.value
         assert run.error == "stopped by user"
-        machine = session.get(Machine, 1)
-        assert machine.state == MachineState.AVAILABLE.value
+        machine = session.get(Node, 1)
+        assert machine.state == NodeState.AVAILABLE.value
     assert supervisor.driver.torn_down == ["autotune-run-1"]
 
 
@@ -645,7 +654,7 @@ def _grid(factory, values, gpu_count=8, share=True):
 
     with factory() as session:
         session.delete(session.get(Job, 1))
-        session.get(Machine, 1).gpu_count = gpu_count
+        session.get(Node, 1).gpu_count = gpu_count
         session.flush()
         for tp in values:
             recipe = from_fields(engine="sglang", image="img", served_model_name="m",
@@ -653,7 +662,7 @@ def _grid(factory, values, gpu_count=8, share=True):
             config = ledger_configs.record(session, recipe, {}, model="m",
                                            origin_kind="recipe")
             job_book.create_job(
-                session, config=config, benchmark_slug="bench", machine_names=["gpu-01"],
+                session, config=config, benchmark_slug="bench", pool_id=1, node_ids=[1],
                 model_path="/models/m", actor="u", origin_kind="api", share_machine=share,
             )
         session.commit()
@@ -675,7 +684,7 @@ def test_jobs_of_mixed_widths_fill_the_machine_in_one_tick():
         assert sorted(sum(cards, [])) == list(range(8)), "every card used exactly once"
         ports = [r.service_port for r in runs]
         assert len(set(ports)) == 3, "co-tenants share a host network namespace"
-        assert session.get(Machine, 1).state == MachineState.RESERVED.value
+        assert session.get(Node, 1).state == NodeState.RESERVED.value
 
 
 def test_a_job_too_wide_for_the_remaining_cards_waits():
@@ -719,7 +728,7 @@ def test_the_machine_is_released_only_when_the_last_co_tenant_leaves():
     supervisor.tick()
 
     with factory() as session:
-        assert session.get(Machine, 1).state == MachineState.RESERVED.value, (
+        assert session.get(Node, 1).state == NodeState.RESERVED.value, (
             "one co-tenant is still running"
         )
 
@@ -728,6 +737,8 @@ def test_a_cpu_only_box_still_hosts_exactly_one_run():
     """The mock/test host has no cards to divide; sharing must not deadlock it."""
     supervisor, factory = make_supervisor()
     _grid(factory, [1, 1], gpu_count=0)
+    with factory.begin() as session:
+        session.get(Pool, 1).gpu_type = "CPU"
 
     supervisor.tick()
 
@@ -825,3 +836,12 @@ def test_a_crash_in_argument_parsing_names_the_refused_argument():
         assert run.failure_class == "bad_config"
         assert run.error == ("container crashed: vllm: error: unrecognized arguments: "
                              "--tool-call-parser qwen3-coder")
+
+
+def test_a_gpu_pool_of_unknown_width_cannot_host_cpu_only_work_by_accident():
+    supervisor, factory = make_supervisor()
+    _grid(factory, [1], gpu_count=0)
+    supervisor.tick()
+    with factory() as session:
+        assert session.scalars(select(Run)).all() == []
+        assert "unknown" in session.get(Job, 1).annotations["placement_blocker"]

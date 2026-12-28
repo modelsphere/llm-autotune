@@ -10,6 +10,7 @@ from app.evaluation.base import (
     Evaluator,
     EvaluatorBusy,
     EvaluatorRejected,
+    SubmissionUnconfirmed,
 )
 from app.evaluation.health import HealthEvaluator
 from app.evaluation.llmbench import LLMBenchClient, LLMBenchEvaluator
@@ -24,6 +25,7 @@ __all__ = [
     "LLMBenchClient",
     "LLMBenchEvaluator",
     "ResultSummary",
+    "SubmissionUnconfirmed",
     "constraints_from_stored",
     "is_better",
     "summarize",

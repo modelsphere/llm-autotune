@@ -586,3 +586,21 @@ def test_a_slow_answer_is_not_a_wrong_one(monkeypatch):
     outcome = _settle(evaluator, evaluator.start("http://x", "m", {}))
     assert outcome.status == EvalStatus.FAILED
     assert "failure_class" not in outcome.raw and "2 of 10 answered" in outcome.error
+
+
+def test_mock_replays_keyed_submissions(mock_llmbench, monkeypatch):
+    from uuid import uuid4
+
+    from app.mocks import llmbench_mock
+
+    monkeypatch.setattr(llmbench_mock, "_probe_endpoint", lambda submission: None)
+    client = LLMBenchClient(base_url=mock_llmbench, api_key="llmb_testkey")
+    key = uuid4().hex
+    args = ("perf-suite-v1", "http://test.invalid", "m")
+    first = client.submit(*args, idempotency_key=key)
+    monkeypatch.setenv("MOCK_LLMBENCH_BUSY", "503")
+    assert client.submit(*args, idempotency_key=key) == first
+    with pytest.raises(EvaluatorRejected):
+        client.submit(*args, idempotency_key=key, hardware={"cards_per_machine": 2})
+    with pytest.raises(EvaluatorBusy):
+        client.submit(*args, idempotency_key=uuid4().hex)

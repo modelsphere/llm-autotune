@@ -3,13 +3,18 @@ import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
+import { workspacePlacement, type WorkspaceAllocation } from '../utils/workspace'
+import { absoluteTime, exactTime } from '../utils/time'
 
 interface WorkspaceItem {
   id: string
   name: string
   status: string
+  outcome?: string | null
+  allocation?: WorkspaceAllocation | null
+  queue?: { position: number; reason: string } | null
   agent?: { kind?: string; hosting?: string; version?: string }
-  target?: { track?: { slug?: string } | string; name?: string }
+  target?: { id?: string; track_revision?: string; track?: { slug?: string } | string; name?: string }
   created_at?: string
 }
 
@@ -18,14 +23,16 @@ const { t } = useI18n()
 
 const loading = ref(false)
 const items = ref<WorkspaceItem[]>([])
+const cursor = ref<string>()
 const error = ref('')
 
-async function load() {
+async function load(more = false) {
   loading.value = true
   error.value = ''
   try {
-    const { data } = await api.get('/v1/workspaces')
-    items.value = Array.isArray(data?.items) ? data.items : []
+    const { data } = await api.get('/v1/workspaces', { params: { cursor: more ? cursor.value : undefined } })
+    items.value = more ? [...items.value, ...data.items] : data.items
+    cursor.value = data.next_cursor
   } catch (err: any) {
     error.value = err?.response?.data?.error?.message || err?.message || String(err)
   } finally {
@@ -35,12 +42,15 @@ async function load() {
 
 function trackLabel(w: WorkspaceItem): string {
   const tr = w.target?.track
-  if (typeof tr === 'string') return tr
+  if (typeof tr === 'string') return [tr, w.target?.track_revision].filter(Boolean).join(' · ')
   if (tr && typeof tr === 'object' && tr.slug) return tr.slug
-  return w.target?.name || '—'
+  return w.target?.name || (w.target?.id ? 'Target #' + w.target.id : '—')
 }
 
-function statusType(status: string): 'success' | 'warning' | 'danger' | 'info' {
+function statusType({ status, outcome }: WorkspaceItem): 'success' | 'warning' | 'danger' | 'info' {
+  if (status === 'stopped' && outcome === 'completed') return 'success'
+  if (status === 'stopped' && outcome === 'budget') return 'warning'
+  if (status === 'stopped' && (outcome === 'missing_llm_usage' || outcome === 'unplaceable')) return 'danger'
   if (status === 'running') return 'success'
   if (status === 'ready' || status === 'waiting') return 'warning'
   if (status === 'failed') return 'danger'
@@ -62,11 +72,11 @@ onMounted(load)
         <el-button type="primary" @click="router.push('/workspaces/new')">
           + {{ t('workspaces.newTitle') }}
         </el-button>
-        <el-button :loading="loading" @click="load">{{ t('workspaces.refresh') }}</el-button>
+        <el-button :loading="loading" @click="load()">{{ t('workspaces.refresh') }}</el-button>
       </div>
     </div>
 
-    <el-alert v-if="error" :title="error" type="error" show-icon class="mb" />
+    <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon class="mb" />
 
     <el-table
       v-loading="loading"
@@ -79,12 +89,27 @@ onMounted(load)
       <el-table-column prop="name" :label="t('workspaces.name')" min-width="220" />
       <el-table-column :label="t('workspaces.status')" width="130">
         <template #default="{ row }">
-          <el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag>
+          <el-tag :type="statusType(row)" size="small">{{ row.status }}</el-tag>
+          <div v-if="row.outcome && row.outcome !== row.status" class="outcome">{{ row.outcome }}</div>
+        </template>
+      </el-table-column>
+      <el-table-column :label="t('workspaces.allocation')" min-width="170">
+        <template #default="{ row }">
+          <template v-if="row.allocation?.status === 'held'">
+            <div v-for="item in workspacePlacement(row.allocation).assigned" :key="item.node">
+              {{ item.node }} · {{ item.count ? item.count + ' GPU' : 'CPU' }}
+            </div>
+          </template>
+          <template v-else-if="row.allocation?.status === 'waiting'">
+            {{ row.queue?.position ? t('workspaces.queue') + ' ' + row.queue.position : t('workspaces.allocating') }}
+          </template>
+          <span v-else-if="row.allocation?.status === 'released'">{{ t('workspaces.released') }}</span>
+          <span v-else>—</span>
         </template>
       </el-table-column>
       <el-table-column :label="t('workspaces.agent')" width="200">
         <template #default="{ row }">
-          <span>{{ row.agent?.kind || '—' }}</span>
+          <span>{{ [row.agent?.kind, row.agent?.version].filter(Boolean).join('@') || '—' }}</span>
           <el-tag v-if="row.agent?.hosting" size="small" type="info" style="margin-left: 6px">
             {{ row.agent.hosting }}
           </el-tag>
@@ -95,10 +120,11 @@ onMounted(load)
       </el-table-column>
       <el-table-column :label="t('workspaces.created')" width="180">
         <template #default="{ row }">
-          {{ row.created_at ? row.created_at.slice(0, 19).replace('T', ' ') : '—' }}
+          <span :title="exactTime(row.created_at)">{{ absoluteTime(row.created_at) }}</span>
         </template>
       </el-table-column>
     </el-table>
+    <el-button v-if="cursor" :loading="loading" @click="load(true)">{{ t('workspaces.loadMore') }}</el-button>
   </div>
 </template>
 
@@ -122,4 +148,5 @@ onMounted(load)
 .mb {
   margin-bottom: 12px;
 }
+.outcome { font-size: 12px; overflow-wrap: anywhere; }
 </style>

@@ -154,3 +154,17 @@ class PassEvaluator(Evaluator):
         if self._polls <= self.polls_until_done:
             return EvalOutcome(status=EvalStatus.RUNNING)
         return EvalOutcome(status=EvalStatus.PASSED, metrics={"score_total": 123.0})
+
+
+def create_track_consumer_tables(bind) -> None:
+    """Run the enabled consumers' public test fixtures when Hub exercises real hooks."""
+    from importlib import import_module
+    from importlib.metadata import entry_points
+
+    from app.plugins import ENTRY_POINT_GROUP, enabled
+
+    for plugin in enabled():
+        if plugin.track_impact is not None:
+            entry, = entry_points(group=ENTRY_POINT_GROUP, name=plugin.name)
+            package = entry.module.split(".")[0]
+            import_module(f"{package}.public").create_tables(bind)

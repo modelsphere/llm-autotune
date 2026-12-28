@@ -73,11 +73,10 @@ def track_group(track: BaselineTrack) -> RunGroup:
 def track_platform(track: BaselineTrack) -> BenchmarkPlatformOut:
     """What the Hub keeps about a track's benchmark: its ranking metric, SLO,
     quality floors, and the board's own settings."""
-    gate = Gate.from_dict(track.slo or {})
     return BenchmarkPlatformOut(
         ranking_metric=track.ranking_metric or "",
         slo=dict(track.slo or {}),
-        gate_text=gate.describe() if track.slo else "",
+        gate_text=track.gate_description() if track.slo else "",
         max_run_minutes=track.max_run_minutes,
         quality_floors={k: float(v) for k, v in (track.quality_floors or {}).items()},
         extensions={
@@ -111,23 +110,65 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         )
         name = sub.name
         overlay.label = f"{name} v{sub.version}" if (sub.version or 1) > 1 else name
-        overlay.cards = int(sub.gpu_count or 0) or None
+        if not sub.engine_args:
+            overlay.cards = board.measurement_cards(sub)
     if measurement is not None:
         bfcl_keys = {
             r.get("module") or r.get("module_name") for r in measurement.module_reports or []
             if isinstance(r, dict) and board.is_bfcl(r)
         }
-        stale = bool(bfcl_keys and track and (
-            board.benchmark_slug_differs(measurement, track.benchmark_slug)
-            or board.stale_benchmark(
-                measurement, track.benchmark_config_hash, track.benchmark_config_hashes,
+        stale = bool(
+            track
+            and (
+                board.benchmark_slug_differs(
+                    measurement,
+                    track.benchmark_slug,
+                    track.benchmark_origins,
+                )
+                or board.stale_benchmark(
+                    measurement,
+                    track.benchmark_config_hash,
+                    track.benchmark_config_hashes,
+                    track.measurement_batch or 0,
+                )
             )
-        ))
+        )
         if stale:
             # Results and board cells must use the stale scan's frozen bounds.
             floors = {k: v for k, v in floors.items() if k.partition(".")[0] not in bfcl_keys}
-        elif bfcl_keys:
-            measurement = board.rejudge_bfcl(measurement, floors)
+        else:
+            rules = track.metric_rules if track else {}
+            metric = (track.ranking_metric if track else None) or measurement.target_metric or ""
+            overlay.evaluation = board.decision(measurement, metric, floors, rules)
+        if overlay.evaluation and (
+            bfcl_keys or any(r.get("measurement") for r in measurement.module_reports or [])
+        ):
+            measurement = board.rejudge_bfcl(
+                measurement, floors, rules, verdict=overlay.evaluation,
+            )
+        if track:
+            source = measurement.source or {}
+            workspace = source.get("workspace") or {}
+            if not isinstance(workspace, dict):
+                workspace = {}
+            reference = track.reference or {}
+            evaluation = overlay.evaluation or {}
+            # Keep evidence identities separate from mutable labels and operator notes.
+            overlay.origin["track_evaluation"] = {
+                "track_id": track.id,
+                "workspace_id": workspace.get("id"),
+                "tuning_revision": workspace.get("track_revision"),
+                "start_config_id": workspace.get("start_config_id"),
+                "measurement_revision": source.get("track_revision"),
+                "measurement_id": measurement.id,
+                "config_id": measurement.config_id,
+                "scoring_revision": None if stale else track.current_revision_id,
+                "stale_benchmark": stale,
+                "evaluation_version": evaluation.get("version"),
+                "reference_measurement_id": reference.get("measurement_id"),
+                "reference_config_id": reference.get("config_id"),
+                "points": {k: p["point_id"] for k, p in evaluation.get("selected", {}).items()},
+            }
         if track and bfcl_keys:
             metric = track.ranking_metric or ""
             _, value, failure = board.ranking_for(
@@ -136,14 +177,19 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
                 benchmark_slug=track.benchmark_slug,
                 benchmark_config_hash=track.benchmark_config_hash,
                 accepted_hashes=track.benchmark_config_hashes,
-                quality_floors=floors,
+                origins=track.benchmark_origins,
+                quality_floors=floors, metric_rules=None if stale else track.metric_rules,
+                verdict=overlay.evaluation,
             )
             reason = failure.message if failure else ""
             if metric:
                 overlay.ranking_value = value
             overlay.origin["bfcl_report_ranking"] = {
                 "metric": metric, "value": value, "eligible": failure is None,
-                "order": board.sort_key(value, {"target_metric": metric})[1],
+                "order": board.sort_key(value, {
+                    "target_metric": metric,
+                    "direction": track.metric_rules.get(metric, {}).get("direction"),
+                })[1],
                 "reason": "Benchmark version differs" if stale else reason,
                 "reason_details": failure.details if failure else None,
                 "stale_benchmark": stale,
@@ -157,7 +203,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         port = int((sub.service_port if sub else 0) or run.service_port or 0)
         overlay.launch = cfg.model_copy(update={"service_port": port})
         if measurement.gpu_count:
-            overlay.cards = int(measurement.gpu_count)
+            overlay.cards = board.measurement_cards(measurement)
         overlay.launch_command = measurement.launch_command or ""
         overlay.env_snapshot = dict(measurement.env_snapshot or {})
         overlay.machine_name = measurement.machine_name or ""
@@ -197,6 +243,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         overlay.platform = track_platform(track)
         overlay.gate = Gate.from_dict(track.slo) if track.slo else None
         overlay.quality_floors = floors
+        overlay.metric_rules = track.metric_rules if not (measurement and stale) else {}
         if track.ranking_metric:
             overlay.ranking_metric = track.ranking_metric
         overlay.group = track_group(track)

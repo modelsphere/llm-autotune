@@ -40,6 +40,7 @@ Every hook is optional:
 |---|---|
 | `routers` | mounts each FastAPI router under `/api`, after the platform's own routes, so a plugin cannot shadow one |
 | `tick_steps` | calls each `step(supervisor, session)` at the start of every worker tick, so whatever a step starts is planned, scheduled and advanced in the same tick. Each step runs in a savepoint: one that raises is logged and its writes rolled back, and the tick goes on |
+| `check_upgrade(connection, rolling)` | reads the existing schema and checks migration inputs before Core or any plugin migrates. `rolling` means the previous release may still serve requests. Raise to stop the upgrade. Leave this optional hook free of writes. |
 | `migrations` | upgrades the plugin's own Alembic directory to head on every deploy, after the platform's schema and before seeding. The worker waits for it as it waits for the platform's |
 | `on_bootstrap(engine)` | runs after the platform's own seeding on every deploy. Like that seeding, it should only add what is missing; if it fails, the failure is logged and the deploy goes on |
 | `queue_waiters(supervisor, session)` | the plugin's waiters (`QueueWaiter`) in the machine queue, served in arrival order with the platform's own. See [The machine queue](#the-machine-queue) |
@@ -60,7 +61,7 @@ Import a config through `POST /api/v1/configs/import`. Given that config's
 ID, the example accepts a request like this at `POST /api/example/measurements`.
 
 ```json
-{"config_id": 7, "benchmark": "smoke", "machines": ["node-1"]}
+{"config_id": 7, "benchmark": "smoke", "node_ids": [4]}
 ```
 
 Use the public services inside a synchronous session, or pass the operation to
@@ -74,11 +75,17 @@ config = session.get(ConfigRecord, config_id)
 if config is None:
     raise ValueError("unknown config")
 job = create_job(
-    session, config=config, benchmark_slug="smoke", machine_names=["node-1"],
+    session, config=config, benchmark_slug="smoke", node_ids=[4],
     origin_kind="example", origin_ref=str(principal.user.id), actor=principal.actor,
 )
 result = job_out(session, job)
 ```
+
+This minimal example assumes a benchmark with a native verdict. For a
+measurement-only benchmark, supply a sealed `benchmark_pin` with the
+published evaluation rules. A job without those rules stops before
+placement. See [Check one job](guide/runs.md#check-one-job) for the
+equivalent API request using a target revision.
 
 Handle `JobRefused` by rolling back the transaction. Read a submitted job at
 `GET /api/v1/jobs/{id}`. Before calling `cancel_job(session, job, actor=...)`,

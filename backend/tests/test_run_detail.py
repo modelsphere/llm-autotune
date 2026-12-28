@@ -32,6 +32,7 @@ async def client():
     app.dependency_overrides[get_async_session] = override
     async with factory() as session:
         session.add(User(id=1, username="u", password_hash="x", role="user"))
+        session.add(User(id=2, username="other", password_hash="x", role="user"))
         session.add(Campaign(
             id=1, owner_id=1, name="c", engine="sglang", image="lmsysorg/sglang:v1",
             model_path="/data/models/qwen", served_model_name="qwen",
@@ -57,3 +58,12 @@ async def test_a_run_shows_the_engine_command_for_its_config(client):
     assert argv[argv.index("--port") + 1] == "28201"
     assert detail["image"] == "lmsysorg/sglang:v1"
     assert detail["model_path"] == "/data/models/qwen"
+
+
+async def test_only_the_campaign_owner_or_admin_can_stop_a_live_run(client):
+    other = {"Authorization": f"Bearer {create_token(User(id=2, role='user'))}"}
+    assert (await client.post("/runs/1/stop", headers=other)).status_code == 403
+    assert not (await client.get("/runs/1", headers=other)).json()["can_stop"]
+    assert (await client.get("/runs/1")).json()["can_stop"]
+    assert (await client.post("/runs/1/stop")).status_code == 200
+    assert not (await client.get("/runs/1")).json()["can_stop"]

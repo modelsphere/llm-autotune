@@ -7,7 +7,7 @@ campaign's `node_names` keeps its runs to the nodes that have it."""
 
 from app.control.launch.base import LaunchSpec, MachineInfo
 from app.control.launch.k8s import HOSTNAME_LABEL, K8sDriver, render_workload
-from app.control.launch.k8s_api import K8sApi
+from app.control.launch.k8s_api import K8sApi, K8sError, K8sForbidden
 from app.control.launch.ssh_docker import SshDockerDriver
 from app.core.config import get_settings
 
@@ -186,3 +186,40 @@ def test_each_node_says_how_many_of_the_requested_cards_it_offers():
     found = driver.model_presence(POOL, image=ENGINE, model_path=MODEL, timeout=5)
     assert {r["node"]: (r["present"], r["cards"]) for r in found} == {
         "gpu-node-a": (True, 0), "gpu-node-b": (False, 8)}
+
+
+def test_weights_check_explains_untolerated_cordon():
+    class Cordoned(PoolApi):
+        def list(self, resource, label_selector=""):
+            return [{**_node("gpu-a"), "spec": {"unschedulable": True}}]
+
+    driver = K8sDriver(api=Cordoned(set()), settings=_settings(k8s_tolerations=""))
+    row, = driver.model_presence(POOL, image=ENGINE, model_path=MODEL)
+    assert row["present"] is None
+    assert "gpu-a is cordoned" in row["detail"]
+    assert "node.kubernetes.io/unschedulable:NoSchedule" in row["detail"]
+
+
+def test_namespaced_probe_only_uses_an_explicit_hostname_after_node_list_forbidden():
+    class LimitedApi(PoolApi):
+        failure = K8sForbidden("forbidden")
+
+        def list(self, resource, label_selector=""):
+            if resource == "nodes":
+                raise self.failure
+            return super().list(resource, label_selector)
+
+    api = LimitedApi(have={"gpu-node-a"})
+    driver = K8sDriver(api=api, settings=_settings())
+    pinned = POOL.model_copy(update={"node_selector": f"{HOSTNAME_LABEL}=gpu-node-a"})
+    assert driver.model_presence(POOL, image=ENGINE, model_path=MODEL)[0]["present"] is None
+    assert not api.jobs
+    row, = driver.model_presence(pinned, image=ENGINE, model_path=MODEL)
+    assert (row["node"], row["present"], row["cards"]) == ("gpu-node-a", True, None)
+    api.have.clear()
+    row, = driver.model_presence(pinned, image=ENGINE, model_path=MODEL)
+    assert row["present"] is False
+    api.failure = K8sError("unreachable")
+    row, = driver.model_presence(pinned, image=ENGINE, model_path=MODEL)
+    assert row["present"] is None
+    assert len(api.jobs) == 2 and sorted(api.deleted) == sorted(api.jobs)

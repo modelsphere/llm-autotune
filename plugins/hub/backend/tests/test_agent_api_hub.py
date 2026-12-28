@@ -16,12 +16,13 @@ import pytest
 import pytest_asyncio
 from app.core.auth import create_token
 from app.db.base import get_async_session
-from app.db.models import Campaign, Candidate, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, Cluster, Node, Pool, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from autotune_hub.benchmark_binding import Binding
 from autotune_hub.models import BaselineMeasurement, BaselineSubmission, BaselineTrack
 from tests.db import create_all
 
@@ -53,6 +54,7 @@ def _levels(base_tps: float) -> dict:
             "ttft_p99_ms": 500 + 80 * c,
             "tpot_p50_ms": 15.0,
             "http_status_200": 20,
+            "uptime": 1.0,
         }
     return out
 
@@ -152,7 +154,13 @@ async def stack():
     app.dependency_overrides[get_async_session] = _session
     async with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="gpu-5", host="10.0.0.5", gpu_type="H100", gpu_count=8))
+        cl = Cluster(id=1, name="ssh-default", driver="ssh_docker")
+        s.add(cl)
+        await s.flush()
+        pool = Pool(id=1, name="h100-pool", cluster_id=cl.id, gpu_type="H100")
+        s.add(pool)
+        await s.flush()
+        s.add(Node(id=1, name="gpu-5", pool_id=pool.id, host="10.0.0.5", gpu_count=8))
         s.add(BaselineTrack(
             id=1, slug="glm-h100", name="GLM · H100", status="open", model_name="GLM-5.2",
             served_model_name="glm-5.2", model_path="/mnt/models/GLM-5.2", precision="fp8",
@@ -178,7 +186,7 @@ async def _seed_submission(
     factory, *, sid: int, name: str, engine_args: dict, base_tps: float,
     notes: str = "", supersedes: int | None = None, failed: bool = False,
     running: bool = False, params: dict | None = None, extra_env: dict | None = None,
-    gsm8k: float = 0.93, replay_concurrency: int | None = None,
+    gsm8k: float = 0.93, replay_concurrency: int | None = None, machines: int = 1,
 ) -> int:
     """One submission = hidden campaign + candidate + run (+ result + measurement)."""
     run_id = 100 + sid
@@ -192,7 +200,7 @@ async def _seed_submission(
         s.add(Candidate(id=run_id, campaign_id=sid, config=engine_args, config_hash=f"h{sid}"))
         status = "launching" if running else ("failed" if failed else "succeeded")
         s.add(Run(
-            id=run_id, campaign_id=sid, candidate_id=run_id, machine_id=1, status=status,
+            id=run_id, campaign_id=sid, candidate_id=run_id, node_id=1, pool_id=1, status=status,
             gpu_indices=[0, 1], service_port=28200,
             launch_command=(
                 "" if running else f"docker run -d --name autotune-run-{run_id} {IMAGE} …"
@@ -227,7 +235,7 @@ async def _seed_submission(
                 id=sid, submission_id=sid, campaign_id=sid, run_id=run_id, track_id=1,
                 name=name, served_model_name="glm-5.2", engine="sglang", image=IMAGE,
                 engine_args=engine_args, extra_env=extra_env or {}, gpu_type="H100",
-                gpu_count=2, machine_name="gpu-5", benchmark_slug=SLUG,
+                gpu_count=2, machine_count=machines, machine_name="gpu-5", benchmark_slug=SLUG,
                 benchmark_config_hash="abc12345", target_metric=f"{SWEEP}.output_tpm_card_norm",
                 metrics=metrics, score=1.4,
                     objective_value=metrics[f"{SWEEP}.output_tpm_card_norm"],
@@ -255,7 +263,7 @@ async def _seed_five(factory) -> dict[str, int]:
                                     base_tps=75.0, notes="plus fp8 kv cache", supersedes=3,
                                     extra_env={"SGLANG_X": "1"}, gsm8k=0.95),
         "E": await _seed_submission(factory, sid=5, name="E ignored", engine_args={"tp": 4},
-                                    base_tps=90.0),
+                                    base_tps=90.0, machines=2),
     }
 
 
@@ -336,6 +344,17 @@ async def test_benchmark_keeps_frozen_params_and_the_platform_overlay_apart(stac
     assert platform["quality_floors"] == {"opencompass.gsm8k": 0.9}
 
 
+async def test_report_uses_measured_cluster_size_even_if_config_omits_parallelism(stack):
+    http, factory = stack
+    run_id = await _seed_submission(factory, sid=9, name="two nodes", engine_args={},
+                                    base_tps=50, machines=2)
+    doc = (await http.get(f"/api/agent/v1/runs/{run_id}")).json()
+    assert doc["launch"]["cards"] == 4
+    results = doc["results"]
+    assert results["headline"]["total_tpm_card_norm"] == 200 * 60 * 8 / 4
+    assert results["scenarios"][0]["best_level"]["total_tps_per_gpu"] == 50
+
+
 async def test_results_come_at_four_resolutions(stack):
     http, factory = stack
     ids = await _seed_five(factory)
@@ -348,10 +367,11 @@ async def test_results_come_at_four_resolutions(stack):
     assert head["quality"] == {"opencompass.gsm8k": 0.93}
     (scenario,) = res["scenarios"]
     assert scenario["label"] == "8k + 1k" and scenario["input_tokens"] == 8000
-    assert scenario["summary"]["concurrency"] == 8 and scenario["summary"]["meets_gate"] is True
+    assert scenario["summary"]["concurrency"] == 4 and scenario["summary"]["meets_gate"] is True
+    assert head["reported_concurrency"] == scenario["best_level"]["concurrency"] == 4
     assert [lv["concurrency"] for lv in scenario["levels"]] == [1, 2, 4, 8]
     assert scenario["levels"][0]["metrics"]["ttft_p50_ms"] == 340
-    assert scenario["metrics"]["reported_concurrency"] == 8
+    assert scenario["metrics"]["reported_concurrency"] == 4
     assert res["quality"][0]["scores"] == {"gsm8k": 0.93}
     roles = {(v["module"], v["metric"]): v for v in res["verdicts"]}
     assert roles[(SWEEP, "uptime")]["ok"] is True and roles[(SWEEP, "uptime")]["min"] == 0.99
@@ -359,6 +379,7 @@ async def test_results_come_at_four_resolutions(stack):
     assert roles[("opencompass", "gsm8k")]["ok"] is True
     assert res["failure"] is None
     raw = (await http.get(f"/api/agent/v1/runs/{ids['A']}/results/raw")).json()
+    assert raw["runs"][0]["metrics_json"]["reported_concurrency"] == 8
     assert raw["runs"][0]["metrics_json"]["c1"]["output_tps"] == 45.0
 
 
@@ -499,7 +520,7 @@ async def test_submission_selectors_and_markdown_rendering(stack):
     assert "--tp-size 2" in launch and "docker" not in launch
     summary = rendered["summary"]
     assert summary.startswith("|  | A default | C mem | D kv fp8 |")
-    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c8" in summary
+    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c4" in summary
     assert "(+50.0%)" in summary and "| quality: gsm8k |" in summary
     assert "| ranked by: " in summary
 
@@ -671,6 +692,64 @@ async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack
     assert asset.content.startswith(b"\x89PNG")
     missing = await http.get(f"/api/agent/v1/reports/{saved['id']}/assets/nope.png")
     assert missing.status_code == 404
+
+
+@pytest.mark.parametrize("change", ["reference", "threshold", "batch"])
+async def test_historical_report_keeps_provenance_but_cannot_publish_after_revision(stack, change):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    async with factory() as session:
+        m = await session.get(BaselineMeasurement, 3)
+        m.source = {"track_revision": "measured", "workspace": {
+            "id": 17, "track_revision": "tuned", "start_config_id": 22,
+        }}
+        m.config_id = 23
+        await session.commit()
+    url = "/api/agent/v1/reports"
+    saved = (await http.post(url, json={
+        "baseline_run_id": ids["A"], "attempt_run_ids": [ids["C"]],
+        "title": "Test revision", "markdown": "Frozen report",
+    })).json()
+    provenance = saved["comparison"]["attempts"][0]["launch"]["origin"]["extensions"][
+        "track_evaluation"
+    ]
+    assert provenance["scoring_revision"] and provenance["measurement_revision"] == "measured"
+    assert provenance["workspace_id"] == 17 and provenance["tuning_revision"] == "tuned"
+    assert provenance["reference_measurement_id"] == 1
+    assert provenance["measurement_id"] == 3 and provenance["config_id"] == 23
+    assert provenance["start_config_id"] == 22 and provenance["points"][SWEEP] == "c4"
+    assert provenance["evaluation_version"] == 1
+    detail = f"{url}/{saved['id']}"
+    pair = {"current_baseline": ids["A"], "current_attempt": ids["C"]}
+    assert (await http.get(detail + "/compatibility")).json()["matches"]
+    assert len((await http.get(url, params=pair)).json()) == 1
+    async with factory() as session:
+        track = await session.get(BaselineTrack, 1)
+        if change == "reference":
+            track.reference = {"measurement_id": 2}
+        elif change == "batch":
+            track.measurement_batch = 1
+        else:
+            track.quality_floors = {"opencompass.gsm8k": 0.89}
+        await session.commit()
+    status = (await http.get(detail + "/compatibility")).json()
+    assert not status["matches"] and status["saved_revision"] != status["current_revision"]
+    assert status["saved_reference"] == 1
+    assert status["current_reference"] == (2 if change == "reference" else 1)
+    assert not (await http.get(url, params=pair)).json()
+    assert (await http.get(detail)).json()["comparison"] == saved["comparison"]
+    assert len((await http.get(url)).json()) == 1
+    if change == "batch":
+        diagnostic = await http.post(url, json={
+            "baseline_run_id": ids["A"], "attempt_run_ids": [ids["C"]],
+            "title": "Archived batch", "markdown": "Diagnostic report",
+        })
+        assert diagnostic.is_success, diagnostic.text
+        archived = diagnostic.json()
+        evidence = archived["comparison"]["baseline"]["launch"]["origin"]["extensions"]
+        assert evidence["track_evaluation"]["scoring_revision"] is None
+        check = await http.get(f"{url}/{archived['id']}/compatibility")
+        assert check.json()["matches"] is False
 
 
 async def test_a_report_over_incomparable_runs_must_say_so(stack):
@@ -938,7 +1017,10 @@ async def test_a_scenario_the_raw_payload_lacks_is_rebuilt_from_the_harvested_me
     assert rebuilt["label"] == "50k + 1.5k"
     assert [lv["concurrency"] for lv in rebuilt["levels"]] == [1, 2]
     assert rebuilt["levels"][1]["metrics"]["output_tps"] == 18.0
-    assert res["metrics"][f"{SWEEP}#2.total_tpm_card_norm"] == 9000.0
+    # The old representative had no matching per-level total or uptime evidence.
+    assert f"{SWEEP}#2.total_tpm_card_norm" not in res["metrics"]
+    assert not rebuilt["best_level"]
+    assert rebuilt["summary"]["selection_status"] == "insufficient_evidence"
     # The raw payload is untouched: still the one sweep LLMBench actually ran.
     raw = (await http.get(f"/api/agent/v1/runs/{run_id}/results/raw")).json()
     assert [r["module_name"] for r in raw["runs"]] == ["perf_guidellm_sweep", "opencompass"]
@@ -959,6 +1041,8 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
         )).scalar_one()
         track = await session.get(BaselineTrack, m.track_id)
         track.benchmark_managed = True
+        # This fixture replaces the OpenCompass suite with a BFCL-only benchmark.
+        track.quality_floors = {}
         m.gpu_count = 2
         m.machine_count = 2
         m.metrics = {"bfcl_v4.total_tpm": 12000, "bfcl_v4.accuracy": 0.8,
@@ -993,6 +1077,7 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
 
     monkeypatch.setattr(tracks, "_regate", lambda _: {
         "ok": True, "config_hash": "rewritten-gate", "notes": [],
+        "binding": Binding(64, SLUG, "rewritten-gate", True, "active", True),
     })
     regated = await http.post(f"{track_url}/gate", json={
         "gate": {"ttft_ms": 1500, "ttft_percentile": "p99", "min_request_output_tps": 30},
@@ -1067,7 +1152,8 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
 
     def calibrate(snapshot):
         assert snapshot["expected_config_hash"] == "abc12345"
-        return {"ok": True, "config_hash": "calibrated", "notes": []}
+        return {"ok": True, "config_hash": "calibrated", "notes": [],
+                "binding": Binding(64, SLUG, "calibrated", True, "active", True)}
 
     monkeypatch.setattr(tracks, "_set_floors", calibrate)
     confirmed = await http.post("/api/baseline-hub/tracks/glm-h100/reference", json={

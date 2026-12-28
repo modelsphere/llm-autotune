@@ -7,8 +7,14 @@ routes by mode, and that constructing ClientApi + resolving resources needs
 neither a kubeconfig nor the cluster (config load is lazy).
 """
 
+from subprocess import CompletedProcess
+
+import pytest
+
 from app.control.launch.k8s_api import (
     ClientApi,
+    K8sError,
+    K8sForbidden,
     KubectlApi,
     UnavailableK8sApi,
     get_k8s_api,
@@ -238,3 +244,42 @@ def test_client_load_runs_once_and_sets_core_last(monkeypatch):
         t.join()
     assert loads == [1]
     assert api._apps is not None
+
+
+def test_transport_cache_isolated_by_namespace(monkeypatch):
+    import dataclasses
+
+    from app.control.launch import k8s_api
+    from app.control.launch.clusters import K8sClusterSettings
+
+    monkeypatch.setattr(k8s_api, "_transports", {})
+    primary = K8sClusterSettings(cluster_id=1, k8s_api_mode="client", k8s_namespace="ordinary")
+    managed = dataclasses.replace(primary, k8s_namespace="arena-agents")
+    client = k8s_api.get_k8s_api(managed)
+    assert client is k8s_api.get_k8s_api(managed)
+    assert client is not k8s_api.get_k8s_api(primary)
+
+
+def test_node_listing_distinguishes_missing_permission_from_a_transport_error(monkeypatch):
+    class Denied(Exception):
+        reason = "Forbidden"
+        status = 403
+
+    class Nodes:
+        def list_node(self):
+            raise Denied()
+
+    client = ClientApi(_s())
+    client._core, client._ApiException = Nodes(), Denied
+    cli = KubectlApi(_s())
+    result = CompletedProcess([], 1, "", "Error from server (Forbidden): nodes")
+    monkeypatch.setattr(cli, "_run", lambda args: result)
+    for api in (client, cli):
+        with pytest.raises(K8sForbidden):
+            api.list("nodes")
+    Denied.status, Denied.reason = 503, "Service Unavailable"
+    result.stderr = "unreachable"
+    for api in (client, cli):
+        with pytest.raises(K8sError) as exc:
+            api.list("nodes")
+        assert not isinstance(exc.value, K8sForbidden)

@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Event, Workspace
+from app.objective import sort_key
 from app.workspaces import core
 
 # The events a reader of the run wants on its timeline.
@@ -23,6 +24,10 @@ _TIMELINE = {f"workspace_{k}" for k in (
 
 def _pct(value: Any) -> str:
     return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "–"
+
+
+def _gain(value: float | None) -> str:
+    return "gain unavailable" if value is None else f"{_pct(value)} vs. the start"
 
 
 def _cv(value: Any, runs: int) -> str:
@@ -41,7 +46,11 @@ def _final_measured(session: Session, ws: Workspace, check: dict[str, Any],
 
     job = session.get(Job, int(check["job"])) if str(check.get("job") or "").isdigit() else None
     result = core._measured(session, job) if job is not None else None
-    value = core._reader(job, result).get(metric) if result is not None else None
+    value = (
+        core._judgement(core.target_document(session, ws), job, result)["value"]
+        if result is not None
+        else None
+    )
     return f" It measured {metric} {_num(value)} on `{job.benchmark_slug}`." \
         if isinstance(value, (int, float)) else ""
 
@@ -80,14 +89,16 @@ def markdown(session: Session, ws: Workspace) -> str:
         "",
     ]
     start = s["start"] or {}
+    rows = [r for r in core.results(session, ws) if r["runs"]]
+    main = core.search_datasets(ws)[0]
     if s["final"]:
         f = s["final"]
         check = f.get("final_check") or {}
         on = (" on the held-out validation dataset, measured beside the start; "
               f"{_pct(f.get('search_gain'))} on the search dataset"
               if "search_gain" in f else "")
-        lines.append(f"Final result: config {f['config']}, {_pct(f.get('gain'))} over the "
-                     f"start{on} ({_runs(f['runs'])}, CV {_cv(f.get('cv'), f['runs'])}). "
+        lines.append(f"Final result: config {f['config']}, {_gain(f.get('gain'))}{on} "
+                     f"({_runs(f['runs'])}, CV {_cv(f.get('cv'), f['runs'])}). "
                      f"Its final check {check.get('status', 'did not run')}."
                      + _final_measured(session, ws, check, objective.get("metric") or ""))
         for p in check.get("problems") or []:
@@ -95,26 +106,39 @@ def markdown(session: Session, ws: Workspace) -> str:
     elif s["best"]:
         b = s["best"]
         lines.append(f"No final result. The best {'declared' if s['best_declared'] else 'measured'}"
-                     f" was config {b['config']}, {_pct(b.get('gain'))} over the start "
-                     f"({_runs(b['runs'])}).")
-    else:
+                     f" was config {b['config']}, mean {_num(b.get('mean'))}, "
+                     f"{_gain(b.get('gain'))} ({_runs(b['runs'])}).")
+    elif not rows:
         lines.append("Nothing was measured.")
-    lines += ["", f"The start, config {start.get('config')}, measured "
-              f"{_num(start.get('mean'))} over {_runs(start.get('runs', 0))} "
-              f"(CV {_cv(start.get('cv'), start.get('runs', 0))}).", ""]
+    elif any(r["dataset"] == main and r["feasible"] for r in rows):
+        lines.append("No final result. The measured configurations used different benchmarks.")
+    else:
+        lines.append("No final result. No configuration qualified on the main search dataset.")
+    if start.get("runs"):
+        lines += ["", f"The start, config {start['config']}, measured "
+                  f"{_num(start.get('mean'))} over {_runs(start['runs'])} "
+                  f"(CV {_cv(start.get('cv'), start['runs'])}).", ""]
+    else:
+        lines += ["", f"Start config {start.get('config')} has no measurement on {main}.", ""]
 
-    rows = sorted(core.results(session, ws), key=lambda r: -((r.get("objective") or {})
-                                                            .get("gain") or -1e9))
-    lines += ["## Configs measured", "",
-              "| Config | Runs | Mean | Gain | CV | Feasible | Declared |",
-              "| --- | --- | --- | --- | --- | --- | --- |"]
+    # Keep each comparison group together and put the main start's group first.
+    start_hash = next((r["benchmark_hash"] for r in rows if r["id"] == start.get("result")), None)
+    rows.sort(key=lambda r: (
+        r["dataset"] != main, r["dataset"], r["benchmark_hash"] != start_hash,
+        r["benchmark_hash"],
+        sort_key((r["objective"] or {}).get("mean") if r["feasible"] else None, objective),
+    ))
+    lines += [
+        "## Configs measured", "",
+        "| Config | Runs | Mean | Gain | CV | Feasible | Declared | Dataset | Benchmark hash |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
     for r in rows:
-        if not r["runs"]:
-            continue
         o = r.get("objective") or {}
         lines.append(f"| {r['config']['id']} | {r['runs']} | {_num(o.get('mean'))} | "
                      f"{_pct(o.get('gain'))} | {_cv(o.get('cv'), r['runs'])} | "
-                     f"{'yes' if r['feasible'] else 'no'} | {r['declared'] or ''} |")
+                     f"{'yes' if r['feasible'] else 'no'} | {r['declared'] or ''} | "
+                     f"{r['dataset']} | {r['benchmark_hash'] or '–'} |")
     lines += ["", "## Directions", ""]
     for t in s["tried"]:
         n = t["configs"]

@@ -105,10 +105,10 @@ class Gate:
             "min_request_output_tps": self.min_request_output_tps,
         }
 
-    def describe(self) -> str:
+    def describe(self, *, speed_scope: str = "per request") -> str:
         parts = []
         if self.ttft_ms:
             parts.append(f"TTFT {self.ttft_percentile} ≤ {self.ttft_ms:g} ms")
         if self.min_request_output_tps:
-            parts.append(f"≥ {self.min_request_output_tps:g} tok/s per request")
+            parts.append(f"≥ {self.min_request_output_tps:g} tok/s {speed_scope}")
         return ", ".join(parts)

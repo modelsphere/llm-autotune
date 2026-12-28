@@ -20,36 +20,40 @@ from typing import Any
 import anyio
 from app.plugin_api import (
     Baseline,
+    BFCLSweepPlan,
     Campaign,
     Job,
     LLMBenchClient,
-    Machine,
-    MachineGroup,
     MachineInfo,
+    Node,
+    Pool,
     Principal,
     Run,
     baseline_engine_args,
+    benchmark_reference,
     cards_used,
     catalog_payload,
     config_hash,
+    evaluation_rules_missing,
     file_digests,
+    gang_blockers,
+    gang_lease_warnings,
     get_async_session,
     get_driver,
     get_principal,
     get_settings,
-    group_blockers,
-    group_lease_warnings,
     known_flags,
     machine_warnings,
-    members_by_rank,
     normalize_args,
     parse_launch_command,
     record_event,
     require_admin_principal,
+    resolve_gang_candidates,
     sort_key,
 )
 from app.plugin_api import preflight as pf
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +70,7 @@ from autotune_hub.models import (
     BaselineTrack,
     BaselineTrackStatus,
 )
+from autotune_hub.publications import find_track
 from autotune_hub.schemas import (
     BaselineLeaderboardRow,
     BaselineMeasurementOut,
@@ -73,6 +78,7 @@ from autotune_hub.schemas import (
     BaselineSubmissionCreate,
     BaselineSubmissionDetailOut,
     BaselineSubmissionOut,
+    HubEntryInput,
 )
 
 router = APIRouter(prefix="/baseline-hub", tags=["baseline hub"])
@@ -158,7 +164,9 @@ async def _track_resources(
         per_node = cards // nodes
     widest = (
         await session.execute(
-            select(func.max(Machine.gpu_count)).where(Machine.gpu_type == track.gpu_type)
+            select(func.max(Node.gpu_count))
+            .join(Pool, Pool.id == Node.pool_id)
+            .where(Pool.gpu_type == track.gpu_type)
         )
     ).scalar() or 0
     if entry_recipe is not None and cards > widest:
@@ -174,6 +182,36 @@ async def _track_resources(
             f"but the widest {track.gpu_type} machine has {widest}",
         )
     return nodes, per_node
+
+
+async def _standalone_pin(slug: str) -> dict:
+    """Resolve the configured default once, before a free-form entry waits for hardware."""
+    from autotune_hub.benchmark_binding import BenchmarkBinder, BindingError
+
+    slug = slug or get_settings().llmbench_benchmark_slug
+    try:
+        held = await anyio.to_thread.run_sync(BenchmarkBinder().get, slug)
+    except BindingError as exc:
+        raise HTTPException(502, "Cannot verify the LLMBench definition") from exc
+    if not held or not held.get("config_hash") or not held.get("id"):
+        raise HTTPException(409, "No verifiable benchmark for this entry")
+    pin = benchmark_reference({**held, "slug": slug})
+    if evaluation_rules_missing(pin):
+        raise HTTPException(
+            422, "A measurement-only benchmark needs frozen evaluation rules. "
+            "Submit the configuration through a track that defines those rules.",
+        )
+    return pin
+
+
+def _track_entry_pin(track: BaselineTrack, scan: dict) -> dict:
+    pin = track.entry_pin(scan)
+    if evaluation_rules_missing(pin):
+        raise HTTPException(
+            409, "This track is missing its evaluation objective. "
+            "Ask the track administrator to set the ranking metric before submitting.",
+        )
+    return pin
 
 
 def _benchmark_catalog() -> dict[str, list[str]] | None:
@@ -227,9 +265,7 @@ async def parse_command(
     track_report = None
     track_slug = str(body.get("track") or "").strip()
     if track_slug:
-        track = (
-            await session.execute(select(BaselineTrack).where(BaselineTrack.slug == track_slug))
-        ).scalar_one_or_none()
+        track = await session.run_sync(lambda db: find_track(db, track_slug))
         if track is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"no track {track_slug!r}")
         track_report = _apply_track(parsed, track)
@@ -296,7 +332,7 @@ async def create_submission(
     principal: Principal = Depends(require_admin_principal),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """The free-form path: any image, any weights path, any benchmark. Admin
+    """The free-form path: any image or weights path with a native-scoring benchmark. Admin
     only since tracks exist — everyone else enters a track
     (POST /baseline-hub/tracks/{slug}/submissions), where those are fixed.
     Kept for operations and the GPU-free mock end-to-end."""
@@ -312,9 +348,10 @@ async def create_submission(
         )
     _require_engine_supports_nodes(body.engine, body.machine_count)
     _require_cards_match(engine_args, body.gpu_count, body.machine_count)
+    pin = await _standalone_pin(body.benchmark_slug)
     await _require_benchmark_can_report(body.benchmark_slug, body.target_metric)
-
     submission = BaselineSubmission(
+        benchmark_pin=pin,
         name=body.name,
         served_model_name=body.served_model_name,
         model_path=body.model_path,
@@ -329,7 +366,7 @@ async def create_submission(
         gpu_count=body.gpu_count,
         machine_count=body.machine_count,
         share_machine=body.share_machine,
-        benchmark_slug=body.benchmark_slug,
+        benchmark_slug=pin["id"],
         objective=_objective_of(body.target_metric),
         max_run_minutes=body.max_run_minutes,
         notes=body.notes,
@@ -705,6 +742,34 @@ async def resubmit(
     """Evolve a baseline: clone with overrides as the next version. The old
     submission and its measurement stay exactly as they were — versions are
     how a baseline changes, rows are never edited."""
+    return await resubmit_entry(submission_id, body, principal, session)
+
+
+def _sweep_plan(
+    body: BaselineResubmit | HubEntryInput, old: BaselineSubmission | None,
+) -> BFCLSweepPlan | None:
+    """Both preflight and submission resolve an omitted scan from the original entry."""
+    if "bfcl_sweep" in body.model_fields_set or not old or not old.bfcl_sweep:
+        return body.bfcl_sweep
+    try:
+        return BFCLSweepPlan.model_validate(
+            {k: v for k, v in old.bfcl_sweep.items() if k in BFCLSweepPlan.model_fields}
+        )
+    except ValidationError:
+        raise HTTPException(
+            409, "Cannot reuse the BFCL plan. Set bfcl_sweep or pass null for benchmark defaults."
+        ) from None
+
+
+async def resubmit_entry(
+    submission_id: int,
+    body: BaselineResubmit,
+    principal: Principal,
+    session: AsyncSession,
+    *,
+    source: dict[str, Any] | None = None,
+):
+    """Persist the v1 idempotency key and the new version in the same transaction."""
     old = await session.get(BaselineSubmission, submission_id)
     if old is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such submission")
@@ -767,22 +832,20 @@ async def resubmit(
         fixed = {f: getattr(track, f) for f in fixed}
         benchmark_slug = track.benchmark_slug
         target = track.ranking_metric or target
-    await _require_benchmark_can_report(benchmark_slug, target)
-
-    scan = dict(old.bfcl_sweep or {})
-    if "bfcl_sweep" in body.model_fields_set or scan:
+    scan = {}
+    if "bfcl_sweep" in body.model_fields_set or old.bfcl_sweep:
         from autotune_hub.api.tracks import bfcl_sweep_snapshot
-        from autotune_hub.schemas import BFCLSweepPlan
-        if old.track_id is None:
+        if track is None:
             raise HTTPException(422, "BFCL scans require a standalone BFCL track")
-        track = await session.get(BaselineTrack, old.track_id)
-        plan = body.bfcl_sweep if "bfcl_sweep" in body.model_fields_set else BFCLSweepPlan(
-            **{k: scan[k] for k in ("mode", "min", "max", "points")})
-        scan = await bfcl_sweep_snapshot(plan, track, session)
+        scan = await bfcl_sweep_snapshot(_sweep_plan(body, old), track, session)
 
+    pin = _track_entry_pin(track, scan) if track else await _standalone_pin(benchmark_slug)
+    await _require_benchmark_can_report(benchmark_slug, target)
     sub = BaselineSubmission(
+        source=dict(source or {}),
         name=pick(body.name, old.name),
         bfcl_sweep=scan,
+        benchmark_pin=pin,
         is_baseline=pick(body.is_baseline, old.is_baseline),
         served_model_name=(
             entry_recipe.served_name if entry_recipe is not None else old.served_model_name
@@ -816,7 +879,7 @@ async def resubmit(
         gpu_count=gpu_count,
         machine_count=machine_count,
         share_machine=pick(body.share_machine, old.share_machine),
-        benchmark_slug=benchmark_slug,
+        benchmark_slug=pin["id"],
         objective=_objective_of(target),
         max_run_minutes=fixed["max_run_minutes"],
         notes=pick(body.notes, old.notes),
@@ -876,20 +939,60 @@ def _resubmitted_recipe(old: BaselineSubmission, body: BaselineResubmit):
     return recipes.read(source, image=body.image or "", served_name=old.served_model_name)
 
 
+async def _has_track_machine(session: AsyncSession, track: BaselineTrack) -> bool:
+    # Busy and unleased machines still count. Scheduling handles capacity.
+    query = select(Node.id).join(Pool).where(Pool.gpu_type == track.gpu_type)
+    if track.pool_id is not None:
+        query = query.where(Node.pool_id == track.pool_id)
+    if track.pinned_node_ids:
+        query = query.where(Node.id.in_(track.pinned_node_ids))
+    return await session.scalar(query.exists().select())
+
+
+async def _require_track_machine(session: AsyncSession, track: BaselineTrack) -> None:
+    if not await _has_track_machine(session, track):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"No registered {track.gpu_type} machine matches track {track.slug}. "
+            "Ask an administrator to register a matching machine before submitting.",
+        )
+
+
+def _require_track_revision(track: BaselineTrack | None, expected: str | None) -> None:
+    """Call after locking the track, before resolving its submission settings."""
+    if expected is None:
+        return
+    if not isinstance(expected, str) or not 1 <= len(expected) <= 32:
+        raise HTTPException(422, "expected_track_revision must be a non-empty revision ID")
+    if track is None or track.current_revision_id != expected:
+        raise HTTPException(409, {
+            "code": "track_revision_changed",
+            "message": "Track revision changed. Reload the track before submitting.",
+        })
+
+
 async def _track_for_resubmit(
     session: AsyncSession, old: BaselineSubmission, body: BaselineResubmit
 ) -> BaselineTrack | None:
     """A version of a track entry stays inside the track: the fixed fields
     cannot be overridden, the image must be verified, and a retired track
     takes no new versions. A free-form submission carries no track."""
-    if not old.track_id:
+    track = None
+    if old.track_id is not None:
+        lock = body.expected_track_revision is not None
+        track = await session.get(
+            BaselineTrack, old.track_id, populate_existing=lock,
+            with_for_update={"of": BaselineTrack} if lock else None,
+        )
+    _require_track_revision(track, body.expected_track_revision)
+    if old.track_id is None:
         return None
-    track = await session.get(BaselineTrack, old.track_id)
     if track is None or track.status != BaselineTrackStatus.OPEN.value:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             f"this entry's track is {track.status if track else 'gone'}; it takes no new versions",
         )
+    await _require_track_machine(session, track)
     fixed = [
         f for f in ("model_path", "gpu_type", "benchmark_slug", "target_metric",
                     "precision", "max_run_minutes")
@@ -1064,20 +1167,23 @@ async def submission_preflight(
     if nodes > 1:
         def load_groups(sync_session):
             out = []
-            for group in sync_session.scalars(
-                select(MachineGroup).order_by(MachineGroup.id)
-            ).all():
-                ranked = members_by_rank(sync_session, group)
-                if len(ranked) != nodes:
-                    continue
-                if sub.gpu_type and any(m.gpu_type != sub.gpu_type for _, m in ranked):
-                    continue
-                out.append({
-                    "group": group,
-                    "ranked": [(rank, MachineInfo.of(machine)) for rank, machine in ranked],
-                    "blockers": group_blockers(sync_session, group),
-                    "warnings": group_lease_warnings(sync_session, group),
-                })
+            q = select(Pool).order_by(Pool.id)
+            if sub.gpu_type:
+                q = q.where(Pool.gpu_type == sub.gpu_type)
+            for pool in sync_session.scalars(q).all():
+                for gname, members in resolve_gang_candidates(
+                    sync_session, pool, nodes_count=nodes
+                ):
+                    if len(members) != nodes:
+                        continue
+                    label = f"{pool.name}/{gname}" if gname else pool.name
+                    out.append({
+                        "group": pool,
+                        "label": label,
+                        "ranked": [(rank, MachineInfo.of(n)) for rank, n in enumerate(members)],
+                        "blockers": gang_blockers(sync_session, members),
+                        "warnings": gang_lease_warnings(members),
+                    })
             return out
 
         entries = await session.run_sync(load_groups)
@@ -1092,9 +1198,10 @@ async def submission_preflight(
             machine_rows: list[dict] = []
             group_rows: list[dict] = []
             for entry in entries:
-                group = entry["group"]
+                pool = entry["group"]
+                label = entry["label"]
                 group_rows.append({
-                    "group": group.name,
+                    "group": label,
                     "members": [machine.name for _, machine in entry["ranked"]],
                     "master": entry["ranked"][0][1].name,
                     "blockers": entry["blockers"],
@@ -1104,13 +1211,13 @@ async def submission_preflight(
                 rows = pf.inspect_group(
                     driver, entry["ranked"], image=sub.image, model_path=sub.model_path,
                     volumes=sub.extra_volumes or {}, service_port=sub.service_port,
-                    nccl_env=group.nccl_env or {},
+                    nccl_env=pool.nccl_env or {},
                 )
                 for row in rows:
-                    row["group"] = group.name
+                    row["group"] = label
                     row["checks"].extend(shared)
                     row["checks"].extend(
-                        pf.Check("group_blocker", "Node group ready", pf.FAIL, blocker).as_dict()
+                        pf.Check("group_blocker", "Gang ready", pf.FAIL, blocker).as_dict()
                         for blocker in entry["blockers"]
                     )
                     row["failed"] = sum(
@@ -1128,15 +1235,15 @@ async def submission_preflight(
                 and not any(entry["blockers"] for entry in entries)
                 and all(r["ok"] for r in machine_rows),
                 "note": "" if entries else (
-                    f"no node group has exactly {nodes} members of type "
-                    f"{sub.gpu_type or 'any'} — create one on the Resources page"
+                    f"no pool can form a {nodes}-node gang of type "
+                    f"{sub.gpu_type or 'any'} — configure a pool on the Resources page"
                 ),
             }
 
         return await anyio.to_thread.run_sync(probe_groups)
 
     machines = (
-        (await session.execute(select(Machine).order_by(Machine.id))).scalars().all()
+        (await session.execute(select(Node).order_by(Node.id))).scalars().all()
     )
     candidates = [
         m

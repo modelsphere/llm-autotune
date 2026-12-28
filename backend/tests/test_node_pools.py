@@ -12,13 +12,16 @@ from sqlalchemy import select
 
 from app.control.launch.base import DeploymentState, MachineInfo
 from app.db.models import (
+    Cluster,
     Event,
-    Machine,
+    Node,
     Policy,
+    Pool,
     Run,
     RunStatus,
 )
 from app.hardware import is_node_pool
+from tests.resources import resource_pool
 from tests.test_k8s_driver import FakeK8sApi, _clone, _driver
 from tests.test_lease_api import client  # noqa: F401
 from tests.test_supervisor import FakeDriver, PassEvaluator, make_supervisor
@@ -128,8 +131,8 @@ async def _make_pool(
     async with http.db() as session:
         # Delegated-only, as the API registers a policy by default.
         (await session.get(Policy, 1)).gpus_in_container = gpus_in_container
-        machine = await session.get(Machine, 1)
-        machine.driver = "k8s"
+        machine = await session.get(Node, 1)
+        machine.pool.cluster.driver = "k8s"
         machine.node_selector = POOL
         machine.gpu_count = 24
         machine.node_count = 3
@@ -217,7 +220,7 @@ def test_a_run_no_node_could_hold_fails_at_once():
 
 
 async def test_a_pool_spanning_two_card_types_cannot_be_leased(client, monkeypatch):  # noqa: F811
-    import app.control.launch as launch
+    import app.api.v1.nodes as launch
 
     class _Mixed:
         def probe_capacity(self, machine):
@@ -227,24 +230,31 @@ async def test_a_pool_spanning_two_card_types_cannot_be_leased(client, monkeypat
 
     monkeypatch.setattr(launch, "get_driver", lambda name, **kw: _Mixed())
     async with client.db() as session:
-        session.add(Machine(name="gpus", host="", driver="k8s",
-                            node_selector="nvidia.com/gpu.present=true", gpu_count=16))
+        session.add(
+            Node(
+                pool=resource_pool("H800", driver="k8s", name="gpus"),
+                name="gpus",
+                host="",
+                node_selector="nvidia.com/gpu.present=true",
+                gpu_count=16,
+            )
+        )
         await session.commit()
-    response = await client.post("/api/machines/lease", json={"name": "gpus"})
+    response = await client.post("/api/v1/nodes/gpus/lease")
     assert response.status_code == 409
-    assert "different GPU types (A100, H800)" in response.json()["detail"]
+    assert "different GPU types (A100, H800)" in response.json()["error"]["message"]
 
     # One type: leased, with what the cluster said recorded on the machine.
     async with client.db() as session:
-        machine = (await session.execute(select(Machine))).scalars().one()
+        machine = (await session.execute(select(Node))).scalars().one()
         machine.node_selector = POOL
         await session.commit()
     _Mixed.probe_capacity = lambda self, machine: {
         "supported": True, "node_count": 2, "gpu_count": 16, "gpu_type": "H800",
         "gpu_types": ["H800"], "node_gpu_max": 8, "gpu_free": 5, "warnings": []}
-    assert (await client.post("/api/machines/lease", json={"name": "gpus"})).status_code == 200
+    assert (await client.post("/api/v1/nodes/gpus/lease")).status_code == 200
     async with client.db() as session:
-        machine = (await session.execute(select(Machine))).scalars().one()
+        machine = (await session.execute(select(Node))).scalars().one()
     assert (machine.node_count, machine.node_gpu_max, machine.gpu_free) == (2, 8, 5)
 
 
@@ -272,7 +282,7 @@ def test_without_node_access_the_namespace_quota_is_the_capacity():
     # Node sizes are unknown: the node-fit check lets every pod through.
     assert probe["node_gpu_max"] == 0
     assert any("namespace's GPU quota" in w for w in probe["warnings"])
-    row = Machine(name="pool", host="", driver="k8s", gpu_count=0)
+    row = Node(pool=resource_pool(driver="k8s", name='pool'), name="pool", host="",  gpu_count=0)
     assert record_capacity(row, probe) and row.gpu_count == 16
 
     # No quota either: nothing to go by, and the row is left alone.
@@ -321,7 +331,7 @@ def test_a_machine_with_no_selector_is_the_namespace_quota():
 
 
 async def test_leasing_reads_the_machines_own_cluster(client, monkeypatch):  # noqa: F811
-    import app.control.launch as launch
+    import app.api.v1.nodes as launch
 
     asked: list = []
 
@@ -336,8 +346,59 @@ async def test_leasing_reads_the_machines_own_cluster(client, monkeypatch):  # n
 
     monkeypatch.setattr(launch, "get_driver", fake_driver)
     async with client.db() as session:
-        session.add(Machine(name="node", host="", driver="k8s", cluster_id=7,
-                            node_selector="kubernetes.io/hostname=gpu-a", gpu_count=8))
+        session.add(
+            Node(
+                pool=Pool(name="test", gpu_type="H800", cluster=Cluster(id=7, name="k8s")),
+                name="node",
+                host="",
+                node_selector="kubernetes.io/hostname=gpu-a",
+                gpu_count=8,
+            )
+        )
         await session.commit()
-    assert (await client.post("/api/machines/lease", json={"name": "node"})).status_code == 200
+    assert (await client.post("/api/v1/nodes/node/lease")).status_code == 200
     assert asked == [7]
+
+
+def test_cordon_inventory_is_display_only_and_recovers_after_toleration():
+    from app.hardware import record_capacity
+
+    info = MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+    row = Node(pool=resource_pool(driver="k8s", name='pool'), name="pool", host="",  gpu_count=8)
+    for effect in ("NoExecute", "NoSchedule"):
+        settings = _clone(k8s_api_mode="kubectl",
+                          k8s_tolerations=f"node.kubernetes.io/unschedulable:{effect}")
+        api = _ClusterApi(settings)
+        api.nodes = [_node("gpu-a", 8, cordoned=True)]
+        api.cluster_pods = []
+        assert record_capacity(row, _driver(settings, api).probe_capacity(info))
+        assert row.node_gpu_total == 8
+        if effect == "NoExecute":
+            assert row.capacity_issue == "cordon"
+            assert row.gpu_count == row.node_gpu_max == row.gpu_free == 0
+        else:
+            assert row.capacity_issue is None
+            assert row.gpu_count == row.node_gpu_max == row.gpu_free == 8
+
+
+def test_failed_tls_read_invalidates_free_count_and_recovers():
+    from app.hardware import record_capacity
+
+    class BadCertificate(_NoNodesApi):
+        def list(self, resource, label_selector=""):
+            raise RuntimeError("[SSL: CERTIFICATE_VERIFY_FAILED] private server address")
+
+    settings = _clone(k8s_api_mode="kubectl")
+    info = MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+    row = Node(
+        pool=resource_pool(driver="k8s", name="pool"), name="pool", host="", gpu_count=0, gpu_free=0
+    )
+    probe = _driver(settings, BadCertificate(settings)).probe_capacity(info)
+    assert not record_capacity(row, probe)
+    assert row.capacity_issue == "tls" and row.gpu_free is None
+    assert row.node_gpu_total is None and row.capacity_checked_at is None
+    api = _ClusterApi(settings)
+    api.nodes = [_node("gpu-a", 8)]
+    api.cluster_pods = [_pod("gpu-a", 2)]
+    assert record_capacity(row, _driver(settings, api).probe_capacity(info))
+    assert row.capacity_issue is None and row.gpu_free == 6

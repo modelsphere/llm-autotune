@@ -232,7 +232,8 @@ def asset(doc: dict, key: str, names: dict[int, str], labels: dict, *, scan: boo
         node = _element(svg, "text", shown, x=x + 19, y=y, font_size=13)
         _element(node, "title", label)
     panel_width = _WIDTH if scan else _WIDTH // len(panels)
-    titles = {"total_tpm": labels["total_tpm"], "ttft_p50_ms": "TTFT p50 (ms)"}
+    titles = {"total_tpm": labels["total_tpm"],
+              "ttft_p50_ms": labels.get("answer_ttft", "Answer TTFT") + " p50 (ms)"}
     for index, (metric, series) in enumerate(panels):
         column = 0 if scan else index
         left = column * panel_width + 68

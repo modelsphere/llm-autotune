@@ -316,9 +316,28 @@ def _detail(r: AgentReport, translations: list[AgentReport]) -> ReportDetailOut:
     )
 
 
+async def _current_report_input(
+    session: AsyncSession, baseline: int, attempts: list[int],
+) -> tuple[ComparisonDocument | None, int | None]:
+    """Saved reports outlive their source runs. Only a missing run is archival."""
+    try:
+        doc = await _load_comparison(
+            session, str(baseline), ",".join(map(str, attempts)), force=True, series_metrics="",
+        )
+    except HTTPException as exc:
+        detail = exc.detail
+        if (exc.status_code == 404 and isinstance(detail, dict)
+                and detail.get("error") == "no_such_run"):
+            return None, detail["run_id"]
+        raise
+    return doc, None
+
+
 @router.get("/reports", response_model=list[ReportOut])
 async def list_reports(
     campaign_id: int | None = Query(default=None),
+    current_baseline: int | None = Query(default=None, ge=1),
+    current_attempt: int | None = Query(default=None, ge=1),
     group: str = Query(
         default="", description="only reports whose runs belong to this group (its slug)"
     ),
@@ -328,7 +347,23 @@ async def list_reports(
     stmt = select(AgentReport).order_by(AgentReport.id.desc())
     if campaign_id is not None:
         stmt = stmt.where(AgentReport.campaign_id == campaign_id)
-    reports = [_report_out(r) for r in (await session.execute(stmt)).scalars().all()]
+    if (current_baseline is None) != (current_attempt is None):
+        raise _error(422, "both_comparison_runs_required")
+    if current_baseline is not None:
+        stmt = stmt.where(AgentReport.baseline_run_id == current_baseline)
+    rows = (await session.execute(stmt)).scalars().all()
+    if current_baseline is not None and current_attempt is not None:
+        rows = [r for r in rows if r.comparable and r.attempt_run_ids == [current_attempt]]
+        if rows:
+            doc, _missing = await _current_report_input(
+                session, current_baseline, [current_attempt]
+            )
+            if doc is None or not doc.comparable:
+                return []
+            rows = [
+                r for r in rows if cmp.matches_snapshot(r.comparison or {}, doc.snapshot_digest)
+            ]
+    reports = [_report_out(r) for r in rows]
     if group:
         reports = [r for r in reports if r.group is not None and r.group.slug == group]
     return reports
@@ -475,6 +510,38 @@ async def get_report(
     if report is None:
         raise _error(status.HTTP_404_NOT_FOUND, "no_such_report", report_id=report_id)
     return _detail(report, await _translations(session, report))
+
+
+@router.get("/reports/{report_id}/compatibility")
+async def report_compatibility(
+    report_id: int,
+    _: Principal = Depends(get_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Explicit comparison with live rules, separate from reading the archived document."""
+    report = await session.get(AgentReport, report_id)
+    if report is None:
+        raise _error(404, "no_such_report", report_id=report_id)
+    doc, missing = await _current_report_input(
+        session, report.baseline_run_id, report.attempt_run_ids,
+    )
+    saved = report.comparison or {}
+    origin = ((saved.get("baseline") or {}).get("launch") or {}).get("origin") or {}
+    before = (origin.get("extensions") or {}).get("track_evaluation") or {}
+    now = (doc.baseline.launch.origin.extensions.get("track_evaluation") or {}) if doc else {}
+    group = doc.group if doc else _group_of(report)
+    return {
+        "baseline_run_id": report.baseline_run_id,
+        "attempt_run_ids": report.attempt_run_ids,
+        "track_slug": group.slug if group and group.kind == "track" else None,
+        "missing_run_id": missing,
+        "matches": bool(report.comparable and doc and doc.comparable
+                        and cmp.matches_snapshot(saved, doc.snapshot_digest)),
+        "saved_revision": before.get("scoring_revision"),
+        "current_revision": now.get("scoring_revision"),
+        "saved_reference": before.get("reference_measurement_id"),
+        "current_reference": now.get("reference_measurement_id"),
+    }
 
 
 @router.get("/reports/{report_id}/export.html", response_class=HTMLResponse)

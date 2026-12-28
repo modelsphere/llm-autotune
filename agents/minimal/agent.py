@@ -10,13 +10,14 @@ The contract's required part, as this agent meets it:
 - heartbeat at the workspace's `heartbeat_seconds`, saying what it is doing;
 - read the inbox, and on a stop notice end at once;
 - measure only with jobs (`POST /workspaces/{id}/jobs`) and declare results;
-- survive being killed: every write carries an Idempotency-Key, so a restart
-  picks up the jobs it already asked for instead of asking again;
+- recover search jobs by Idempotency-Key and check the recorded final
+  status before asking for another verification from the same budget;
 - accept what it does not know (fields, statuses, notices).
 
 Run it with the workspace's token (POST /workspaces/{id}/agent/token):
 
-    AUTOTUNE_API=http://host:port/api/v1 AUTOTUNE_WORKSPACE=12 AUTOTUNE_TOKEN=atk_… \
+    # Supply AUTOTUNE_TOKEN via your secret store.
+    AUTOTUNE_API=https://host/api/v1 AUTOTUNE_WORKSPACE=12 \
         python3 agent.py
 
 `agent.params` in the workspace: `{"configs": ["<config id>", …], "repeats": 1}`.
@@ -31,6 +32,7 @@ Standard library only.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -55,6 +57,12 @@ def log(message: str) -> None:
 def call(method: str, path: str, body: dict | None = None, key: str | None = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     for attempt in range(5):
+        if attempt and body == {"as": "final"}:
+            # A response may have been lost even after a failed check. A new
+            # declaration then starts another job, regardless of request key.
+            result = call("GET", path.removesuffix("/declare"))
+            if result.get("final_check"):
+                return result
         req = urllib.request.Request(API + path, data=data, method=method)
         req.add_header("authorization", f"Bearer {TOKEN}")
         req.add_header("content-type", "application/json")
@@ -67,7 +75,7 @@ def call(method: str, path: str, body: dict | None = None, key: str | None = Non
             detail = exc.read().decode(errors="replace")
             if exc.code < 500:
                 raise RuntimeError(f"{method} {path}: {exc.code} {detail}") from None
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
             detail = str(exc)
         log(f"{method} {path} failed ({detail[:200]}); again in {5 * (attempt + 1)} s")
         time.sleep(5 * (attempt + 1))
@@ -77,6 +85,7 @@ def call(method: str, path: str, body: dict | None = None, key: str | None = Non
 class Agent:
     def __init__(self) -> None:
         self.seen = None
+        self.interrupted: set[str] = set()
         self.beat_at = 0.0
         self.workspace = call("GET", f"/workspaces/{WS}")
         self.every = max(5, int(self.workspace.get("heartbeat_seconds") or 60) // 2)
@@ -95,6 +104,8 @@ class Agent:
                 body = message.get("body") or {}
                 if "stop" in body:
                     raise Stop(json.dumps(body["stop"]))
+                if "pause" in body:
+                    self.interrupted.update(body["pause"].get("cancelled_jobs", []))
                 log(f"notice: {json.dumps(body)[:300]}")
         if answer.get("stop_requested"):
             raise Stop("stop requested")
@@ -105,80 +116,86 @@ class Agent:
             found = ready()
             if found is not None:
                 return found
-            time.sleep(10)
+            time.sleep(min(10, self.every))
 
-    def measure(self, config, n: int) -> dict:
+    def running(self) -> dict:
+        def allocated():
+            current = call("GET", f"/workspaces/{WS}")
+            if current["status"] in ("stopping", "stopped"):
+                raise Stop(current["status"])
+            return current if current["status"] == "running" else None
+
+        return self.wait("waiting for confirmation and allocation", allocated)
+
+    def measure(self, config, n: int) -> str:
         name = config if isinstance(config, str) else hashlib.sha256(
             json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
-        job = call("POST", f"/workspaces/{WS}/jobs", {"config": config},
-                   key=f"measure-{name}-{n}")
-        config = job["config"]["id"]
-        log(f"job {job['id']}: config {config} ({job['status']})")
+        key = f"measure-{name}-{n}"
+        while True:
+            self.running()
+            job = call("POST", f"/workspaces/{WS}/jobs", {"config": config}, key=key)
+            jid = job["id"]
+            log(f"job {jid}: config {job['config']['id']} ({job['status']})")
 
-        def done():
-            now = call("GET", f"/jobs/{job['id']}")
-            return now if now["status"] in TERMINAL else None
+            def done(job_id=jid):
+                now = call("GET", f"/jobs/{job_id}")
+                return now if now["status"] in TERMINAL else None
 
-        finished = self.wait(f"measuring config {config} with job {job['id']}", done)
-        log(f"job {job['id']}: {finished['status']} "
-            f"{(finished.get('failure') or {}).get('message', '')}".rstrip())
-        return finished
+            finished = self.wait(f"measuring with job {jid}", done)
+            log(f"job {jid}: {finished['status']} "
+                f"{(finished.get('failure') or {}).get('message', '')}".rstrip())
+            if finished["status"] == "cancelled":
+                self.beat("checking for a pause", force=True)
+                if jid in self.interrupted:
+                    key = f"resume-{jid}"
+                    continue
+            return jid
 
-    def platform_final(self, result: dict) -> None:
-        """Declare the best; the platform runs its final check when the time
-        kept for it begins (or the agent's own declare of final would)."""
+    def verify(self, result: dict, *, platform: bool) -> bool:
         rid = result["id"]
-        log(f"declaring config {result['config']['id']} best; the platform runs its final check")
-        call("POST", f"/workspaces/{WS}/results/{rid}/declare", {"as": "best"}, key=f"best-{rid}")
+        path = f"/workspaces/{WS}/results/{rid}"
 
         def checked():
-            now = call("GET", f"/workspaces/{WS}/results/{rid}")
-            status = (now.get("final_check") or {}).get("status")
-            return now if status in ("passed", "failed") else None
+            current = call("GET", path)
+            if not current.get("final_check"):
+                if current.get("declared") != "best":
+                    current = call("POST", path + "/declare", {"as": "best"})
+                if not platform and not current.get("final_check"):
+                    # A pause clears the interrupted check. Wait for a fresh allocation.
+                    self.running()
+                    current = call("POST", path + "/declare", {"as": "final"})
+            status = (current.get("final_check") or {}).get("status")
+            return current if status in ("passed", "failed") else None
 
-        outcome = self.wait(f"waiting for the platform's final check of result {rid}", checked)
-        log(f"final check: {outcome['final_check']['status']} "
-            f"{outcome['final_check'].get('problems') or ''}; declared {outcome.get('declared')}")
-        call("POST", f"/workspaces/{WS}/stop", {}, key="agent-done")
-        log("done; asked the workspace to stop")
+        outcome = self.wait(f"final check of result {rid}", checked)
+        check = outcome["final_check"]
+        if check["status"] == "passed" and outcome.get("declared") == "final":
+            log(f"verified result {rid}: job {check['job']}, value {check.get('value')}")
+            return True
+        log(f"result {rid} unverified: {check['status']} {check.get('problems') or ''}")
+        return False
 
     def run(self) -> None:
-        self.wait("waiting for the cards",
-                  lambda: (w if (w := call("GET", f"/workspaces/{WS}"))["status"] != "waiting"
-                           else None))
+        self.workspace = self.running()
         params = (self.workspace.get("agent") or {}).get("params") or {}
         start = self.workspace["search"]["start"]
         given = [({**c, "from": start} if c.get("from") == "start" else c)
                  if isinstance(c, dict) else str(c) for c in params.get("configs", [])]
         configs = [start, *[c for c in given if c != start]]
-        for config in configs:
-            for n in range(int(params.get("repeats", 1))):
-                self.measure(config, n)
+        jobs = {self.measure(config, n) for config in configs
+                for n in range(int(params.get("repeats", 1)))}
+        self.running()
         results = call("GET", f"/workspaces/{WS}/results")["items"]
+        # Gain may be undefined if the start scored zero or failed its gates.
+        direction = self.workspace["target"]["objective"]["direction"]
         ranked = sorted(
-            (r for r in results if r.get("feasible") and r.get("objective")),
-            key=lambda r: (r["objective"].get("gain") or 0.0), reverse=True,
+            (r for r in results if r.get("feasible") and r.get("objective")
+             and jobs.intersection(r["jobs"])),
+            key=lambda r: r["objective"]["mean"], reverse=direction == "maximize",
         )
-        if params.get("final_by") == "platform" and ranked:
-            self.platform_final(ranked[0])
-            return
-        for result in ranked[:2]:
-            log(f"declaring config {result['config']['id']} final "
-                f"(gain {result['objective'].get('gain')})")
-            call("POST", f"/workspaces/{WS}/results/{result['id']}/declare", {"as": "best"},
-                 key=f"best-{result['id']}")
-            call("POST", f"/workspaces/{WS}/results/{result['id']}/declare", {"as": "final"},
-                 key=f"final-{result['id']}")
-
-            def checked(rid=result["id"]):
-                now = call("GET", f"/workspaces/{WS}/results/{rid}")
-                status = (now.get("final_check") or {}).get("status")
-                return now if status in ("passed", "failed") else None
-
-            outcome = self.wait(f"final check of config {result['config']['id']}", checked)
-            log(f"final check: {outcome['final_check']['status']} "
-                f"{outcome['final_check'].get('problems') or ''}")
-            if outcome["final_check"]["status"] == "passed":
+        platform = params.get("final_by") == "platform"
+        for result in ranked[:1 if platform else 2]:
+            if self.verify(result, platform=platform):
                 break
         else:
             log("no result held its final check")

@@ -201,7 +201,7 @@ def test_the_first_run_pins_what_the_operator_installed():
     fake = SimpleNamespace(_driver_for=lambda machine: driver)
 
     def run():
-        return SimpleNamespace(id=1, machine=None, gpu_indices=[0], campaign=campaign)
+        return SimpleNamespace(id=1, host_node=None, gpu_indices=[0], campaign=campaign)
 
     Supervisor._snapshot_environment(fake, run(), SimpleNamespace(machine=None))
     assert campaign.chart_version == "0.9.26"

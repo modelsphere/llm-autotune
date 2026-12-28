@@ -10,13 +10,27 @@ as the contract says, rather than FastAPI's `{"detail": ...}`.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import AfterValidator
 
 V1_PREFIX = "/api/v1"
+
+IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=128)]
+
+
+def _page_cursor(value: str | None) -> str | None:
+    """The API emits decimal row IDs or offsets. Keep an empty first-page request valid."""
+    if value and (len(value) > 10 or not value.isascii() or not value.isdecimal()
+                  or int(value) > 2**31 - 1):
+        raise ValueError("use the position returned by the previous page")
+    return value
+
+
+PageCursor = Annotated[str | None, Query(), AfterValidator(_page_cursor)]
 
 
 class ApiError(Exception):
@@ -71,9 +85,17 @@ def install(app: FastAPI) -> None:
             return await http_exception_handler(request, exc)
         code = _CODES.get(exc.status_code, "error")
         message = exc.detail if isinstance(exc.detail, str) else code
-        return JSONResponse(
-            _body(code, message, []), status_code=exc.status_code, headers=exc.headers
-        )
+        payload = _body(code, message, [])
+        if exc.status_code < 500 and isinstance(exc.detail, dict):
+            payload["error"]["message"] = exc.detail.get("message") or message
+            payload["error"]["details"] = exc.detail
+        elif exc.status_code == 422 and isinstance(exc.detail, list):
+            payload["error"]["problems"] = [
+                {"path": "/" + "/".join(str(part) for part in p.get("loc", [])),
+                 "message": str(p.get("msg", "invalid"))}
+                for p in exc.detail if isinstance(p, dict)
+            ]
+        return JSONResponse(payload, status_code=exc.status_code, headers=exc.headers)
 
 
 _CODES = {

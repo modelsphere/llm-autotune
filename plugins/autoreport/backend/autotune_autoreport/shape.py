@@ -8,7 +8,7 @@ concurrency is never read as a sweep whose search stopped early:
     sweep    perf_guidellm_sweep, SLO-best over several concurrencies
     point    perf_guidellm_sweep at one fixed concurrency (report_level: fixed,
              or a single concurrency)
-    replay   the agentic dataset, at its one concurrency
+    replay   recorded traffic at fixed concurrency or following timestamps
     bfcl     BFCL V4 tool calling at a fixed case concurrency or across a scan
     quality  a question-set score (opencompass), held to a floor
 
@@ -34,7 +34,9 @@ class Scenario:
     label: str = ""
     input_tokens: int | None = None
     output_tokens: int | None = None
-    concurrency: int | None = None  # a point's and a replay's one level
+    concurrency: int | None = None
+    schedule: str | None = None
+    window: str | None = None
 
 
 @dataclass
@@ -88,6 +90,8 @@ def kind_of(module_name: str, params: dict[str, Any]) -> str | None:
     kind = SCENARIO_MODULES.get(module_name.split("#", 1)[0])
     if kind != "sweep":
         return kind
+    if params.get("search_mode") == "auto":
+        return "sweep"
     if str(params.get("report_level") or "") == "fixed" or len(_concurrencies(params)) == 1:
         return "point"
     return "sweep"
@@ -108,11 +112,20 @@ def shape_of(doc: dict[str, Any]) -> Shape:
             shape.unsupported.append(f"scenario {s['key']}: module {name} has no report kind")
             continue
         concurrency = None
+        summary = s.get("summary") or {}
+        schedule = (summary.get("schedule") or params.get("schedule") or "closed"
+                    if kind == "replay" else None)
+        window = None
+        if schedule == "closed":
+            window = summary.get("window") or (
+                "steady_state" if params.get("steady_state_only") else "full_run"
+            )
+            concurrency = _int(summary.get("concurrency")) or _int(params.get("concurrency"))
         if kind == "point":
             concurrency = _int(params.get("fixed_level")) or (_concurrencies(params) or [None])[0]
-        elif kind == "replay" or (kind == "bfcl" and not (
+        elif kind == "bfcl" and not (
             params.get("concurrency_grid") or (s.get("summary") or {}).get("concurrency_grid")
-        )):
+        ):
             concurrency = _int(params.get("concurrency")) or _int(
                 (s.get("best_level") or {}).get(
                     "case_concurrency" if kind == "bfcl" else "concurrency"
@@ -121,7 +134,7 @@ def shape_of(doc: dict[str, Any]) -> Shape:
         shape.scenarios.append(Scenario(
             key=s["key"], kind=kind, module=name, label=s.get("label") or "",
             input_tokens=s.get("input_tokens"), output_tokens=s.get("output_tokens"),
-            concurrency=concurrency,
+            concurrency=concurrency, schedule=schedule, window=window,
         ))
     scenario_keys = {s.key for s in shape.scenarios}
     for key, module in modules.items():
