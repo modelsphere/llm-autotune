@@ -14,7 +14,9 @@ from app.evaluation.point_values import (
     derived,
     finite,
     legacy_auto,
+    legacy_guide_summary,
     points_for,
+    project_guide_card_input,
     ref_key,
 )
 from app.evaluation.track_rules import compile_limits, sweep_limits
@@ -165,7 +167,9 @@ def evaluate_track(
         )
         if old_grid and not params.get("concurrencies"):
             # Unversioned records do not establish whether the levels were probes.
-            # Retain only the archived scalars and explicitly addressed diagnostics.
+            # Keep the archived level. Old normalized input may be a prefill mean.
+            if legacy_guide_summary(raw, module, report):
+                project_guide_card_input(raw, module + ".")
             continue
         points = list(points_for(module, report, raw, cards))
         if not points and not structured and not auto:

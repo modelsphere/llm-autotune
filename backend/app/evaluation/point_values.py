@@ -179,6 +179,40 @@ def normalized_tpm(tpm, cards):
     return None
 
 
+def _legacy_guide_input(total, output):
+    # Some GuideLLM input rates measure overlapping request prefill windows.
+    # Only total and output share a known wall-clock denominator.
+    if finite(total) and finite(output) and 0 <= output <= total:
+        return total - output
+    return None
+
+
+def guide_card_input(metrics, prefix=""):
+    """Older records can have only eight-card rates, without deployment TPS."""
+    return _legacy_guide_input(
+        metrics.get(prefix + "total_tpm_card_norm"),
+        metrics.get(prefix + "output_tpm_card_norm"),
+    )
+
+
+def legacy_guide_summary(metrics, module, report):
+    # Canonical refs can survive even when the structured report is absent.
+    return (
+        module.split("#")[0] in (SWEEP, "perf_guidellm")
+        and report.get("measurement") is None
+        and not any(key.startswith(module + "/") for key in metrics)
+    )
+
+
+def project_guide_card_input(fields, prefix=""):
+    key = prefix + "input_tpm_card_norm"
+    value = guide_card_input(fields, prefix)
+    if value is None:
+        fields.pop(key, None)
+    else:
+        fields[key] = value
+
+
 def normalized_tps(fields, key, cards):
     """Read a deployment TPM as tokens/s on the reference machine."""
     norm = fields.get(key + "_card_norm")
@@ -237,11 +271,11 @@ def point_fields(fields, family, params, cards, *, structured):
                 if finite(rate):
                     out[tps] = rate
                     out[name + "_tpm"] = rate * 60
-            total, output = out.get("total_tpm"), out.get("output_tpm")
-            # Some old input_tps_mean values are prefill speeds. Only the
-            # deployment total and output share a known wall-clock denominator.
-            if finite(total) and finite(output) and total >= output:
-                out["input_tpm"] = total - output
+            project_guide_card_input(out)
+            output = out.get("output_tpm")
+            sustained = _legacy_guide_input(out.get("total_tpm"), output)
+            if sustained is not None:
+                out["input_tpm"] = sustained
             level = out.get("reported_concurrency", params.get("concurrency"))
             if finite(level) and level > 0 and finite(output):
                 out.setdefault("request_output_tps", output / 60 / level)

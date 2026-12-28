@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.evaluation.point_values import guide_card_input, legacy_guide_summary
+
 # The metric a benchmark reports to say whether the level it settled on met
 # the SLO it was given.
 GATE_FLAG = "reported_level_meets_slo"
@@ -115,12 +117,15 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
         output = as_number(metrics.get(f"{key}.output_tpm_card_norm"))
         concurrency = as_number(metrics.get(f"{key}.reported_concurrency"))
         request_tps = as_number(metrics.get(f"{key}.request_output_tps"))
+        input_rate = as_number(metrics.get(f"{key}.input_tpm_card_norm"))
+        if legacy_guide_summary(metrics, key, report):
+            input_rate = guide_card_input(metrics, key + ".")
         replay_fields = {}
         if replay:
             timed = params.get("schedule") == "timed"
             replay_fields["schedule"] = "timed" if timed else "closed"
             if timed:
-                concurrency = request_tps = total = output = None
+                concurrency = request_tps = total = output = input_rate = None
                 replay_fields.update(
                     equivalent_tpm=as_number(metrics.get(f"{key}.equivalent_tpm")),
                     schedule_lag_p99_s=as_number(metrics.get(f"{key}.schedule_lag_p99_s")),
@@ -166,8 +171,7 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
             "output_tokens": params.get("output_tokens"),
             "tpm_card_norm": total,
             "output_tpm_card_norm": output,
-            "input_tpm_card_norm": None if replay_fields.get("schedule") == "timed"
-                else as_number(metrics.get(f"{key}.input_tpm_card_norm")),
+            "input_tpm_card_norm": input_rate,
             "concurrency": concurrency,
             "request_output_tps": request_tps,
             "ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),

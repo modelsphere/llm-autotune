@@ -10,6 +10,7 @@ from app.agent.loader import RunBundle
 from app.agent.overlay import RunOverlay
 from app.agent.parts import highest_slo_concurrency, results_part
 from app.evaluation.point_values import SWEEP, ref_key
+from app.evaluation.scenarios import scenarios_of
 from app.evaluation.track_metrics import evaluate_track
 from app.evaluation.track_rules import metric_choices
 from app.measures import Reader
@@ -75,6 +76,35 @@ def test_stored_projections_without_reports_keep_missing_readings_per_instance()
     assert view.get(name + "/input_tpm") is None
     assert view.get(name + "#2/input_tpm") == 17 * 60
     assert evaluate_track(stored, [], 2, name + "/input_tpm", {})["value"] is None
+
+
+@pytest.mark.parametrize("total, output, expected", [
+    (20000, 600, 19400), (600, 600, 0), (None, 600, None), (500, 600, None),
+])
+@pytest.mark.parametrize("name", [SWEEP + "#2", "perf_guidellm"])
+def test_archived_guide_uses_sustained_input_for_rules_and_reports(name, total, output, expected):
+    r = dict(module=name, params=dict(input_tokens=100, output_tokens=10), passed=True)
+    target = name + ".input_tpm_card_norm"
+    raw = {
+        name + ".total_tpm_card_norm": total,
+        name + ".output_tpm_card_norm": output,
+        target: 36000,
+    }
+    decision = evaluate_track(raw, [r], 2, target, {})
+    assert decision["value"] == expected
+    assert scenarios_of(raw, [r], "p50")[0]["input_tpm_card_norm"] == expected
+    assert raw[target] == 36000
+
+
+def test_sweep_summary_preserves_structured_input_and_explicit_gaps():
+    r = report(SWEEP, dict(input_tokens=100, output_tokens=10), [])
+    raw = {SWEEP + ".total_tpm_card_norm": 20, SWEEP + ".output_tpm_card_norm": 6}
+    assert scenarios_of(raw, [r], "p50")[0]["input_tpm_card_norm"] is None
+    raw[SWEEP + ".input_tpm_card_norm"] = 12
+    assert scenarios_of(raw, [r], "p50")[0]["input_tpm_card_norm"] == 12
+    del r["measurement"]
+    raw[SWEEP + "/input_token_rate"] = 1
+    assert scenarios_of(raw, [r], "p50")[0]["input_tpm_card_norm"] == 12
 
 
 def test_auto_with_only_a_native_summary_has_no_confirmation():
