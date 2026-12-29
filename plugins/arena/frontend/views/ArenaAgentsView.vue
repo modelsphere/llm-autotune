@@ -194,7 +194,6 @@ function openChecks(a: RegisteredAgent) {
       <el-table-column :label="t('arena.agents.image')" min-width="220" show-overflow-tooltip>
         <template #default="{ row }">
           <div v-for="(image, index) in images(row)" :key="index" class="mono small">{{ image }}</div>
-          <div v-if="!pinned(row)" class="bad small">{{ t('arena.agents.digestRequired') }}</div>
         </template>
       </el-table-column>
 
@@ -212,7 +211,8 @@ function openChecks(a: RegisteredAgent) {
 
       <el-table-column width="340" align="right">
         <template #default="{ row }">
-          <AgentExportButton :kind="row.kind" :version="row.version" />
+          <div v-if="!pinned(row)" class="bad small">{{ t('arena.agents.exportNeedsDigests') }}</div>
+          <AgentExportButton v-else :kind="row.kind" :version="row.version" />
           <el-button size="small" @click="openChecks(row)">
             {{ t('arena.agents.checks') }}
           </el-button>

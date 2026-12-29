@@ -270,4 +270,13 @@ def export_agent(row, values: dict | None = None) -> dict[str, Any]:
         inspect_manifest(doc)
         return doc
     except (ValidationError, TypeError, AttributeError, KeyError, ValueError) as exc:
+        # A legacy registration may use tags. Identify the container without
+        # echoing a private image reference or any other submitted value.
+        if isinstance(exc, ValidationError) and exc.validator == "pattern":
+            match list(exc.absolute_path):
+                case ["pod", "containers", int(index), "image"]:
+                    raise ValueError(
+                        f"pod.containers[{index}].image requires a valid image reference "
+                        "pinned by @sha256. Verify all digests and register a new version."
+                    ) from exc
         raise ValueError("this version cannot be exported as a hosted manifest") from exc

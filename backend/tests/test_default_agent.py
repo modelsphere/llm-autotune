@@ -91,6 +91,26 @@ async def test_default_requires_active_digest_pinned_hosted_version(env):  # noq
         assert response.status_code == 422, (version, response.text)
 
 
+async def test_export_identifies_unpinned_helper_without_exposing_its_image(env):  # noqa: F811
+    client = env["client"]
+    runtime = {
+        "name": "runtime",
+        "image": IMAGE,
+        "env": {"API": "{api}", "WORKSPACE": "{workspace}", "TOKEN": "{token}"},
+    }
+    helper = {"name": "helper", "image": "registry.test/private/helper:legacy"}
+    await _register(env, pod={"containers": [runtime, helper]})
+    export = f"{AGENTS}/winner/1/export"
+    assert (await client.get(export, headers=env["alice"])).status_code == 404
+    response = await client.get(export, headers=env["admin"])
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_agent"
+    assert "pod.containers[1].image" in error["message"]
+    assert "@sha256" in error["message"]
+    assert "registry.test" not in response.text
+
+
 async def test_default_rechecks_sidecar_policy_at_selection_and_workspace_creation(env):  # noqa: F811
     client, admin = env["client"], env["admin"]
     draft = await _draft(env)

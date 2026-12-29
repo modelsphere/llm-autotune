@@ -306,6 +306,7 @@ export default {
       importFailed: 'Import failed',
       compactExport: 'The YAML exceeded the 64 KiB limit. Downloaded compact JSON for import.',
       exportFailed: 'Export failed',
+      exportNeedsDigests: 'Export unavailable. Verify every container image digest and register a new version with pinned images.',
       exportTemplate: 'Export template',
       exportInstance: 'Export instance',
       valuesHint: 'Copy these instance values into enrollment parameters to reuse them.',

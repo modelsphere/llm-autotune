@@ -306,6 +306,7 @@ export default {
       importFailed: '清单导入失败',
       compactExport: 'YAML 超过 64 KiB，已下载可导入的紧凑 JSON 文件。',
       exportFailed: '清单导出失败',
+      exportNeedsDigests: '无法导出。请核实每个容器的镜像摘要，用固定摘要注册新版本。',
       exportTemplate: '导出模板',
       exportInstance: '导出实例',
       valuesHint: '实例参数仅用于本次调优。请复制到报名参数中。',
