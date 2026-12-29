@@ -462,6 +462,23 @@ def modules_by_key(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return dict(zip(module_keys(doc), modules, strict=True))
 
 
+def grid_report_levels(doc: dict[str, Any]) -> dict[str, str]:
+    """Expose only the recorded GuideLLM grid setting, never infer a mode from points."""
+    if not doc.get("measurement_only"):
+        return {}
+    levels = {}
+    for key, module in modules_by_key(doc).items():
+        params = module.get("params") or {}
+        if (module.get("module_name") != "perf_guidellm_sweep"
+                or params.get("search_mode") != "grid"):
+            continue
+        if "report_level" not in params:
+            levels[key] = "default"
+        elif params["report_level"] in ("slo_best", "peak", "fixed"):
+            levels[key] = params["report_level"]
+    return levels
+
+
 def _module_for(doc: dict[str, Any], full_key: str) -> tuple[dict[str, Any], str]:
     """The module and metric/param `<module key>.<name>` addresses. Raises
     when the benchmark has no such module, because a rule that binds nothing
