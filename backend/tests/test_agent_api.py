@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api import agent as agent_api
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, ConfigRecord, Job, Node, Result, Run, User
+from app.db.models import Campaign, Candidate, ConfigRecord, Job, Node, Result, Run, User, Workspace
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
 from tests.resources import resource_pool
@@ -1337,3 +1337,117 @@ async def test_verify_report_resolves_an_absolute_bfcl_accuracy_floor(stack):
     assert benchmark.json()["llmbench"]["slug"] == "bfcl-verify"
     assert benchmark.json()["platform"]["ranking_metric"] == "bfcl_v4.total_tpm"
     assert benchmark.json()["platform"]["max_run_minutes"] == 75
+
+async def test_job_report_uses_the_actual_recipe_and_pinned_objective(stack):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    async with factory() as s:
+        s.add(Workspace(id=8, owner_id=1))
+        for n, name in enumerate(("A", "B", "C"), start=1):
+            model = "other" if n == 3 else "glm-5.2"
+            run = await s.get(Run, ids[name])
+            run.candidate_id = run.campaign_id = None
+            run.launch_command = "env: [{name: PRIVATE, value: unrelated-value}]"
+            run.job = Job(
+                id=n, benchmark_slug=SLUG, model_path="/weights/model", final=n == 2,
+                workspace_id=8 if n == 2 else None,
+                benchmark_pin={
+                    "benchmark_id": 17, "benchmark_hash": "abcd1234", "target_revision": 2,
+                    "evaluation": {"objective": {
+                        "metric": f"{SWEEP}.output_tps", "direction": "maximize",
+                    }},
+                },
+                config=ConfigRecord(
+                    id=n, config_hash=f"cfg-{n}", gpu_type="H800", engine="vllm",
+                    recipe={
+                        "engine": "vllm",
+                        "values": {
+                            "model": {"name": model, "gpus": 2},
+                            "image": {"repository": "example/vllm", "tag": "v1"},
+                            "extraArgs": [
+                                "--tensor-parallel-size=2", f"--max-num-seqs={n}",
+                                "--api-key=unrelated-value", "--token=unrelated-value",
+                            ],
+                            "env": [{"name": "PRIVATE", "value": "unrelated-value"}],
+                        },
+                    },
+                ),
+            )
+        await s.commit()
+    path = "/api/agent/v1"
+    doc = (await http.get(f"{path}/runs/{ids['B']}")).json()
+    launch = doc["launch"]
+    assert launch["config"]["engine"] == "vllm"
+    assert launch["config"]["served_model_name"] == "glm-5.2"
+    assert launch["config"]["engine_args"]["max_num_seqs"] == 2
+    assert launch["config"]["service_port"] == 28200
+    assert launch["config"]["image"] == "example/vllm:v1"
+    assert "vllm serve /weights/model" in launch["rendered"]["serve_command"]
+    assert "unrelated-value" not in json.dumps(doc)
+    assert launch["cards"] == 2
+    assert not launch["rendered"]["docker_command"]
+    assert launch["origin"]["source"] == "workspace_job"
+    assert launch["origin"]["extensions"]["workspace_id"] == 8
+    assert launch["origin"]["extensions"]["job_id"] == 2
+    assert launch["origin"]["extensions"]["config_id"] == 2
+    assert launch["origin"]["extensions"]["final"] is True
+    assert doc["benchmark"]["llmbench"]["benchmark_id"] == 17
+    assert doc["benchmark"]["platform"]["ranking_metric"] == f"{SWEEP}.output_tps"
+    pair = {"baseline": ids["A"], "attempts": ids["B"]}
+    valid = await http.get(f"{path}/comparison", params=pair)
+    assert valid.status_code == 200
+    invalid = await http.get(f"{path}/comparison", params={**pair, "attempts": ids["C"]})
+    assert invalid.status_code == 422
+    assert [r["code"] for r in invalid.json()["detail"]["reasons"]] == ["model_differs"]
+
+    async with factory() as s:
+        job = await s.get(Job, 2)
+        job.benchmark_pin = {
+            "evaluation": {"objective": {
+                "metric": f"{SWEEP}.output_tps", "direction": "minimize",
+            }},
+        }
+        await s.commit()
+    conflict = await http.get(f"{path}/comparison", params=pair)
+    assert conflict.status_code == 422
+    assert conflict.json()["detail"]["reasons"][0]["code"] == "ranking_objective_differs"
+    diagnostic = (await http.get(f"{path}/comparison", params={**pair, "force": True})).json()
+    assert diagnostic["best"]["overall"] is None
+    assert "ranking_value" not in diagnostic["attempts"][0]["deltas"]["headline"]
+
+
+async def test_report_counts_grouped_workers_and_keeps_legacy_jobs_inspectable(stack):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    async with factory() as session:
+        for i, name in enumerate(("A", "B", "C")):
+            run = await session.get(Run, ids[name])
+            run.candidate_id = run.campaign_id = None
+            values = {
+                "model": {"gpus": 2},
+                "lws": {"enabled": True, "size": 4},
+                "extraArgs": ["--tensor-parallel-size=2"],
+            }
+            run.job = Job(
+                benchmark_slug=SLUG,
+                model_path="/data/revisions/test-model" if i == 0 else "",
+                config=ConfigRecord(
+                    config_hash=f"legacy-{i}",
+                    recipe={"engine": "vllm", "values": values if i != 1 else None},
+                ),
+            )
+        await session.commit()
+
+    launch = (await http.get(f"/api/agent/v1/runs/{ids['A']}/launch")).json()
+    assert launch["origin"]["source"] == "job"
+    assert launch["config"]["served_model_name"] == "test-model"
+    assert launch["cards"] == 8
+    old = (await http.get(f"/api/agent/v1/runs/{ids['B']}")).json()
+    assert old["launch"]["config"]["engine"] == "unknown"
+    assert old["launch"]["rendered"]["engine_command"] == ""
+    result = await http.get("/api/agent/v1/comparison", params={
+        "baseline": ids["B"], "attempts": ids["C"], "force": True,
+    })
+    assert result.status_code == 200
+    assert "model_unknown" in {item["code"] for item in result.json()["reasons"]}
+    assert result.json()["best"]["overall"] is None
