@@ -55,3 +55,29 @@ def test_lock_is_reusable_after_release():
     # released → a fresh worker can take it
     with WorkerLock(key=lock_key):
         pass
+
+
+def test_lock_holds_a_session_without_an_idle_transaction():
+    key = 0x7E57_0004
+    engine = create_engine(get_settings().sync_database_url)
+    try:
+        with WorkerLock(key=key), engine.connect() as observer:
+            # Observe from another session so this query cannot open a
+            # transaction on the connection whose state we are checking.
+            row = observer.execute(
+                text(
+                    """
+                    SELECT a.state, a.xact_start
+                    FROM pg_locks AS l
+                    JOIN pg_stat_activity AS a ON a.pid = l.pid
+                    WHERE l.locktype = 'advisory' AND l.granted
+                      AND l.classid = 0 AND l.objid = :key AND l.objsubid = 1
+                      AND a.datname = current_database()
+                    """
+                ),
+                {"key": key},
+            ).one()
+            assert row.state == "idle"
+            assert row.xact_start is None
+    finally:
+        engine.dispose()
