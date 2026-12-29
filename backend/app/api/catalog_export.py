@@ -13,6 +13,7 @@ evidence, and reads what the catalog already publishes.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import zipfile
@@ -528,6 +529,14 @@ def _matches_snapshot(report: AgentReport, digest: str | None) -> bool:
     return cmp.matches_snapshot(report.comparison or {}, digest)
 
 
+def _report_path(name: str, gpu_type: str, html: str) -> str:
+    """New content gets its own file, so older tuning records keep their report."""
+    label = slug(name, limit=40)
+    card = slug(gpu_type, limit=24) or "gpu"
+    digest = hashlib.sha256(html.encode("utf-8")).hexdigest()[:24]
+    return f"models/{name}/{label}-{card}-report-{digest}.html"
+
+
 async def _report_for(
     session: AsyncSession, report_id: int, sources: list[VariantSource], name: str,
     digest: str | None,
@@ -578,8 +587,8 @@ async def _report_for(
         html = report_export.render_html(first, public)
     except report_export.RendererMissing as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    card = next((s.config.gpu_type for s in sources if s.config.gpu_type), "").lower() or "gpu"
-    return f"models/{name}/{name}-{card}-report.html", html, errors
+    card = next((s.config.gpu_type for s in sources if s.config.gpu_type), "")
+    return _report_path(name, card, html), html, errors
 
 
 async def _saved_report(
