@@ -388,6 +388,7 @@ async def create_tournament(
             created_by=principal.actor,
             created_at=now(),
         )
+        h.validate_llm_budget(session, t)
         session.add(t)
         session.flush()
         record_event(
@@ -441,6 +442,10 @@ async def update_tournament(
             if endpoint and not session.get(LlmEndpoint, endpoint):
                 raise ApiError(422, "invalid", f"no LLM endpoint {endpoint}")
             t.budget = budget
+            if any(budget[key] != base.get(key) for key in (
+                "llm_cost_usd", "llm_mode", "llm_endpoint_id"
+            )):
+                h.validate_llm_budget(session, t)
         if isinstance(body.get("rules"), dict):
             t.rules = h.default_rules({**(t.rules or {}), **body["rules"]})
         if isinstance(body.get("schedule"), dict):
@@ -742,6 +747,7 @@ async def enroll_agent(
             supersedes_id=supersedes_id,
             enrolled_at=now(),
         )
+        h.validate_llm_budget(session, t, enrollment=enr)
         session.add(enr)
         session.flush()
         created_runs = sync.schedule_backfill_for_enrollment(
@@ -807,6 +813,7 @@ async def act_enrollment(
                 raise ApiError(409, "verification_required", "a verified agent is required")
             h.require_candidate(candidate)
             h.check_enrollment_quota(session, t.id, enr.owner_id or principal.user.id)
+            h.validate_llm_budget(session, t, enrollment=enr)
             enr.status = EnrollmentStatus.ACTIVE.value
             h.touch(enr)
             created = sync.schedule_backfill_for_enrollment(

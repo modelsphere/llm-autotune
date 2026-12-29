@@ -1510,3 +1510,90 @@ async def test_preflight_and_allocation_require_devices_on_a_host_with_weights(e
         topology = pools.preflight_pool([node, other], min_cards=1, nodes_count=2)
         assert not topology["ok"] and not topology["choices"]
         assert all(not item["ok"] for item in topology["nodes"])
+
+
+async def test_managed_dispatch_pins_default_model_and_dollar_rates(env, monkeypatch):
+    from app.api.v1 import llm_proxy
+    from app.core import platform_settings as ps
+    from app.db.models import LlmEndpoint
+    from app.workspaces import core
+
+    target = await env["client"].post("/api/v1/targets", headers=env["admin"], json={
+        "model": {"hf_id": "qwen/qwen-7b"}, "card_type": "H100",
+        "benchmark": "bench", "objective": "throughput",
+    })
+    assert target.is_success, target.text
+    defaults = {}
+    monkeypatch.setattr(ps, "agent_hosting_settings", lambda session: defaults)
+    with env["factory"]() as s:
+        ep = LlmEndpoint(
+            name="first", base_url="https://first.invalid/v1", model="approved",
+            input_price_per_1m=2.5, output_price_per_1m=10.0, currency="USD",
+        )
+        s.add(ep)
+        s.flush()
+
+        def create(limit=None):
+            grant = {"pool": "h100-pool", "cards_per_node": 2, "hours": 1,
+                     "llm": {"tokens": 1000, "cost_usd": limit}}
+            body = {
+                "target": {"id": target.json()["id"]}, "search": {"start": {"config": env["c1"]}},
+                "grant": grant, "isolated": True, "hands_off": True,
+            }
+            return core.create(
+                s, body, owner=s.get(User, 2), actor="arena",
+                agent={"kind": "test", "hosting": "hosted", "llm": {"rates_usd": {}}},
+            )
+
+        no_endpoint = create()
+        defaults["llm_endpoint"] = ep.id
+        assert llm_proxy._resolve_endpoint(s, no_endpoint) is None
+        assert hosting._llm(s, defaults, no_endpoint) is None
+        priced = create(limit=1)
+        pinned = priced.agent["llm"]
+        assert set(pinned) == {"metered", "model", "endpoint", "rates_usd"}
+        assert pinned["rates_usd"] == {
+            "input_price_per_1m": 2.5, "cached_input_price_per_1m": 2.5,
+            "output_price_per_1m": 10.0,
+        }
+        defaults.clear()
+        ep.input_price_per_1m = 50
+        ep.output_price_per_1m = 100
+        ep.cached_input_price_per_1m = 1
+        ep.currency = "EUR"
+        s.flush()
+        assert hosting._llm(s, defaults, priced) == ep
+        chosen = llm_proxy._resolve_endpoint(s, priced)
+        assert chosen.model == "approved" and chosen.currency == "USD"
+        usage = llm_proxy.TokenUsage(100, 40, 5)
+        llm_proxy._record_usage_sync(s, priced.id, chosen, usage)
+        assert priced.llm_cost_usd == pytest.approx(0.0004)
+        assert core.summary(s, priced)["usage"]["llm_cost_usd"] == pytest.approx(0.0004)
+
+        defaults["llm_endpoint"] = ep.id
+        with pytest.raises(core.WorkspaceRefused, match="USD"):
+            create(limit=1)
+        unpriced = create()
+        ep.currency = "USD"
+        ep.input_price_per_1m = None
+        with pytest.raises(core.WorkspaceRefused, match="USD"):
+            create(limit=1)
+        ep.input_price_per_1m = ep.output_price_per_1m = ep.cached_input_price_per_1m = 0
+        free = create(limit=1)
+        for ws, amount in ((unpriced, None), (free, 0.0)):
+            llm_proxy._record_usage_sync(s, ws.id, llm_proxy._resolve_endpoint(s, ws), usage)
+            assert core.summary(s, ws)["usage"]["llm_tokens"] == 145
+            assert core.summary(s, ws)["usage"]["llm_cost_usd"] == amount
+            assert core.out(s, ws)["grant"]["used"]["llm_cost_usd"] == amount
+
+        ep.model = "different"
+        assert llm_proxy._resolve_endpoint(s, priced) is None
+        with pytest.raises(hosting.HostingRefused, match="model changed"):
+            hosting._llm(s, defaults, priced)
+
+        # Existing managed workspaces and ordinary users keep their original selection policy.
+        for isolated, llm in [(True, {}), (False, pinned)]:
+            ws = Workspace(agent={"hosting": "hosted", "llm": llm},
+                           isolated=isolated, hands_off=True)
+            assert llm_proxy._resolve_endpoint(s, ws).model == "different"
+            assert llm_proxy._resolve_endpoint(s, ws).input_price_per_1m == 0

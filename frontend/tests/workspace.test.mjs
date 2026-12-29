@@ -242,6 +242,8 @@ test('missing usage stays distinct from zero cost and an absent limit', () => {
     { tokens: '— / 10', cost: '— / $0.00001', notice: 'missingUsage' })
   assert.deepEqual(workspaceUsage({ grant: { llm: { cost_usd: 2 }, used: { llm_cost_usd: 0 } } }),
     { tokens: '', cost: '$0.00 / $2.00', notice: '' })
+  assert.deepEqual(workspaceUsage({ grant: { used: { llm_tokens: 2000, llm_cost_usd: null } } }),
+    { tokens: '2,000', cost: '', notice: '' })
   assert.deepEqual(workspaceUsage({ grant: { used: { llm_tokens: 2000 } } }),
     { tokens: '2,000', cost: '', notice: '' })
 })

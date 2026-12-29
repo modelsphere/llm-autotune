@@ -316,7 +316,7 @@ export function handoffKey(workspace: string, result: string, target: TrackTarge
 
 interface WorkspaceGrant {
   llm?: { tokens?: number; cost_usd?: number }
-  used?: { llm_tokens?: number; llm_cost_usd?: number }
+  used?: { llm_tokens?: number; llm_cost_usd?: number | null }
 }
 
 export interface WorkspaceAllocation {
@@ -355,7 +355,7 @@ const usd = new Intl.NumberFormat('en-US', {
 })
 const count = new Intl.NumberFormat('en-US')
 
-function usageText(used: number | undefined, limit: number | undefined, format: Intl.NumberFormat) {
+function usageText(used: number | null | undefined, limit: number | undefined, format: Intl.NumberFormat) {
   const measured = used == null ? '—' : format.format(used)
   if (limit != null) return measured + ' / ' + format.format(limit)
   return used != null && used > 0 ? measured : ''

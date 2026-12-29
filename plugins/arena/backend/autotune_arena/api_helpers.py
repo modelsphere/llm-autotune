@@ -18,6 +18,7 @@ from app.plugin_api import (
     agent_hosting_settings,
     arena_settings,
     export_agent,
+    managed_llm_snapshot,
     metric_choices,
     metric_displays,
     normalize_gpu_type,
@@ -112,6 +113,46 @@ def default_budget(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         "llm_endpoint_id": b.get("llm_endpoint_id"),
         "max_deployments": b.get("max_deployments"),
     }
+
+
+def validate_llm_budget(
+    session: Session, tournament: ArenaTournament, *,
+    enrollment: ArenaEnrollment | None = None, slot: ArenaTrackSlot | None = None,
+) -> None:
+    """Check each applicable endpoint when adding a USD limit or binding an entry."""
+    budget = tournament.budget or {}
+    if budget.get("llm_cost_usd") is None:
+        if tournament.id is None:
+            return
+        overrides = [slot.budget_override] if slot else session.scalars(
+            select(ArenaTrackSlot.budget_override).where(
+                ArenaTrackSlot.tournament_id == tournament.id, ArenaTrackSlot.status != "removed"
+            )
+        )
+        if not any((o or {}).get("llm_cost_usd") is not None for o in overrides):
+            return
+
+    endpoint = budget.get("llm_endpoint_id")
+    if budget.get("llm_mode") == "byo":
+        # The organizer can select a different endpoint for every entry.
+        # A draft with no entries has no binding to validate yet.
+        bindings = [enrollment.byo_llm_endpoint_id] if enrollment else session.scalars(
+            select(ArenaEnrollment.byo_llm_endpoint_id).where(
+                ArenaEnrollment.tournament_id == tournament.id, ArenaEnrollment.status == "active"
+            )
+        )
+        endpoints = {bound or endpoint for bound in bindings}
+    else:
+        endpoints = {endpoint}
+    for chosen in endpoints:
+        if managed_llm_snapshot(session, chosen)["rates_usd"] is None:
+            path = "/budget_override" if slot else "/budget"
+            raise ApiError(
+                422, "invalid",
+                "A USD limit requires USD input and output prices. Choose a priced endpoint "
+                "or clear the USD limit and use a token limit.",
+                [{"path": f"{path}/llm_cost_usd", "message": "USD rates required"}],
+            )
 
 
 def effective_budget(tournament: ArenaTournament, slot: ArenaTrackSlot) -> dict[str, Any]:

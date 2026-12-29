@@ -61,6 +61,7 @@ from app.evaluation.llmbench import module_reports
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
 from app.objective import sort_key
+from app.workspaces import metering
 from app.workspaces import targets as target_book
 
 logger = logging.getLogger(__name__)
@@ -541,6 +542,7 @@ def create(
 ) -> Workspace:
     """A workspace ready to run, or a draft Setup builds (app/workspaces/setup.py).
     `agent` is the resolved agent kind."""
+    from app.core.auth import managed_evaluation
     from app.workspaces import setup
 
     target_in = body.get("target")
@@ -625,6 +627,15 @@ def create(
         created_at=now(),
         updated_at=now(),
     )
+    if managed_evaluation(ws):
+        llm = metering.managed_llm_snapshot(session, (agent.get("llm") or {}).get("endpoint"))
+        if llm["endpoint"] is not None and llm["model"] is None:
+            raise WorkspaceRefused("managed endpoint is unavailable", code="llm_unavailable")
+        if (ws.grant.get("llm") or {}).get("cost_usd") is not None and llm["rates_usd"] is None:
+            raise WorkspaceRefused(
+                "a USD limit requires USD input and output rates", code="llm_unavailable"
+            )
+        ws.agent = {**agent, "llm": llm}
     session.add(ws)
     session.flush()
     _event(session, ws, "created", actor=actor)
@@ -1811,14 +1822,14 @@ def report_usage(
     output_tokens: int,
     *,
     cached_input_tokens: int = 0,
-    cost_usd: float = 0.0,
+    cost_usd: float | None = 0.0,
 ) -> int | None:
     ws.llm_input_tokens = int(ws.llm_input_tokens or 0) + max(0, int(input_tokens))
     ws.llm_cached_input_tokens = int(ws.llm_cached_input_tokens or 0) + max(
         0, int(cached_input_tokens)
     )
     ws.llm_output_tokens = int(ws.llm_output_tokens or 0) + max(0, int(output_tokens))
-    if cost_usd > 0:
+    if cost_usd is not None and cost_usd > 0:
         ws.llm_cost_usd = round(float(ws.llm_cost_usd or 0.0) + float(cost_usd), 8)
     llm_grant = (ws.grant or {}).get("llm") or {}
     cost_cap = llm_grant.get("cost_usd")
@@ -1895,7 +1906,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
                 "llm_input_tokens": int(ws.llm_input_tokens or 0),
                 "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
                 "llm_output_tokens": int(ws.llm_output_tokens or 0),
-                "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+                "llm_cost_usd": metering.cost_usd(ws),
                 "gpu_hours": round(float(ws.gpu_hours or 0.0), 4),
             },
         },
@@ -2011,7 +2022,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
             "llm_input_tokens": int(ws.llm_input_tokens or 0),
             "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
             "llm_output_tokens": int(ws.llm_output_tokens or 0),
-            "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+            "llm_cost_usd": metering.cost_usd(ws),
         },
         "report": f"/api/v1/workspaces/{ws.id}/report",
     }

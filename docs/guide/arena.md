@@ -83,6 +83,25 @@ For tournaments using legacy scoring, organizers can review the suggested
 rules in **Settings**. Compare the rank and score changes before confirming
 the upgrade. **Archived standings** keeps the previous leaderboard.
 
+## Set a dollar limit
+
+Use an endpoint with both input and output prices in USD. Set zero explicitly
+for free tokens. Cached input uses the input price when a cache rate is
+absent. For unpriced endpoints or other currencies, choose **Clear USD limit**
+and set a token limit. For per-entry endpoints, check the binding for each
+agent. One request can exceed a limit before the next request is blocked.
+
+When Arena creates the workspace, it pins the selected endpoint, model and
+USD rates, including the hosting default if used. Credentials still come
+from the endpoint at request time. Editing rates applies to future workspaces.
+Keep the original endpoint and model available until existing workspaces
+finish. If pricing disappears before dispatch, an entry with a dollar limit
+stays queued until an administrator restores pricing or changes the limit.
+
+Before upgrading an active tournament, check its dollar limits, track
+overrides and per-entry endpoints. Existing workspaces keep their original
+metering policy. Historical records keep their recorded costs.
+
 ## Review a result
 
 Select a track cell for its run, configuration, objective and reference.

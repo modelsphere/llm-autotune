@@ -187,6 +187,7 @@ from app.workspaces import core as _ws_core
 from app.workspaces import targets as _ws_targets
 from app.workspaces.agent_manifest import export_agent, registered_params
 from app.workspaces.hosting import arena_hosting_ready
+from app.workspaces.metering import managed_llm_snapshot
 from app.workspaces.targets import TARGET_DOCUMENT_KEYS
 
 # Thin service wrappers for plugins (Arena, Hub) so they never touch private modules.
@@ -295,6 +296,7 @@ __all__ = [
     "Principal",
     "UserOut",
     "agent_hosting_settings",
+    "managed_llm_snapshot",
     "arena_hosting_ready",
     "export_agent",
     "registered_params",

@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -41,8 +41,8 @@ from app.core import apikeys
 from app.core import platform_settings as ps
 from app.core.auth import _principal_from_key, managed_evaluation
 from app.db.base import get_async_session
-from app.db.models import LlmEndpoint, Workspace, WorkspaceStatus
-from app.workspaces import brief
+from app.db.models import Workspace, WorkspaceStatus
+from app.workspaces import brief, metering
 from app.workspaces import core as ws_core
 
 logger = logging.getLogger(__name__)
@@ -227,13 +227,14 @@ def _extract_token(request: Request) -> tuple[str | None, bool]:
 
 
 def _resolve_endpoint(session: Session, ws: Workspace) -> ps.LlmTarget | None:
-    chosen = ((ws.agent or {}).get("llm") or {}).get("endpoint")
-    if chosen is None:
-        chosen = ps.agent_hosting_settings(session).get("llm_endpoint")
-    if chosen is None:
+    row = metering.endpoint_for(session, ws)
+    if row is None:
         return None
-    row = session.get(LlmEndpoint, int(chosen))
-    return ps.target_of(row) if row is not None else None
+    target = ps.target_of(row)
+    pinned = metering.snapshot(ws)
+    if pinned and pinned["rates_usd"] is not None:
+        return replace(target, currency="USD", **pinned["rates_usd"])
+    return target
 
 
 def _record_usage_sync(
@@ -249,9 +250,12 @@ def _record_usage_sync(
         return
     if ws is None:
         return
-    cost = target.compute_cost(usage.uncached_input, usage.cached_input, usage.output)
+    pinned = metering.snapshot(ws)
+    cost = None if pinned and pinned["rates_usd"] is None else target.compute_cost(
+        usage.uncached_input, usage.cached_input, usage.output
+    )
     if managed_evaluation(ws):
-        logger.info("workspace=%d endpoint=%d tokens=%d cost=%f",
+        logger.info("workspace=%d endpoint=%d tokens=%d cost=%s",
                     workspace_id, target.endpoint_id, usage.total, cost)
     ws_core.report_usage(
         session,

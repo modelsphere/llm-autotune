@@ -351,6 +351,7 @@ defineExpose({ reload: load, cancelRun })
                 </div>
                 <div v-if="row.rank != null && row.llm_cost_tie_skipped" class="secondary">
                   {{ t('arena.leaderboard.usdSkipped') }}
+                  <InfoHint>{{ t('arena.leaderboard.usdSkippedHint') }}</InfoHint>
                 </div>
               </td>
               <td v-for="tr in board?.active_tracks" :key="tr.slug" class="col-track"
@@ -417,7 +418,7 @@ defineExpose({ reload: load, cancelRun })
                       <template v-if="row.tracks[tr.slug].llm_cost_usd === null">
                         · {{ t('arena.leaderboard.unpriced') }}
                       </template>
-                      <template v-else-if="row.tracks[tr.slug].llm_cost_usd">
+                      <template v-else-if="row.tracks[tr.slug].llm_cost_usd != null">
                         · ${{ row.tracks[tr.slug].llm_cost_usd?.toFixed(6) }}
                       </template>
                     </div>
