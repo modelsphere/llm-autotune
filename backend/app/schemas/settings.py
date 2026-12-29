@@ -6,6 +6,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app import DEFAULT_MOCK_IMAGE
+
 
 class AboutOut(BaseModel):
     version: str
@@ -85,7 +87,7 @@ class AgentHostingSettingsIn(BaseModel):
 
 
 class ArenaSettingsOut(BaseModel):
-    smoke_check_image: str = "llm-autotune-mock-engine:0.3.0"
+    smoke_check_image: str = DEFAULT_MOCK_IMAGE
     max_enrollments_per_user: int = 3
     max_concurrent_per_user: int = 2
     smoke_check_timeout_minutes: int = 10

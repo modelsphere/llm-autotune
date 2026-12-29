@@ -23,7 +23,7 @@
 #
 # Environment:
 #   HF_ENDPOINT     a Hugging Face mirror, passed to LLMBench
-#   LLMBENCH_CHART  a local llm-bench chart directory instead of the pinned release
+#   LLMBENCH_CHART  a local llm-bench chart directory instead of the matching release
 #   AUTOTUNE_PORT, LLMBENCH_PORT   local ports for the two UIs when port-forwarded (8080, 8081)
 #   NODE_HOST       the node address to print for the NodePorts (default: the first Ready node)
 #   VICTORIALOGS_URL  the VictoriaLogs store of the gateway's request logs, as the

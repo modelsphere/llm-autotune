@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app import plugins
+from app import __version__, plugins
 from app.api import (
     agent,
     api_keys,
@@ -132,7 +132,7 @@ class SpaStaticFiles(StaticFiles):
 
 app = FastAPI(
     title="LLM AutoTune",
-    version="0.5.0-rc.1",
+    version=__version__,
     description=DESCRIPTION,
     openapi_tags=TAGS,
     # The interactive docs are the integration guide for the lease API, so they

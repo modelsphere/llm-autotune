@@ -6,7 +6,7 @@ on:
       ref:
         description: Repository branch, tag or commit to build
         required: true
-        default: rework
+        default: main
 
 permissions:
   contents: read

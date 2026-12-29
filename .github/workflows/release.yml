@@ -127,4 +127,4 @@ jobs:
           fi
           set -- "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
           if [ "$LATEST" != true ]; then set -- "$@" --prerelease; fi
-          gh release create "$@"
+          gh release create "$@" --verify-tag

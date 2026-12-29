@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app import DEFAULT_MOCK_IMAGE
 from app.core.config import get_settings
 from app.core.secrets import decrypt_secret, encrypt_secret
 from app.db.models import LlmEndpoint, PlatformSetting
@@ -67,7 +68,7 @@ AGENT_REGISTRATION_DEFAULTS: dict[str, object] = {
 }
 
 ARENA_DEFAULTS: dict[str, object] = {
-    "smoke_check_image": "llm-autotune-mock-engine:0.3.0",
+    "smoke_check_image": DEFAULT_MOCK_IMAGE,
     "max_enrollments_per_user": 3,
     "max_concurrent_per_user": 2,
     "smoke_check_timeout_minutes": 10,

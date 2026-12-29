@@ -1,5 +1,12 @@
 # LLM AutoTune
 
+> **0.5.0-rc.1** pairs with [LLMBench v0.5.0-rc.1](https://github.com/modelsphere/llm-bench).
+> Start with [Workspaces and agents](docs/guide/workspaces.md) or [Arena](docs/guide/arena.md).
+> Before upgrading a Campaign installation, read the [migration guide](docs/upgrading.md).
+> Legacy resource and Hub schemas require a maintenance window.
+
+## Campaign workflow
+
 LLM AutoTune finds the best serving configuration for a model on your GPUs. A
 **campaign** sets a model, a **search space** of engine settings (sglang,
 vLLM) and an **objective**: one metric to improve, plus redlines a config must

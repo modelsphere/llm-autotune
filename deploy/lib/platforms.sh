@@ -6,7 +6,6 @@
 #   demo     a try-out with no GPUs: the mock engine and a demo campaign
 set -euo pipefail
 
-LLMBENCH_VERSION=0.3.0
 KIND_CLUSTER=${KIND_CLUSTER:-llm-autotune}
 AUTOTUNE_PORT=${AUTOTUNE_PORT:-8080}
 LLMBENCH_PORT=${LLMBENCH_PORT:-8081}
@@ -425,29 +424,30 @@ if [ ! -f "$STATE/llm-bench.custom.yaml" ]; then
 EOF
 fi
 
-# The LLMBench chart, from the release this version of AutoTune was tested with.
+# Fetch the matching LLMBench release, including any prerelease suffix.
+app_version=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$CHART/Chart.yaml")
+[ -n "$app_version" ] || die "missing appVersion in $CHART/Chart.yaml"
 if [ -n "${LLMBENCH_CHART:-}" ]; then
   bench_chart=$LLMBENCH_CHART
 else
-  src="$STATE/llm-bench-$LLMBENCH_VERSION"
+  src="$STATE/llm-bench-$app_version"
   if [ ! -d "$src" ]; then
-    say "Fetching the LLMBench $LLMBENCH_VERSION chart"
+    say "Fetching the LLMBench $app_version chart"
     # Fetched by tag rather than cloned: a shallow clone of an annotated tag
     # warns, and a checkout of one prints git's detached-HEAD advice.
     rm -rf "$src.partial"
     git init -q "$src.partial"
     # Some proxies break git's HTTP/2 mid-response ("Error in the HTTP2
     # framing layer"); HTTP/1.1 gets through them.
-    git -C "$src.partial" fetch -q --depth 1 https://github.com/modelsphere/llm-bench tag "v$LLMBENCH_VERSION" ||
-      git -C "$src.partial" -c http.version=HTTP/1.1 fetch -q --depth 1 https://github.com/modelsphere/llm-bench tag "v$LLMBENCH_VERSION" ||
-      die "could not fetch the LLMBench $LLMBENCH_VERSION chart from GitHub; with a clone of llm-bench at hand, set LLMBENCH_CHART=<clone>/deploy/helm/llm-bench"
-    git -C "$src.partial" -c advice.detachedHead=false checkout -q "v$LLMBENCH_VERSION"
+    git -C "$src.partial" fetch -q --depth 1 https://github.com/modelsphere/llm-bench tag "v$app_version" ||
+      git -C "$src.partial" -c http.version=HTTP/1.1 fetch -q --depth 1 https://github.com/modelsphere/llm-bench tag "v$app_version" ||
+      die "could not fetch the LLMBench $app_version chart from GitHub; with a clone of llm-bench at hand, set LLMBENCH_CHART=<clone>/deploy/helm/llm-bench"
+    git -C "$src.partial" -c advice.detachedHead=false checkout -q "v$app_version"
     mv "$src.partial" "$src"
   fi
   bench_chart="$src/deploy/helm/llm-bench"
 fi
 
-app_version=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$CHART/Chart.yaml")
 mock_image=""
 if [ "$MODE" = demo ]; then
   say "Building the mock engine and loading it into the cluster"
@@ -473,8 +473,8 @@ postgres:
   password: "$LLMBENCH_POSTGRES_PASSWORD"
 # 32 benchmark runs at once (4 worker pods x 8 processes): AutoTune starts one
 # per trial in flight and its validation runs side by side, and a run that
-# finds no free slot waits, its engine holding GPUs. LLMBench 0.3.0's chart
-# defaults to 2. A process peaks around 1.3 GiB on a large replay.
+# finds no free slot waits, its engine holding GPUs. A process peaks
+# around 1.3 GiB on a large replay.
 replicaCount:
   worker: 4
 resources:
@@ -823,7 +823,7 @@ kubeconfig:
 
 then in LLM AutoTune open Resources > Add GPU cluster, upload the file, and
 pick the GPU nodes to register. Lease them to the platform, then start a
-workspace through /api/v1 (docs/rework). Bare-metal boxes over ssh:
+workspace through /api/v1 (docs/guide/workspaces.md). Bare-metal boxes over ssh:
 Resources > Add node.
 EOF
 fi

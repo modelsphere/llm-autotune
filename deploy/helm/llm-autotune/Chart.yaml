@@ -1,6 +1,6 @@
 apiVersion: v2
 name: llm-autotune
-description: Automated tuning of LLM inference deployments — campaigns, a launch stack, and policy-as-code search
+description: Automated tuning of LLM inference deployments — workspaces, agents, and benchmark jobs
 type: application
 version: 0.5.0-rc.1
 appVersion: "0.5.0-rc.1"
