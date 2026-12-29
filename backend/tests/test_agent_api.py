@@ -1148,6 +1148,8 @@ async def test_the_entry_point_lists_where_everything_is(stack):
     index = (await http.get("/api/agent/v1/")).json()
     assert index["kind"] == "agent_api"
     assert index["links"]["campaigns"] == "/api/agent/v1/campaigns"
+    assert set(index["legacy_links"]) == {"campaigns", "campaign"}
+    assert index["links"]["run"] == "/api/agent/v1/runs/{run_id}"
 
 
 def test_the_fixture_payload_is_what_the_harvest_would_freeze():
