@@ -73,3 +73,11 @@ def test_v2_rejects_invalid_declarations_and_values(validator, field, value):
     doc = validator((AGENTS / "multi-container-v2.yaml").read_bytes())
     with pytest.raises((ValidationError, ValueError)):
         validator(json.dumps({**doc, field: value}).encode())
+
+
+@pytest.mark.parametrize("cpu", ["0.01", "0.0001", "1.0001", "100.5m", "1e3", "-1"])
+def test_fractional_cpu_requires_whole_millicores_at_or_above_minimum(validator, cpu):
+    doc = validator((AGENTS / "minimal/agent-v2.yaml").read_bytes())
+    doc["pod"]["containers"][0]["cpu"] = cpu
+    with pytest.raises(ValidationError):
+        validator(json.dumps(doc).encode())

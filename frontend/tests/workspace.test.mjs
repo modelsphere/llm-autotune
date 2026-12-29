@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  activeAgents, agentKey, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
+  activeAgents, agentKey, agentParams, workspaceAgent, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
   canIssueWorkspaceToken, checkProgress, hostedAgentNotice, messageDraft, messageKinds, messageThread, messageTooLong, validWorkspaceId, workspaceEvents,
   workspacePlacement, workspaceRecipe, workspaceUsage, workspaceWaitReason,
 } from '../src/utils/workspace.ts'
@@ -22,6 +22,32 @@ test('active versions stay distinct and each version gets only its own defaults'
   assert.equal(invalidParam(v1, { mode: 'auto', rounds: 1.2 }), 'rounds')
   assert.equal(invalidParam(v1, { mode: 'once', rounds: -1 }), 'rounds')
   assert.equal(invalidParam(v1, { mode: 'once', rounds: 0, flag: false }), undefined)
+})
+
+test('site default pins a specific version and instance values without mutating other choices', () => {
+  const hosted = { kind: 'winner', version: '1.0', status: 'active', hosting: 'hosted',
+    params_schema: { properties: {
+      enabled: { default: true }, rounds: { default: 4 }, mode: { default: 'fast' },
+    } },
+  }
+  const newer = { ...hosted, version: '2.0' }
+  const builtin = { ...hosted, kind: 'tuning-agent' }
+  const active = activeAgents([hosted, newer, builtin])
+  const site = { kind: hosted.kind, version: hosted.version, params: { enabled: false, rounds: 0 } }
+  assert.equal(workspaceAgent(active, site), hosted)
+  const edited = agentParams(hosted, site)
+  assert.deepEqual(edited, { enabled: false, rounds: 0, mode: 'fast' })
+  edited.rounds = 9
+  assert.equal(agentParams(hosted, site).rounds, 0)
+  assert.deepEqual(agentParams(newer, site), { enabled: true, rounds: 4, mode: 'fast' })
+  assert.deepEqual(agentParams(builtin, site), { enabled: true, rounds: 4, mode: 'fast' })
+  assert.equal(workspaceAgent([builtin, newer], site), undefined)
+  const imported = { ...builtin, version: '3', exclude_from_auto: true }
+  assert.equal(workspaceAgent([imported, ...active]), builtin)
+  assert.equal(workspaceAgent([imported]), undefined)
+  assert.equal(workspaceAgent([imported], imported), imported)
+  assert.equal(workspaceAgent(active, null), builtin)
+  assert.equal(workspaceAgent(active), builtin)
 })
 
 test('an entry requires a declared final and successful remeasurement', () => {

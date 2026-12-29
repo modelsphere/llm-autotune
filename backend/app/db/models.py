@@ -2291,6 +2291,8 @@ class AgentKindRow(Base):
     hosting: Mapped[str] = mapped_column(String(16), default="hosted")
     capabilities: Mapped[list] = mapped_column(JsonCol, default=list)
     params_schema: Mapped[dict] = mapped_column(JsonCol, default=dict)
+    # Site policy only. Never accept this flag from a manifest or export it.
+    exclude_from_auto: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     manifest_extensions: Mapped[dict] = mapped_column(JsonCol, default=dict, server_default="{}")
     # A hosted kind's pod: {containers: [{name, image, command, env, mounts}]}.
     pod: Mapped[dict] = mapped_column(JsonCol, default=dict)

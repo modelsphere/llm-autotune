@@ -1,15 +1,11 @@
 """Agent hosting: the platform runs a hosted agent kind's pod for a workspace.
 
-One StatefulSet per workspace, with its own volume, on the cluster the admin
-names for agents (setting `agent_hosting`):
-
-- made when the workspace runs, with a fresh workspace token and the LLM
-  endpoint the settings name, both in the pod's own Secret;
-- deleted when the workspace pauses (the volume stays, so it picks up where
-  it was on resume) and when it stops (its Secret too; the volume stays for
-  whoever wants to read it);
-- restarted on request (the pod is deleted; the StatefulSet makes a new one
-  on the same volume).
+One StatefulSet per workspace on the cluster named in `agent_hosting`.
+The platform creates a Secret with a fresh workspace token and the configured
+LLM endpoint credentials. A pause removes the StatefulSet, a stop also removes
+the Secret, and a restart replaces only the pod. Agents that declare mounts
+get a persistent volume shared across restarts and resumes. Ordinary workspaces
+retain the volume on stop. Managed evaluations delete it with the StatefulSet.
 
 A hosted kind declares its pod (`AgentKindRow.pod`): containers, each with
 an image, a command, env and mounts of the volume. An env value may name
@@ -428,7 +424,6 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
             "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
                           "limits": limits_spec},
         })
-    dirs = [f"/data/{d}" for d in sorted(mounts_needed)] or ["/data"]
     labels = _labels(ws)
     statefulset = {
         "apiVersion": "apps/v1", "kind": "StatefulSet",
@@ -441,22 +436,31 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
                      "securityContext": {"runAsNonRoot": True, "runAsUser": 1000,
                                          "runAsGroup": 1000, "fsGroup": 1000,
                                          "seccompProfile": {"type": "RuntimeDefault"}},
-                     "initContainers": [{"name": "volume", "image": containers[0]["image"],
-                                         "command": ["mkdir", "-p", *dirs],
-                                         "securityContext": containers[0]["securityContext"],
-                                         "resources": containers[0]["resources"],
-                                         "volumeMounts": [{"name": "data",
-                                                           "mountPath": "/data"}]}],
-                     "containers": containers}},
-                 "volumeClaimTemplates": [{"metadata": {"name": "data", "labels": labels}, "spec": {
-                     "accessModes": ["ReadWriteOnce"],
-                     **({"storageClassName": conf["storage_class"]}
-                        if conf.get("storage_class") else {}),
-                     "resources": {"requests": {"storage": f"{conf.get('volume_gi', 10)}Gi"}}}}]},
+                     "containers": containers}}},
     }
+    pod = statefulset["spec"]["template"]["spec"]
+    if mounts_needed:
+        # Stateless agents can use minimal images without mkdir or a storage class.
+        dirs = [f"/data/{d}" for d in sorted(mounts_needed)]
+        pod["initContainers"] = [{
+            "name": "volume", "image": containers[0]["image"],
+            "command": ["mkdir", "-p", *dirs],
+            "securityContext": containers[0]["securityContext"],
+            "resources": containers[0]["resources"],
+            "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+        }]
+        statefulset["spec"]["volumeClaimTemplates"] = [{
+            "metadata": {"name": "data", "labels": labels},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                **({"storageClassName": conf["storage_class"]}
+                   if conf.get("storage_class") else {}),
+                "resources": {"requests": {"storage": f"{conf.get('volume_gi', 10)}Gi"}},
+            },
+        }]
+        if managed:
+            statefulset["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenDeleted": "Delete"}
     if managed:
-        statefulset["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenDeleted": "Delete"}
-        pod = statefulset["spec"]["template"]["spec"]
         pod.update(dnsPolicy="None", dnsConfig={"nameservers": ["127.0.0.1"]},
                    hostAliases=[{"ip": conf["gateway_ip"],
                                  "hostnames": [urlsplit(conf["api_url"]).hostname]}])
@@ -634,7 +638,7 @@ def _observe(kube, ws: Workspace) -> None:
 
 
 def restart(session: Session, ws: Workspace) -> None:
-    """The pod is deleted; its StatefulSet makes a new one on the same volume."""
+    """Replace the pod and keep any existing workspace volume."""
     if not _state(ws).get("applied"):
         raise HostingRefused("the agent has no pod running")
     if managed_evaluation(ws):

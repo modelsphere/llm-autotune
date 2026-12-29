@@ -24,6 +24,23 @@ allows it.
 If a new version is missing, choose **Refresh** in **Enrolled Agents**. This
 updates the version list and checks whether registration is still open.
 
+## Export an entry
+
+The owner or an administrator can select **Export instance** in **Enrolled
+Agents** to download the implementation and the parameters used by this
+entry. **Export template** in the registry includes the parameter definitions
+and their defaults. Both actions support YAML and JSON.
+
+If **Export template** is unavailable because a version uses tags, verify
+each image digest against the original build or pull records, including
+helper images. Register a new version with those digests. If the original
+digests are unknown, rebuild and test a new version. A tag may have moved
+since the tournament.
+
+Supply the images separately by digest. The destination administrator can
+[verify the agent and set a workspace default](workspaces.md#use-an-arena-entry-as-the-site-default)
+on a site without Arena.
+
 ## Read the standings
 
 The score column follows the tournament formula. A value of 1.25× means a

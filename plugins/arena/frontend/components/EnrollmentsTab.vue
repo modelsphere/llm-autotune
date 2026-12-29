@@ -6,6 +6,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiErrorText, useAuthStore, useI18n, type LlmEndpoint } from '@/plugins/api'
 
 import { arenaApi } from '../api'
+import AgentExportButton from './AgentExportButton.vue'
 import CancelCheckButton from './CancelCheckButton.vue'
 import { agentKey, checking, images, pinned, useChecks } from '../checks'
 import type { ArenaEnrollment, ArenaTournament, RegisteredAgent } from '../types'
@@ -62,17 +63,6 @@ async function load() {
 
 onMounted(load)
 watch(() => props.tournament.slug, load)
-
-async function download(row: ArenaEnrollment) {
-  try {
-    await arenaApi.exportAgent(row.agent_kind, row.agent_version, {
-      slug: props.tournament.slug,
-      id: row.id,
-    })
-  } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.agents.exportFailed')))
-  }
-}
 
 const candidates = computed(() => props.agents.filter(a =>
   canManage(a) && a.hosting === 'hosted' && a.status === 'active'))
@@ -259,9 +249,8 @@ defineExpose({ reload: load })
       </el-table-column>
       <el-table-column width="320" align="right">
         <template #default="{ row }">
-          <el-button v-if="canManage(row)" size="small" @click="download(row)">
-            {{ t('arena.agents.exportInstance') }}
-          </el-button>
+          <AgentExportButton v-if="canManage(row)" :kind="row.agent_kind" :version="row.agent_version"
+            :enrollment="{ slug: tournament.slug, id: row.id }" />
           <template v-if="tournament.status !== 'archived' && canManage(row) && row.status === 'active'">
             <el-button size="small" :disabled="unavailable" @click="actEnrollment(row, 'archive')">
               {{ t('arena.enrollments.archive') }}
