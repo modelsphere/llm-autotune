@@ -191,6 +191,8 @@ export default {
       includeArchived: '历史版本',
       rank: '排名',
       rankHint: '显示赛事正式排名。按效率排序时，仅调整行的顺序。',
+      unpriced: '无法核算美元费用',
+      usdSkipped: '同分组有费用未知的记录，已跳过美元费用比较。',
       costOrder: '同分比较',
       costOrderHint: '综合分相同时，从左至右依次比较已记录的成本，数值低者优先。费用为零也可能是因为端点未配置单价。',
       agent: 'Agent',

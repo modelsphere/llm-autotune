@@ -72,8 +72,12 @@ Organizers can select zero for failures where the formula supports it.
 
 For equal scores, read the displayed resource costs from left to right. The
 smaller value wins at the first difference. Equal scores with equal configured
-costs share a rank. A recorded zero dollar amount can also mean the endpoint
-has no configured rates. Sorting by efficiency preserves official ranks.
+costs share a rank. If a tied entry has an unknown USD cost, Arena skips the
+USD comparison for that group and continues with the next configured rule.
+A missing dollar amount also leaves the total and gain per dollar unknown.
+Older records may show zero for an endpoint with missing rates. Historical
+scores keep their original interpretation. Sorting by efficiency preserves
+official ranks.
 
 For tournaments using legacy scoring, organizers can review the suggested
 rules in **Settings**. Compare the rank and score changes before confirming

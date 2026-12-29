@@ -192,12 +192,6 @@ function statusLabel(status: string): string {
   return status
 }
 
-// Zero cost alone does not reveal the endpoint mode or whether rates were set.
-function fmtCost(usd: number | undefined): string {
-  if (!usd || usd <= 0) return '—'
-  return `$${usd.toFixed(6)}`
-}
-
 const formula = computed(() => {
   const aggMap: Record<string, string> = {
     geometric_mean: t('arena.scoring.shortGeoMean'),
@@ -355,6 +349,9 @@ defineExpose({ reload: load, cancelRun })
                   {{ t('arena.leaderboard.costOrder') }} · {{ costs.get(row.enrollment_id) }}
                   <InfoHint>{{ t('arena.leaderboard.costOrderHint') }}</InfoHint>
                 </div>
+                <div v-if="row.rank != null && row.llm_cost_tie_skipped" class="secondary">
+                  {{ t('arena.leaderboard.usdSkipped') }}
+                </div>
               </td>
               <td v-for="tr in board?.active_tracks" :key="tr.slug" class="col-track"
                 :style="{ backgroundColor: cellTint(row.tracks[tr.slug]) }">
@@ -417,8 +414,11 @@ defineExpose({ reload: load, cancelRun })
                     </details>
                     <div v-if="row.tracks[tr.slug].gpu_hours != null" class="small muted mono">
                       {{ row.tracks[tr.slug].gpu_hours }} GPU·h
-                      <template v-if="row.tracks[tr.slug].llm_cost_usd">
-                        · {{ fmtCost(row.tracks[tr.slug].llm_cost_usd) }}
+                      <template v-if="row.tracks[tr.slug].llm_cost_usd === null">
+                        · {{ t('arena.leaderboard.unpriced') }}
+                      </template>
+                      <template v-else-if="row.tracks[tr.slug].llm_cost_usd">
+                        · ${{ row.tracks[tr.slug].llm_cost_usd?.toFixed(6) }}
                       </template>
                     </div>
                     <div v-for="(reason, key) in row.tracks[tr.slug].failures" :key="key" class="bad small">

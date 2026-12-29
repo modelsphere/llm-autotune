@@ -1334,7 +1334,7 @@ async def get_convergence(
                     "at": h.iso(r.finished_at),
                     "normalized_score": r.normalized_score,
                     "gpu_hours": float(u.get("gpu_hours") or 0.0),
-                    "llm_cost_usd": float(u.get("llm_cost_usd") or 0.0),
+                    "llm_cost_usd": scoring.reported_usd(u, legacy=t.scoring_version == 1),
                 }
             )
         return {"tournament": t.slug, "series": series}
