@@ -172,13 +172,12 @@ export default {
     copied: 'Key copied',
     saved: 'Done, I have saved it',
     tryTitle: 'Check a key',
-    tryAbout: 'Every call sends the key in the X-API-Key header. This one only asks who the key '
-      + 'belongs to, so it is safe to run anywhere:',
+    tryAbout: 'Send your key in the X-API-Key header. This request checks which account it belongs to.',
     tryPlaceholder: 'Paste a key to try it here',
     tryButton: 'Try it',
     tryOk: 'Works: this key acts as {user} ({role})',
     tryBad: 'Refused: {why}',
-    leaseExample: 'Then, for example, lease a machine:',
+    poolExample: 'List the resource pools with this read-only request.',
   },
 
   common: {
