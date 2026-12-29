@@ -47,7 +47,10 @@ class WorkerLock:
         settings = get_settings()
         # Dedicated engine/connection: pooled sessions get recycled, which
         # would drop a session-scoped lock.
-        self._engine = create_engine(settings.sync_database_url, poolclass=None)
+        # A session-level lock survives statement commit. Leaving an implicit
+        # transaction open here for the worker's lifetime would make the lock
+        # vulnerable to idle_in_transaction_session_timeout.
+        self._engine = create_engine(settings.sync_database_url, isolation_level="AUTOCOMMIT")
         self._connection = self._engine.connect()
 
         deadline = time.monotonic() + wait_seconds
