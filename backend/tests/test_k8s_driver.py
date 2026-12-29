@@ -766,3 +766,65 @@ def test_gpu_deployment_keeps_in_cluster_dns_private_and_model_read_only():
                      {"k8s_node_host": "gpu.example.org"}, {"k8s_in_cluster": False}):
         _, svc = render_workload(spec, settings.model_copy(update=override))
         assert svc["spec"]["type"] == "NodePort"
+
+
+def _cpu_spec():
+    machine = MachineInfo(name="cpu", host="", driver="k8s", gpu_count=0, cpu_only=True)
+    return _spec(machine=machine, gpu_indices=[])
+
+
+def test_cpu_deployment_uses_external_node_ip_and_allocated_port(monkeypatch):
+    settings = _clone(
+        k8s_workload_kind="deployment", k8s_in_cluster=False, k8s_endpoint="dns",
+        k8s_node_host="", k8s_service_nodeport=0,
+    )
+    spec = _cpu_spec()
+    api = FakeK8sApi(settings)
+    api.nodes = [{"status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.5"}]}}]
+    driver = _driver(settings, api)
+    driver.launch(spec)
+    service = api.objects[("service", spec.container_name)]["spec"]
+    assert service["type"] == "NodePort"
+    assert "nodePort" not in service["ports"][0]
+    service["ports"][0]["nodePort"] = 31234
+    assert driver._deployment_endpoint(spec) == "http://10.0.0.5:31234"
+    monkeypatch.setattr("app.control.launch.k8s._tcp_reachable", lambda *_: True)
+    assert "10.0.0.5" in driver._smoke_endpoint_host(api.nodes)["detail"]
+
+
+def test_cpu_deployment_preserves_fixed_port_through_supervisor(monkeypatch):
+    from app.control.orchestrator.supervisor import Supervisor
+
+    settings = _clone(
+        k8s_workload_kind="deployment", k8s_in_cluster=False, k8s_endpoint="dns",
+        k8s_node_host="198.51.100.84", k8s_service_nodeport=31080,
+    )
+    spec = _cpu_spec()
+    api = FakeK8sApi(settings)
+    supervisor = Supervisor(session_factory=None)
+    supervisor._drivers[("k8s", None)] = _driver(settings, api)
+    driver = supervisor._driver_for(spec.machine)
+    handle, _ = driver.launch(spec)
+    service = api.objects[("service", spec.container_name)]["spec"]
+    assert service["type"] == "NodePort"
+    assert service["ports"][0]["nodePort"] == 31080
+    assert handle.endpoint_url == "http://198.51.100.84:31080"
+    monkeypatch.setattr("app.control.launch.k8s._tcp_reachable", lambda *_: True)
+    assert "198.51.100.84" in driver._smoke_endpoint_host([])["detail"]
+
+
+def test_cpu_deployment_keeps_internal_dns_unless_the_cluster_requests_a_nodeport():
+    settings = _clone(
+        k8s_workload_kind="deployment", k8s_in_cluster=True, k8s_endpoint="dns",
+        k8s_namespace="runs", k8s_node_host="", k8s_service_nodeport=0,
+    )
+    spec = _cpu_spec()
+    _, service = render_workload(spec, settings)
+    assert service["spec"]["type"] == "ClusterIP"
+    driver = _driver(settings)
+    assert driver._deployment_endpoint(spec) == "http://autotune-run-7.runs.svc:28200"
+    assert "in-cluster DNS" in driver._smoke_endpoint_host([])["detail"]
+    for override in ({"k8s_endpoint": "nodeport"}, {"k8s_service_nodeport": 31080},
+                     {"k8s_node_host": "worker.example.org"}):
+        _, service = render_workload(spec, settings.model_copy(update=override))
+        assert service["spec"]["type"] == "NodePort"

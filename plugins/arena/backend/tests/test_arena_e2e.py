@@ -598,7 +598,7 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
     docker = render_docker_command(launched[0])
     assert "--gpus" not in docker and "-v" not in docker
     deployment, service = render_workload(
-        launched[0], K8sClusterSettings(k8s_workload_kind="deployment")
+        launched[0], K8sClusterSettings(k8s_workload_kind="deployment", k8s_in_cluster=True)
     )
     pod = deployment["spec"]["template"]["spec"]
     container = pod["containers"][0]

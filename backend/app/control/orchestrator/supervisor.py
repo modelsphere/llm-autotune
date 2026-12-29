@@ -683,6 +683,9 @@ class Supervisor:
     def _driver_for(self, machine: MachineInfo) -> DeploymentDriver:
         driver = self._cluster_driver(machine)
         if machine.cpu_only and isinstance(driver, K8sDriver):
+            if driver.settings.k8s_workload_kind == "deployment":
+                # Preserve the same endpoint and fixed port the scheduler reserved.
+                return driver
             # Engine charts reserve GPUs. The platform mock runs as a CPU Deployment
             # in the same namespace, with the same selector, credentials and RBAC.
             return K8sDriver(

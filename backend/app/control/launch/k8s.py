@@ -517,11 +517,9 @@ def node_port_taken(settings: K8sClusterSettings | Settings, holder: str = "") -
     )
 
 
-def _deployment_dns(settings: Settings | K8sClusterSettings, *, cpu_only: bool = False) -> bool:
-    """Keep in-cluster DNS launches internal. Preserve external clusters' fixed ports."""
-    if settings.k8s_endpoint == "nodeport":
-        return False
-    return cpu_only or (
+def _deployment_dns(settings: Settings | K8sClusterSettings) -> bool:
+    """The cluster defines how every Deployment is reached, including CPU checks."""
+    return (
         settings.k8s_in_cluster
         and settings.k8s_endpoint == "dns"
         and not settings.k8s_service_nodeport
@@ -531,7 +529,7 @@ def _deployment_dns(settings: Settings | K8sClusterSettings, *, cpu_only: bool =
 
 def _render_service(spec: LaunchSpec, settings: Settings) -> dict:
     port: dict[str, Any] = {"name": "http", "port": spec.port, "targetPort": spec.port}
-    internal = _deployment_dns(settings, cpu_only=spec.machine.cpu_only)
+    internal = _deployment_dns(settings)
     if not internal and settings.k8s_service_nodeport:
         port["nodePort"] = settings.k8s_service_nodeport
     return {
@@ -1822,10 +1820,10 @@ class K8sDriver(DeploymentDriver):
         return _endpoint_from_cr(cr, spec)
 
     def _deployment_endpoint(self, spec: LaunchSpec) -> str:
-        """`http://<node>:<nodePort>` — the NodePort Service reached via a node
-        IP. Falls back to the spec's host:port until the Service has a port
+        """Use internal DNS or the Service's NodePort on a reachable node.
+        Falls back to the spec's host:port until the Service has a port
         (right after apply) or if no node IP can be read."""
-        if _deployment_dns(self.settings, cpu_only=spec.machine.cpu_only):
+        if _deployment_dns(self.settings):
             return f"http://{spec.container_name}.{self.settings.k8s_namespace}.svc:{spec.port}"
         # An existing Service keeps its allocated port when cluster defaults
         # change. Never point a running model at a newly configured port.
