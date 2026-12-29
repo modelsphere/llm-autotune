@@ -7,7 +7,7 @@ the platform). It carries no platform code — everything it needs is behind
 
 | Skill | What it does |
 | --- | --- |
-| [`perf-report/`](perf-report/) | Writes a baseline-vs-attempts performance report for one campaign and saves it on the platform (`/reports`). |
+| [`perf-report/`](perf-report/) | Writes a baseline-vs-attempts performance report for selected run IDs and saves it on the platform (`/reports`). |
 
 ## Install on any machine
 
@@ -18,10 +18,10 @@ cp -r agent_skills/perf-report ~/.claude/skills/perf-report
 
 # every session: where the platform is and who you are
 export AUTOTUNE_URL=https://autotune.example.com
-export AUTOTUNE_API_KEY=at_...    # minted on the platform's API keys page; any account can read and save reports
+export AUTOTUNE_API_KEY=atk_...    # minted on the platform's API keys page; any account can read and save reports
 
 claude
-> /perf-report  write the report for campaign 42: run 101 is the baseline, runs 103 and 104 are the attempts
+> /perf-report  compare baseline run 101 with attempts 103 and 104
 ```
 
 A ready-to-paste prompt for a fresh session is in [`docs/perf-report-prompt.md`](../docs/perf-report-prompt.md).

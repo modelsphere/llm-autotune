@@ -1,6 +1,6 @@
 ---
 name: perf-report
-description: Write a performance report (baseline vs optimized launch configs) from finished LLM AutoTune runs, using the platform's agent API. Use when asked to write, generate or update a perf report for a campaign, or to compare runs.
+description: Write a performance report (baseline vs optimized launch configs) from finished LLM AutoTune runs, using the platform's agent API. Use when asked to write or update a report comparing selected runs.
 ---
 
 # perf-report
@@ -29,18 +29,17 @@ library only). Run it with `python3`.
 
 ## The whole job, in order
 
-1. **Find the runs.** The person names a campaign and says which runs are
-   the baseline and which are the attempts (for example "A is the baseline, C
-   and D are the attempts"). Anything they did not name does not exist for
-   this report.
+1. **Confirm the run IDs.** Use only the baseline and attempts named by the
+   user. If they supplied a Job or Workspace ID, ask for the corresponding
+   run IDs. A Job can have several runs. For an Arena result, confirm which
+   run performed the independent final check.
 
    ```
-   python3 scripts/autotune_report.py campaigns
-   python3 scripts/autotune_report.py campaign <id>
+   python3 scripts/autotune_report.py run 41
    ```
 
-   The campaign listing gives each run's id, status, config and headline.
-   Run ids are the selectors.
+   This prints a single run's status and ranking value when available. The
+   `campaigns` and `campaign` commands only work on older Campaign servers.
 
 2. **Fetch the comparison.** Attempts go in the order the report should tell
    them (the ablation order).
@@ -58,6 +57,10 @@ library only). Run it with `python3`.
    verdict but no levels: keep that scenario's section and chart, say in one
    sentence of its paragraph that no levels were measured, and tell the
    person — do not read numbers into it.
+
+   Keep the default series and the returned `snapshot_digest`. If `check` or
+   `save` reports `409 comparison_snapshot_changed`, fetch the comparison again
+   and regenerate the text from the new data before retrying.
 
 3. **Name the scenarios.** Write `work/scenarios.en.json` and
    `work/scenarios.zh.json`: per scenario key, the `name` the report calls it

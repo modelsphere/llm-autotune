@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """The perf-report skill's one tool: talk to the LLM AutoTune agent API.
 
-    autotune_report.py campaigns
-    autotune_report.py campaign <id>
+    autotune_report.py run 41
     autotune_report.py compare --baseline 41 --attempts 47,52 --out work/ [--force]
     autotune_report.py check --markdown work/report.en.md --comparison work/comparison.json
     autotune_report.py save --title T --markdown work/report.en.md
@@ -19,6 +18,9 @@ language, so every chart and table calls them what the prose does:
 
     {"perf_guidellm_sweep": {"name": "Agent long-context",
                              "description": "One agent call carrying a long task context."}}
+
+On older servers with Campaign discovery, `campaigns` and `campaign <id>`
+remain available. Current installations use run IDs.
 
 Environment: AUTOTUNE_URL (the platform API), AUTOTUNE_API_KEY, and optionally
 AUTOTUNE_UI_URL (the web UI, for full report links). Standard library only.
@@ -84,6 +86,16 @@ def _get(path: str, **params: Any) -> Any:
 # -- commands -------------------------------------------------------------------------
 
 
+def cmd_run(args: argparse.Namespace) -> None:
+    doc = _get(f"/api/agent/v1/runs/{args.id}")
+    result = doc["results"]
+    headline = result["headline"]
+    metric = headline.get("ranking_metric")
+    value = headline.get("ranking_value")
+    ranking = f"{metric}={'—' if value is None else value}" if metric else "ranking unavailable"
+    print(f"run {doc['run_id']}  {result['status']}  {ranking}")
+
+
 def cmd_campaigns(_: argparse.Namespace) -> None:
     rows = _get("/api/agent/v1/campaigns")
     if not rows:
@@ -139,6 +151,10 @@ def cmd_compare(args: argparse.Namespace) -> None:
         force="true" if args.force else None,
         series_metrics=args.series_metrics or None,
     )
+    if args.series_metrics and doc.pop("snapshot_digest", None):
+        # The report server always rebuilds its default series for check and save.
+        print("Custom series cannot verify a saved snapshot. For a verified report, "
+              "rerun compare without --series-metrics.", file=sys.stderr)
     doc.pop("rendered", None)
     (out / "comparison.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {out / 'comparison.json'}")
@@ -216,6 +232,8 @@ def _report_body(args: argparse.Namespace) -> dict[str, Any]:
         "generator": generator,
         "lang": args.lang,
     }
+    if doc.get("snapshot_digest"):
+        body["comparison_digest"] = doc["snapshot_digest"]
     if getattr(args, "translation_of", None):
         body["translation_of"] = int(args.translation_of)
     if args.labels:
@@ -244,8 +262,11 @@ def cmd_save(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("campaigns").set_defaults(fn=cmd_campaigns)
-    t = sub.add_parser("campaign")
+    r = sub.add_parser("run", help="inspect a baseline or attempt by run ID")
+    r.add_argument("id", type=int)
+    r.set_defaults(fn=cmd_run)
+    sub.add_parser("campaigns", help="legacy Campaign servers only").set_defaults(fn=cmd_campaigns)
+    t = sub.add_parser("campaign", help="legacy Campaign servers only")
     t.add_argument("id")
     t.add_argument("--json", action="store_true", help="also dump the full document")
     t.set_defaults(fn=cmd_campaign)

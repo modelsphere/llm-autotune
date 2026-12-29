@@ -632,6 +632,9 @@ async def index(_: Principal = Depends(get_principal)):
         "schema_version": SCHEMA_VERSION,
         "docs": "/api/docs",
         "contract": "docs/api/agent-api.md",
+        # Retain v1 discovery keys for old clients. These paths are retired on
+        # Workspace installations. Select reports directly by run ID.
+        "legacy_links": ["campaigns", "campaign"],
         "links": {
             "campaigns": "/api/agent/v1/campaigns",
             "campaign": "/api/agent/v1/campaigns/{campaign_id}",
