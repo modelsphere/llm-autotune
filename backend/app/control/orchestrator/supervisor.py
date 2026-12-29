@@ -91,7 +91,7 @@ from app.datasets import pinning, refresh
 from app.datasets.profiles import (
     BuildInFlight,
     DatasetProfileClient,
-    DatasetProfileError,
+    maintenance_client,
 )
 from app.db.models import (
     HELD_KINDS,
@@ -288,7 +288,7 @@ class Supervisor:
     @property
     def datasets(self) -> DatasetProfileClient:
         if self._dataset_profiles is None:
-            self._dataset_profiles = DatasetProfileClient()
+            self._dataset_profiles = maintenance_client()
         return self._dataset_profiles
 
     # ------------------------------------------------------------------ tick
@@ -455,22 +455,27 @@ class Supervisor:
         now = _now()
         for row in rows:
             profile = profiles.get(row.name)
-            if profile is None or not refresh.is_due(row.refresh_hours, profile, now):
-                continue
-            current = self.datasets.current(profile)
-            if current is not None and pinning.holders(session, row.name, current.build_id):
+            if profile is None:
                 continue
             try:
-                build_row = self.datasets.trigger_build(int(profile["id"]))
+                # A bad profile, a failed build or a database error in its event
+                # must not roll back other profiles or the scheduling tick.
+                with session.begin_nested():
+                    if not refresh.is_due(row.refresh_hours, profile, now):
+                        continue
+                    current = self.datasets.current(profile)
+                    if current is not None and pinning.holders(session, row.name, current.build_id):
+                        continue
+                    build_row = self.datasets.trigger_build(int(profile["id"]))
+                    self._event(
+                        session, "dataset_refresh_requested",
+                        payload={"profile": row.name, "build_row": build_row},
+                    )
             except BuildInFlight:
                 continue
-            except DatasetProfileError as exc:
+            except Exception as exc:
                 logger.warning("dataset refresh: %s: %s", row.name, exc)
                 continue
-            self._event(
-                session, "dataset_refresh_requested",
-                payload={"profile": row.name, "build_row": build_row},
-            )
             logger.info("asked %s for its %d-hourly sample (build %d)",
                         row.name, row.refresh_hours, build_row)
 

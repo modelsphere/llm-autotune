@@ -86,6 +86,7 @@ class LLMBenchClient:
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] | None = None,
         max_attempts: int | None = None,
+        timeout: float = 60,
     ):
         settings = get_settings()
         self.base_url = (base_url or settings.llmbench_base_url).rstrip("/")
@@ -100,6 +101,7 @@ class LLMBenchClient:
         # Injection points for tests: a MockTransport that fails N times, and a
         # sleep that does not actually wait.
         self._transport = transport
+        self._timeout = timeout
         self._sleep = sleep or time.sleep
         self._max_attempts = max(1, max_attempts or settings.llmbench_max_attempts)
         self._backoff = settings.llmbench_retry_backoff_seconds
@@ -126,7 +128,8 @@ class LLMBenchClient:
                 self.login()
             headers["Authorization"] = f"Bearer {self._token}"
         return httpx.Client(
-            base_url=self.base_url, headers=headers, timeout=60, transport=self._transport
+            base_url=self.base_url, headers=headers, timeout=self._timeout,
+            transport=self._transport,
         )
 
     def _retry_after_reauth(self, response: httpx.Response) -> bool:
