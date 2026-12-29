@@ -41,6 +41,8 @@ An imported draft leaves an earlier entry active unless you select **Replace**.
 Choose **Enroll agent** to submit the draft. You can expand **Enrollment
 parameters** in your entry to check the saved values.
 
+![Review both image digests, the check status and instance values](images/arena-enrollment.png)
+
 ## Export an entry
 
 The owner or an administrator can select **Export instance** in **Enrolled
