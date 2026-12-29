@@ -150,6 +150,7 @@ DATASET_REFRESH_CHECK_SECONDS = 300
 # How often a leased k8s machine's nodes are read again: card count, the
 # widest node, the cards free right now.
 CAPACITY_REFRESH_SECONDS = 300
+_FAILED_CAPACITY = "supervisor.failed_capacity"
 # How long after launch a pod that is not running yet is first asked why: the
 # scheduler needs a moment to place even a pod that fits.
 PLACEMENT_CHECK_AFTER_SECONDS = 30
@@ -295,6 +296,9 @@ class Supervisor:
 
     def tick(self) -> None:
         with self.session_factory() as session:
+            # Only a failed capacity read survives until the end of this tick.
+            # A new transaction must retry even if inventory refresh is not due.
+            session.info[_FAILED_CAPACITY] = {}
             # Plugins' steps before everything else: whatever a step queues is
             # placed and advanced by the rest of this same tick.
             self._run_plugin_steps(session)
@@ -411,7 +415,18 @@ class Supervisor:
 
     # ------------------------------------------------------- campaign clocks
 
-    # ------------------------------------------------------- dataset pinning
+    # ------------------------------------------------------- node capacity
+
+    @staticmethod
+    def _record_k8s_capacity(session: Session, node: Node, probe: dict) -> None:
+        from app.control import pools as pool_book
+
+        record_capacity(node, probe)
+        failures = session.info.get(_FAILED_CAPACITY)
+        if failures is not None and node.gpu_free is None:
+            # The same cluster can serve several independent selectors. Retain
+            # only this node's refusal, never a positive admission decision.
+            failures[node.id] = pool_book.capacity_problem(node, 1)
 
     def _refresh_k8s_capacity(self, session: Session) -> None:
         """Read each leased k8s machine's nodes again (hardware.record_capacity),
@@ -430,10 +445,13 @@ class Supervisor:
         for node in nodes:
             try:
                 info = self._machine_info(node)
-                record_capacity(node, self._driver_for(info).probe_capacity(info))
+                probe = self._driver_for(info).probe_capacity(info)
+                self._record_k8s_capacity(session, node, probe)
             except Exception:
-                record_capacity(node, {"supported": False})
+                self._record_k8s_capacity(session, node, {"supported": False})
                 logger.exception("reading the nodes of %s failed", node.name)
+
+    # ------------------------------------------------------- dataset pinning
 
     def _refresh_datasets(self, session: Session) -> None:
         """Ask LLMBench for a new sample of each dataset set up here that is due
@@ -1068,7 +1086,7 @@ class Supervisor:
             return self._place_job_gang(session, job, plan, world, blocked, busy)
         for node in self._job_nodes(session, job):
             cpu = pool_book.cpu_node(node)
-            problem = self._can_place(node, 0 if cpu else world, {"cpu_only": cpu})
+            problem = self._can_place(session, node, 0 if cpu else world, {"cpu_only": cpu})
             if problem:
                 job.annotations = {**(job.annotations or {}), "placement_blocker": problem}
                 continue
@@ -1234,7 +1252,7 @@ class Supervisor:
             nodes_count=wanted,
             pinned_node_ids=list(job.node_ids or []) or None,
             gang_name=job.gang_name or "", blocked=blocked,
-            eligible=lambda n: not self._can_place(n, max(1, world // wanted), {}),
+            eligible=lambda n: not self._can_place(session, n, max(1, world // wanted), {}),
         )
         for gname, members in candidates:
             ready_members = self._gang_members(session, members, None, blocked, busy)
@@ -1262,7 +1280,7 @@ class Supervisor:
         return False
 
     def _can_place(
-        self, node: Node, cards: int, context: dict,
+        self, session: Session, node: Node, cards: int, context: dict,
         *, hosts: dict[int, list[str]] | None = None,
     ) -> str:
         """Recheck capacity and retain the physical hosts where weights fit."""
@@ -1272,18 +1290,23 @@ class Supervisor:
             return "unavailable, quarantined or draining"
         if not cards:
             return "" if context.get("cpu_only") else "no GPU requested"
+        if reason := session.info.get(_FAILED_CAPACITY, {}).get(node.id):
+            return reason
         info = self._machine_info(node)
-        driver = self._driver_for(info)
         if node.driver == "k8s":
             try:
+                driver = self._driver_for(info)
                 probe = driver.probe_capacity(info)
                 types = probe.get("gpu_types") or []
                 if len(set(types)) > 1 or (probe.get("gpu_type") and node.gpu_type
                                             and probe["gpu_type"] != node.gpu_type):
                     return "GPU type changed"
-                record_capacity(node, probe)
+                self._record_k8s_capacity(session, node, probe)
             except Exception:
-                record_capacity(node, {"supported": False})
+                self._record_k8s_capacity(session, node, {"supported": False})
+                return pool_book.capacity_problem(node, cards)
+        else:
+            driver = self._driver_for(info)
         reason = pool_book.capacity_problem(node, cards)
         if reason:
             return reason
@@ -1337,7 +1360,7 @@ class Supervisor:
                 waiting.add(node.id)
                 reasons[node.name] = alloc_book.EARLIER if node.id in blocked else "busy"
                 continue
-            problem = self._can_place(node, row.cards, context, hosts=hosts)
+            problem = self._can_place(session, node, row.cards, context, hosts=hosts)
             if problem:
                 reasons[node.name] = problem
                 continue

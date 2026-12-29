@@ -247,3 +247,53 @@ def test_a_cluster_can_shorten_its_own_timeout():
     api._ensure()
     timeout = api._api_client.rest_client.pool_manager.connection_pool_kw["timeout"]
     assert (timeout.connect_timeout, timeout.read_timeout) == (5, 5)
+
+
+@pytest.fixture
+def offline_client(monkeypatch):
+    # A proxy could try to CONNECT before urllib3 reaches our _make_request stub.
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    api = ClientApi(_cluster("https://quiet.example:6443", "quiet"))
+    api._ensure()
+    return api
+
+
+@pytest.mark.parametrize("operation", ["nodes", "logs", "explicit", "connect"])
+def test_generated_client_timeout_at_the_connection(monkeypatch, offline_client, operation):
+    """Exercise the generated API down to urllib3, stopping just before socket I/O."""
+    import urllib3
+
+    attempts = []
+
+    def silent(pool, conn, method, url, *, timeout, **kwargs):
+        attempts.append((timeout.connect_timeout, timeout.read_timeout))
+        if operation == "connect":
+            raise urllib3.exceptions.ConnectTimeoutError("unreachable apiserver")
+        raise urllib3.exceptions.ReadTimeoutError(pool, url, "silent apiserver")
+
+    monkeypatch.setattr(urllib3.HTTPSConnectionPool, "_make_request", silent)
+    with pytest.raises(urllib3.exceptions.MaxRetryError):
+        if operation == "logs":
+            offline_client._read_log("pod", 10)
+        elif operation == "explicit":
+            offline_client._core.list_node(_request_timeout=(1, 2))
+        else:
+            offline_client.list("nodes")
+
+    seconds = offline_client.cluster.k8s_call_timeout
+    expected = (1, 2) if operation == "explicit" else (min(10, seconds), seconds)
+    assert attempts == [expected]
+
+
+def test_generated_client_propagates_throttling(monkeypatch, offline_client):
+    import urllib3
+
+    def throttled(*args, **kwargs):
+        return urllib3.HTTPResponse(status=429, headers={"Retry-After": "60"}, body=b"busy")
+
+    monkeypatch.setattr(urllib3.HTTPSConnectionPool, "_make_request", throttled)
+    monkeypatch.setattr(urllib3.Retry, "sleep", lambda *a: pytest.fail("unexpected retry"))
+    with pytest.raises(offline_client._ApiException) as err:
+        offline_client._core.list_node()
+    assert err.value.status == 429
