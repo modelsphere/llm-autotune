@@ -315,6 +315,7 @@ async def stack(monkeypatch, tmp_path):
             "client": client,
             "factory": factory,
             "sup": sup,
+            "kube": host,
             "eval": ev,
             "admin": {"Authorization": f"Bearer {admin_tok}"},
             "alice": {"Authorization": f"Bearer {alice_tok}"},
@@ -2139,15 +2140,12 @@ async def test_usd_budget_requires_rates_for_tournaments_slots_and_byo_bindings(
             h.validate_llm_budget(s, tournament, enrollment=entry)
 
 
-@pytest.mark.asyncio
-async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
-    from app.db.models import LlmEndpoint
-
-    c, admin, alice, sup = stack["client"], stack["admin"], stack["alice"], stack["sup"]
+async def _enroll_metered_agent(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
     base = "/api/v1/arena/tournaments"
     ep = await c.post("/api/llm-endpoints", headers=admin, json={
         "name": "metered", "model": "test-model", "base_url": "https://example.invalid",
-        "input_price_per_1m": 1, "output_price_per_1m": 2,
+        "input_price_per_1m": 3.5, "output_price_per_1m": 2,
     })
     assert ep.is_success
     eid = ep.json()["id"]
@@ -2172,6 +2170,15 @@ async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
         "agent_kind": "demo", "agent_version": "1",
     })
     assert response.is_success, response.text
+    return eid
+
+
+@pytest.mark.asyncio
+async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
+    from app.db.models import LlmEndpoint
+
+    sup = stack["sup"]
+    eid = await _enroll_metered_agent(stack)
     with stack["factory"].begin() as s:
         s.get(LlmEndpoint, eid).input_price_per_1m = None
     sup.tick()
@@ -2188,3 +2195,90 @@ async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
         assert ws.agent["llm"]["endpoint"] == eid
         assert ws.agent["llm"]["rates_usd"]["input_price_per_1m"] == 3.5
         assert ws.grant["llm"]["cost_usd"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,expected_usd", [
+    ("json", 0.0039), ("stream", 0.0039), ("missing", None), ("expired", None),
+    ("rejected", 0.0), ("unreachable", 0.0),
+])
+async def test_final_inference_settlement_before_ranking(stack, monkeypatch, reply, expected_usd):
+    from datetime import UTC, datetime, timedelta
+
+    from app.api.v1 import llm_proxy
+    from app.db.models import Allocation
+
+    c, admin, sup = stack["client"], stack["admin"], stack["sup"]
+    eid = await _enroll_metered_agent(stack)
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        wid = s.scalar(select(ArenaRun.workspace_id))
+    secret = stack["kube"].objects["secret", f"agent-ws{wid}"]["stringData"]
+    auth = {"Authorization": "Bearer " + secret["token"]}
+    path = f"/api/v1/workspaces/{wid}"
+    job = await c.post(path + "/jobs", headers=auth, json={
+        "config": {"from": stack["cfg_base"], "changes": {"mem-fraction-static": 0.92}},
+    })
+    assert job.status_code == 202, job.text
+    for _ in range(6):
+        sup.tick()
+    results = (await c.get(path + "/results", headers=auth)).json()["items"]
+    tuned = next(r for r in results if r["config"]["id"] == stack["cfg_tuned"])
+    final = await c.post(f"{path}/results/{tuned['id']}/declare", headers=auth,
+                         json={"as": "final"})
+    assert final.is_success, final.text
+    for _ in range(6):
+        sup.tick()
+    # Even a change of currency must not change this dispatch's bill.
+    updated = await c.put(f"/api/llm-endpoints/{eid}", headers=admin, json={
+        "name": "metered", "model": "test-model", "base_url": "https://example.invalid",
+        "input_price_per_1m": 65, "output_price_per_1m": 50, "currency": "EUR",
+    })
+    assert updated.is_success, updated.text
+
+    async def handler(req):
+        assert (await c.post(path + "/stop", headers=auth)).status_code == 202
+        for _ in range(3):
+            sup.tick()
+        with stack["factory"].begin() as s:
+            ws = s.get(Workspace, wid)
+            assert ws.status == "stopped" and ws.stop_reason == "agent"
+            assert s.get(Allocation, ws.allocation_id).status == "released"
+            assert s.scalar(select(ArenaRun)).status == "running"
+            if reply == "expired":
+                ws.llm_proxy_until = datetime.now(UTC) - timedelta(seconds=1)
+        if reply == "expired":
+            sup.tick()
+            with stack["factory"]() as s:
+                run = s.scalar(select(ArenaRun))
+                assert run.status == "completed" and run.usage["llm_cost_usd"] is None
+        if reply == "rejected":
+            return httpx.Response(503)
+        if reply == "unreachable":
+            raise httpx.ConnectError("offline")
+        if reply == "stream":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+                b'data: {"usage":{"prompt_tokens":1000,"completion_tokens":200}}\n\n'
+                b'data: [DONE]\n\n'
+            ))
+        usage = {"prompt_tokens": 1000, "completion_tokens": 200}
+        return httpx.Response(200, json={} if reply == "missing" else {"usage": usage})
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: httpx.MockTransport(handler))
+    res = await c.post("/api/v1/llm-proxy/chat/completions", headers=auth, json={
+        "model": "test-model", "messages": [], "stream": reply == "stream",
+    })
+    assert res.status_code == (502 if reply in {"missing", "rejected", "unreachable"} else 200)
+    sup.tick()
+    with stack["factory"]() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.status == "completed" and run.feasible
+        assert run.usage["llm_cost_usd"] == expected_usd
+        assert run.usage["llm_input_tokens"] == (1000 if expected_usd else 0)
+    detail = (await c.get(path, headers=admin)).json()
+    assert detail["grant"]["used"]["llm_cost_usd"] == expected_usd
+    assert "_managed_llm_usage" not in detail.get("annotations", {})
+    board = (await c.get("/api/v1/arena/tournaments/bill/leaderboard", headers=admin)).json()
+    assert board["rows"][0]["rank"] == 1
+    assert board["rows"][0]["usage"]["llm_cost_usd"] == expected_usd

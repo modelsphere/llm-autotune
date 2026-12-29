@@ -788,7 +788,7 @@ async def test_cluster_pool_node_containment_live_move_and_pp_gangs(env):
 async def _priced_task(env, tokens):
     from datetime import UTC, datetime, timedelta
 
-    from app.workspaces import core
+    from app.workspaces import core, metering
 
     endpoint = await env["client"].post("/api/llm-endpoints", headers=env["admin"], json={
         "name": "arena", "base_url": "https://example.test/v1", "model": "approved",
@@ -800,7 +800,8 @@ async def _priced_task(env, tokens):
         ws = Workspace(
             status="running", owner_id=2, owner="alice", isolated=True, hands_off=True,
             deadline=datetime.now(UTC) + timedelta(minutes=10),
-            agent={"hosting": "hosted", "llm": {"endpoint": endpoint.json()["id"]}},
+            agent={"hosting": "hosted",
+                   "llm": metering.managed_llm_snapshot(s, endpoint.json()["id"])},
             grant={"llm": {"tokens": tokens}},
         )
         s.add(ws)
@@ -809,6 +810,36 @@ async def _priced_task(env, tokens):
         token = core.issue_token(s, ws)
         s.commit()
     return wid, token
+
+
+async def test_managed_abandoned_inference_cannot_reuse_budget(env, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app.workspaces import core, metering
+
+    wid, token = await _priced_task(env, 500)
+    with env["factory"].begin() as s:
+        ws = s.get(Workspace, wid)
+        metering.begin_usage(ws)
+        ws.llm_proxy_until = datetime.now(UTC) - timedelta(seconds=1)
+
+    def unexpected(req):
+        pytest.fail("a lost invoice cannot be replaced by another request")
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: httpx.MockTransport(unexpected))
+    result = await env["client"].post("/api/v1/llm-proxy/chat/completions",
+                                      headers={"Authorization": "Bearer " + token},
+                                      json={"messages": []})
+    assert result.status_code == 429
+    with env["factory"].begin() as s:
+        ws = s.get(Workspace, wid)
+        assert (ws.status, ws.stop_reason) == ("stopping", "missing_llm_usage")
+        core.advance(s)
+        assert ws.status == "stopped"
+        assert len(ws.outcome) <= Workspace.__table__.c.outcome.type.length
+        view = core.out(s, ws)
+        assert view["outcome"] == "missing_llm_usage"
+        assert view["grant"]["used"]["llm_cost_usd"] is None
 
 
 async def test_managed_agent_gets_card_limits_without_placement_identifiers(env):
@@ -1539,6 +1570,7 @@ async def test_managed_dispatch_pins_default_model_and_dollar_rates(env, monkeyp
             body = {
                 "target": {"id": target.json()["id"]}, "search": {"start": {"config": env["c1"]}},
                 "grant": grant, "isolated": True, "hands_off": True,
+                "annotations": {"_managed_llm_usage": "unknown", "arena_run_id": 42},
             }
             return core.create(
                 s, body, owner=s.get(User, 2), actor="arena",
@@ -1550,6 +1582,7 @@ async def test_managed_dispatch_pins_default_model_and_dollar_rates(env, monkeyp
         assert llm_proxy._resolve_endpoint(s, no_endpoint) is None
         assert hosting._llm(s, defaults, no_endpoint) is None
         priced = create(limit=1)
+        assert priced.annotations == {"arena_run_id": 42}
         pinned = priced.agent["llm"]
         assert set(pinned) == {"metered", "model", "endpoint", "rates_usd"}
         assert pinned["rates_usd"] == {

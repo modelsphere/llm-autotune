@@ -636,6 +636,7 @@ def create(
                 "a USD limit requires USD input and output rates", code="llm_unavailable"
             )
         ws.agent = {**agent, "llm": llm}
+        ws.annotations = metering.public_annotations(ws)
     session.add(ws)
     session.flush()
     _event(session, ws, "created", actor=actor)
@@ -1066,6 +1067,8 @@ def _advance_one(session: Session, ws: Workspace) -> None:
             deadline is not None and moment >= deadline
         ):
             request_stop(session, ws, by="platform", reason="deadline")
+        elif metering.usage_lost(ws):
+            request_stop(session, ws, by="platform", reason="missing_llm_usage")
         elif llm_budget_error(ws):
             request_stop(session, ws, by="platform", reason="budget")
         else:
@@ -1086,6 +1089,13 @@ def _advance_one(session: Session, ws: Workspace) -> None:
         _finish(session, ws)
 
 
+def outcome(ws: Workspace) -> str | None:
+    # The database stores 16 characters, but clients use the full stop reason.
+    if ws.outcome == "missing_usage":
+        return "missing_llm_usage"
+    return ws.outcome or None
+
+
 def _finish(session: Session, ws: Workspace) -> None:
     allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
     if allocation is not None:
@@ -1096,6 +1106,8 @@ def _finish(session: Session, ws: Workspace) -> None:
     reason = ws.stop_reason or "stopped"
     if final is not None and reason in ("agent", "user", "stopped"):
         ws.outcome = "completed"
+    elif reason == "missing_llm_usage":
+        ws.outcome = "missing_usage"
     else:
         ws.outcome = {"agent": "stopped", "user": "stopped", "platform": "stopped"}.get(
             reason, reason)
@@ -1104,7 +1116,7 @@ def _finish(session: Session, ws: Workspace) -> None:
     ws.updated_at = now()
     _update_gpu_hours(session, ws)
     _revoke_tokens(session, ws)
-    _event(session, ws, "stopped", outcome=ws.outcome)
+    _event(session, ws, "stopped", outcome=outcome(ws))
 
 
 # -- jobs on its allocation -----------------------------------------------------------
@@ -1876,7 +1888,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         "engine_api": 1,
         "labels": list(ws.labels or []),
         "status": ws.status,
-        "outcome": ws.outcome or None,
+        "outcome": outcome(ws),
         "target": None
         if target is None
         else {
@@ -1941,7 +1953,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         ),
         "created_at": ws.created_at.isoformat() if ws.created_at else None,
         "updated_at": ws.updated_at.isoformat() if ws.updated_at else None,
-        "annotations": dict(ws.annotations or {}),
+        "annotations": metering.public_annotations(ws),
     }
 
 
@@ -2005,7 +2017,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
     hours = run_hours(ws)
     return {
         "status": ws.status,
-        "outcome": ws.outcome or None,
+        "outcome": outcome(ws),
         "final": {**brief(final), "final_check": final["final_check"]} if final else None,
         "best": brief(leader),
         "best_declared": declared_best is not None,

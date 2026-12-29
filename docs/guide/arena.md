@@ -98,6 +98,12 @@ Keep the original endpoint and model available until existing workspaces
 finish. If pricing disappears before dispatch, an entry with a dollar limit
 stays queued until an administrator restores pricing or changes the limit.
 
+A workspace can stop while its final LLM request is still in flight. Its
+GPU allocation is released as usual. Arena waits for usage before ranking
+the run, up to six minutes from the start of the request. Missing usage or
+an expired request leaves the dollar cost unknown. A late response cannot
+change that result.
+
 Before upgrading an active tournament, check its dollar limits, track
 overrides and per-entry endpoints. Existing workspaces keep their original
 metering policy. Historical records keep their recorded costs.

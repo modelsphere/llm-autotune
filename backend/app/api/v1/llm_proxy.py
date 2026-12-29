@@ -240,15 +240,18 @@ def _resolve_endpoint(session: Session, ws: Workspace) -> ps.LlmTarget | None:
 def _record_usage_sync(
     session: Session, workspace_id: int, target: ps.LlmTarget, usage: TokenUsage
 ) -> None:
-    ws = session.get(Workspace, workspace_id, populate_existing=True)
+    ws = session.get(Workspace, workspace_id, populate_existing=True, with_for_update=True)
+    if ws is None or metering.usage_lost(ws):
+        # A late reply cannot revise a tournament that already settled an
+        # abandoned lease as unknown.
+        return
+    metering.finish_usage(ws, missing=usage.total <= 0)
     if usage.total <= 0:
         # Only restricted requests settle missing usage. A plan may already
         # have been submitted or confirmed while the response was streaming.
-        if ws and ws.status in (WorkspaceStatus.READY.value, WorkspaceStatus.WAITING.value,
-                                WorkspaceStatus.RUNNING.value):
+        if ws.status in (WorkspaceStatus.READY.value, WorkspaceStatus.WAITING.value,
+                         WorkspaceStatus.RUNNING.value):
             ws_core.request_stop(session, ws, by="platform", reason="missing_llm_usage")
-        return
-    if ws is None:
         return
     pinned = metering.snapshot(ws)
     cost = None if pinned and pinned["rates_usd"] is None else target.compute_cost(
@@ -284,7 +287,8 @@ async def _inference_slot(db: AsyncSession = Depends(get_async_session)):
         ).values(llm_proxy_until=until).execution_options(synchronize_session=False))
         if not result.rowcount:
             raise HTTPException(429, "workspace inference busy")
-        await db.commit()
+        # The caller commits the lease and metering marker together, before
+        # forwarding. A concurrent stop must see both or neither.
         held = (wid, until, now if planning else now + timedelta(seconds=1))
 
     try:
@@ -414,6 +418,9 @@ async def proxy_llm(
                 return None, "The owner must request the plan.", 403
         elif ws.status != WorkspaceStatus.RUNNING.value:
             return None, f"workspace {ws.id} is {ws.status}, not running", 409
+        elif metering.usage_lost(ws):
+            ws_core.request_stop(session, ws, by="platform", reason="missing_llm_usage")
+            return None, "previous inference usage unavailable", 429
         elif err := ws_core.llm_budget_error(ws):
             ws_core.request_stop(session, ws, by="platform", reason="budget")
             return None, err, 429
@@ -453,6 +460,10 @@ async def proxy_llm(
                 raise HTTPException(409, "inference for this plan ended")
         elif ws.status != WorkspaceStatus.RUNNING.value or ws_core.llm_budget_error(ws):
             raise HTTPException(429, "workspace inference budget exhausted")
+        if not metering.begin_usage(ws):
+            # A prior lease expired between preflight and the atomic claim.
+            # Roll back the new claim instead of extending that request.
+            raise HTTPException(429, "previous inference usage unavailable")
         await db.commit()
         fwd_headers = {"content-type": "application/json"}
         if anthropic_auth:
@@ -473,6 +484,17 @@ async def proxy_llm(
                 raise
             logger.warning("failed to close upstream for ws %s", workspace_id)
 
+    async def _unbilled():
+        # No HTTP 200 was accepted. Unlike a truncated successful response, a
+        # known rejection is not missing usage and should not block retries.
+        if principal.managed:
+            with anyio.CancelScope(shield=True):
+                row = await db.get(Workspace, workspace_id, populate_existing=True,
+                                   with_for_update=True)
+                if row and metering.managed_llm_pending(row):
+                    metering.finish_usage(row, missing=False)
+                await db.commit()
+
     client = httpx.AsyncClient(timeout=PROXY_TIMEOUT, transport=_transport())
     resources.push_async_callback(_close, client)
     try:
@@ -482,6 +504,7 @@ async def proxy_llm(
         upstream_resp = await client.send(upstream_req, stream=True)
         resources.push_async_callback(_close, upstream_resp)
     except httpx.HTTPError as exc:
+        await _unbilled()
         return JSONResponse(
             {"error": {"message": ("upstream unavailable" if restricted
                                    else f"upstream LLM unreachable: {exc}"),
@@ -497,6 +520,7 @@ async def proxy_llm(
     content_type = (upstream_resp.headers.get("content-type") or "").lower()
     if restricted:
         if upstream_resp.status_code != 200:
+            await _unbilled()
             raise HTTPException(502, "inference rejected by upstream")
         resp_headers = {}
     is_sse = "text/event-stream" in content_type
