@@ -1173,9 +1173,17 @@ export interface PoolPreflight {
   all_ok: boolean
   homogeneity_error: string
   nodes: {
+    node_id: number
+    pool_id: number
     node: string
     ok: boolean
-    checks: { key: string; status: string; detail: string }[]
+    checks: {
+      key: string
+      status: string
+      detail: string
+      capacity_checked_at?: string | null
+      gpu_free?: number | null
+    }[]
   }[]
 }
 

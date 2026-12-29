@@ -923,8 +923,17 @@ def preflight_pool(
             problem = capacity_problem(n, min_cards, live=not check_size_only)
             detail = (f"fits {min_cards} cards, availability checked at allocation"
                       if check_size_only else f"{min_cards} cards available")
-            checks.append({"key": "capacity", "status": "fail" if problem else "pass",
-                           "detail": problem or detail})
+            check: dict[str, Any] = {
+                "key": "capacity", "status": "fail" if problem else "pass",
+                "detail": problem or detail,
+            }
+            if n.driver == "k8s" and not check_size_only:
+                # A failed probe clears gpu_free but can leave the previous timestamp.
+                known = n.gpu_free is not None and n.gpu_free >= 0 and not n.capacity_issue
+                checked = n.capacity_checked_at if known else None
+                check["capacity_checked_at"] = checked.isoformat() if checked else None
+                check["gpu_free"] = n.gpu_free if known and n.gpu_count else None
+            checks.append(check)
 
         if model_path:
             try:

@@ -402,3 +402,42 @@ def test_failed_tls_read_invalidates_free_count_and_recovers():
     api.cluster_pods = [_pod("gpu-a", 2)]
     assert record_capacity(row, _driver(settings, api).probe_capacity(info))
     assert row.capacity_issue is None and row.gpu_free == 6
+
+
+def test_preflight_dates_the_capacity_reading_it_used_without_reprobing(monkeypatch):
+    from app.control import pools
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("capacity preflight must not call a cluster")
+
+    monkeypatch.setattr(pools, "get_driver", unexpected)
+    checked = datetime.now(UTC) - timedelta(hours=1)
+    node = Node(
+        id=1, pool_id=1, pool=resource_pool(driver="k8s"), name="one",
+        state="available", lease_state="active", gpu_count=1, capacity_checked_at=checked,
+    )
+
+    def capacity(**kw):
+        result = pools.preflight_pool([node], min_cards=1, **kw)
+        return next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
+
+    node.gpu_free = 0
+    assert capacity()["status"] == "fail"
+    assert capacity()["capacity_checked_at"] == checked.isoformat()
+    assert capacity()["gpu_free"] == 0
+    assert capacity(allow_busy=True)["status"] == "pass"
+    assert "capacity_checked_at" not in capacity(allow_busy=True)
+    node.gpu_free = 1
+    assert capacity()["status"] == "pass"
+    assert capacity()["capacity_checked_at"] == checked.isoformat()
+    node.gpu_free = None
+    assert capacity()["status"] == "fail"
+    assert capacity()["capacity_checked_at"] is None
+    assert capacity()["gpu_free"] is None
+    node.gpu_free = 1
+    node.capacity_issue = "unreachable"
+    assert capacity()["status"] == "fail"
+    assert capacity()["capacity_checked_at"] is None
+    assert capacity()["gpu_free"] is None
+    node.pool.cluster.driver = "ssh_docker"
+    assert "capacity_checked_at" not in capacity()
