@@ -11,9 +11,9 @@ is the prompt to start it with.
 routes. Build the frontend with `VITE_AGENT_REPORTS=1` to enable the Reports
 pages. Reading reports in the UI requires both settings.
 
-A report compares one **baseline** run against N **attempts**: runs the
-platform launched and measured, whether a policy proposed them or the
-campaign's search space did.
+A report compares one **baseline** run with one or more **attempts**.
+Use the exact run IDs for Workspace jobs or historical measurements.
+A Job may have several runs after retries.
 
 ## Reading and downloading saved reports
 
@@ -40,8 +40,8 @@ These are the decisions; everything below follows from them.
    around a run, not an alternative identity for it.
 
 2. **One schema, two levels of aggregation.** There are five *parts*
-   (launch, environment, benchmark, results, log pointer) and three *documents*
-   that embed those parts unchanged (`run`, `campaign`, `comparison`). A part
+   (launch, environment, benchmark, results, log pointer) and two *documents*
+   that embed those parts unchanged (`run`, `comparison`). A part
    fetched on its own is byte-identical to the same part embedded in a document.
    A weak agent reads documents only. A strong agent reads the parts it needs.
    Neither gets a degraded view.
@@ -74,9 +74,7 @@ Read, in the order a weak agent uses them:
 
 | Route | Returns | Who calls it |
 |---|---|---|
-| `GET /api/agent/v1/campaigns` | campaigns with run counts | everyone, to find ids |
-| `GET /api/agent/v1/campaigns/{id}` | `CampaignDocument`: benchmark part + every run's headline | everyone |
-| `GET /api/agent/v1/` | entry point: links to everything below | agents that know only the base URL |
+| `GET /api/agent/v1/` | entry point with links and legacy link names | agents that know only the base URL |
 | `GET /api/agent/v1/comparison?baseline=RUN&attempts=RUN,RUN,…` | `ComparisonDocument`: the whole report's data. Selectors are run ids | weak agents: this is the report |
 | `GET /api/agent/v1/comparison?…&format=markdown` | the same document's tables rendered | weak agents paste these |
 | `GET /api/agent/v1/runs/{id}` | `RunDocument`: all five parts | strong agents checking one run |
@@ -103,7 +101,7 @@ Write:
 
 Errors are JSON, always, with `error` and `reasons[]`:
 
-- `404` unknown run / campaign.
+- `404` unknown run or report.
 - `409 run_not_finished` for a part that needs results the run has not produced.
   The body says which status the run is in and whether waiting will help.
 - `422 not_comparable` from the comparison route, with one reason per
@@ -339,16 +337,16 @@ identity and links. No field appears here that is not in a part.
 }
 ```
 
-### CampaignDocument
+### Selecting runs
 
-`GET /api/agent/v1/campaigns/{id}` — the campaign's benchmark (frozen from its
-most recently measured run) and one row per run, each with the run id a
-comparison is built from, its config, and its headline numbers. Runs that
-failed or never reached the benchmark are listed too, with their status: an
-attempt that did not work is part of the story a report tells.
+Use `GET /api/agent/v1/runs/{id}` to confirm a run before comparing it. If
+you only know the Job ID, the platform endpoint `GET /api/runs?job_id=ID`
+lists its runs, newest first. Check which attempt produced the measurement.
+For an Arena submission, identify the independent final check separately.
 
-`baseline_run_id` names the run of the campaign's baseline config, when it ran
-one — the natural `baseline=` for a comparison.
+The entry point preserves the original v1 `links` keys for compatibility.
+Skip names in `legacy_links`. Current installations no longer serve Campaign
+discovery routes. The `perf-report` helper accepts `run 41` to look up run 41.
 
 ### ComparisonDocument
 
@@ -558,16 +556,14 @@ because the API is shaped around them.
 ## Auth and scope
 
 The agent authenticates with `X-API-Key`, and a key acts as its owner. Mint
-the agent's key from a dedicated non-admin user: it can read everything above
-and save reports, but not change a campaign. The audit trail names that user.
+the agent's key from a dedicated non-admin user authorized to read the selected
+runs and save reports. The audit trail names that user.
 
 ## Beyond the agent API
 
 The agent API should hold everything a report needs. When it does not, the
-rest of the platform API (`/api/campaigns/*`, `/api/runs/*`,
-`/api/openapi.json`) takes the same key; the skill lists those routes as
-allowed but not preferred, and forbids the ones that change anything. A field
-an agent keeps fetching that way belongs in the agent API.
+platform also provides `/api/runs` and `/api/runs/{id}` for operators.
+Check `/api/openapi.json` for the routes available on the installation.
 
 **Versioning.** `/v1/` in the path and `schema_version` on every part and
 document. Within v1, changes only add: new keys, parts and selectors. Agents
