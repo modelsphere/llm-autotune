@@ -72,11 +72,9 @@ async function revoke(key: ApiKey) {
 const whoAmI = (secret: string) =>
   `curl ${window.location.origin}/api/auth/me \\
   -H 'X-API-Key: ${secret}'`
-const leaseExample = (secret: string) =>
-  `curl -X POST ${window.location.origin}/api/v1/nodes/node-24/lease \\
-  -H 'X-API-Key: ${secret}' \\
-  -H 'Content-Type: application/json' \\
-  -d '{"lease_note": "GPU team"}'`
+const poolExample = (secret: string) =>
+  `curl ${window.location.origin}/api/v1/pools \\
+  -H 'X-API-Key: ${secret}'`
 
 // Try a key from this page: the same call, sent without the browser's own
 // sign-in, so the answer is the key's and nobody else's.
@@ -187,8 +185,8 @@ onMounted(first.run)
 
       <p class="muted example-head">{{ t('apiKeys.tryAbout') }}</p>
       <pre class="mono block">{{ whoAmI(minted?.secret ?? '') }}</pre>
-      <p class="muted example-head">{{ t('apiKeys.leaseExample') }}</p>
-      <pre class="mono block">{{ leaseExample(minted?.secret ?? '') }}</pre>
+      <p class="muted example-head">{{ t('apiKeys.poolExample') }}</p>
+      <pre class="mono block">{{ poolExample(minted?.secret ?? '') }}</pre>
 
       <template #footer>
         <el-button type="primary" @click="minted = null">{{ t('apiKeys.saved') }}</el-button>
