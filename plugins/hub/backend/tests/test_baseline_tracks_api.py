@@ -2883,3 +2883,65 @@ def test_track_summary_reports_sweep_speed_per_slot(monkeypatch):
     assert "per module definition" in track.gate_description()
     del display[key]
     assert "per request" in track.gate_description()
+
+
+async def test_track_metrics_preview_requires_admin_and_does_not_create(stack, managed_bfcl):
+    http, factory, user = stack
+    url = "/api/v1/hub/track-metrics"
+    body = {"template": "bfcl-v4-tool-use-v1", "gate": _track()["gate"]}
+    assert (await http.post(url, json=body, headers=user)).status_code == 403
+    response = await http.post(url, json=body)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["measurement_only"]
+    assert {m["ref"]["id"] for m in data["metric_choices"]} == {"accuracy", "total_token_rate"}
+    assert data["metric_displays"][data["ranking_metric"]]["ref"]["instance"] == "bfcl_v4"
+    assert "modules" not in data and "params" not in response.text
+    assert FakeBinder.created == []
+    async with factory() as session:
+        assert (await session.execute(select(BaselineTrack))).first() is None
+
+
+async def test_track_metrics_preview_requires_one_source_and_valid_slug(stack):
+    http, _, _ = stack
+    url = "/api/v1/hub/track-metrics"
+    for data in [
+        {}, {"template": "tpl"},
+        {"template": "tpl", "gate": _track()["gate"], "bind_benchmark_slug": "demo"},
+        {"bind_benchmark_slug": "../another"}, {"bind_benchmark_slug": "any?arg=1"},
+        {"bind_benchmark_slug": "ok", "params": {}},
+    ]:
+        assert (await http.post(url, json=data)).status_code == 422
+    response = await http.post(url, json={"bind_benchmark_slug": "old"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "measurement_only": False, "metric_choices": [],
+        "metric_displays": {}, "ranking_metric": "",
+    }
+
+
+async def test_track_metrics_uses_only_the_bound_catalog(stack, managed_bfcl, monkeypatch):
+    http, _, _ = stack
+    catalog = managed_bfcl().catalog(1).model_dump(mode="json")
+    binding = Binding(
+        benchmark_id=1, slug="demo", config_hash="h", locked=True, status="active", managed=False,
+        document={"measurement_only": True, "modules": [
+            {"module_name": "bfcl_v4", "params": {"judge_key": "private"}},
+        ]},
+        metric_catalog={"metric_catalog": catalog},
+    )
+
+    def bind(self, slug, *, track_id=None):
+        assert slug == "demo" and track_id is None
+        return binding
+
+    monkeypatch.setattr(managed_bfcl, "bind_existing", bind)
+    url = "/api/v1/hub/track-metrics"
+    body = {"bind_benchmark_slug": "demo"}
+    response = await http.post(url, json=body)
+    assert response.status_code == 200, response.text
+    assert "private" not in response.text
+    assert response.json()["ranking_metric"] == ""
+    assert len(response.json()["metric_choices"]) == 2
+    binding.document["modules"][0]["module_name"] = "other"
+    assert (await http.post(url, json=body)).status_code == 422

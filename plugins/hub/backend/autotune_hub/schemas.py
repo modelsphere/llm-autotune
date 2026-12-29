@@ -327,6 +327,23 @@ def _distinct_images(images: list[TrackImage] | None):
     return images
 
 
+class TrackMetricPreview(BaseModel):
+    """Exactly one source. A bound benchmark already owns its search parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+    template: str = Field(default="", max_length=63)
+    bind_benchmark_slug: str = Field(default="", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$")
+    gate: TrackGateIn | None = None
+
+    @model_validator(mode="after")
+    def check_source(self):
+        if bool(self.template.strip()) == bool(self.bind_benchmark_slug):
+            raise ValueError("select one template or existing benchmark")
+        if bool(self.template.strip()) != (self.gate is not None):
+            raise ValueError("provide a search gate only for a template")
+        return self
+
+
 class TrackMetricRule(BaseModel):
     """A pure post-measurement rule. Search SLOs stay on the benchmark."""
 

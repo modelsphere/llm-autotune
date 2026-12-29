@@ -64,6 +64,7 @@ from autotune_hub.schemas import (
     TrackEntryCreate,
     TrackEntryPreflight,
     TrackGateSet,
+    TrackMetricPreview,
     TrackParamsSet,
     TrackRedlinesSet,
     TrackReferencePlan,
@@ -946,6 +947,24 @@ async def recheck_weights(
     session: AsyncSession = Depends(get_async_session),
 ):
     return await tracks_api.recheck_weights(slug, principal, session)
+
+
+@router.post("/track-metrics", summary="Preview a new track's metric choices without creating it")
+async def preview_track_metrics(
+    body: TrackMetricPreview,
+    principal: Principal = Depends(require_admin_principal),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Supply a template and its search gate, or an existing benchmark slug.
+
+    This admin preview never imports or seals a benchmark. Each metric belongs to a
+    specific module instance. Filter by `uses` and preserve the selected key and unit.
+    The binding step still validates against the actual benchmark at creation time.
+    """
+    import anyio
+
+    custom = await templates_api.saved_templates(session) if body.template else {}
+    return await anyio.to_thread.run_sync(tracks_api.preview_track_metrics, body, custom)
 
 
 @router.post("/weights-check", response_model=list[NodeWeights],
