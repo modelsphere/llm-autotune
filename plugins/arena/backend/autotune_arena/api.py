@@ -388,6 +388,7 @@ async def create_tournament(
             created_by=principal.actor,
             created_at=now(),
         )
+        h.validate_llm_budget(session, t)
         session.add(t)
         session.flush()
         record_event(
@@ -441,6 +442,10 @@ async def update_tournament(
             if endpoint and not session.get(LlmEndpoint, endpoint):
                 raise ApiError(422, "invalid", f"no LLM endpoint {endpoint}")
             t.budget = budget
+            if any(budget[key] != base.get(key) for key in (
+                "llm_cost_usd", "llm_mode", "llm_endpoint_id"
+            )):
+                h.validate_llm_budget(session, t)
         if isinstance(body.get("rules"), dict):
             t.rules = h.default_rules({**(t.rules or {}), **body["rules"]})
         if isinstance(body.get("schedule"), dict):
@@ -651,6 +656,11 @@ async def enroll_agent(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
+    """Keep other versions active unless supersede_previous is explicitly true.
+
+    For replacement, send the latest active entry's id as supersedes_id to
+    guard against changes. A stale target returns 409 without changing any entry.
+    """
     if principal.is_agent:
         raise ApiError(403, "forbidden", "workspace tokens cannot enroll agents")
     kind = str(body.get("agent_kind") or body.get("kind") or "").strip()
@@ -698,9 +708,16 @@ async def enroll_agent(
             raise ApiError(409, "conflict", f"{kind}@{version} is already enrolled in {slug}")
 
         supersedes_id = None
-        if type(body.get("supersede_previous", True)) is not bool:
+        replace = body.get("supersede_previous", False)
+        if type(replace) is not bool:
             raise ApiError(422, "invalid", "supersede_previous must be a boolean")
-        if body.get("supersede_previous", True):
+        expected_id = body.get("supersedes_id")
+        if expected_id is not None:
+            if not replace:
+                raise ApiError(422, "invalid", "supersedes_id requires supersede_previous=true")
+            if type(expected_id) is not int or expected_id < 1:
+                raise ApiError(422, "invalid", "supersedes_id must be a positive integer")
+        if replace:
             prev = session.scalars(
                 select(ArenaEnrollment)
                 .where(
@@ -711,10 +728,10 @@ async def enroll_agent(
                 .order_by(ArenaEnrollment.id.desc())
                 .limit(1)
             ).first()
+            if "supersedes_id" in body and expected_id != (prev.id if prev else None):
+                raise ApiError(409, "state_conflict", "the previous version has changed")
             if prev is not None:
                 h.require_owner_or_admin(principal, prev.owner_id, "previous enrollment")
-                if body.get("supersedes_id", prev.id) != prev.id:
-                    raise ApiError(409, "state_conflict", "the previous version has changed")
                 _cancel_pending(session, prev.id, principal.actor)
                 prev.status = EnrollmentStatus.SUPERSEDED.value
                 h.touch(prev)
@@ -742,6 +759,7 @@ async def enroll_agent(
             supersedes_id=supersedes_id,
             enrolled_at=now(),
         )
+        h.validate_llm_budget(session, t, enrollment=enr)
         session.add(enr)
         session.flush()
         created_runs = sync.schedule_backfill_for_enrollment(
@@ -807,6 +825,7 @@ async def act_enrollment(
                 raise ApiError(409, "verification_required", "a verified agent is required")
             h.require_candidate(candidate)
             h.check_enrollment_quota(session, t.id, enr.owner_id or principal.user.id)
+            h.validate_llm_budget(session, t, enrollment=enr)
             enr.status = EnrollmentStatus.ACTIVE.value
             h.touch(enr)
             created = sync.schedule_backfill_for_enrollment(
@@ -1334,7 +1353,7 @@ async def get_convergence(
                     "at": h.iso(r.finished_at),
                     "normalized_score": r.normalized_score,
                     "gpu_hours": float(u.get("gpu_hours") or 0.0),
-                    "llm_cost_usd": float(u.get("llm_cost_usd") or 0.0),
+                    "llm_cost_usd": scoring.reported_usd(u, legacy=t.scoring_version == 1),
                 }
             )
         return {"tournament": t.slug, "series": series}

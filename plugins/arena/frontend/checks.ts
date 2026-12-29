@@ -3,9 +3,7 @@ import { apiErrorText, useI18n } from '@/plugins/api'
 import { arenaApi } from './api'
 import type { RegisteredAgent, SmokeCheckHistory, SmokeCheckItem } from './types'
 
-export function agentKey(a: RegisteredAgent): string {
-  return `${a.kind}@${a.version}`
-}
+export { agentKey } from '@/plugins/api'
 
 export function images(a: RegisteredAgent) {
   return a.pod?.containers?.map(c => c.image) ?? []

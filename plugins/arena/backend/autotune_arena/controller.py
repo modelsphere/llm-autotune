@@ -14,6 +14,7 @@ from app.plugin_api import (
     LLMBenchClient,
     User,
     Workspace,
+    WorkspaceRefused,
     WorkspaceStatus,
     arena_hosting_ready,
     arena_settings,
@@ -28,8 +29,10 @@ from app.plugin_api import (
     record_config,
     record_event,
     registered_params,
+    settle_managed_usage,
     target_document_from_input,
     workspace_final_measurement,
+    workspace_outcome,
     workspace_results,
     workspace_summary,
 )
@@ -384,8 +387,8 @@ def _evaluate_smoke_check(session: Session, check: ArenaAgentCheck, ws: Workspac
         },
         {
             "name": "clean_stop",
-            "ok": ws.outcome in ("completed", "stopped", "deadline", "budget"),
-            "detail": f"workspace outcome={ws.outcome or ws.status}",
+            "ok": workspace_outcome(ws) in ("completed", "stopped", "deadline", "budget"),
+            "detail": f"workspace outcome={workspace_outcome(ws) or ws.status}",
         },
     ]
     passed = all(s["ok"] for s in steps)
@@ -656,7 +659,7 @@ def _harvest_finished_run(
             usage.get("llm_cached_input_tokens") or ws.llm_cached_input_tokens or 0
         ),
         "llm_output_tokens": int(usage.get("llm_output_tokens") or ws.llm_output_tokens or 0),
-        "llm_cost_usd": float(usage.get("llm_cost_usd") or ws.llm_cost_usd or 0.0),
+        "llm_cost_usd": usage.get("llm_cost_usd", float(ws.llm_cost_usd or 0.0)),
         "measured_configs": int(summ.get("measured_configs") or 0),
     }
 
@@ -716,7 +719,8 @@ def _harvest_finished_run(
         )
         run.status = ArenaRunStatus.FAILED.value
         run.error = (
-            f"workspace ended without a passing final check (outcome={ws.outcome or ws.status})"
+            "workspace ended without a passing final check "
+            f"(outcome={workspace_outcome(ws) or ws.status})"
         )
         run.hub_handoff_status = "skipped"
 
@@ -762,6 +766,10 @@ def _reconcile_runs(session: Session) -> None:
             run.finished_at = now()
             continue
         if ws.status == WorkspaceStatus.STOPPED.value:
+            # The GPU allocation is already released. Wait only for the last
+            # inference bill, at most until the managed proxy lease expires.
+            if not settle_managed_usage(session, ws):
+                continue
             tournament = session.get(ArenaTournament, run.tournament_id)
             slot = session.get(ArenaTrackSlot, run.track_slot_id)
             if tournament and slot:
@@ -815,6 +823,10 @@ def _reconcile_runs(session: Session) -> None:
             with session.begin_nested():
                 launch_arena_workspace(session, tournament, slot, enrollment, run)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, WorkspaceRefused) and exc.code == "llm_unavailable":
+                # A changed site endpoint must not count as an agent failure.
+                run.error = f"Waiting for LLM configuration: {exc}"
+                continue
             run.status = ArenaRunStatus.FAILED.value
             run.error = f"failed to launch workspace: {exc}"[:500]
             run.finished_at = now()

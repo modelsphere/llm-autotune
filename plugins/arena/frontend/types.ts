@@ -1,5 +1,7 @@
 /** TypeScript models for the TuningAgent Arena frontend plugin. */
 
+import type { AgentKind } from '@/plugins/api'
+
 export type TournamentStatus = 'draft' | 'open' | 'paused' | 'closed' | 'archived'
 export type TrackSlotStatus = 'initializing' | 'active' | 'paused' | 'retired' | 'removed'
 export type EnrollmentStatus = 'active' | 'superseded' | 'archived' | 'withdrawn'
@@ -160,7 +162,7 @@ export interface ArenaRunUsage {
   llm_input_tokens?: number
   llm_cached_input_tokens?: number
   llm_output_tokens?: number
-  llm_cost_usd?: number
+  llm_cost_usd?: number | null
   measured_configs?: number
 }
 
@@ -215,7 +217,7 @@ export interface LeaderboardTrackCell {
   normalized_score?: number | null
   track_rank?: number | null
   gpu_hours?: number
-  llm_cost_usd?: number
+  llm_cost_usd?: number | null
   hub_handoff_status?: string
   hub_entry_id?: number | null
   error?: string
@@ -236,11 +238,12 @@ export interface LeaderboardRow {
   feasible_tracks: number
   total_tracks: number
   provisional: boolean
+  llm_cost_tie_skipped?: boolean
   usage: {
     gpu_hours: number
     wall_clock_hours: number
     llm_tokens: number
-    llm_cost_usd: number
+    llm_cost_usd: number | null
   }
   efficiency: {
     gain_pct: number | null
@@ -282,7 +285,7 @@ export interface ConvergencePoint {
   at: string | null
   normalized_score: number | null
   gpu_hours: number
-  llm_cost_usd: number
+  llm_cost_usd: number | null
 }
 
 export interface ConvergenceResponse {
@@ -333,21 +336,13 @@ export interface RegistrationQuota {
   versions_by_kind: Record<string, number>
 }
 
-export interface RegisteredAgent {
-  pod?: { containers?: { image: string }[] }
-  params_schema?: { properties?: Record<string, {
-    type?: string; default?: string | number | boolean; minimum?: number; maximum?: number
-  }> }
-  kind: string
-  version: string
+export interface RegisteredAgent extends AgentKind {
   contract: string
   hosting: 'hosted' | 'external'
   image: string | null
   owner: string
   owner_id: number | null
-  status: string
   capabilities: string[]
-  description?: string
   created_at?: string | null
 }
 

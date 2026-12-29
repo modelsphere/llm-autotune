@@ -468,3 +468,54 @@ def test_config_comparisons_respect_scoring_revision_and_missing_evidence():
     assert cell()["matches_start_config"] is None
     run.final_config_id = None
     assert cell()["matches_reference_config"] is None
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2], [2, 0, 1], [1, 2, 0]])
+def test_unknown_usd_skips_the_whole_tie_group_and_preserves_gpu_order(order):
+    t, slots, enrs, runs = _fixture()
+    runs[4].raw_objective = 150.0
+    runs[4].usage = {"llm_cost_usd": None, "gpu_hours": 10.0, "llm_input_tokens": 100}
+    t.scoring["tie_breakers"] = ["llm_cost_usd", "gpu_hours"]
+    rows = rank_tournament(t, slots[:1], [enrs[i] for i in order], runs)["rows"]
+    ranks = {row["agent_kind"]: row["rank"] for row in rows}
+    assert ranks == {"alpha": 2, "beta": 1, "gamma": 2}
+    assert all(row["llm_cost_tie_skipped"] for row in rows)
+    unknown = next(row for row in rows if row["agent_kind"] == "gamma")
+    assert unknown["usage"]["llm_cost_usd"] is None
+    assert unknown["usage"]["llm_tokens"] == 100
+    assert unknown["efficiency"]["gain_per_usd"] is None
+    assert unknown["tracks"]["track-a"]["llm_cost_usd"] is None
+
+
+def test_unknown_cost_does_not_disable_usd_for_another_gpu_group_or_prior_boards():
+    t, slots, enrs, runs = _fixture()
+    runs[4].raw_objective = 150.0
+    runs[0].usage["gpu_hours"] = 4.0
+    runs[4].usage = {"gpu_hours": 5.0, "llm_cost_usd": None}
+    t.scoring["tie_breakers"] = ["gpu_hours", "llm_cost_usd"]
+    rows = rank_tournament(t, slots[:1], enrs, runs)["rows"]
+    assert [r["agent_kind"] for r in rows] == ["beta", "alpha", "gamma"]
+    assert [r["rank"] for r in rows] == [1, 2, 3]
+    assert not any(r.get("llm_cost_tie_skipped") for r in rows)
+    runs[4].usage["gpu_hours"] = 4.0
+    t.scoring_version = 1
+    assert rank_tournament(t, slots[:1], enrs, runs)["rows"][0]["agent_kind"] == "gamma"
+    t.scoring_version = 2
+    # Historical missing keys and explicit zero-dollar rates keep their old rank.
+    for usage in [{"gpu_hours": 4.0}, {"gpu_hours": 4.0, "llm_cost_usd": 0.0}]:
+        runs[4].usage = usage
+        first = rank_tournament(t, slots[:1], enrs, runs)["rows"][0]
+        assert first["agent_kind"] == "gamma"
+        assert first["usage"]["llm_cost_usd"] == 0.0
+
+
+def test_unknown_cost_prevents_partial_cost_totals_but_not_partial_token_counts():
+    t, slots, enrs, runs = _fixture()
+    runs[0].usage.update(llm_cost_usd=None, llm_cached_input_tokens=101)
+    runs[1].usage.update(llm_input_tokens=19, llm_output_tokens=3)
+    row = rank_tournament(t, slots, enrs, runs)["rows"][0]
+    assert row["usage"]["llm_cost_usd"] is None
+    assert row["usage"]["llm_tokens"] == 123
+    assert row["usage"]["gpu_hours"] == 20.0
+    assert row["efficiency"]["gain_per_usd"] is None
+    assert row["tracks"]["track-b"]["llm_cost_usd"] == 3.0

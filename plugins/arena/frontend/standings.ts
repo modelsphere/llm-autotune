@@ -45,7 +45,7 @@ export function tieCosts(rows: LeaderboardRow[], scoring: TournamentScoring) {
     if (row.rank == null || row.score == null || !tied.has(row.score)) continue
     const values = scoring.tie_breakers.flatMap(key => {
       if (key === 'gpu_hours' && row.usage.gpu_hours != null) return [row.usage.gpu_hours + ' GPU·h']
-      if (key === 'llm_cost_usd' && row.usage.llm_cost_usd != null) {
+      if (key === 'llm_cost_usd' && !row.llm_cost_tie_skipped && row.usage.llm_cost_usd != null) {
         return ['$' + row.usage.llm_cost_usd.toFixed(6)]
       }
       return []
