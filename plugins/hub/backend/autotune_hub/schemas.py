@@ -539,6 +539,7 @@ class BaselineTrackOut(BaseModel):
     benchmark_captured: bool = False
     measurement_only: bool = False
     metric_choices: list[dict[str, Any]] = Field(default_factory=list)
+    grid_report_levels: dict[str, str] = Field(default_factory=dict)
     metric_displays: dict[str, dict[str, Any]] = Field(default_factory=dict)
     quality_sources: dict[str,Any] = Field(default_factory=dict)
     metric_keys: list[str] = Field(default_factory=list)

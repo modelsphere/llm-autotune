@@ -140,6 +140,7 @@ from autotune_hub.templates import (
     apply_params,
     classify_params,
     fill,
+    grid_report_levels,
     load_template,
     params_diff,
     summarize,
@@ -314,6 +315,7 @@ def preview_track_metrics(body: TrackMetricPreview, custom: dict[str, str]) -> d
     return {
         "measurement_only": True,
         "metric_choices": choices,
+        "grid_report_levels": grid_report_levels(doc),
         "metric_displays": metric_displays(choices, [ranking]),
         "ranking_metric": ranking,
     }

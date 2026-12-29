@@ -2945,3 +2945,40 @@ async def test_track_metrics_uses_only_the_bound_catalog(stack, managed_bfcl, mo
     assert len(response.json()["metric_choices"]) == 2
     binding.document["modules"][0]["module_name"] = "other"
     assert (await http.post(url, json=body)).status_code == 422
+
+
+async def test_grid_selection_uses_bound_document_in_preview_and_track_reads(stack, monkeypatch):
+    from llm_metric_schema import MetricCatalog, registry
+
+    http, _, _ = stack
+    module = "perf_guidellm_sweep"
+    catalog = MetricCatalog(
+        definitions=[registry()["output_token_rate"]],
+        instances=[{
+            "instance": module, "module_name": module, "benchmark_module_id": 1,
+            "axes": {"concurrency": "integer"}, "capabilities": [{"id": "output_token_rate"}],
+        }],
+    )
+    binding = Binding(
+        benchmark_id=1, slug="grid", config_hash="h", locked=True, status="active", managed=False,
+        document={"measurement_only": True, "modules": [
+            {"module_name": module, "params": {"search_mode": "grid", "concurrencies": "4,8"}},
+        ]},
+        metric_catalog={
+            "metric_catalog": catalog.model_dump(mode="json"),
+            "metric_catalog_digest": catalog.digest(),
+            "benchmark_id": 1, "benchmark_digest": "seal",
+        },
+        digest="seal",
+    )
+    monkeypatch.setattr(FakeBinder, "bind_existing", lambda *a, **kw: copy.deepcopy(binding))
+    body = {"bind_benchmark_slug": "grid"}
+    preview = await http.post("/api/v1/hub/track-metrics", json=body)
+    assert preview.json()["grid_report_levels"] == {module: "default"}
+    track = await _open_track(http, **body, ranking_metric=f"{module}.output_tps")
+    assert track["grid_report_levels"] == {module: "default"}
+    # Later upstream changes must not describe the saved revision.
+    binding.document["modules"][0]["params"]["report_level"] = "peak"
+    for path in ("/api/baseline-hub/tracks/qwen-a100", "/api/v1/hub/tracks/qwen-a100"):
+        saved = (await http.get(path)).json()
+        assert saved["grid_report_levels"] == {module: "default"}

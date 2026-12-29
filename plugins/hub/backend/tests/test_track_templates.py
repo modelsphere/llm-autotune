@@ -17,6 +17,7 @@ from autotune_hub.templates import (
     apply_floors,
     apply_params,
     fill,
+    grid_report_levels,
     list_templates,
     load_template,
     seed_names,
@@ -336,3 +337,28 @@ def test_timed_replay_ranks_before_bfcl_when_equivalent_tpm_is_reported():
     assert summarize_doc("compare", doc)["ranking_metric"] == "replay.equivalent_tpm"
     replay["metric_configs"] = []
     assert summarize_doc("compare", doc)["ranking_metric"] == "bfcl_v4.total_tpm_card_norm"
+
+
+def test_grid_reporting_metadata_identifies_each_explicit_sweep_and_never_guesses():
+    def sweep(**params):
+        return {"module_name": "perf_guidellm_sweep", "params": params}
+
+    doc = {"measurement_only": True, "modules": [
+        sweep(search_mode="auto", report_level="slo_best"),
+        sweep(search_mode="grid", report_level="peak"),
+        sweep(search_mode="grid"),
+        sweep(search_mode="grid", report_level="fixed", fixed_level=8),
+        sweep(search_mode="grid", report_level="slo_best"),
+        sweep(search_mode="grid", report_level=None),
+        sweep(search_mode="grid", report_level="unknown"),
+        sweep(concurrencies="4,8"),
+        {"module_name": "bfcl_v4", "params": {"search_mode": "grid"}},
+    ]}
+    assert grid_report_levels(doc) == {
+        "perf_guidellm_sweep#2": "peak",
+        "perf_guidellm_sweep#3": "default",
+        "perf_guidellm_sweep#4": "fixed",
+        "perf_guidellm_sweep#5": "slo_best",
+    }
+    doc["measurement_only"] = False
+    assert grid_report_levels(doc) == {}
