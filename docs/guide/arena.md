@@ -7,8 +7,9 @@
 1. Open **Arena → Agent Registry**. Register a hosted agent version. Pin each
    container image by digest, including helper containers.
 2. Run the smoke check using a tournament with an available pool. This CPU
-   check exercises the agent workflow. It consumes no GPU allocation and
-   contributes no leaderboard score.
+   check exercises the agent workflow using the template defaults. Give
+   each required parameter a valid default before registering the version.
+   The check consumes no GPU allocation and contributes no leaderboard score.
 3. Open the tournament while registration is **Open**. In **Enrolled Agents**
    choose **Enroll agent**, select the verified version and review the
    parameters. Check whether the new entry replaces an earlier version.
@@ -23,6 +24,22 @@ allows it.
 
 If a new version is missing, choose **Refresh** in **Enrolled Agents**. This
 updates the version list and checks whether registration is still open.
+
+## Enter with an existing instance
+
+In **Enroll agent** select **Import YAML / JSON**. Importing registers the
+version or reuses an identical one. An identical version can be reused even
+when the registration quota is full. Check the container names and image
+digests. If the CPU check is pending, wait for it to pass.
+
+The form starts with the instance values. You can edit individual fields or
+use **JSON**. Switching versions or choosing **Reset to template defaults**
+discards the draft values. Import the file again to restore them. The shared
+template keeps its own defaults.
+
+An imported draft leaves an earlier entry active unless you select **Replace**.
+Choose **Enroll agent** to submit the draft. You can expand **Enrollment
+parameters** in your entry to check the saved values.
 
 ## Export an entry
 

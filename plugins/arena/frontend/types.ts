@@ -1,5 +1,7 @@
 /** TypeScript models for the TuningAgent Arena frontend plugin. */
 
+import type { AgentKind } from '@/plugins/api'
+
 export type TournamentStatus = 'draft' | 'open' | 'paused' | 'closed' | 'archived'
 export type TrackSlotStatus = 'initializing' | 'active' | 'paused' | 'retired' | 'removed'
 export type EnrollmentStatus = 'active' | 'superseded' | 'archived' | 'withdrawn'
@@ -333,21 +335,13 @@ export interface RegistrationQuota {
   versions_by_kind: Record<string, number>
 }
 
-export interface RegisteredAgent {
-  pod?: { containers?: { image: string }[] }
-  params_schema?: { properties?: Record<string, {
-    type?: string; default?: string | number | boolean; minimum?: number; maximum?: number
-  }> }
-  kind: string
-  version: string
+export interface RegisteredAgent extends AgentKind {
   contract: string
   hosting: 'hosted' | 'external'
   image: string | null
   owner: string
   owner_id: number | null
-  status: string
   capabilities: string[]
-  description?: string
   created_at?: string | null
 }
 

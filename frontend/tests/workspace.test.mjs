@@ -24,6 +24,23 @@ test('active versions stay distinct and each version gets only its own defaults'
   assert.equal(invalidParam(v1, { mode: 'once', rounds: 0, flag: false }), undefined)
 })
 
+test('closed agent parameters reject undeclared or invalid JSON values before enrollment', () => {
+  const agent = { params_schema: { properties: {
+    flag: { type: 'boolean', default: true }, mode: { enum: [false, 0, 'fast'] },
+    label: { maxLength: 1 }, free: {}, constructor: { type: 'string' },
+  } } }
+  assert.equal(invalidParam(agent, { flag: false, mode: 0, label: '🚀' }), undefined)
+  assert.equal(invalidParam(agent, { mode: '0' }), 'mode')
+  assert.equal(invalidParam(agent, { flag: null }), 'flag')
+  assert.equal(invalidParam(agent, { extra: true }), 'extra')
+  assert.equal(invalidParam(agent, { toString: 'forged' }), 'toString')
+  assert.equal(invalidParam(agent, JSON.parse('{"__proto__":true}')), '__proto__')
+  assert.equal(invalidParam(agent, { label: 'two' }), 'label')
+  for (const free of [{}, [], null, 'a\0b', '$(API)', 'x'.repeat(1025), Infinity]) {
+    assert.equal(invalidParam(agent, { free }), 'free')
+  }
+})
+
 test('site default pins a specific version and instance values without mutating other choices', () => {
   const hosted = { kind: 'winner', version: '1.0', status: 'active', hosting: 'hosted',
     params_schema: { properties: {

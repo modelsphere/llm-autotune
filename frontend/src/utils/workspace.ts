@@ -91,16 +91,21 @@ export function paramDefaults(agent?: AgentKind): Record<string, Scalar> {
 }
 
 export function invalidParam(agent: AgentKind, params: Record<string, Scalar>): string | undefined {
-  return Object.entries(agent.params_schema?.properties ?? {}).find(([key, spec]) => {
-    const value = params[key] ?? spec.default
-    if (value === undefined) return agent.params_schema?.required?.includes(key)
+  const properties = agent.params_schema?.properties ?? {}
+  const undeclared = Object.keys(params).find(key => !Object.prototype.hasOwnProperty.call(properties, key))
+  if (undeclared !== undefined) return undeclared
+  return Object.entries(properties).find(([key, spec]) => {
+    const value = Object.prototype.hasOwnProperty.call(params, key) ? params[key] : spec.default
+    if (value === undefined) return agent.params_schema?.required?.includes(key) && spec.default === undefined
+    if (!['boolean', 'number', 'string'].includes(typeof value)) return true
     if (spec.enum && !spec.enum.includes(value)) return true
     if (spec.type === 'integer' && !Number.isSafeInteger(value)) return true
     if (spec.type && spec.type !== 'integer' && typeof value !== spec.type) return true
     if (typeof value === 'number') {
       return !Number.isFinite(value) || value < (spec.minimum ?? -Infinity) || value > (spec.maximum ?? Infinity)
     }
-    return typeof value === 'string' && [...value].length > (spec.maxLength ?? Infinity)
+    return typeof value === 'string' && (value.includes('\0') || value.includes('$(') ||
+      [...value].length > Math.min(spec.maxLength ?? Infinity, 1024))
   })?.[0]
 }
 
