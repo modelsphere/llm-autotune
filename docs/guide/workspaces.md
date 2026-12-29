@@ -9,11 +9,12 @@ A job can have several **runs** if the system retries an interrupted attempt.
 ## Choose a hosted TuningAgent
 
 If the desired version is already active, [start a workspace](#start-a-workspace)
-and verify the agent name, version and owner. To register a new interactive
-version, use a regular account with permission to import agents.
+and verify the agent name, version, owner and parameter values. A site default
+preselects a specific release with its saved parameters for new workspaces.
+You can change the selection before creating the workspace.
 
 1. Check the installation with your administrator. The agent pod needs a
-   Kubernetes cluster, persistent storage and a reachable AutoTune URL
+   Kubernetes cluster, storage for any declared mounts and an AutoTune URL
    ending in `/api/v1` in the hosting configuration. Check **Agent Hosting →
    Default LLM endpoint** for a streaming, tool-capable model that reports
    usage. The GPU pool selected below runs your measurements separately.
@@ -22,15 +23,45 @@ version, use a regular account with permission to import agents.
    approved runtime and sandbox digests from the same build. Leave the
    credential bindings intact. The [offline validator](../../agents/validate_agent.py)
    checks the file without pulling either image.
-3. From **New workspace → Manage agents**, choose **Import YAML / JSON**.
-   If the registry UI is unavailable, the [manifest guide](../../agents/README.zh.md)
-   describes importing the raw document through `POST /api/v1/agents/import`.
-   Ordinary tuning can start without enrolling in a tournament.
-4. Return to the workspace form and choose **Refresh**. Select the exact
-   hosted version. The form starts from the registered parameter defaults.
-   To reproduce an instance, enter its imported values and check the request
-   preview. The two-container example sets `llm_max_tokens` to 8,192 for
-   that instance. The registered default is 4,096 per response.
+3. On an Arena site, use **Manage agents** to import the YAML or JSON if
+   you have permission. On a standalone site, administrators can import it
+   under **Settings → Agent Hosting**. Importing registers the version.
+4. Refresh the workspace form and check the request preview. The two-container
+   example sets `llm_max_tokens` to 8,192 for the instance. Its template
+   default is 4,096. Selecting a template alone uses its declared defaults.
+
+### Use an Arena entry as the site default
+
+As the entrant or an administrator, export the **instance** from the tournament
+enrollment list to include the parameters used in the competition. The Agents
+page exports the template. Both downloads support YAML and JSON.
+
+1. Verify each image and make it available to the destination cluster. Preserve
+   the registry manifest digest for every container. If the registry changes,
+   update the repository paths in a copy and keep the original for audit.
+2. In the destination site's **Settings → Agent Hosting**, import the instance.
+   Check all image references and parameters. Test the exact version in an
+   isolated ordinary workspace first. Some entry points only support Arena.
+   Supply local hosting credentials and LLM settings separately.
+3. Record the previous selection. Choose **Set as workspace default**. Sign in
+   as a regular user and verify the version and parameters in a new workspace.
+   The API also uses this selection when `POST /api/v1/workspaces` omits `agent`.
+   Existing workspaces keep their original settings.
+4. Reapply the previous selection to roll back. **Restore automatic selection**
+   picks the latest eligible active `tuning-agent`. New imports and self-service
+   registrations are excluded from automatic selection. If no eligible version
+   exists, select one explicitly.
+
+In this example the administrator reviews two images and the entry values
+before applying the default. The workspace starts with the same values,
+including zero and false.
+
+![Reviewing the imported version and both images](images/agent-import.png)
+
+![The new workspace preselects the same entry](images/agent-default.png)
+
+See the [manifest and API guide](../../agents/README.zh.md) for validation,
+offline image transfer, overrides and archiving.
 
 ## Start a workspace
 

@@ -6,6 +6,7 @@ import { apiErrorText, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi } from '../api'
 import RegisterAgentDialog from '../components/RegisterAgentDialog.vue'
+import AgentExportButton from '../components/AgentExportButton.vue'
 import CancelCheckButton from '../components/CancelCheckButton.vue'
 import { agentKey, checking, images, pinned, useChecks } from '../checks'
 import type { ArenaTournament, RegisteredAgent, RegistrationQuota, CheckStatus } from '../types'
@@ -47,14 +48,6 @@ async function importFile() {
     ElMessage.error(apiErrorText(error, t('arena.agents.importFailed')))
   } finally {
     importing.value = false
-  }
-}
-
-async function download(row: RegisteredAgent) {
-  try {
-    await arenaApi.exportAgent(row.kind, row.version)
-  } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.agents.exportFailed')))
   }
 }
 
@@ -219,9 +212,7 @@ function openChecks(a: RegisteredAgent) {
 
       <el-table-column width="340" align="right">
         <template #default="{ row }">
-          <el-button size="small" @click="download(row)">
-            {{ t('arena.agents.exportTemplate') }}
-          </el-button>
+          <AgentExportButton :kind="row.kind" :version="row.version" />
           <el-button size="small" @click="openChecks(row)">
             {{ t('arena.agents.checks') }}
           </el-button>

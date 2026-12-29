@@ -304,6 +304,7 @@ export default {
       fileLimit: '清单不能超过 64 KiB',
       imported: '已导入 {agent}',
       importFailed: '清单导入失败',
+      compactExport: 'YAML 超过 64 KiB，已下载可导入的紧凑 JSON 文件。',
       exportFailed: '清单导出失败',
       exportTemplate: '导出模板',
       exportInstance: '导出实例',

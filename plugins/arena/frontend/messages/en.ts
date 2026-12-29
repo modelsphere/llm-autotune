@@ -304,6 +304,7 @@ export default {
       fileLimit: 'Manifest must be at most 64 KiB',
       imported: 'Imported {agent}',
       importFailed: 'Import failed',
+      compactExport: 'The YAML exceeded the 64 KiB limit. Downloaded compact JSON for import.',
       exportFailed: 'Export failed',
       exportTemplate: 'Export template',
       exportInstance: 'Export instance',

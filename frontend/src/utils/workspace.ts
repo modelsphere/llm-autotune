@@ -14,9 +14,23 @@ export interface AgentKind {
   version: string
   hosting: string
   status: string
+  exclude_from_auto?: boolean
   owner?: string
   description?: string
   params_schema?: { properties?: Record<string, AgentParam>; required?: string[] }
+  pod?: { containers?: { name: string; image: string }[] }
+  capabilities?: string[]
+}
+
+export interface AgentPreset {
+  kind: string
+  version: string
+  params?: Record<string, Scalar>
+}
+
+export interface AgentList {
+  items: AgentKind[]
+  default_agent?: AgentPreset | null
 }
 
 // Keep IDs as strings. Parsing them to JS numbers can silently change a reference.
@@ -57,6 +71,18 @@ export function agentKey(agent: Pick<AgentKind, 'kind' | 'version'>) {
 export function activeAgents(items: AgentKind[]) {
   // API lists versions by ascending registration ID within each kind.
   return items.filter(a => a.status === 'active').reverse()
+}
+
+// A pinned but unavailable version must never drift to a different agent.
+export function workspaceAgent(active: AgentKind[], preset?: AgentPreset | null) {
+  return preset
+    ? active.find(agent => agentKey(agent) === agentKey(preset))
+    : active.find(agent => agent.kind === 'tuning-agent' && !agent.exclude_from_auto)
+}
+
+export function agentParams(agent?: AgentKind, preset?: AgentPreset | null) {
+  const values = agent && preset && agentKey(agent) === agentKey(preset) ? preset.params : undefined
+  return { ...paramDefaults(agent), ...values }
 }
 
 export function paramDefaults(agent?: AgentKind): Record<string, Scalar> {

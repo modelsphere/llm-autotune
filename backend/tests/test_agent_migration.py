@@ -35,6 +35,8 @@ def test_hosted_agent_upgrade_preserves_existing_rows(monkeypatch, tmp_path):
     for table, col in tables.items():
         assert col in {c["name"] for c in inspect(engine).get_columns(table)}
     with engine.connect() as conn:
-        row = conn.execute(text("SELECT kind, version, manifest_extensions FROM agent_kinds")).one()
-        assert tuple(row) == ("existing", "1", "{}")
+        row = conn.execute(text(
+            "SELECT kind, version, manifest_extensions, exclude_from_auto FROM agent_kinds"
+        )).one()
+        assert tuple(row) == ("existing", "1", "{}", False)
     engine.dispose()

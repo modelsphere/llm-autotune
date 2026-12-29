@@ -5,7 +5,10 @@ writing either into the pod's spec."""
 
 from __future__ import annotations
 
-from app.db.models import Cluster, LlmEndpoint, Workspace
+import pytest
+from sqlalchemy.orm import Session
+
+from app.db.models import AgentKindRow, Cluster, LlmEndpoint, Workspace
 from app.workspaces import hosting
 from tests.test_workspaces import _ticks, stack  # noqa: F401
 
@@ -18,6 +21,33 @@ POD = {"containers": [
     {"name": "sandbox", "image": "reg/sandbox:1", "env": {"TA_TOKEN": "{token}"},
      "mounts": {"/ws": "ws"}, "workdir": "/ws"},
 ]}
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("count", [1, 2])
+def test_agents_without_mounts_need_no_storage_or_image_utilities(managed, count):
+    ws = Workspace(id=4, agent={"hosting": "hosted"}, isolated=managed, hands_off=managed)
+    containers = [
+        {"name": "agent", "image": "reg/distroless:1", "env": {"TOKEN": "{token}"}},
+        {"name": "sidecar", "image": "reg/metrics:1", "mounts": {}},
+    ]
+    kind = AgentKindRow(pod=hosting.check_pod({"containers": containers[:count]}))
+    conf = {"api_url": "https://agent.example/api/v1", "gateway_ip": "192.0.2.10",
+            "storage_class": "ceph-block", "volume_gi": 20}
+    with Session() as session:
+        secret, sts = hosting.manifests(session, ws, kind, conf, "test-token")
+    pod = sts["spec"]["template"]["spec"]
+    assert "volumeClaimTemplates" not in sts["spec"]
+    assert "persistentVolumeClaimRetentionPolicy" not in sts["spec"]
+    assert not pod.get("initContainers") and not pod.get("volumes")
+    assert len(pod["containers"]) == count
+    assert all(not c.get("volumeMounts") for c in pod["containers"])
+    assert not pod["automountServiceAccountToken"]
+    assert secret["stringData"]["token"] == "test-token" and "test-token" not in str(sts)
+    if managed:
+        assert pod["dnsPolicy"] == "None"
+        assert pod["dnsConfig"]["nameservers"] == ["127.0.0.1"]
+        assert pod["hostAliases"] == [{"ip": "192.0.2.10", "hostnames": ["agent.example"]}]
 
 
 class FakeKube:

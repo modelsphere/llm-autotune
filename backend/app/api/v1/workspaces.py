@@ -36,6 +36,7 @@ from app.control.engines import references
 from app.control.launch import MachineInfo, get_driver
 from app.control.launch.base import DeploymentHandle
 from app.control.orchestrator import jobs as job_book
+from app.core import platform_settings as ps
 from app.core.auth import Principal, contestant_access, get_principal
 from app.db.base import get_async_session
 from app.db.models import (
@@ -46,6 +47,7 @@ from app.db.models import (
     Job,
     JobMode,
     Node,
+    PlatformSetting,
     Run,
     Target,
     User,
@@ -82,6 +84,7 @@ def _kind_out(row: AgentKindRow) -> dict[str, Any]:
     return {"kind": row.kind, "version": row.version, "image": row.image,
             "contract": row.contract, "hosting": row.hosting,
             "capabilities": list(row.capabilities or []),
+            "exclude_from_auto": row.exclude_from_auto,
             "params_schema": dict(row.params_schema or {}), "pod": dict(row.pod or {}),
             "digest_map": dict(row.digest_map or {}),
             "status": row.status or "active",
@@ -130,8 +133,6 @@ async def list_agents(
     db: AsyncSession = Depends(get_async_session),
     principal: Principal = Depends(get_principal),
 ):
-    from app.core import platform_settings as ps
-
     query = select(AgentKindRow).order_by(AgentKindRow.kind, AgentKindRow.id)
     owned = AgentKindRow.owner_id == principal.user.id
     if mine or principal.user.role == UserRole.CONTESTANT.value:
@@ -142,6 +143,11 @@ async def list_agents(
         query = query.where(AgentKindRow.status == status)
     rows = (await db.execute(query)).scalars()
     result: dict[str, Any] = {"items": [_kind_out(r) for r in rows]}
+    if (not mine and not owner and not principal.is_agent
+            and principal.user.role != UserRole.CONTESTANT.value):
+        default = await db.run_sync(_default_agent)
+        if default is not None:
+            result["default_agent"] = default
     if mine and principal.user.role != UserRole.ADMIN.value:
         limits = await db.run_sync(ps.agent_hosting_settings)
         # Match registration even when list filters hide archived or external versions.
@@ -169,8 +175,11 @@ SUPPORTED_CONTRACTS = ("1",)
 async def register_agent(body: dict[str, Any] = Body(...),
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):
-    from app.core import platform_settings as ps
+    return await _register_agent(body, db, principal, imported=False)
 
+
+async def _register_agent(body: dict[str, Any], db: AsyncSession, principal: Principal,
+                          *, imported: bool):
     _person(principal)
     is_admin = principal.user.role == UserRole.ADMIN.value
     limits = await db.run_sync(ps.agent_hosting_settings)
@@ -293,6 +302,7 @@ async def register_agent(body: dict[str, Any] = Body(...),
             raise ApiError(422, "invalid", "invalid manifest metadata") from exc
     row = AgentKindRow(
         manifest_extensions=body.get("extensions", {}),
+        exclude_from_auto=imported or not is_admin,
         kind=kind_name,
         version=version_name,
         image=str(body.get("image") or ""),
@@ -333,7 +343,7 @@ async def import_agent(request: Request, db: AsyncSession = Depends(get_async_se
         raise ApiError(422, "invalid", f"invalid agent manifest at {path}") from exc
     registration = {k: v for k, v in doc.items() if k not in {"schema_version", "params", "values"}}
     registration["params_schema"] = spec
-    item = await register_agent(registration, db, principal)
+    item = await _register_agent(registration, db, principal, imported=True)
     # Instance values belong to the enrollment/Workspace, never to the shared kind.
     agent = {"kind": item["kind"], "version": item["version"]}
     if values is not None:
@@ -356,13 +366,75 @@ async def export_kind(kind: str, version: str, db: AsyncSession = Depends(get_as
         raise ApiError(422, "invalid_agent", str(exc)) from exc
 
 
+def _default_agent(session: Session) -> dict[str, Any] | None:
+    setting = session.get(PlatformSetting, ps.DEFAULT_AGENT)
+    if setting is None or not setting.value:
+        return None
+    return json.loads(setting.value)
+
+
+def _check_default(session: Session, row: AgentKindRow) -> None:
+    if row.hosting != "hosted" or row.status != "active":
+        raise ApiError(422, "invalid", "select an active hosted agent version")
+    try:
+        # The target site's policy can change after import. Check every container.
+        limits = {**ps.agent_hosting_settings(session), "require_digest_pin": True}
+        hosting.check_pod(row.pod, limits=limits)
+        portable.export_agent(row)
+    except ValueError as exc:
+        raise ApiError(422, "invalid", str(exc)) from exc
+
+
+@router.put("/agents/default", tags=["Agent hosting"], summary="Pin the default Workspace agent")
+async def set_default_agent(body: dict[str, Any] = Body(...),
+                            db: AsyncSession = Depends(get_async_session),
+                            principal: Principal = Depends(get_principal)):
+    _admin(principal)
+    if set(body) - {"kind", "version", "params"} or not all(
+        isinstance(body.get(k), str) and body[k] for k in ("kind", "version")
+    ):
+        raise ApiError(422, "invalid", "provide kind, exact version and optional params only")
+    row = await db.scalar(select(AgentKindRow).filter_by(
+        kind=body["kind"], version=body["version"],
+    ).with_for_update())
+    if row is None:
+        raise ApiError(404, "not_found", "agent version is not registered on this site")
+    await db.run_sync(_check_default, row)
+    try:
+        params = portable.registered_params(row, body.get("params", {}))
+    except ValueError as exc:
+        raise ApiError(422, "invalid", str(exc)) from exc
+    choice = {"kind": row.kind, "version": row.version, "params": params}
+    await ps.put(db, ps.DEFAULT_AGENT, json.dumps(choice), principal.user.id)
+    await db.commit()
+    return {"default_agent": choice}
+
+
+@router.delete("/agents/default", tags=["Agent hosting"], summary="Restore default agent selection")
+async def clear_default_agent(db: AsyncSession = Depends(get_async_session),
+                              principal: Principal = Depends(get_principal)):
+    _admin(principal)
+    await ps.put(db, ps.DEFAULT_AGENT, "", principal.user.id)
+    await db.commit()
+    return {"default_agent": None}
+
+
 def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
     if raw is not None and not isinstance(raw, dict):
         raise ApiError(422, "invalid", "agent must be an object",
                        [{"path": "/agent", "message": "expected an object"}])
     raw = raw or {}
+    default = _default_agent(session)
+    if default and not raw.get("kind") and not raw.get("version"):
+        supplied = raw.get("params", {})
+        if not isinstance(supplied, dict):
+            raise ApiError(422, "invalid", "agent params must be an object")
+        raw = {**raw, **default, "params": {**default["params"], **supplied}}
     kind = str(raw.get("kind") or "tuning-agent")
     query = select(AgentKindRow).where(AgentKindRow.kind == kind, AgentKindRow.status == "active")
+    if kind == "tuning-agent" and not raw.get("version"):
+        # Importing a newer namesake must not change a site's implicit default.
+        query = query.where(AgentKindRow.exclude_from_auto.is_(False))
     if raw.get("version"):
         query = query.where(AgentKindRow.version == str(raw["version"]))
     row = session.scalars(query.order_by(AgentKindRow.id.desc())).first()
@@ -371,6 +443,11 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
                        + (f" {raw['version']}" if raw.get("version") else ""),
                        [{"path": "/agent/version" if raw.get("version") else "/agent/kind",
                          "message": "not registered or archived"}])
+    is_default = default is not None and (row.kind, row.version) == (
+        default["kind"], default["version"]
+    )
+    if is_default:
+        _check_default(session, row)
     if row.hosting == "hosted":
         conf = hosting.settings(session)
         cluster = hosting.cluster_id(conf.get("cluster"))
@@ -386,7 +463,7 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
                            "PUT /api/v1/agents/hosting first, or use an external kind",
                            [{"path": "/agent/kind", "message": "hosted"}])
     try:
-        values = portable.registered_params(row, raw.get("params", {}), strict=False)
+        values = portable.registered_params(row, raw.get("params", {}), strict=is_default)
     except (ValueError, TypeError) as exc:
         raise ApiError(422, "invalid", "invalid agent parameters",
                        [{"path": "/agent/params", "message": str(exc)}]) from exc
@@ -398,7 +475,8 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
     }
     if isinstance(raw.get("llm"), dict):
         out["llm"] = dict(raw["llm"])
-    if row.hosting == "hosted" and row.owner_id is not None:
+    # Deleting the registering account clears owner_id, not its recorded owner.
+    if row.hosting == "hosted" and (is_default or row.owner_id is not None or row.owner):
         out["llm"] = {**out.get("llm", {}), "metered": True}
     return out
 
@@ -1557,7 +1635,7 @@ async def patch_agent_kind_version(
         await db.execute(
             select(AgentKindRow).where(
                 AgentKindRow.kind == kind, AgentKindRow.version == version
-            )
+            ).with_for_update()
         )
     ).scalars().first()
     if row is None:
@@ -1565,8 +1643,15 @@ async def patch_agent_kind_version(
     is_admin = principal.user.role == UserRole.ADMIN.value
     if not is_admin and (row.owner_id is None or row.owner_id != principal.user.id):
         raise ApiError(403, "forbidden", "only the agent owner or an admin may edit this version")
+    default = await db.run_sync(_default_agent)
+    is_default = default and (kind, version) == (default["kind"], default["version"])
     if "description" in body and body["description"] is not None:
         row.description = str(body["description"])
+        if is_default:
+            try:
+                portable.export_agent(row)
+            except ValueError as exc:
+                raise ApiError(422, "invalid", str(exc)) from exc
     if "status" in body and body["status"] is not None:
         st = str(body["status"]).strip()
         if st not in ("active", "archived"):
@@ -1576,6 +1661,8 @@ async def patch_agent_kind_version(
                 "status must be active or archived",
                 [{"path": "/status", "message": "expected active|archived"}],
             )
+        if st == "archived" and is_default:
+            raise ApiError(409, "conflict", "change or clear the site default before archiving")
         row.status = st
     await db.commit()
     await db.refresh(row)

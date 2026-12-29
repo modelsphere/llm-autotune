@@ -81,6 +81,8 @@ def compact(spec: dict) -> dict:
         if (
             "default" in item
             and "choices" not in item
+            # Browsers serialize 1.0 as 1. Preserve support for fractional values.
+            and item.get("type") != "number"
             and item.get("type") == _type(item["default"])
         ):
             item.pop("type")
