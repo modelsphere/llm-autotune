@@ -56,6 +56,9 @@ async function importFile() {
   const file = picker.value?.files?.[0]
   if (!file || !picker.value) return
   picker.value.value = ''
+  // A failed replacement must leave no previous instance ready to apply.
+  imported.value = undefined
+  select('')
   if (file.size > 65536) {
     error.value = t('settings.agentDefault.fileLimit')
     return
@@ -112,7 +115,7 @@ async function save(clear = false) {
   <el-card shadow="never" v-loading="busy">
     <div class="heading">
       <h3>{{ t('settings.agentDefault.title') }}</h3>
-      <el-button size="small" @click="load">{{ t('common.refresh') }}</el-button>
+      <el-button size="small" :disabled="busy" @click="load">{{ t('common.refresh') }}</el-button>
     </div>
     <p class="status">
       {{ t('settings.agentDefault.current') }}
@@ -122,8 +125,8 @@ async function save(clear = false) {
     <p class="note">{{ t('settings.agentDefault.about') }}</p>
     <div class="actions">
       <input ref="picker" type="file" hidden accept=".yaml,.yml,.json" @change="importFile" />
-      <el-button @click="picker?.click()">{{ t('settings.agentDefault.import') }}</el-button>
-      <el-select filterable :model-value="selection" :aria-label="t('workspaces.agentVersion')"
+      <el-button :disabled="busy" @click="picker?.click()">{{ t('settings.agentDefault.import') }}</el-button>
+      <el-select filterable :disabled="busy" :model-value="selection" :aria-label="t('workspaces.agentVersion')"
         :placeholder="t('settings.agentDefault.pick')" @change="select">
         <el-option v-for="a in agents" :key="agentKey(a)" :value="agentKey(a)"
           :label="[agentKey(a), a.owner].filter(Boolean).join(' · ')" />

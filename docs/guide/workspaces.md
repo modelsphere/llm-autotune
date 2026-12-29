@@ -60,6 +60,14 @@ including zero and false.
 
 ![The new workspace preselects the same entry](images/agent-default.png)
 
+If an import fails, the current default stays in effect. The form clears the
+previous draft so it cannot be applied by mistake. If the same version refers
+to different images, verify the original manifest and the registry mapping.
+Use a distinct version for a different build. Before saving, check the selected
+version, images and parameters.
+
+![A version conflict leaves the default unchanged](images/agent-import-conflict.png)
+
 See the [manifest and API guide](../../agents/README.zh.md) for validation,
 offline image transfer, overrides and archiving.
 
