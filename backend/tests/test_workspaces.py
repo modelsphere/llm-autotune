@@ -32,6 +32,7 @@ from app.db.models import (
     Pool,
     Run,
     User,
+    Workspace,
     WorkspaceResult,
 )
 from app.evaluation.base import EvalOutcome, EvalStatus
@@ -118,6 +119,26 @@ async def stack(monkeypatch, tmp_path):
         yield http, sup, factory, configs
     app.dependency_overrides.clear()
     await engine.dispose()
+
+
+async def test_workspace_label_filters_before_pagination(stack):
+    http, _, factory, _ = stack
+    label = "候选%_1"
+    # Neither the non-matching rows above the first page nor the gap between
+    # matches should terminate the scan. Repeated labels still count once.
+    groups = [[label], [], ["other"], ["second", label, label], [label + "a"], ["候选xx1"], []]
+    with factory() as session:
+        for i, labels in enumerate(groups, start=1):
+            session.add(Workspace(id=i, owner_id=1, labels=labels))
+        session.commit()
+
+    params = {"label": label, "limit": 1}
+    first = (await http.get("/workspaces", params=params)).json()
+    assert [w["id"] for w in first["items"]] == ["4"]
+    assert first["next_cursor"] == "4"
+    second = (await http.get("/workspaces", params={**params, "cursor": "4"})).json()
+    assert [w["id"] for w in second["items"]] == ["1"]
+    assert second["next_cursor"] is None
 
 
 def _ticks(sup, n):

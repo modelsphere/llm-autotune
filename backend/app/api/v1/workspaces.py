@@ -23,7 +23,8 @@ import yaml
 from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 from jsonschema import ValidationError as SchemaError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, type_coerce
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -524,10 +525,18 @@ async def list_workspaces(status: str | None = None, label: str | None = None,
         if track:
             query = query.join(Target, Target.id == Workspace.target_id).where(
                 Target.track == track)
+        if label:
+            # Page over matches only. Generic JSON.contains uses string matching.
+            if session.get_bind().dialect.name == "postgresql":
+                query = query.where(type_coerce(Workspace.labels, JSONB).contains([label]))
+            else:
+                labels = func.json_each(Workspace.labels).table_valued("value")
+                query = query.where(
+                    select(1).select_from(labels).where(labels.c.value == label).exists()
+                )
         if cursor:
             query = query.where(Workspace.id < int(cursor))
-        rows = [w for w in session.scalars(query.limit(limit + 1))
-                if not label or label in (w.labels or [])]
+        rows = session.scalars(query.limit(limit + 1)).all()
         more = len(rows) > limit
         rows = rows[:limit]
         return {"items": [core.out(session, w) for w in rows],
