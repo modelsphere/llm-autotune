@@ -307,6 +307,7 @@ export interface SyncPreview {
   start_config_id?: number | null
   reference?: { measurement_id: number; objective_value: number } | null
   preview_id: string
+  restore_ids?: number[]
   rejudge_ids: number[]
   remeasure_config_ids: number[]
   missing_evidence_ids: number[]
