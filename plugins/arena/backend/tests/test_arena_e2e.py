@@ -2173,6 +2173,70 @@ async def _enroll_metered_agent(stack):
     return eid
 
 
+async def test_replacement_requires_an_explicit_flag_and_current_target(stack):
+    c, alice = stack["client"], stack["alice"]
+    url = "/api/v1/arena/tournaments/bill/enrollments"
+    await _enroll_metered_agent(stack)
+    assert (await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "2"))).is_success
+    with stack["factory"].begin() as s:
+        s.add(ArenaAgentCheck(agent_kind="demo", agent_version="2", status="passed"))
+    first = (await c.get(url, headers=alice)).json()["items"][0]
+    target = first["id"]
+    body = {"agent_kind": "demo", "agent_version": "2", "supersedes_id": target}
+    assert (await c.post(url, headers=alice, json=body)).status_code == 422
+    body["supersede_previous"] = True
+    invalid = await c.post(url, headers=alice, json={**body, "supersedes_id": True})
+    assert invalid.status_code == 422
+    assert (await c.post(f"{url}/{target}/withdraw", headers=alice)).is_success
+    assert (await c.post(url, headers=alice, json=body)).status_code == 409
+    assert len((await c.get(url, headers=alice)).json()["items"]) == 1
+
+
+async def test_new_versions_keep_running_and_queued_entries_by_default(stack):
+    c, alice = stack["client"], stack["alice"]
+    url = "/api/v1/arena/tournaments/bill/enrollments"
+    await _enroll_metered_agent(stack)
+    stack["sup"].tick()
+    with stack["factory"]() as s:
+        first = s.scalar(select(ArenaRun))
+        assert first.status == "running" and first.workspace_id
+        initial_state = s.get(Workspace, first.workspace_id).status
+
+    async def enroll(version, **options):
+        return await c.post(url, headers=alice, json={
+            "agent_kind": "demo", "agent_version": version, **options,
+        })
+
+    for version in ("2", "3", "4"):
+        agent = await c.post("/api/v1/agents", headers=alice, json=hosted("demo", version))
+        assert agent.is_success, agent.text
+        with stack["factory"].begin() as s:
+            s.add(ArenaAgentCheck(agent_kind="demo", agent_version=version, status="passed"))
+
+    second, third = await enroll("2"), await enroll("3")
+    assert second.status_code == third.status_code == 201
+    assert second.json()["supersedes_id"] is None and third.json()["supersedes_id"] is None
+    assert (await enroll("3")).status_code == 409
+    assert (await enroll("4")).status_code == 429
+    stale = await enroll("4", supersede_previous=True, supersedes_id=second.json()["id"])
+    assert stale.status_code == 409
+    rows = (await c.get(url, headers=alice)).json()["items"]
+    assert [e["status"] for e in rows] == ["active", "active", "active"]
+    with stack["factory"]() as s:
+        assert s.get(Workspace, first.workspace_id).status == initial_state
+        runs = s.scalars(select(ArenaRun).order_by(ArenaRun.id))
+        assert [r.status for r in runs] == ["running", "scheduled", "scheduled"]
+
+    replaced = await enroll("4", supersede_previous=True, supersedes_id=third.json()["id"])
+    assert replaced.status_code == 201, replaced.text
+    assert replaced.json()["supersedes_id"] == third.json()["id"]
+    rows = (await c.get(url, headers=alice)).json()["items"]
+    assert [e["status"] for e in rows] == ["active", "active", "superseded", "active"]
+    with stack["factory"]() as s:
+        runs = s.scalars(select(ArenaRun).order_by(ArenaRun.id))
+        assert [r.status for r in runs] == ["running", "scheduled", "cancelled", "scheduled"]
+
+
 @pytest.mark.asyncio
 async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
     from app.db.models import LlmEndpoint

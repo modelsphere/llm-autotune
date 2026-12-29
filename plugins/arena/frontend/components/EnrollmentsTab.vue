@@ -50,7 +50,7 @@ const raw = ref<string | null>(null)
 const enrollForm = reactive({
   agent_key: '',
   params: {} as Record<string, Scalar>,
-  supersede_previous: true,
+  supersede_previous: false,
   byo_llm_endpoint_id: null as number | null,
 })
 
@@ -83,6 +83,10 @@ const selected = computed(() => candidates.value.find(a => agentKey(a) === enrol
 const previous = computed(() => [...enrollments.value].reverse().find(e =>
   e.status === 'active' && e.agent_kind === selected.value?.kind))
 const canReplace = computed(() => !!previous.value && canManage(previous.value))
+// A refresh can change the entry that would be stopped while this dialog is open.
+watch(() => canReplace.value ? previous.value?.id : null, () => {
+  enrollForm.supersede_previous = false
+}, { flush: 'sync' })
 const needsDefaults = computed(() => selected.value && invalidParam(selected.value, {}))
 const values = computed<Record<string, Scalar> | null>(() => {
   if (raw.value === null) return enrollForm.params
@@ -138,7 +142,7 @@ function selectAgent(key: string, imported?: Imported) {
   enrollForm.params = agentParams(imported?.registered ?? selected.value, imported?.agent)
   raw.value = null
   enrollForm.byo_llm_endpoint_id = null
-  enrollForm.supersede_previous = !imported
+  enrollForm.supersede_previous = false
 }
 
 function onImported(result: Imported) {
