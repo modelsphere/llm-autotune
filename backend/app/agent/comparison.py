@@ -318,6 +318,14 @@ def _bfcl_accuracy_calibration_matches(
 
 def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotComparableReason]:
     reasons: list[NotComparableReason] = []
+    unknown = set()
+    for bundle in (baseline, *attempts):
+        if (bundle.job_launch is not None and bundle.overlay is None
+                and bundle.run.job.workspace_id is not None and not ranking_objective_of(bundle)):
+            unknown.add(bundle.run.id)
+            reasons.append(NotComparableReason(
+                code="ranking_objective_unknown", run_id=bundle.run.id, field="ranking_objective",
+            ))
     base_bench = benchmark_part(baseline)
     base_params = _scenario_params(base_bench)
     base_objective = ranking_objective_of(baseline)
@@ -364,7 +372,7 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
                 code="benchmark_differs", run_id=rid, field="benchmark_slug",
                 baseline=base_bench.llmbench.slug, attempt=att_bench.llmbench.slug,
             ))
-        elif any(
+        elif baseline.workspace_decision or att.workspace_decision or any(
             m.module_name.split("#")[0] == "bfcl_v4" for m in base_bench.modules
         ):
             base_hash = base_bench.llmbench.config_hash_frozen
@@ -391,7 +399,7 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
         ):
             att_objective = ranking_objective_of(att)
             att_ranking = (target_metric(att_objective), direction(att_objective))
-            if base_ranking != att_ranking:
+            if base_ranking != att_ranking and not unknown.intersection((rid, baseline.run.id)):
                 reasons.append(NotComparableReason(
                     code="ranking_objective_differs", run_id=rid, field="ranking_objective",
                     baseline={"target_metric": base_ranking[0], "direction": base_ranking[1]},
@@ -436,8 +444,11 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
 
 def best_of(
     baseline: ComparisonRun, attempts: list[ComparisonAttempt], *, objective: dict,
+    require_qualified: bool = False,
 ) -> BestOut:
     runs: list[ComparisonRun] = [baseline, *attempts]
+    if require_qualified:
+        runs = [r for r in runs if r.results.passed and r.results.feasible]
     ranking_metric = baseline.results.headline.ranking_metric or next(
         (a.results.headline.ranking_metric for a in attempts if a.results.headline.ranking_metric),
         "",
@@ -586,9 +597,12 @@ def build_comparison(
         previous_objective = objective
     series = series_of(base, rows, series_metrics)
     ids = ",".join(str(a.run_id) for a in rows)
-    best = best_of(base, rows, objective=base_objective)
+    best = best_of(
+        base, rows, objective=base_objective,
+        require_qualified=any(b.workspace_decision for b in (baseline, *attempts)),
+    )
     if any(
-        reason.code in {"ranking_objective_differs", "model_unknown"}
+        reason.code in {"ranking_objective_unknown", "ranking_objective_differs", "model_unknown"}
         or (reason.field == "concurrency_grid" and bool(reason.baseline) != bool(reason.attempt))
         for reason in reasons
     ):

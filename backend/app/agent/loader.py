@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from sqlalchemy import select
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -32,6 +33,7 @@ class RunBundle:
     overlay: RunOverlay | None = None  # what a plugin knows about the run
     job_launch: LaunchConfig | None = None
     job_cards: int = 0
+    workspace_decision: dict | None = None
 
 
 def _job_launch(run: Run) -> tuple[LaunchConfig, int]:
@@ -51,7 +53,7 @@ def _job_launch(run: Run) -> tuple[LaunchConfig, int]:
             service_port=int(run.service_port or plan.service_port), gpu_type=job.config.gpu_type,
         )
         cards = shape(recipe).total_gpus
-    except (ValueError, TypeError, AttributeError, KeyError):
+    except (ValueError, TypeError, AttributeError, KeyError, NoResultFound):
         # Historical records can predate the current chart schema. Leave their
         # evidence inspectable without inventing an engine or a comparable model.
         return unknown, 0
@@ -88,7 +90,13 @@ async def load_run(session: AsyncSession, run_id: int) -> RunBundle | None:
     launch, cards = None, 0
     if run.job is not None and campaign is None and (overlay is None or overlay.launch is None):
         launch, cards = await session.run_sync(lambda _: _job_launch(run))
+    decision = None
+    if (launch is not None and overlay is None and run.job.workspace_id is not None
+            and result is not None):
+        from app.workspaces.core import legacy_report_judgement
+
+        decision = await session.run_sync(lambda sync: legacy_report_judgement(sync, run, result))
     return RunBundle(
         run=run, candidate=candidate, campaign=campaign, machine=machine, result=result,
-        overlay=overlay, job_launch=launch, job_cards=cards,
+        overlay=overlay, job_launch=launch, job_cards=cards, workspace_decision=decision,
     )

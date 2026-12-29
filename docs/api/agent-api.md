@@ -444,6 +444,15 @@ attempt:
 - same dataset build id when the benchmark pins one;
 - results status is `measured` or `failed` (not running or queued).
 
+Some older Workspace jobs stored the exact target revision without copying
+its evaluation rules. For these jobs, a new comparison verifies the archived
+benchmark identity and applies that revision's Workspace judgement, including
+final-only quality checks. A later target revision cannot change the result.
+Only qualified runs can win. A missing or contradictory execution record leaves
+the Run readable with an empty ranking metric and a null ranking value. The
+comparison returns `422` with `ranking_objective_unknown`. A forced comparison
+lists the reasons and has no winners. Saved reports retain their snapshots.
+
 Card count is **not** a comparability condition: comparing tp=2 against tp=4
 is a legitimate report. Card-normalized metrics are the headline for that
 reason, and `cards` appears in every diff so the agent can say so.

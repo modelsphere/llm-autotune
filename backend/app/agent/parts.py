@@ -417,6 +417,8 @@ def benchmark_part(b: RunBundle) -> BenchmarkPart:
     platform = b.overlay.platform if b.overlay is not None else None
     if platform is None and b.job_launch is not None:
         pin = b.run.job.benchmark_pin or {}
+        if b.workspace_decision and not slug:
+            slug = b.run.job.benchmark_slug
         objective = ranking_objective_of(b)
         platform = BenchmarkPlatformOut(
             ranking_metric=objective.get("target_metric", ""), objective=objective,
@@ -611,7 +613,7 @@ def ranking_objective_of(b: RunBundle) -> dict:
         return staging.objective(b.campaign, staging.stage_of(b.candidate))
     if b.job_launch is not None:
         evaluation = (b.run.job.benchmark_pin or {}).get("evaluation") or {}
-        objective = evaluation.get("objective") or {}
+        objective = (b.workspace_decision or evaluation).get("objective") or {}
         if metric := objective.get("metric"):
             return {"target_metric": ref_key(metric), "direction": objective.get("direction")}
     return {}
@@ -708,9 +710,11 @@ def results_part(b: RunBundle) -> ResultsPart:
     }
     # Existing report documents are served from their snapshots. Only a newly
     # generated comparison reads live evidence and the current evaluation.
-    current = bool(auto_modules) or any(r.get("measurement") is not None for r in reports)
+    current = bool(b.workspace_decision or auto_modules) or any(
+        r.get("measurement") is not None for r in reports
+    )
     cards = cards_of(b)
-    decision = (b.overlay.evaluation if b.overlay else None) or evaluate_track(
+    decision = (b.overlay.evaluation if b.overlay else b.workspace_decision) or evaluate_track(
         metrics, reports, cards, ranking_metric, floors, rules,
         redlines=(pin.get("redlines") or ()) if b.overlay is None else (),
     )

@@ -103,7 +103,7 @@ def verify_response(raw: dict, params: dict) -> None:
             raise EvaluatorRejected(f"LLMBench returned a different {field}")
 
 
-def _verify_result(run, raw, pin):
+def verify_result(run, raw, pin):
     params = expected_params(pin)
     verify_response(raw, params)
     receipt = run.benchmark_receipt or {}
@@ -129,7 +129,7 @@ def verify_measurement_identity(run, raw):
         receipt.get(key) for key in required
     ):
         raise EvaluatorRejected("Missing accepted measurement identity")
-    _verify_result(run, raw, pin)
+    verify_result(run, raw, pin)
 
 
 def checked_measurements(run, raw):
@@ -168,7 +168,7 @@ def checked_outcome(run, outcome: EvalOutcome) -> EvalOutcome:
                 error="; ".join(verdict["failures"].values()),
             )
         if pin:
-            _verify_result(run, raw, pin)
+            verify_result(run, raw, pin)
     except (EvaluatorRejected, ValueError, TypeError, KeyError, OverflowError) as exc:
         return EvalOutcome(
             status=EvalStatus.FAILED, error=str(exc), raw={"status": "rejected", "error": str(exc)}
