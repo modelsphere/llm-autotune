@@ -33,9 +33,11 @@ import anyio
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
+from starlette.types import Receive, Scope, Send
 
 from app.core import apikeys
 from app.core import platform_settings as ps
@@ -47,7 +49,19 @@ from app.workspaces import core as ws_core
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/llm-proxy", tags=["LLM Proxy"])
+_PROXY_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
+
+class _ProxyRoute(APIRoute):
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Starlette delegates 405 to the first matching path. Keep the full Allow
+        # header even though each verb now has a separate OpenAPI operation.
+        if scope["method"] not in _PROXY_METHODS:
+            raise HTTPException(405, headers={"Allow": ", ".join(_PROXY_METHODS)})
+        await super().handle(scope, receive, send)
+
+
+router = APIRouter(prefix="/llm-proxy", tags=["LLM Proxy"], route_class=_ProxyRoute)
 
 PROXY_TIMEOUT = httpx.Timeout(300.0, connect=15.0)
 
@@ -372,7 +386,6 @@ async def _managed_body(request: Request, model: str, path: str) -> bytes:
         raise HTTPException(422, "invalid inference body") from exc
 
 
-@router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 async def proxy_llm(
     path: str,
     request: Request,
@@ -593,3 +606,8 @@ async def proxy_llm(
             "content-type"
         ),
     )
+
+
+# FastAPI assigns one OpenAPI operation ID per route, even for multiple methods.
+for _method in _PROXY_METHODS:
+    router.add_api_route("/{path:path}", proxy_llm, methods=[_method])
