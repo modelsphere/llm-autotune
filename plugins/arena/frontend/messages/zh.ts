@@ -273,6 +273,7 @@ export default {
       unpinned: '镜像未固定摘要',
       selectAgent: '选择已注册 Agent',
       replaceWarning: '旧报名将退出排名，排队和运行中的任务会停止。取消勾选可保留两个版本。',
+      replaceConflict: '本次未替代任何报名。请核对下方版本后再勾选。保持未勾选可保留两个版本。',
       supersedePrevious: '替代 {agent}',
       archive: '归档',
       withdraw: '退赛',
