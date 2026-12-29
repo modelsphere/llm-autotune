@@ -48,6 +48,7 @@ from app.schemas.settings import (
     SettingsIn,
     SettingsOut,
 )
+from app.workspaces import hosting
 
 router = APIRouter(tags=["settings"])
 
@@ -142,11 +143,11 @@ async def _apply_agent_hosting(
     if data.pop("clear_llm_endpoint", False):
         cur["llm_endpoint"] = None
         data.pop("llm_endpoint", None)
-    if "cluster" in data and data["cluster"] is not None:
-        if await db.get(Cluster, data["cluster"]) is None:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_ENTITY, f"no cluster {data['cluster']}"
-            )
+    requested = data.get("cluster", cur.get("cluster"))
+    if requested is not None:
+        cluster = hosting.cluster_id(requested)
+        if cluster is None or await db.get(Cluster, cluster, with_for_update=True) is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"no cluster {requested}")
     if "llm_endpoint" in data and data["llm_endpoint"] is not None:
         if await db.get(LlmEndpoint, data["llm_endpoint"]) is None:
             raise HTTPException(
@@ -163,8 +164,6 @@ async def _apply_agent_hosting(
         raise HTTPException(422, "reconfigure Arena isolation for the new hosting cluster")
     cur.update(data)
     if cur.get("arena"):
-        from app.workspaces import hosting
-
         try:
             await db.run_sync(hosting.check_settings, cur)
         except hosting.HostingRefused as exc:

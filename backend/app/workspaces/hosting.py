@@ -61,17 +61,27 @@ class HostingRefused(ValueError):
 def settings(session: Session) -> dict[str, Any]:
     row = session.get(PlatformSetting, SETTING)
     try:
-        return json.loads(row.value) if row is not None and row.value else {}
+        conf = json.loads(row.value) if row is not None and row.value else {}
+        return conf if isinstance(conf, dict) else {}
     except ValueError:
         return {}
 
 
-def check_settings(session: Session, raw: dict[str, Any]) -> dict[str, Any]:
+def cluster_id(value: object) -> int | None:
+    """Hosting accepts a cluster id as either a number or a decimal string."""
+    value = str(value or "")
+    return int(value) if value.isdecimal() else None
+
+
+def check_settings(
+    session: Session, raw: dict[str, Any], *, lock_cluster: bool = False,
+) -> dict[str, Any]:
     """The setting as stored, or HostingRefused with what is wrong."""
     if not isinstance(raw, dict):
         raise HostingRefused("hosting settings are an object")
-    cluster = raw.get("cluster")
-    if not str(cluster or "").isdigit() or session.get(Cluster, int(str(cluster))) is None:
+    cluster = cluster_id(raw.get("cluster"))
+    # This reference is stored in JSON. Serialize binding with cluster deletion.
+    if cluster is None or session.get(Cluster, cluster, with_for_update=lock_cluster) is None:
         raise HostingRefused("name the cluster agents' pods run on (a cluster id)")
     endpoint = raw.get("llm_endpoint")
     if endpoint is not None and (not str(endpoint).isdigit()
@@ -86,7 +96,7 @@ def check_settings(session: Session, raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(tolerations, list) or not isinstance(selector, dict):
         raise HostingRefused("node_selector is an object and tolerations a list")
     conf = {
-        "cluster": int(str(cluster)), "namespace": str(raw.get("namespace") or ""),
+        "cluster": cluster, "namespace": str(raw.get("namespace") or ""),
         "llm_endpoint": int(str(endpoint)) if endpoint is not None else None,
         "api_url": api, "node_selector": {str(k): str(v) for k, v in selector.items()},
         "tolerations": tolerations, "storage_class": str(raw.get("storage_class") or ""),
@@ -181,7 +191,9 @@ def arena_hosting_ready(session: Session) -> bool:
 
 def put_settings(session: Session, value: dict[str, Any], user_id: int | None) -> dict:
     existing = settings(session)
-    checked = check_settings(session, {"arena": existing.get("arena"), **value})
+    checked = check_settings(
+        session, {"arena": existing.get("arena"), **value}, lock_cluster=True,
+    )
     if existing.get("arena") and "arena" not in value and (
         existing.get("cluster") != checked["cluster"]
     ):

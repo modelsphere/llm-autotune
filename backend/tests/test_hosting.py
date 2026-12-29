@@ -141,6 +141,41 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
     assert dead.status_code == 401
 
 
+async def test_missing_agent_cluster_blocks_only_hosted_workspaces(stack):  # noqa: F811
+    http, _, factory, configs = stack
+    with factory() as session:
+        session.add(Cluster(id=7, name="agents", namespace="agents"))
+        session.commit()
+    conf = {"cluster": 7, "api_url": "http://platform/api/v1"}
+    assert (await http.put("/agents/hosting", json=conf)).status_code == 200
+    with factory() as session:
+        # Simulate a database where an earlier release allowed deleting this cluster.
+        session.delete(session.get(Cluster, 7))
+        session.commit()
+    for kind, pod in (("hosted", {"pod": POD}), ("external", {})):
+        registered = await http.post("/agents", json={
+            "kind": kind, "version": "1", "contract": "1", "hosting": kind, **pod,
+        })
+        assert registered.status_code == 201, registered.text
+    target = await http.post("/targets", json={
+        "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": "H100", "benchmark": "bench",
+        "objective": "x", "model_path": "/models/qwen",
+    })
+    body = {"target": {"id": target.json()["id"]}, "search": {"start": {"config": configs[0]}},
+            "grant": {"pool": "test", "hours": 1}, "agent": {"kind": "hosted"}}
+    refused = await http.post("/workspaces", json=body)
+    assert refused.status_code == 422
+    error = refused.json()["error"]
+    assert error["code"] == "not_supported" and error["problems"][0]["path"] == "/agent/kind"
+    assert "cluster 7" in error["message"] and "/api/v1/agents/hosting" in error["message"]
+    assert (await http.get("/workspaces")).json()["items"] == []
+
+    external = await http.post("/workspaces", json={**body, "agent": {"kind": "external"}})
+    assert external.status_code == 201, external.text
+    assert (await http.put("/agents/hosting", json={**conf, "cluster": 1})).status_code == 200
+    assert (await http.post("/workspaces", json=body)).status_code == 201
+
+
 async def test_portable_agent_for_online_model_draft(stack):  # noqa: F811
     """Exercise the v1 mapping without contacting a replica or launching any workload."""
     from pathlib import Path

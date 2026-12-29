@@ -57,6 +57,7 @@ from app.schemas.clusters import (
     RegisterNodes,
     RegisterPools,
 )
+from app.workspaces import hosting
 
 router = APIRouter(prefix="/clusters", tags=["clusters"])
 
@@ -306,7 +307,14 @@ async def delete_cluster(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_async_session),
 ):
-    row = await _get(cluster_id, session)
+    row = await _get(cluster_id, session, lock=True)
+    conf = await session.run_sync(hosting.settings)
+    if hosting.cluster_id(conf.get("cluster")) == row.id:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"cannot remove {row.name} while it is used for agent hosting. "
+            "Select another cluster in Agent hosting settings first.",
+        )
     p_counts, _ = await _counts(session)
     in_use = p_counts.get(row.id, 0)
     if in_use:

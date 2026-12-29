@@ -40,6 +40,7 @@ from app.core.auth import Principal, contestant_access, get_principal
 from app.db.base import get_async_session
 from app.db.models import (
     AgentKindRow,
+    Cluster,
     ConfigRecord,
     Event,
     Job,
@@ -370,11 +371,20 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
                        + (f" {raw['version']}" if raw.get("version") else ""),
                        [{"path": "/agent/version" if raw.get("version") else "/agent/kind",
                          "message": "not registered or archived"}])
-    conf = hosting.settings(session)
-    if row.hosting == "hosted" and not (conf.get("cluster") and conf.get("api_url")):
-        raise ApiError(422, "not_supported", "this install hosts no agents yet: an admin sets "
-                       "PUT /api/v1/agents/hosting first, or use an external kind",
-                       [{"path": "/agent/kind", "message": "hosted"}])
+    if row.hosting == "hosted":
+        conf = hosting.settings(session)
+        cluster = hosting.cluster_id(conf.get("cluster"))
+        if cluster is not None and session.get(Cluster, cluster) is None:
+            raise ApiError(
+                422, "not_supported",
+                f"Agent hosting cluster {cluster} no longer exists. Ask an admin to select a "
+                "cluster with PUT /api/v1/agents/hosting, or use an external agent.",
+                [{"path": "/agent/kind", "message": "missing hosting cluster"}],
+            )
+        if cluster is None or not conf.get("api_url"):
+            raise ApiError(422, "not_supported", "this install hosts no agents yet: an admin sets "
+                           "PUT /api/v1/agents/hosting first, or use an external kind",
+                           [{"path": "/agent/kind", "message": "hosted"}])
     try:
         values = portable.registered_params(row, raw.get("params", {}), strict=False)
     except (ValueError, TypeError) as exc:

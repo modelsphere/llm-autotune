@@ -204,6 +204,25 @@ async def test_delete_refused_while_a_machine_names_the_cluster(client):
     assert (await client.delete(f"/api/v1/clusters/{created['id']}")).status_code == 200
 
 
+async def test_hosting_protects_a_cluster_without_pools_until_reassigned(client):
+    first = await _add(client, "agents")
+    second = await _add(client, "other-agents")
+    path = f"/api/v1/clusters/{first['id']}"
+    host = "/api/v1/agents/hosting"
+    config = {"cluster": str(first["id"]), "api_url": "http://platform/api/v1"}
+    assert (await client.put(host, json=config)).status_code == 200
+    refused = await client.delete(path)
+    assert refused.status_code == 409
+    assert "agent hosting" in refused.json()["error"]["message"]
+    assert (await client.get(host)).json()["cluster"] == first["id"]
+
+    moved = await client.put("/api/settings/categories/agent_hosting",
+                             json={"cluster": second["id"]})
+    assert moved.status_code == 200, moved.text
+    assert (await client.delete(path)).status_code == 200
+    assert (await client.delete(f"/api/v1/clusters/{second['id']}")).status_code == 409
+
+
 async def test_public_endpoint_configuration_round_trips_on_create_and_edit(client):
     created = await _add(client, service_nodeport=31080)
     assert created["node_host"] == "198.51.100.10"
