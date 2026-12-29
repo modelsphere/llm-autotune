@@ -8,7 +8,7 @@ import {
   type LlmEndpoint, type Scalar,
 } from '@/plugins/api'
 
-import { arenaApi } from '../api'
+import { arenaApi, arenaErrorCode } from '../api'
 import AgentImportButton from './AgentImportButton.vue'
 import AgentExportButton from './AgentExportButton.vue'
 import CancelCheckButton from './CancelCheckButton.vue'
@@ -45,6 +45,7 @@ let requestId = 0
 
 const showEnroll = ref(false)
 const enrollBusy = ref(false)
+const replacementConflict = ref(false)
 const importing = ref(false)
 const raw = ref<string | null>(null)
 const enrollForm = reactive({
@@ -138,6 +139,7 @@ type Imported = Awaited<ReturnType<typeof arenaApi.importAgent>>
 
 function selectAgent(key: string, imported?: Imported) {
   enrollForm.agent_key = key
+  replacementConflict.value = false
   // The parent receives a newly registered version on the next render.
   enrollForm.params = agentParams(imported?.registered ?? selected.value, imported?.agent)
   raw.value = null
@@ -195,6 +197,17 @@ async function submitEnroll() {
     emit('changed')
     ElMessage.success(t('arena.enrollments.enrolled'))
   } catch (error) {
+    if (slug !== props.tournament.slug) return
+    const code = arenaErrorCode(error)
+    if (code === 'state_conflict' || code === 'conflict') {
+      // Never retry against a different entry without reviewing it first.
+      replacementConflict.value = enrollForm.supersede_previous
+      enrollForm.supersede_previous = false
+      emit('refresh')
+      void load()
+    } else if (code === 'verification_required') {
+      refresh()
+    }
     ElMessage.error(apiErrorText(error, t('arena.enrollments.enrollFailed')))
   } finally {
     enrollBusy.value = false
@@ -410,6 +423,8 @@ defineExpose({ reload: load })
           </el-select>
         </el-form-item>
         <el-form-item v-if="canReplace && previous">
+          <el-alert v-if="replacementConflict && !enrollForm.supersede_previous" type="warning"
+            :closable="false" :title="t('arena.enrollments.replaceConflict')" />
           <el-checkbox v-model="enrollForm.supersede_previous">
             {{ t('arena.enrollments.supersedePrevious', { agent: previous.agent }) }}
           </el-checkbox>

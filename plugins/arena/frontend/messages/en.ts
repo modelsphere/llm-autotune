@@ -273,6 +273,7 @@ export default {
       unpinned: 'Image digest required',
       selectAgent: 'Select a registered agent',
       replaceWarning: 'The previous entry will leave the standings. Queued and active runs will stop. Uncheck to keep both versions.',
+      replaceConflict: 'No entry was replaced. Check the version below before selecting it again. Leave it unchecked to keep both versions.',
       supersedePrevious: 'Replace {agent}',
       archive: 'Archive',
       withdraw: 'Withdraw',
