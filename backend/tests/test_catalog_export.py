@@ -2,6 +2,7 @@
 and a metadata.yaml that the catalog's own schemas and rules accept, carrying
 nothing site-owned, and building on what the catalog already publishes."""
 
+import hashlib
 import io
 import json
 import zipfile
@@ -1420,12 +1421,28 @@ async def test_a_saved_report_on_the_same_runs_is_used_before_writing_one(stack,
                            json={"variants": PAIR, "hf": HF, "use_catalog": False})).json()
     assert out["report_source"] == "saved:7"
     report = out["files"][3]
-    assert report["path"] == "models/qwen3.5-35b-a3b/qwen3.5-35b-a3b-h800-report.html"
+    digest = hashlib.sha256(report["text"].encode()).hexdigest()[:24]
+    filename = f"qwen3.5-35b-a3b-h800-report-{digest}.html"
+    assert report["path"] == f"models/qwen3.5-35b-a3b/{filename}"
     assert "Hand-written" in report["text"]
     for private in ('"102":', "bfcl_benchmarks", comparison.snapshot_digest, "/private/"):
         assert private not in report["text"]
     meta = yaml.safe_load(out["files"][2]["text"])
-    assert meta["tuning"][0]["report"] == "qwen3.5-35b-a3b-h800-report.html"
+    assert meta["tuning"][0]["report"] == filename
+
+
+def test_report_path_is_stable_content_specific_and_safe_for_long_gpu_labels():
+    from app.api.catalog_export import _report_path
+
+    name = "q" * 128
+    gpu = "NVIDIA / GPU " * 40
+    first = _report_path(name, gpu, "报告 A")
+    assert first == _report_path(name, gpu, "报告 A")
+    assert first != _report_path(name, gpu, "报告 B")
+    directory, filename = first.rsplit("/", 1)
+    assert directory == f"models/{name}"
+    assert len(first.encode()) < 255 and "-nvidia-gpu-" in filename
+    assert _report_path("demo", "../", "A").startswith("models/demo/demo-gpu-report-")
 
 
 def test_metadata_records_where_each_variant_came_from_and_what_the_uplift_measures():
