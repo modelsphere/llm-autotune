@@ -18,11 +18,28 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas.policy import ScenarioMeasures
-
 SCHEMA_VERSION = 1
 
 # -- parts -----------------------------------------------------------------
+
+
+class ScenarioMeasures(BaseModel):
+    """One module's results as measures (docs/api/measures.md)."""
+
+    scenario: str  # the module's instance key: `replay`, `perf_guidellm_sweep#2`
+    module: str
+    kind: str  # sweep | single | replay | quality
+    # Which level the operating point is (`c8`; null for anything but a
+    # sweep), and how it was chosen.
+    operating_level: str | None = None
+    operating_rule: str = ""
+    # Measure key (`ttft_ms@p99`, `ttft_ms@p90[32k_64k]`) → value, at the
+    # operating point. Absent keys were not reported — never 0.
+    operating: dict[str, float] = Field(default_factory=dict)
+    # A sweep's other points: `peak` and each `c<N>`.
+    points: dict[str, dict[str, float]] = Field(default_factory=dict)
+    # Every measure key this module can report at all.
+    supports: list[str] = Field(default_factory=list)
 
 
 class LaunchOrigin(BaseModel):
@@ -198,8 +215,8 @@ class ScenarioOut(BaseModel):
     # Module-level (not per-concurrency) metrics of this scenario.
     metrics: dict[str, Any] = Field(default_factory=dict)
     levels: list[ScenarioLevel] = Field(default_factory=list)
-    # The highest-throughput level that met the SLO (a replay: the level it ran
-    # at): concurrency, total/input/output tok/s per GPU, TTFT at the gate's
+    # The operating point chosen by Core (a replay: the level it ran at).
+    # Concurrency, total/input/output tok/s per GPU, TTFT at the gate's
     # percentile, per-request output tok/s. {} when no level passed.
     best_level: dict[str, Any] = Field(default_factory=dict)
 

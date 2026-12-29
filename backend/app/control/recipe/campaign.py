@@ -82,15 +82,17 @@ def file_digests(files: dict[str, str] | None) -> dict[str, str]:
 
 
 def config_hash(recipe: Recipe, files: dict[str, str] | None = None) -> str:
-    """The identity of what a launch ran: its recipe and the files mounted into
-    its engine. With no files it is the recipe's own hash, so every config
-    measured before files existed keeps its identity."""
-    if not files:
+    """An explicit image pin constrains a launch even for the same chart tag.
+
+    Keep existing hashes for all unpinned recipes, with or without mounted files.
+    The chart's recipe hash itself remains independent of the build.
+    """
+    if not files and not recipe.image_digest:
         return recipe.hash()
-    text = json.dumps(
-        {"recipe": recipe.hash(), "files": file_digests(files)},
-        sort_keys=True, separators=(",", ":"),
-    )
+    identity = {"recipe": recipe.hash(), "files": file_digests(files)}
+    if recipe.image_digest:
+        identity["image_digest"] = recipe.image_digest
+    text = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
 
 

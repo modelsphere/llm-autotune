@@ -89,7 +89,7 @@ def test_a_slow_pull_is_not_failed_until_the_pull_budget():
     # 35 min pulling: past the old 30-min ready timeout, but inside the pull budget.
     assert sup._startup_timed_out(_run(35), pulling, None)[0] is False
     # 50 min pulling: past the pull budget → failed, and it says why.
-    timed_out, why, waiting = sup._startup_timed_out(_run(50), pulling, None)
+    timed_out, why, waiting, kind = sup._startup_timed_out(_run(50), pulling, None)
     assert timed_out and "image pull" in why and waiting == ""
 
 
@@ -100,7 +100,7 @@ def test_the_model_load_clock_starts_when_the_container_does():
     assert sup._startup_timed_out(_run(45), running, None)[0] is False
     # Container running 40 min without becoming ready → wedged load, failed.
     stuck = _driver_with({"phase": "running", "running_since": _running_since(40)})
-    timed_out, why, waiting = sup._startup_timed_out(_run(75), stuck, None)
+    timed_out, why, waiting, kind = sup._startup_timed_out(_run(75), stuck, None)
     assert timed_out and "container started" in why and waiting == ""
 
 
@@ -110,7 +110,7 @@ def test_the_ready_budget_is_the_campaigns():
     loading = _driver_with({"phase": "running", "running_since": _running_since(90)})
     assert sup._startup_timed_out(_run(95, ready=120), loading, None)[0] is False
     # The same wait fails a campaign that gave its engines 30 min, and says so.
-    timed_out, why, _ = sup._startup_timed_out(_run(95, ready=30), loading, None)
+    timed_out, why, *_ = sup._startup_timed_out(_run(95, ready=30), loading, None)
     assert timed_out and why.startswith("engine not ready 30 min")
     stuck = _driver_with({"phase": "running", "running_since": _running_since(125)})
     assert sup._startup_timed_out(_run(130, ready=120), stuck, None)[0] is True
@@ -151,10 +151,11 @@ def test_a_queued_run_is_never_failed_for_waiting():
     busy = _queued_driver(("unschedulable", "0/40 nodes available: insufficient nvidia.com/gpu"))
     # Well past every budget, and still not a failure.
     for minutes in (50, 240, 60 * 12):
-        timed_out, why, waiting = sup._startup_timed_out(_run(minutes), busy, None)
+        timed_out, why, waiting, kind = sup._startup_timed_out(_run(minutes), busy, None)
         assert timed_out is False, f"queued run failed after {minutes} min"
         assert why == ""
         assert "insufficient nvidia.com/gpu" in waiting
+        assert kind == "cards", "busy cards are the one wait that clears on its own"
 
 
 def test_placement_that_can_never_succeed_still_fails_fast():
@@ -166,7 +167,27 @@ def test_placement_that_can_never_succeed_still_fails_fast():
     hopeless = _queued_driver(
         ("unplaceable", "no cluster node matches this machine's node selector (gpu=typo)")
     )
-    timed_out, why, waiting = sup._startup_timed_out(_run(2), hopeless, None)
+    timed_out, why, waiting, kind = sup._startup_timed_out(_run(2), hopeless, None)
     assert timed_out is True
     assert "node selector" in why
-    assert waiting == ""
+    assert (waiting, kind) == ("", "")
+
+
+def test_a_pod_no_node_matches_waits_but_does_not_read_as_cards():
+    """The wait that does not clear on its own. It keeps its place in the queue
+    (a label can come back, and failing a run needs proof), but it must not be
+    shown as a queue for busy cards: that is what sent a reader looking at a
+    full cluster instead of at the pod's labels."""
+    sup = _sup(pull=45)
+    moved = _queued_driver((
+        "no_matching_node",
+        "0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector "
+        "— the pod requires scheduling.example.com/pool=pool-a, which no node it "
+        "may use carries: node-a has pool-b",
+    ))
+    for minutes in (2, 50, 60 * 12):
+        timed_out, why, waiting, kind = sup._startup_timed_out(_run(minutes), moved, None)
+        assert (timed_out, why) == (False, ""), f"failed after {minutes} min"
+        assert kind == "placement"
+        assert "scheduling.example.com/pool=pool-a" in waiting
+        assert "pool-b" in waiting

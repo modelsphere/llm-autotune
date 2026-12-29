@@ -1,7 +1,8 @@
 {
-  "source": "github.com/modelsphere/model-catalog@c7434c8600284fc48e2831ba959e021ba3d760c5",
+  "source": "github.com/modelsphere/model-catalog@4950ea10112f74eacfc563679e407ef24be87739",
   "minimumChartVersions": {
     "sglang": "0.8.0",
-    "vllm": "0.5.0"
+    "vllm": "0.5.0",
+    "minimax-h3": "0.3.0"
   }
 }

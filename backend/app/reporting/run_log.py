@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.control.launch import MachineInfo, get_driver
 from app.control.launch.base import DeploymentHandle
-from app.db.models import TERMINAL_RUN_STATES, Event, Machine, Run, RunKind
+from app.db.models import TERMINAL_RUN_STATES, Event, Node, Run, RunKind
 
 _TERMINAL = {s.value for s in TERMINAL_RUN_STATES}
 
@@ -22,10 +22,10 @@ async def read_run_log(session: AsyncSession, run: Run) -> str:
     live_run = run.status not in _TERMINAL
     # A running engine's log comes from its container: what the worker saved
     # is a copy from a few minutes ago.
-    if live_run and run.container_name and run.machine_id:
-        machine = await session.get(Machine, run.machine_id)
-        if machine is not None:
-            live = await anyio.to_thread.run_sync(_live_log, machine, run.container_name)
+    if live_run and run.container_name and run.node_id:
+        node = await session.get(Node, run.node_id)
+        if node is not None:
+            live = await anyio.to_thread.run_sync(_live_log, node, run.container_name)
             if live:
                 return live
     if run.log_path and os.path.exists(run.log_path):
@@ -58,39 +58,32 @@ async def _cluster_refusal(session: AsyncSession, run: Run) -> str:
 
 
 def _why_no_log(run: Run, waiting: str = "") -> str:
-    """What an empty log means, so it does not read as a platform fault. The
-    campaign's activity log (GET /campaigns/{id}/activity) has the steps either
-    way."""
+    """Point to the evidence for this attempt, including jobs without a campaign."""
     if run.kind == RunKind.EXTERNAL.value:
-        return (
-            "(This run benchmarked an engine that another run serves, so it has no "
-            "container of its own. The engine's log is under that run.)"
-        )
-    if not run.launch_command:
-        return (
-            f"(No engine log: run {run.id} ended before its engine was launched. "
-            "The campaign's Activity log shows what happened.)"
-        )
+        owner = f"run #{run.launch_run_id}" if run.launch_run_id else "the serving deployment"
+        return f"(This run measured an existing endpoint. Check {owner} for engine logs.)"
     if waiting and run.waiting_since is not None:
         # Still queued when it ended: the engine never ran, so it never logged.
         return (
-            f"(No engine log: run {run.id} ended before the cluster started its engine. "
+            f"(Run {run.id} ended before the cluster started its engine. "
             f"{waiting})"
         )
-    return (
-        f"(No engine log was captured for run {run.id}: the engine printed nothing before "
-        "it ended, or its container was already gone. The campaign's Activity log shows "
-        "what happened.)"
-    )
+    if run.job_id is not None:
+        hint = f"Review job #{run.job_id} in Runs. For a workspace job, also check Events."
+    else:
+        hint = "Check the run details and the other runs in this campaign."
+    if not run.launch_command:
+        return f"(Run {run.id} ended before its engine was launched. {hint})"
+    return f"(No engine log was captured for run {run.id}. {hint})"
 
 
-def _live_log(machine: Machine, container_name: str) -> str:
+def _live_log(node: Node, container_name: str) -> str:
     """Best-effort read of a running engine's log, straight from its container."""
     try:
-        driver = get_driver(machine.driver or "ssh_docker", cluster_id=machine.cluster_id)
+        driver = get_driver(node.driver or "ssh_docker", cluster_id=node.cluster_id)
         handle = DeploymentHandle(
             driver=getattr(driver, "name", ""), container_name=container_name,
-            machine=MachineInfo.of(machine), endpoint_url="",
+            machine=MachineInfo.of(node), endpoint_url="",
         )
         return driver.logs(handle, tail=2000) or ""
     except Exception:

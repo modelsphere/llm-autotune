@@ -178,6 +178,9 @@ class VariantSource:
     # The recipe the run launched, when it ran as one. Without one, `config`
     # is converted (the deprecated drivers' runs).
     recipe: Recipe | None = None
+    # The catalog's published variant this config is (named by the caller):
+    # exported as that variant, unchanged, so nothing is written for it.
+    published_as: str = ""
     highest_slo_concurrency: int | None = None
 
 
@@ -563,7 +566,10 @@ def _describe(
         return text[:512]
     gain = gain_pct(src, reference)
     if gain is not None:
-        text += f" {gain:+.0f}% on the tuning benchmark vs the baseline variant."
+        ev = src.evidence or {}
+        lower = ", lower is better" if ev.get("direction") == "minimize" else ""
+        on = f" ({ev['metric']}{lower})" if ev.get("metric") else ""
+        text += f" {gain:+.1f}% on the tuning benchmark{on} vs the baseline variant."
     return text[:512]
 
 
@@ -627,8 +633,15 @@ def _variant_from_recipe(
             # The tag already names the digest (a chart without a digest key
             # pulls "<repository>:<tag>"): a second copy only adds a diff.
             image.pop("digest", None)
-        elif re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
-            image["digest"] = digest
+        elif digest:
+            if re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                image["digest"] = digest
+            else:
+                image.pop("digest", None)
+                errors.append(
+                    f"{vid}: the catalog accepts only sha256 image digests"
+                    f" (got {digest.partition(':')[0] or digest})"
+                )
         if (
             (not _RELEASE_TAG.match(tag) or _DEV_WORDS.search(tag))
             and "digest" not in image
@@ -670,9 +683,74 @@ def _variant_from_recipe(
         # What the recipe left to the deploy stays left to it: the answers this
         # site gave were its site layer's and are in no value below.
         variant["inputs"] = body["inputs"]
-    variant["values"] = body["values"]
-    details.append(f"{vid}: serving configuration from the recipe the run measured")
+    values, left_out = _portable_values(body["values"], opts, warnings, vid)
+    variant["values"] = values
+    if left_out:
+        details.append(f"{vid}: the recipe the run measured, without what belongs to the site "
+                       f"that measured it: {'; '.join(left_out)}")
+    else:
+        details.append(f"{vid}: the recipe the run measured, published unchanged")
+    registry = _private_registry(str((variant.get("image") or {}).get("repository") or ""))
+    if registry:
+        errors.append(f"{vid}: the image is on {registry}, a registry the catalog cannot pull "
+                      "from without a login; publish the same build from a public registry")
     return variant
+
+
+# Where the catalog's entries keep weights on a node (model.localPath).
+CATALOG_MODELS_DIR = "/data/models/"
+# Registries the catalog's image check pulls from without a login.
+_PUBLIC_REGISTRIES = ("docker.io", "ghcr.io", "quay.io", "nvcr.io", "registry.k8s.io",
+                      "public.ecr.aws", "registry.gitlab.com", "mcr.microsoft.com")
+
+
+def _private_registry(repository: str) -> str:
+    """The registry host when it is not one the catalog pulls from publicly
+    (no host at all is Docker Hub)."""
+    first = repository.split("/", 1)[0] if "/" in repository else ""
+    if not first or ("." not in first and ":" not in first and first != "localhost"):
+        return ""
+    return "" if first in _PUBLIC_REGISTRIES else first
+
+
+def _portable_values(values: dict[str, Any], opts: CatalogOptions, warnings: list[str],
+                     vid: str) -> tuple[dict[str, Any], list[str]]:
+    """A recipe's values without what the measuring site added: where its
+    weights live on that host (a path outside the catalog's /data/models/
+    convention), the served name (servedName says it), its site, secret and
+    platform env (portability.py). What is left out is listed for the
+    reviewer; an env var nothing says anything about is kept and flagged."""
+    out = copy.deepcopy(values)
+    left: list[str] = []
+    model = out.get("model")
+    if isinstance(model, dict):
+        path = str(model.get("localPath") or "")
+        if path and not path.startswith(CATALOG_MODELS_DIR):
+            model.pop("localPath")
+            left.append(f"model.localPath {path} (a host path of that site; the catalog's "
+                        f"convention is {CATALOG_MODELS_DIR}<name>)")
+        if model.pop("name", None):
+            left.append("model.name (the served name: servedName says it)")
+    env = out.get("env")
+    if isinstance(env, list):
+        provided = [str(m.get("mountPath")) for m in out.get("volumeMounts") or []
+                    if isinstance(m, dict)]
+        kept = []
+        for item in env:
+            name, value = str(item.get("name") or ""), str(item.get("value") or "")
+            category, reason = classify_env(name, value, provided, opts.env_categories)
+            if ENV_ACTIONS.get(category) == "left out":
+                left.append(f"env {name} ({reason})")
+                continue
+            if category == "unknown":
+                warnings.append(f"{vid}: env {name} is kept, but nothing says whether it tunes "
+                                "the engine or belongs to the site; settle it before publishing")
+            kept.append(item)
+        if kept:
+            out["env"] = kept
+        else:
+            out.pop("env")
+    return out, left
 
 
 def _variant(
@@ -924,14 +1002,29 @@ def build_catalog_entry(sources: list[VariantSource], opts: CatalogOptions) -> C
         published = (existing.variants if existing else {}).get(doc["id"])
         concurrency = src.highest_slo_concurrency
         twin, differs = ("", [])
-        if src.recipe is not None and existing is not None:
+        if src.published_as:
+            if existing is None or src.published_as not in existing.variants:
+                errors.append(
+                    f"{src.published_as}: the catalog publishes no such variant of {name}")
+            elif existing.variants[src.published_as].get("document") is None:
+                errors.append(f"{src.published_as}: the published variant could not be read")
+            else:
+                twin = src.published_as
+                if not _same_variant(existing.variants[twin]["document"], doc):
+                    warnings.append(
+                        f"{twin}: named as the published variant this config is, but the"
+                        " measured recipe differs from it; the export names the published one")
+        elif src.recipe is not None and existing is not None:
             twin, differs = _published_twin(doc, existing, refresh_limit=concurrency is not None)
         if twin and not differs:
             # A published variant measured again (a recipe submitted from
             # the catalog): it is that variant, under its own id and words.
+            # Whether it is unchanged is decided below, once a measured route
+            # limit is set.
             published = existing.variants[twin]
             doc = copy.deepcopy(published["document"])
-            details.append(f"{twin}: the published {published.get('version')} is this recipe")
+            details.append(f"{twin}: the published {published.get('version')} is this "
+                           + ("config, as named" if src.published_as else "recipe"))
         elif twin and twin != doc["id"]:
             warnings.append(
                 f"{doc['id']}: the same as the published {twin} but for {', '.join(differs)}."

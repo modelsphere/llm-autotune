@@ -31,9 +31,6 @@ data:
   AUTOTUNE_LLMBENCH_VICTORIALOGS_URL: {{ .Values.llmbench.victoriaLogsUrl | quote }}
   {{- end }}
   AUTOTUNE_CATALOG_INDEX_URL: {{ .Values.catalogIndexUrl | quote }}
-  {{- with .Values.defaultPolicies }}
-  AUTOTUNE_DEFAULT_POLICIES: {{ toJson . | quote }}
-  {{- end }}
   {{- if .Values.gpuCluster.inCluster }}
   # The launch driver talks to the API server this release runs in, using the
   # chart's own ServiceAccount — no kubeconfig to mint or paste.

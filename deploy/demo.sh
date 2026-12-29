@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A try-out with no GPUs: LLM AutoTune and LLMBench on a local kind cluster (or
-# the cluster kubectl points at), and a demo campaign that tunes the mock
+# the cluster kubectl points at), and two demo jobs that measure the mock
 # engine, an image that answers sglang's endpoints with no GPU and no weights.
 # Nothing it measures means anything about performance. For a deployment you
 # keep, use deploy/quickstart.sh.
@@ -8,7 +8,6 @@
 #   deploy/demo.sh --kind               create (or reuse) a kind cluster and install there
 #   deploy/demo.sh                      install on the cluster kubectl points at
 #   deploy/demo.sh ui                   print both UIs' addresses (or port-forward them)
-#   deploy/demo.sh policy DIR           build a search policy, load it into the cluster, register it
 #   deploy/demo.sh down [--kind]        uninstall both (and delete the kind cluster)
 #
 # This machine needs kubectl, helm, docker, git and openssl, plus kind for

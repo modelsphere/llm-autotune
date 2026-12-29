@@ -341,3 +341,36 @@ async def test_a_run_with_files_is_not_published_yet():
         await _from_run(Session(), SimpleNamespace(run_id=7))
     assert exc.value.status_code == 422
     assert "/opt/moe.json" in exc.value.detail and "not supported" in exc.value.detail
+
+
+def test_a_new_flag_named_with_its_dashes_is_added_once():
+    from app.control.recipe.convert import apply
+    from app.control.recipe.model import Recipe
+
+    r = Recipe.model_validate({"engine": "sglang", "chart": {"name": "sglang", "version": "0.8.0"},
+                               "values": {"image": {"repository": "x", "tag": "1"},
+                                          "extraArgs": ["--page-size=1"]}})
+    for key in ("--max-running-requests", "max-running-requests", "max_running_requests"):
+        assert apply(r, {key: 8}).values["extraArgs"] == ["--page-size=1",
+                                                         "--max-running-requests=8"], key
+
+
+def test_a_recipe_from_a_site_leaves_its_site_out_of_the_catalog():
+    from app.control.catalog_export import CatalogOptions, _portable_values, _private_registry
+
+    values = {"model": {"name": "site-name", "localPath": "/mnt/disk0/models/x",
+                        "mountPath": "/models"},
+              "service": {"port": 8050},
+              "env": [{"name": "PYTORCH_ALLOC_CONF", "value": "expandable_segments:True"},
+                      {"name": "NCCL_SOCKET_IFNAME", "value": "eth0"},
+                      {"name": "HF_TOKEN", "value": "hf_x"}]}
+    warnings: list[str] = []
+    out, left = _portable_values(values, CatalogOptions(name="m"), warnings, "v")
+    assert out["model"] == {"mountPath": "/models"} and out["service"] == {"port": 8050}
+    assert [e["name"] for e in out["env"]] == ["PYTORCH_ALLOC_CONF"]
+    assert any("localPath" in x for x in left) and any("HF_TOKEN" in x for x in left)
+    kept, _ = _portable_values({"model": {"localPath": "/data/models/x"}}, CatalogOptions(name="m"),
+                               [], "v")
+    assert kept["model"]["localPath"] == "/data/models/x", "the catalog's own convention stays"
+    assert _private_registry("registry.corp.example.com/team/sglang") == "registry.corp.example.com"
+    assert _private_registry("lmsysorg/sglang") == "" and _private_registry("ghcr.io/x/y") == ""

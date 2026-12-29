@@ -151,7 +151,7 @@ async def test_with_sign_up_off_only_an_admin_adds_accounts(client, monkeypatch)
 
     admin = await _register(client, "admin")  # the first account is always allowed
     monkeypatch.setattr(get_settings(), "allow_signup", False)
-    assert (await client.get("/auth/options")).json() == {"signup": False}
+    assert (await client.get("/auth/options")).json() ["signup"] is False
     refused = await client.post("/auth/register",
                                 json={"username": "mallory", "password": "secret123"})
     assert refused.status_code == 403

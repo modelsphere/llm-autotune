@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.evaluation.point_values import guide_card_input, legacy_guide_summary
+
 # The metric a benchmark reports to say whether the level it settled on met
 # the SLO it was given.
 GATE_FLAG = "reported_level_meets_slo"
@@ -115,14 +117,34 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
         output = as_number(metrics.get(f"{key}.output_tpm_card_norm"))
         concurrency = as_number(metrics.get(f"{key}.reported_concurrency"))
         request_tps = as_number(metrics.get(f"{key}.request_output_tps"))
+        input_rate = as_number(metrics.get(f"{key}.input_tpm_card_norm"))
+        if legacy_guide_summary(metrics, key, report):
+            input_rate = guide_card_input(metrics, key + ".")
+        replay_fields = {}
         if replay:
-            concurrency = as_number(params.get("concurrency"))
-            request_tps = as_number(metrics.get(f"{key}.output_tps_mean"))
+            timed = params.get("schedule") == "timed"
+            replay_fields["schedule"] = "timed" if timed else "closed"
+            if timed:
+                concurrency = request_tps = total = output = input_rate = None
+                replay_fields.update(
+                    equivalent_tpm=as_number(metrics.get(f"{key}.equivalent_tpm")),
+                    schedule_lag_p99_s=as_number(metrics.get(f"{key}.schedule_lag_p99_s")),
+                    fell_behind=as_flag(metrics.get(f"{key}.fell_behind")),
+                )
+            else:
+                if concurrency is None:
+                    concurrency = as_number(params.get("concurrency"))
+                request_tps = as_number(metrics.get(f"{key}.output_tps_mean"))
+                replay_fields["window"] = (
+                    "steady_state" if params.get("steady_state_only") else "full_run"
+                )
         if is_bfcl(report):
+            # A grid can retain the fixed-mode default even when no point qualified.
+            if concurrency is None and not params.get("concurrency_grid"):
+                concurrency = as_number(params.get("concurrency"))
             out.append({
                 "key": key, "kind": "bfcl", "label": scenario_label(report),
-                "case_concurrency": as_number(metrics.get(f"{key}.reported_concurrency"))
-                    or as_number(params.get("concurrency")),
+                "case_concurrency": concurrency,
                 "concurrency_grid": params.get("concurrency_grid"),
                 "sweep_complete": as_flag(metrics.get(f"{key}.sweep_complete")),
                 "sweep_canceled": as_flag(metrics.get(f"{key}.sweep_canceled")),
@@ -131,6 +153,10 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
                 "sweep_stop_reason": metrics.get(f"{key}.sweep_stop_reason") or "",
                 "task_set": params.get("task_set"),
                 "passed_cases_per_hour": as_number(metrics.get(f"{key}.passed_cases_per_hour")),
+                "generation_ttft_ms": as_number(
+                    metrics.get(f"{key}.first_token_{ttft_percentile}_ms")
+                ),
+                "answer_ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),
                 "accuracy": as_number(metrics.get(f"{key}.accuracy")),
                 "ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),
                 "passed": report.get("passed"),
@@ -139,19 +165,13 @@ def scenarios_of(metrics: dict[str, Any], module_reports: list, ttft_percentile:
         out.append({
             "key": key,
             "kind": "replay" if replay else "sweep",
+            **replay_fields,
             "label": scenario_label(report),
             "input_tokens": params.get("input_tokens"),
             "output_tokens": params.get("output_tokens"),
             "tpm_card_norm": total,
             "output_tpm_card_norm": output,
-            # Input is what is LEFT of the total, deliberately not the sweep's
-            # own `input_tpm_card_norm`: that one is a mean over each request's
-            # prefill window, so overlapping requests count the same second
-            # more than once. `total` is tokens over wall clock, which is the
-            # rate a day of serving is actually made of.
-            "input_tpm_card_norm": (
-                max(total - output, 0.0) if total is not None and output is not None else None
-            ),
+            "input_tpm_card_norm": input_rate,
             "concurrency": concurrency,
             "request_output_tps": request_tps,
             "ttft_ms": as_number(metrics.get(f"{key}.ttft_{ttft_percentile}_ms")),

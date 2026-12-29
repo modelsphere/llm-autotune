@@ -2,16 +2,21 @@
 
 # Machines and GPU clusters
 
-The **Resources** page manages where runs happen. A **machine** is one place a
-run can land:
+Open **Resources** to see the clusters, pools and nodes that run jobs. Each
+pool belongs to one cluster and groups nodes of one GPU type. A node can
+represent a physical host or a Kubernetes selector. A node must be leased
+to accept new work. Administrators manage registration and leases.
 
-- **The GPUs of a Kubernetes cluster.** Add the cluster once, then register
-  each GPU type as a **pool** (the default: runs go to whichever node of that
-  type has room) or each node as its own machine. This is the usual setup.
-- **A bare-metal machine reached over ssh.** The platform connects and starts
-  the engine with `docker run`.
+### Check a pool before tuning
 
-The platform uses a machine only while it is **leased**.
+1. In **Pools**, check the cluster, GPU type and ready node count. Choose
+   **Preflight**, enter the model weights path and required cards per node,
+   then choose **Run preflight**. Product users can run this check.
+2. Read the checks for each node. Changing the path, card count or pool
+   membership clears the old result. Run the check again with your new
+   requirements. A successful check does not reserve cards.
+3. Use **Refresh** to update the inventory. If a service fails, **Try again**
+   reloads the data. Previously loaded rows may be out of date.
 
 ## Adding a GPU cluster
 
@@ -71,7 +76,7 @@ one pool instead: **Register as one pool**.
 
 ### The Clusters tab
 
-The **Clusters** tab, next to **Machines**, lists the added clusters. Each card
+The **Clusters** tab, next to **Pools**, lists the added clusters. Each card
 shows the cluster's name and how it launches runs (**LLMService**, or a
 deprecated kind). The line below starts with the last probe's checks (hover a
 warning for why), then its machines, namespace and GPU resource.
@@ -112,7 +117,14 @@ For LLMService whole-card runs, the worker reads the effective chart values for 
 It intersects the node selector with the physical devices assigned to that pool in
 `gpudevices.resource.hami.io` (`v1alpha1`), counting discovered, healthy devices
 without allocations. A pending pod that explicitly names a different pool does not
-hold up submission. If the inventory or candidate nodes cannot be read, the Run stays
+hold up submission. When the GPUDevice API is absent (404), the worker considers only
+nodes labelled `compute.rise.io/pool` with the requested pool name. It estimates free
+cards from node allocatable capacity and unfinished pods across all namespaces.
+This estimate cannot distinguish per-device reservations or pools sharing a node.
+If cluster-wide pod listing is forbidden, the worker still checks pool labels,
+node capacity and namespace quota, leaving actual occupancy to the scheduler.
+Without a matching labelled node, the Run stays **Pending**.
+An empty inventory means zero available cards. For other inventory or node read errors, the Run stays
 **Pending** and its waiting reason shows the read error. The `gpuCluster.countFreeCards`
 Helm setting and `gpu-cluster.sh --count-free-cards` grant inventory and cluster-wide pod
 reads. Ordinary node pools use unfinished pods across all namespaces to estimate
@@ -142,14 +154,13 @@ scheduler-only placement, set `AUTOTUNE_K8S_CHECK_POOL_CAPACITY=false` on the wo
 - **Notes**, on a line of their own.
 
 The track below shows the lease stage: **Leased**, **Running campaigns**,
-**Handed back**. The sentence under it describes the current state; its **?**
-explains what ending the lease would do. Campaigns using the machine are
-linked below.
+**Handed back**. The sentence under it describes the current state. Its **?**
+explains what ending the lease would do.
 
 ## Leases
 
-**Lease to platform** lets campaigns use the machine. Runs start on it only
-while it is leased, and only inside a campaign's window.
+**Lease to platform** allows new work to start on the node. A workspace
+allocation can hold cards between measurement attempts.
 
 ![A registered machine that is not leased](images/machine-registered.png)
 
@@ -191,17 +202,30 @@ A *warn* line does not block runs. A *fail* line names what to fix.
 
 Adding, editing and removing machines is for admins.
 
-- **Edit** changes the machine's name, GPU count, GPU type and notes.
+- **Edit** changes node settings or moves the node to another compatible pool.
 - **Remove** deletes it from the platform; its finished runs are kept. On a
   cluster, **Clusters ▸ Nodes** can register the node again.
 - **Re-read GPUs** reads the GPU count and type from the machine again.
 
-Set the **GPU type** (such as `H100`) when the platform cannot detect it.
-Results are compared with a baseline only on the same GPU type.
+The node inherits its GPU type and driver from the pool. Check the pool
+if the detected GPU type differs from the configured type.
 
-A machine cannot be edited or removed while an unfinished campaign uses it.
-Close those campaigns first: **⋯ ▸ Mark as done** on a stopped campaign, or
-**⋯ ▸ Delete** on one that never ran.
+If an edit or removal is refused, review the reported blocker. Wait for
+active work and teardown to finish and for allocations to release the node.
+Check queued jobs, legacy campaign pins and named groups before removal.
+
+### When the worker cannot verify teardown
+
+If a cluster connection fails during cleanup, the worker keeps the run's
+reservation while it retries. Once the teardown timeout expires, a failed
+connection leaves the assigned nodes quarantined. The worker records
+`run_teardown_quarantined`, stops retrying, and allows the job to finish.
+Other nodes can use the scheduler's fixed NodePort slot again.
+
+The remote workload or Service may still exist. Restore the trusted
+cluster connection and check the run's workload, pods, and port owner
+before returning any quarantined node to service. Check each rank of
+a multi-node run.
 
 ## Bare-metal machines over ssh
 
@@ -211,23 +235,23 @@ The worker connects over ssh and runs the engine with `docker run`.
    [After installing](../after-installing.md#bare-metal-machines-over-ssh)).
 2. Add the key's public half to the ssh user's `~/.ssh/authorized_keys` on the
    machine. The machine needs Docker and the NVIDIA container toolkit.
-3. Press **Add machine**, keep **Driver** at *SSH + Docker*, and enter a
-   **Name** and the **Host** address. The GPU count and type are read over ssh
-   when you save; if the machine cannot be read, the save is refused and
-   **Advanced** opens so you can enter the GPU count. **Advanced** also has the
-   ssh user and port, and notes.
-4. **Smoke test** the machine, then **Lease to platform**.
+3. In **Nodes**, choose **Add node → Manual setup** and select the pool
+   for the SSH cluster. Enter a **Name**, **Host** and the actual **GPU count**.
+   **Advanced** has the SSH user, port and notes. **Lease to platform** is
+   checked by default. Clear it to check the node before accepting new work.
+4. After saving, use **More → Re-read GPUs** to refresh capacity and
+   **Smoke test** to check the machine. Lease it when ready.
 
-**Add machine** with the *Kubernetes* driver is for a special case: a slice of
+**Add node** with a *Kubernetes* pool is for a special case, a slice of
 an added cluster, limited by a **Node selector** (`label=value`), for example
 for a model whose weights are only on some nodes. **Add GPU cluster** already
 registers pools or nodes, so this is rarely needed.
 
 ## Node pools
 
-A pool is a machine whose node selector names a GPU type
-(`nvidia.com/gpu.product=…`) instead of one node. The cluster decides where
-each run goes:
+A Kubernetes pool can include a node whose selector names a GPU type
+(`nvidia.com/gpu.product=…`) across several physical hosts. The cluster
+chooses where a single-node run lands.
 
 - **Each run lands on whichever node of the pool has room.** All of one run's
   cards are on one node. The run's page shows the node it landed on.
@@ -237,28 +261,15 @@ each run goes:
   ends it. Its startup time counts from when it got its cards.
 - **A run no node could ever hold fails at once**, for example one needing 16
   cards on 8-card nodes.
-- **Campaigns share a pool** whether or not they allow sharing a machine.
-- **A policy campaign** takes as many cards at a time as its widest
-  configuration needs, or `policy_settings.cards` from the campaign YAML. A
-  finalist the cluster never found cards for is marked *skipped*, not
-  *failed*.
-- **A policy that runs engines in its own container** (*Give the container the
-  GPUs*) needs all its cards on one node and does not use pools; register single
-  nodes for it.
 - **A pool holds one GPU type.** Leasing a selector that matches two types is
   refused, because their results are not comparable.
 
 ## Node groups (multi-node)
 
-A model too large for one node can be served across several. **Group
-machines** joins leased machines into a named group; the first one selected is
-the master. Members must share a driver, a GPU type and a GPU count.
-
-A group is not a reservation: each member remains an ordinary machine other
-campaigns can use, and is occupied only while a multi-node run is deployed on
-it. **Preflight** on a group checks that every member is ready and can reach
-the master. A campaign selects the group on its **Machines** step (sglang
-only). Most setups do not need one.
+In **Pools → Edit**, an administrator can define named groups within a pool.
+The first selected node is the master. A group describes the intended
+placement. It reserves no resources. Check the required number of nodes
+and cards per node when setting up a [workspace](workspaces.md).
 
 ---
 

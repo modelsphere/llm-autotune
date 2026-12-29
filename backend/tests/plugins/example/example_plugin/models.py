@@ -18,7 +18,9 @@ class TickNote(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    active_campaigns: Mapped[int] = mapped_column(Integer)
+    # Keep 001 readable during rolling upgrades. Old notes have no job count.
+    active_campaigns: Mapped[int] = mapped_column(Integer, default=0)
+    active_jobs: Mapped[int | None] = mapped_column(Integer)
 
 
 class CampaignLabel(Base):

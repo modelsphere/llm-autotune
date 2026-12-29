@@ -23,7 +23,7 @@ import copy
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Campaign, Candidate, PolicyTrial, Result, Run, is_baseline_candidate
+from app.db.models import Campaign, Candidate, Result, Run, is_baseline_candidate
 from app.evaluation.aggregate import ResultSummary, summarize
 from app.evaluation.benchmark_spec import QUALITY_MODULE
 from app.measures import Reader, reader_for
@@ -156,36 +156,3 @@ def judge(db: Session, campaign: Campaign, objective: dict | None, reader: Reade
     return summarize(resolve(objective, scores), reader)
 
 
-def rescore(db: Session, campaign: Campaign, objective_of) -> int:
-    """Judge again every result of the campaign that a relative redline holds,
-    after production's score moved. `objective_of(run)` is the objective the
-    run's stage is judged by. Returns how many results changed."""
-    rows = db.execute(
-        select(Result, Run, Candidate)
-        .join(Run, Result.run_id == Run.id)
-        .join(Candidate, Run.candidate_id == Candidate.id)
-        .where(Run.campaign_id == campaign.id, Result.source == "llmbench")
-    ).all()
-    changed = 0
-    for result, run, candidate in rows:
-        objective = objective_of(run)
-        if not relative_redlines(objective):
-            continue
-        reader = reader_for(result.metrics, result.raw, candidate.config, campaign)
-        stored = judge(db, campaign, objective, reader).as_dict()
-        if (stored["feasible"] == result.feasible and stored["breaches"] == (result.breaches or [])
-                and stored["constraints"] == result.constraints
-                and stored["objective_value"] == result.objective_value):
-            continue
-        result.objective_value = stored["objective_value"]
-        result.feasible = stored["feasible"]
-        result.constraints = stored["constraints"]
-        result.breaches = stored["breaches"]
-        trial = db.scalars(
-            select(PolicyTrial).where(PolicyTrial.idempotency_key == f"platform-run-{run.id}")
-        ).first()
-        if trial is not None:
-            trial.reported_objective_value = stored["objective_value"]
-            trial.reported_feasible = stored["feasible"]
-        changed += 1
-    return changed

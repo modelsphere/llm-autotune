@@ -14,13 +14,3 @@ def _no_real_ssh_probe(monkeypatch):
                         lambda self, machine: {"supported": False})
 
 
-@pytest.fixture(autouse=True)
-def _no_llmbench_estimate(monkeypatch):
-    """Creating a campaign asks LLMBench how long its benchmark takes; tests
-    have no LLMBench, and the estimate itself is tested on its own."""
-    from app.api import campaigns
-
-    async def _none(body):
-        return {}
-
-    monkeypatch.setattr(campaigns, "_benchmark_estimates", _none)

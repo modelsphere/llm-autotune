@@ -242,3 +242,60 @@ def test_a_pull_failure_event_fails_that_image():
     )
     checks = _run(api)
     assert checks["image"].status == "fail" and "not found" in checks["image"].detail
+
+
+def test_model_presence_uses_cluster_fallback_and_mirror_when_no_image_given():
+    from app.control.launch.k8s import DEFAULT_WEIGHTS_PROBE_IMAGE
+
+    ok_pod = ([_terminated("engine")], [{"reason": "Pulled", "type": "Normal"}])
+
+    # 1. Default busybox fallback, rewritten through k8s_image_mirror.
+    api = ProbeApi(*ok_pod)
+    driver = K8sDriver(api=api, settings=_settings(k8s_image_mirror="mirror.internal/lib"))
+    rows = driver.model_presence(_machine(), image="", model_path=MODEL, timeout=5)
+    assert rows[0]["present"] is True
+    pod = api.applied[0]["spec"]["template"]["spec"]
+    assert pod["containers"][0]["image"] == "mirror.internal/lib/busybox:1.37.0"
+
+    # 2. Explicit per-cluster weights_probe_image (already under mirror is kept as-is).
+    api2 = ProbeApi(*ok_pod)
+    driver2 = K8sDriver(
+        api=api2,
+        settings=_settings(
+            k8s_weights_probe_image="mirror.internal/ops/probe:3",
+            k8s_image_mirror="mirror.internal/ops",
+        ),
+    )
+    rows2 = driver2.model_presence(_machine(), image="", model_path=MODEL, timeout=5)
+    assert rows2[0]["present"] is True
+    assert api2.applied[0]["spec"]["template"]["spec"]["containers"][0]["image"] == (
+        "mirror.internal/ops/probe:3"
+    )
+
+    # 3. Default without mirror uses DEFAULT_WEIGHTS_PROBE_IMAGE, and preflight
+    #    with no engine image checks only the model path (no fake image pull check).
+    api3 = ProbeApi(*ok_pod)
+    driver3 = K8sDriver(api=api3, settings=_settings())
+    checks = {
+        c.key: c
+        for c in driver3.preflight(_machine(), image="", model_path=MODEL, timeout=5)
+    }
+    assert "image" not in checks
+    assert checks["model_path"].status == "pass"
+    assert len(api3.applied) == 1
+    assert api3.applied[0]["spec"]["template"]["spec"]["containers"][0]["image"] == (
+        DEFAULT_WEIGHTS_PROBE_IMAGE
+    )
+
+
+def test_render_preflight_job_mirrors_engine_image_only():
+    job, _ = render_preflight_job(
+        "autotune-preflight-m",
+        _machine(),
+        [("engine", "", "image", "lmsysorg/sglang:v0.5"), ("policy-0", "", "p", POLICY)],
+        MODEL,
+        _settings(k8s_image_mirror="reg.internal/team"),
+    )
+    engine, policy = job["spec"]["template"]["spec"]["containers"]
+    assert engine["image"] == "reg.internal/team/sglang:v0.5"
+    assert policy["image"] == POLICY

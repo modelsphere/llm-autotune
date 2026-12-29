@@ -16,6 +16,7 @@ import { SVGRenderer } from 'echarts/renderers'
 import {
   cardsOf,
   concurrencyText,
+  isTimed,
   hardwareText,
   num,
   pctText,
@@ -75,7 +76,7 @@ export function summaryChart(doc: Comparison, lang: Lang, labels: Map<number, st
   if (allScenarios.length && allScenarios.every((s) => s.kind === 'bfcl')) {
     return bfclChart(doc, lang, labels, allScenarios[0].key)
   }
-  const scenarios = allScenarios.filter((s) => s.kind !== 'bfcl')
+  const scenarios = allScenarios.filter((s) => s.kind !== 'bfcl' && !isTimed(doc, s))
   const runs = runsOf(doc)
   const hardware = ` (${hardwareText(doc)})`
   return {
@@ -251,7 +252,7 @@ export function agenticChart(doc: Comparison, lang: Lang, labels: Map<number, st
   const narrow = width < 720
   const tput: [string, string][] = [
     ['uncached_input_tpm', tr(lang, 'inputUncached')],
-    ['cached_tpm', tr(lang, 'inputCached')],
+    ['cached_input_tpm', tr(lang, 'inputCached')],
     ['output_tpm', tr(lang, 'output')],
   ]
   const ttft: [string, string][] = [['ttft_p50_ms', 'p50'], ['ttft_p90_ms', 'p90'], ['ttft_p99_ms', 'p99']]
@@ -267,8 +268,11 @@ export function agenticChart(doc: Comparison, lang: Lang, labels: Map<number, st
     const bar = (keys: [string, string][], scale: number, axis: number) => ({
       type: 'bar', name, xAxisIndex: axis, yAxisIndex: axis, barMaxWidth: 44,
       data: keys.map(([k]) => {
-        const v = metrics[k]
-        const d = i ? deltas[k] : undefined
+        // Frozen reports predate the directional cache names. Preserve explicit nulls.
+        const old = k === 'cached_input_tpm' ? 'cached_tpm'
+          : k === 'uncached_input_tpm' ? 'uncached_tpm' : k
+        const v = metrics[k in metrics ? k : old]
+        const d = i ? deltas[k in deltas ? k : old] : undefined
         return { value: v == null ? null : Number(v) / scale, label: { show: i > 0 && !!d, formatter: pctLabel(d) } }
       }),
       label: { position: 'top', fontWeight: 600, fontSize: 11 },
@@ -352,7 +356,7 @@ export function bfclChart(doc: Comparison, lang: Lang, labels: Map<number, strin
       grid: [{ left: '9%', right: '55%', top: 100, bottom: 60 },
         { left: '61%', right: '5%', top: 100, bottom: 60 }],
       xAxis: [0, 1].map((i) => ({ type: 'value', name: tr(lang, 'bfclConcurrency'), gridIndex: i, minInterval: 1 })),
-      yAxis: [{ type: 'value', name: 'TPM', gridIndex: 0 },
+      yAxis: [{ type: 'value', name: tr(lang, 'totalTpm'), gridIndex: 0 },
         { type: 'value', name: tr(lang, 'accuracy'), min: 0, max: 100, gridIndex: 1 }],
       series: runs.flatMap((r, i) => ['total_tpm', 'accuracy'].map((metric, axis) => ({
         type: 'line', name: labels.get(r.run_id) ?? r.label,

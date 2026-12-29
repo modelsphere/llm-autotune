@@ -1,5 +1,12 @@
 # LLM AutoTune
 
+> **0.5.0-rc.1** pairs with [LLMBench v0.5.0-rc.1](https://github.com/modelsphere/llm-bench).
+> Start with [Workspaces and agents](docs/guide/workspaces.md) or [Arena](docs/guide/arena.md).
+> Before upgrading a Campaign installation, read the [migration guide](docs/upgrading.md).
+> Legacy resource and Hub schemas require a maintenance window.
+
+## Campaign workflow
+
 LLM AutoTune finds the best serving configuration for a model on your GPUs. A
 **campaign** sets a model, a **search space** of engine settings (sglang,
 vLLM) and an **objective**: one metric to improve, plus redlines a config must
@@ -64,6 +71,19 @@ deploy/gpu-cluster.sh --context <gpu-cluster> # 2. a scoped account on a GPU clu
 two kind clusters, and troubleshooting. [After installing](docs/after-installing.md)
 covers settings, more GPUs and ingress; [Deploying](docs/deploying.md) covers
 the Helm chart and every setting.
+
+### Identify a running build
+
+Admins can open **About LLM AutoTune** in the account menu (`/about`).
+The page compares the loaded web interface with the API that replied to
+`GET /api/settings/about`. Each public Git commit links to GitHub.
+**Copy version details** includes the site origin and both builds.
+
+Release and E2E images carry their source revision. For custom Docker builds,
+pass `--build-arg GIT_SHA="$(git rev-parse HEAD)"` to both builds from the
+AutoTune checkout and `--build-arg IMAGE_TAG="$tag"` to the API build.
+The image tag is the one assigned at build time. Retagging the image leaves
+this value unchanged. Missing metadata appears as **Not recorded**.
 
 ## Demo without GPUs
 

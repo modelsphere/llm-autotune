@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app import DEFAULT_MOCK_IMAGE
 from app.core.config import get_settings
 from app.core.secrets import decrypt_secret, encrypt_secret
 from app.db.models import LlmEndpoint, PlatformSetting
@@ -29,9 +30,52 @@ CATALOG_TOKEN = "catalog_token"  # secret
 # whose prefix a link starts with wins. A link no rule matches is kept as is.
 CATALOG_URL_REWRITES = "catalog_url_rewrites"
 REPORTS_LLM_ENDPOINT = "reports_llm_endpoint_id"
+# Where a hand-off opens merge requests: a GitLab server and its API token.
+# The model-catalog repository a pull-request hand-off targets (owner/name on
+# GitHub), and the token that opens one; reading it needs none.
+CATALOG_REPO = "catalog_repo"
+DEFAULT_CATALOG_REPO = "modelsphere/model-catalog"
+CATALOG_REPO_TOKEN = "catalog_repo_token"  # secret
+# Hosted agent execution cluster + global registration resource envelope (JSON).
+AGENT_HOSTING = "agent_hosting"
+# Arena plugin site-wide settings (Option B smoke-check machine/benchmark, caps; JSON).
+ARENA_SETTINGS = "arena_settings"
 
-KEYS = (VICTORIALOGS_URL, CATALOG_URL, CATALOG_TOKEN, CATALOG_URL_REWRITES, REPORTS_LLM_ENDPOINT)
-SECRET_KEYS = (CATALOG_TOKEN,)
+KEYS = (
+    VICTORIALOGS_URL,
+    CATALOG_URL,
+    CATALOG_TOKEN,
+    CATALOG_URL_REWRITES,
+    REPORTS_LLM_ENDPOINT,
+    CATALOG_REPO,
+    CATALOG_REPO_TOKEN,
+    AGENT_HOSTING,
+    ARENA_SETTINGS,
+)
+SECRET_KEYS = (CATALOG_TOKEN, CATALOG_REPO_TOKEN)
+
+AGENT_REGISTRATION_DEFAULTS: dict[str, object] = {
+    "allow_self_service_registration": True,
+    "max_containers_per_agent": 4,
+    "max_container_memory_gi": 8.0,
+    "max_container_cpu_cores": 4.0,
+    "max_pod_memory_gi": 16.0,
+    "max_pod_cpu_cores": 8.0,
+    "allowed_image_registries": [],
+    "require_digest_pin": False,
+    "max_agent_kinds_per_user": 5,
+    "max_versions_per_kind": 10,
+}
+
+ARENA_DEFAULTS: dict[str, object] = {
+    "smoke_check_image": DEFAULT_MOCK_IMAGE,
+    "max_enrollments_per_user": 3,
+    "max_concurrent_per_user": 2,
+    "smoke_check_timeout_minutes": 10,
+    "smoke_check_max_concurrent": 2,
+    "default_max_concurrent_runs": 4,
+    "default_max_concurrent_per_agent": 2,
+}
 
 
 @dataclass
@@ -44,12 +88,33 @@ class Resolved:
     catalog_index_source: str  # "settings" | "install" | ""
     catalog_token: str
     reports_llm_endpoint_id: int | None
+    catalog_repo: str = ""
+    catalog_repo_token: str = ""
     # [{"from", "to"}], in order; see CATALOG_URL_REWRITES.
     catalog_url_rewrites: list[dict[str, str]] = field(default_factory=list)
+    agent_hosting: dict[str, object] = field(default_factory=dict)
+    arena: dict[str, object] = field(default_factory=dict)
 
     @property
     def catalog_writable(self) -> bool:
         return bool(self.catalog_url and self.catalog_token)
+
+
+def _json_obj(text: str) -> dict[str, object]:
+    try:
+        parsed = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def merge_agent_hosting(raw: dict[str, object] | None) -> dict[str, object]:
+    merged = {**AGENT_REGISTRATION_DEFAULTS, **dict(raw or {})}
+    return merged
+
+
+def merge_arena(raw: dict[str, object] | None) -> dict[str, object]:
+    return {**ARENA_DEFAULTS, **dict(raw or {})}
 
 
 def _clean_url(url: str) -> str:
@@ -91,7 +156,12 @@ def _resolve(rows: dict[str, PlatformSetting]) -> Resolved:
         catalog_index_source="settings" if catalog else ("install" if env_index else ""),
         catalog_token=decrypt_secret(token_row.secret) if token_row is not None else "",
         reports_llm_endpoint_id=int(endpoint) if endpoint.isdigit() else None,
+        catalog_repo=value(CATALOG_REPO) or DEFAULT_CATALOG_REPO,
+        catalog_repo_token=(decrypt_secret(rows[CATALOG_REPO_TOKEN].secret)
+                          if CATALOG_REPO_TOKEN in rows else ""),
         catalog_url_rewrites=url_rewrites_of(value(CATALOG_URL_REWRITES)),
+        agent_hosting=merge_agent_hosting(_json_obj(value(AGENT_HOSTING))),
+        arena=merge_arena(_json_obj(value(ARENA_SETTINGS))),
     )
 
 
@@ -123,13 +193,34 @@ async def put(db: AsyncSession, key: str, value: str, user_id: int | None) -> No
 
 @dataclass
 class LlmTarget:
-    """An endpoint as a caller needs it: where, which model, and the key."""
+    """An endpoint as a caller needs it: where, which model, the key, and 3-part pricing."""
 
     endpoint_id: int
     name: str
     base_url: str
     model: str
     api_key: str
+    input_price_per_1m: float | None = None
+    cached_input_price_per_1m: float | None = None
+    output_price_per_1m: float | None = None
+    currency: str = "USD"
+
+    def compute_cost(
+        self, uncached_input_tokens: int, cached_input_tokens: int, output_tokens: int
+    ) -> float:
+        in_p = self.input_price_per_1m or 0.0
+        cached_p = (
+            self.cached_input_price_per_1m
+            if self.cached_input_price_per_1m is not None
+            else in_p
+        )
+        out_p = self.output_price_per_1m or 0.0
+        cost = (
+            max(0, uncached_input_tokens) * in_p
+            + max(0, cached_input_tokens) * cached_p
+            + max(0, output_tokens) * out_p
+        ) / 1_000_000.0
+        return round(cost, 8)
 
 
 def target_of(row: LlmEndpoint) -> LlmTarget:
@@ -139,7 +230,21 @@ def target_of(row: LlmEndpoint) -> LlmTarget:
         base_url=_clean_url(row.base_url),
         model=row.model,
         api_key=row.api_key_value(),
+        input_price_per_1m=row.input_price_per_1m,
+        cached_input_price_per_1m=row.cached_input_price_per_1m,
+        output_price_per_1m=row.output_price_per_1m,
+        currency=row.currency or "USD",
     )
+
+
+def agent_hosting_settings(db: Session) -> dict[str, object]:
+    """Resolved agent_hosting + registration envelope settings (sync, for workers/plugins)."""
+    return resolve_sync(db).agent_hosting
+
+
+def arena_settings(db: Session) -> dict[str, object]:
+    """Resolved Arena site-wide settings (sync, for workers/plugins)."""
+    return resolve_sync(db).arena
 
 
 async def reports_llm(db: AsyncSession) -> LlmTarget | None:

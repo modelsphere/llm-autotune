@@ -19,6 +19,14 @@ never:
   - env.HIP_VISIBLE_DEVICES
   - env.ROCR_VISIBLE_DEVICES
   - env.ASCEND_RT_VISIBLE_DEVICES
+  - env.ASCEND_VISIBLE_DEVICES
+  - env.ASCEND_NPU_PHY_ID
+  - env.HCCL_IF_IP
+  - env.HCCL_SOCKET_IFNAME
+  - env.RANK_TABLE_FILE
+  - env.RANK_ID
+  - env.RANK_SIZE
+  - env.DEVICE_ID
   # Rendezvous and fabric.
   - env.MASTER_ADDR
   - env.MASTER_PORT

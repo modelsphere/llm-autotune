@@ -486,7 +486,9 @@ def replay_module() -> str:
     return get_settings().llmbench_replay_module or "replay"
 
 
-def workload_module(spec: Workload, client: LLMBenchClient | None = None) -> dict:
+def workload_module(
+    spec: Workload, client: LLMBenchClient | None = None, *, native_metrics: bool = True,
+) -> dict:
     """The LLMBench module that runs one workload."""
     if spec.kind == "sweep":
         params: dict = {
@@ -536,16 +538,18 @@ def workload_module(spec: Workload, client: LLMBenchClient | None = None) -> dic
     return {
         "module_name": replay_module(),
         "params": params,
-        "metric_configs": _replay_metrics(client),
+        "metric_configs": _replay_metrics(client) if native_metrics else [],
     }
 
 
-def document(spec: BenchmarkSpec, client: LLMBenchClient | None = None) -> dict:
+def document(
+    spec: BenchmarkSpec, client: LLMBenchClient | None = None, *, native_metrics: bool = True,
+) -> dict:
     """The LLMBench export-format document for `spec`."""
     # LLMBench's own score is the first workload's: AutoTune ranks on its
     # objective, applied to the raw metrics of whichever module it names.
     modules = [
-        {**workload_module(workload, client), "order_index": index,
+        {**workload_module(workload, client, native_metrics=native_metrics), "order_index": index,
          "weight": 1.0 if index == 0 else 0.0, "skip_if_prev_failed": False}
         for index, workload in enumerate(spec.workloads)
     ]

@@ -9,22 +9,24 @@ Each tick (non-blocking per run):
   5. enforce       hard-kill anything past the campaign window end
 """
 
+import hashlib
 import logging
 import os
 import time
 import traceback
 from collections import deque
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import plugins, quality
-from app.control.baseline import resolve_baseline
+from app import plugins
 from app.control.engines.env_keys import split_env
 from app.control.launch import (
     DeploymentDriver,
     DeploymentState,
+    K8sDriver,
     LaunchDeferred,
     LaunchSpec,
     MachineInfo,
@@ -42,9 +44,10 @@ from app.control.launch.failures import (
     is_infrastructure,
     is_transient_placement,
     restart_kind,
+    waiting_kind_for,
 )
-from app.control.managed import stop_reason
-from app.control.orchestrator import schedule as sched
+from app.control.orchestrator import allocations as alloc_book
+from app.control.orchestrator import jobs as job_book
 from app.control.orchestrator import timing
 from app.control.orchestrator.container_logs import (
     Snapshots,
@@ -54,21 +57,16 @@ from app.control.orchestrator.container_logs import (
     tail_by_section,
     with_head,
 )
-from app.control.orchestrator.groups import members_by_rank
+from app.control.orchestrator.jobs import config_of, plan_of
 from app.control.orchestrator.lifecycle import (
     USER_STOP_ERROR,
     accepts_new_work,
-    campaigns_using,
-    campaigns_waiting_on,
     drain_kills_running,
     frozen_by_pause,
-    has_valid_candidates,
     lease_expired,
     live_runs_on,
-    machine_has_live_session,
+    node_has_live_session,
     teardown_pending_on,
-    window_allows_new_run,
-    window_allows_run_of,
 )
 from app.control.orchestrator.lifecycle import (
     as_utc as _as_utc,
@@ -76,48 +74,44 @@ from app.control.orchestrator.lifecycle import (
 from app.control.orchestrator.lifecycle import (
     now as _now,
 )
-from app.control.orchestrator.machine_queue import campaign_key, session_key, waiter_key
+from app.control.orchestrator.machine_queue import (
+    allocation_key,
+    job_key,
+    waiter_key,
+)
 from app.control.orchestrator.node_ports import port_busy_reason, port_siblings
 from app.control.orchestrator.occupancy import busy_reason, holds, reservations_on
-from app.control.orchestrator.packing import Placement, choose_next, free_indices
+from app.control.orchestrator.packing import free_indices
 from app.control.orchestrator.queue_tickets import Entry, TicketBook, place_in_line
 from app.control.orchestrator.states import can_transition
 from app.control.recipe.campaign import base_recipe, config_cards, run_recipe, split_flat
-from app.control.run_nodes import machine_hosts_live_gang, nodes_of, run_ids_on_machine
-from app.control.search import CandidateConfig
-from app.control.search.space import expand
-from app.control.search.validation import (
-    ValidationContext,
-    validate_config,
-)
-from app.control.search.validation import (
-    cards_used as _cards_used,
-)
+from app.control.run_nodes import node_hosts_live_gang, nodes_of, run_ids_on_node
 from app.core.config import get_settings
 from app.datasets import pinning, refresh
 from app.datasets.profiles import (
     BuildInFlight,
-    DatasetBuild,
     DatasetProfileClient,
     DatasetProfileError,
 )
 from app.db.models import (
+    HELD_KINDS,
+    JOB_TERMINAL,
     TERMINAL_RUN_STATES,
-    TERMINAL_SESSION_STATES,
-    Baseline,
+    Allocation,
+    AllocationStatus,
     Campaign,
-    CampaignStatus,
     Candidate,
-    CandidateKind,
     CandidateStatus,
+    Cluster,
     Event,
+    Job,
+    JobMode,
+    JobStatus,
     LeaseEndMode,
     LeaseState,
-    Machine,
-    MachineGroup,
-    MachineState,
-    PolicySession,
-    PolicyTrial,
+    Node,
+    NodeState,
+    Pool,
     ReplayDataset,
     Result,
     Run,
@@ -125,8 +119,6 @@ from app.db.models import (
     RunNode,
     RunStatus,
     User,
-    is_baseline_candidate,
-    is_in_place_baseline,
 )
 from app.evaluation import (
     EvalOutcome,
@@ -136,28 +128,18 @@ from app.evaluation import (
     EvaluatorRejected,
     HealthEvaluator,
     LLMBenchEvaluator,
+    SubmissionUnconfirmed,
 )
-from app.evaluation.aggregate import summary_of
+from app.evaluation.benchmark_pin import apply_pin, checked_outcome, evaluation_rules_missing
 from app.hardware import is_node_pool, record_capacity
-from app.measures import reader_for
-from app.objective import baseline_repeats, sort_key
+from app.ledger import configs as ledger_configs
 from app.staging import (
-    PROBE,
-    SCREEN,
     VERIFY,
     is_probe,
-    is_staged,
-    stage_of,
     stage_of_run,
 )
 from app.staging import (
     benchmark_slug as _benchmark_slug,
-)
-from app.staging import (
-    max_run_minutes as _stage_max_run_minutes,
-)
-from app.staging import (
-    objective as _stage_objective,
 )
 
 logger = logging.getLogger(__name__)
@@ -225,7 +207,7 @@ def _bench_failure_class(outcome) -> str:
     """Separate "the benchmark could not run" from "the service ran and failed
     it". The second is a verdict on the config — a redline breach or a metric
     threshold — and the search should treat it as such, not as flaky infra."""
-    if (outcome.raw or {}).get("passed") is False:
+    if (outcome.raw or {}).get("passed") is False or outcome.unqualified:
         return "benchmark_not_passed"
     return "benchmark"
 
@@ -313,30 +295,18 @@ class Supervisor:
 
     def tick(self) -> None:
         with self.session_factory() as session:
-            # Plugins' steps before everything else: a campaign a step starts
-            # is planned, scheduled and advanced by the rest of this same tick.
+            # Plugins' steps before everything else: whatever a step queues is
+            # placed and advanced by the rest of this same tick.
             self._run_plugin_steps(session)
-            # Then the clocks. Both of these decide whether work may start at all
-            # this tick — a campaign whose window just opened, a machine whose
-            # lease just ended — and running them after planning would spend a
-            # tick placing runs the very next step tears down.
-            self._advance_campaign_schedules(session)
+            # Then the lease clock: a machine whose lease just ended takes no
+            # new work this tick.
             self._advance_leases(session)
 
             self._process_stop_requests(session)
-            # Before planning: a paused campaign stops queueing for cluster
-            # cards, and the candidates it gives back are pending again in time
-            # for this same tick to consider them if it is resumed.
-            self._release_queued_while_paused(session)
-            self._advance_dataset_pins(session)
             self._refresh_k8s_capacity(session)
-            # After the pins: a campaign that pinned this tick holds its build.
             self._refresh_datasets(session)
-            self._plan(session)
-            # After the baseline lifecycle (a session needs a CLEARED machine),
-            # before scheduling (its machine must be reserved before _schedule
-            # could offer it to a classic campaign).
-            self._advance_policy_sessions(session)
+            # Cards held past their deadline come back before the queue runs.
+            alloc_book.expire(session)
             self._schedule(session)
             self._advance_runs(session)
             self._enforce_windows(session)
@@ -347,7 +317,81 @@ class Supervisor:
             # when its container goes quietly — matching the old immediate
             # release — and lingers only when it genuinely refuses to.
             self._reap_teardowns(session)
+            # Each job's status from its run, once everything above has moved,
+            # then each workspace from its allocation and its jobs.
+            job_book.sync(session)
+            from app.workspaces import core as workspaces
+            from app.workspaces import datasets as workspace_datasets
+            from app.workspaces import setup as workspace_setup
+
+            # Setup: freeze finished samples, then move every draft's steps.
+            workspace_datasets.advance(session)
+            workspace_setup.advance(session)
+            for ws in workspaces.advance(session):
+                self._read_for_workspace(session, ws)
+            from app.workspaces import hosting
+
+            hosting.reconcile(session)
+            # Last: a machine an allocation reserved, once nothing holds it.
+            self._release_allocated_machines(session)
             session.commit()
+
+        # Retention never participates in the lifecycle transaction. Even a
+        # failed connection or a rollback of this batch leaves the tick intact.
+        try:
+            with self.session_factory() as session:
+                workspace_datasets.cleanup(session)
+                session.commit()
+        except Exception:
+            logger.exception("dataset retention failed; retrying on the next tick")
+
+    def _read_for_workspace(self, session: Session, ws) -> None:
+        """Read, in the background, what a workspace's agent will ask about
+        and the platform does not know yet: its images' flags and env vars,
+        and the model's own config. On the first machine of its allocation,
+        as a policy session's are read on its machine."""
+        from app.control.engines import model_facts, vocabulary_store
+        from app.control.launch.base import DeploymentDriver
+        from app.db.models import EngineVocabulary, ModelConfig
+        from app.workspaces import core as workspaces
+
+        try:
+            allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
+            if allocation and (allocation.annotations or {}).get("cpu_only"):
+                return
+            names = list((allocation.held_cards or {}) if allocation else [])
+            node = session.scalars(
+                select(Node).where(Node.name == names[0])).first() if names else None
+            if node is None:
+                return
+            info = self._machine_info(node)
+            driver = self._driver_for(info)
+            if getattr(type(driver), "run_in_image", None) in (
+                None, DeploymentDriver.run_in_image
+            ):
+                return
+            images = workspaces.engine_images(session, ws)
+            model_path = workspaces.target_document(session, ws).get("model_path") or ""
+            accelerator = vocabulary_store.accelerator_of(info)
+            for engine, image in images:
+                if vocabulary_store.needs_reading(session, engine, image, accelerator):
+                    vocabulary_store.in_background(
+                        self.session_factory, (f"image:{engine}:{accelerator}", image),
+                        lambda engine=engine, image=image: EngineVocabulary(
+                            **vocabulary_store.read_image(driver, info, engine, image)
+                        ),
+                    )
+            if images and model_path and vocabulary_store.needs_model_reading(
+                session, model_path
+            ):
+                vocabulary_store.in_background(
+                    self.session_factory, ("model", model_path),
+                    lambda: ModelConfig(**model_facts.read_model(
+                        driver, info, images[0][1], model_path,
+                        self.settings.engine_vocab_timeout_seconds)),
+                )
+        except Exception:  # noqa: BLE001 - an extra, never a reason to fail a workspace
+            logger.exception("could not start reading for workspace %s", ws.id)
 
     def _run_plugin_steps(self, session: Session) -> None:
         """Each enabled plugin's tick steps, each in a savepoint: a step that
@@ -367,109 +411,7 @@ class Supervisor:
 
     # ------------------------------------------------------- campaign clocks
 
-    def _advance_campaign_schedules(self, session: Session) -> None:
-        """Wake and stand down campaigns that carry a nightly window.
-
-        The campaign's own status is the only thing that changes here; the
-        window it is currently serving is written onto `window_start/end` so
-        every other part of the loop keeps reading two plain datetimes and
-        never learns that a schedule exists.
-
-        PAUSED is untouched on purpose. A human holding a campaign outranks the
-        clock — otherwise pausing at 23:30 would be undone on the next tick,
-        and there would be no way to stop a nightly job short of deleting it.
-        """
-        campaigns = session.scalars(
-            select(Campaign).where(
-                Campaign.status.in_(
-                    [CampaignStatus.SCHEDULED.value, CampaignStatus.ACTIVE.value]
-                )
-            )
-        ).all()
-        for campaign in campaigns:
-            # A live override outranks the clock in both directions: it keeps a
-            # force-started campaign awake outside its window, and it is what
-            # makes Force start stick at all — without it the very next tick
-            # would see no open window and put the campaign straight back to
-            # sleep.
-            override = _as_utc(campaign.override_until)
-            if override is not None:
-                if _now() < override:
-                    continue
-                campaign.override_until = None
-                self._event(session, "campaign_override_expired", campaign_id=campaign.id)
-
-            schedule = sched.from_campaign(campaign)
-            if schedule is None:
-                continue  # a one-off window, or none; nothing to advance
-            window = sched.current_window(_now(), schedule)
-
-            if window is not None:
-                start, end = window
-                # Rewritten every tick, not just at the transition: editing the
-                # schedule of a running campaign has to take effect tonight,
-                # and the occurrence is cheap to recompute.
-                campaign.window_start, campaign.window_end = start, end
-                if campaign.status != CampaignStatus.ACTIVE.value:
-                    campaign.status = CampaignStatus.ACTIVE.value
-                    self._event(
-                        session, "campaign_window_opened", campaign_id=campaign.id,
-                        payload={"window_start": start.isoformat(),
-                                 "window_end": end.isoformat()},
-                    )
-                    logger.info("campaign %d woke for its window", campaign.id)
-                continue
-
-            if campaign.status != CampaignStatus.ACTIVE.value:
-                continue  # already standing by
-
-            # The window closed. Live runs are cut by _enforce_windows against
-            # the same window_end, so nothing is left holding a machine.
-            if sched.is_finished(_now(), schedule):
-                campaign.status = CampaignStatus.DONE.value
-                self._event(session, "campaign_schedule_finished", campaign_id=campaign.id)
-                logger.info("campaign %d has no windows left; done", campaign.id)
-            else:
-                campaign.status = CampaignStatus.SCHEDULED.value
-                self._event(session, "campaign_window_closed", campaign_id=campaign.id)
-                logger.info("campaign %d stood down until its next window", campaign.id)
-
     # ------------------------------------------------------- dataset pinning
-
-    def _advance_dataset_pins(self, session: Session) -> None:
-        """Settle which dataset build each active campaign will be measured on.
-
-        Deliberately early, and deliberately not where it is needed. Screening
-        48 candidates takes hours and never touches the dataset, so a build
-        asked for when the window opens is published long before the first
-        verification run wants it. Nothing here blocks a tick: a build in
-        flight is a row id to poll next time round.
-
-        Only campaigns that have not pinned yet and have not already concluded
-        the profile cannot produce one — otherwise a refused build would be
-        re-requested every tick for the rest of the night.
-        """
-        campaigns = session.scalars(
-            select(Campaign).where(
-                Campaign.status == CampaignStatus.ACTIVE.value,
-                Campaign.dataset_profile != "",
-                Campaign.dataset_build_id == "",
-                Campaign.dataset_policy_applied == "",
-            )
-        ).all()
-        for campaign in campaigns:
-            try:
-                if campaign.dataset_build_row:
-                    self._poll_dataset_build(session, campaign)
-                else:
-                    self._choose_dataset_build(session, campaign)
-            except DatasetProfileError as exc:
-                # The platform is unreachable or unhappy. Not fatal and not
-                # concluded: screening carries on and the next tick asks again.
-                logger.warning(
-                    "campaign %d: dataset profile %s: %s",
-                    campaign.id, campaign.dataset_profile, exc,
-                )
 
     def _refresh_k8s_capacity(self, session: Session) -> None:
         """Read each leased k8s machine's nodes again (hardware.record_capacity),
@@ -479,17 +421,19 @@ class Supervisor:
         if time.monotonic() - self._capacity_checked_at < CAPACITY_REFRESH_SECONDS:
             return
         self._capacity_checked_at = time.monotonic()
-        machines = session.scalars(
-            select(Machine).where(
-                Machine.driver == "k8s", Machine.state != MachineState.AWAY.value
-            )
+        nodes = session.scalars(
+            select(Node)
+            .join(Pool, Pool.id == Node.pool_id)
+            .join(Cluster, Cluster.id == Pool.cluster_id)
+            .where(Cluster.driver == "k8s", Node.state != NodeState.AWAY.value)
         ).all()
-        for machine in machines:
+        for node in nodes:
             try:
-                info = self._machine_info(machine)
-                record_capacity(machine, self._driver_for(info).probe_capacity(info))
+                info = self._machine_info(node)
+                record_capacity(node, self._driver_for(info).probe_capacity(info))
             except Exception:
-                logger.exception("reading the nodes of %s failed", machine.name)
+                record_capacity(node, {"supported": False})
+                logger.exception("reading the nodes of %s failed", node.name)
 
     def _refresh_datasets(self, session: Session) -> None:
         """Ask LLMBench for a new sample of each dataset set up here that is due
@@ -530,265 +474,78 @@ class Supervisor:
             logger.info("asked %s for its %d-hourly sample (build %d)",
                         row.name, row.refresh_hours, build_row)
 
-    def _choose_dataset_build(self, session: Session, campaign: Campaign) -> None:
-        profile = self.datasets.find(campaign.dataset_profile)
-        if profile is None:
-            self._conclude_no_dataset(
-                session, campaign, f"no profile named '{campaign.dataset_profile}'"
-            )
-            return
-
-        current = self.datasets.current(profile)
-        held = (
-            pinning.holders(session, campaign.dataset_profile, current.build_id)
-            if current
-            else []
-        )
-        # This campaign is in the query because it has no pin, so it cannot be
-        # holding anything; no need to exclude itself from `held`.
-        decision = pinning.decide(pinning.policy_of(campaign), current, held)
-
-        if decision == pinning.DECIDE_ADOPT:
-            self._pin_dataset(
-                session, campaign, current, pinning.APPLIED_ADOPTED,
-                held_by=[c.id for c in held],
-            )
-            return
-        if decision == pinning.DECIDE_TAKE_CURRENT:
-            self._pin_dataset(session, campaign, current, pinning.APPLIED_CURRENT)
-            return
-
-        try:
-            row = self.datasets.trigger_build(int(profile["id"]))
-        except BuildInFlight:
-            # Someone asked first. Poll THEIR row rather than asking again
-            # every tick and then triggering a second build the moment the
-            # first one publishes.
-            row = self.datasets.latest_build_row(int(profile["id"]))
-            if not row:
-                return  # next tick; nothing recorded, nothing concluded
-        campaign.dataset_build_row = row
-        self._event(
-            session, "dataset_build_requested", campaign_id=campaign.id,
-            payload={"profile": campaign.dataset_profile, "build_row": row},
-        )
-        logger.info(
-            "campaign %d asked %s for a fresh build (row %d)",
-            campaign.id, campaign.dataset_profile, row,
-        )
-
-    def _poll_dataset_build(self, session: Session, campaign: Campaign) -> None:
-        build = self.datasets.build(campaign.dataset_build_row)
-        status = build.get("status") or ""
-        if status in ("pending", "running"):
-            return
-
-        row = campaign.dataset_build_row
-        campaign.dataset_build_row = 0
-        if status == "ready":
-            published = DatasetBuild.from_api(build)
-            if published is not None:
-                self._pin_dataset(session, campaign, published, pinning.APPLIED_REBUILT)
-                return
-
-        # A failed build leaves the previous one serving, so there may still be
-        # something to measure against — older than asked for, but consistent,
-        # which is the property that actually matters.
-        self._event(
-            session, "dataset_build_failed", campaign_id=campaign.id,
-            payload={"build_row": row, "status": status, "error": build.get("error") or ""},
-        )
-        logger.warning(
-            "campaign %d: build %d ended %s (%s)",
-            campaign.id, row, status, build.get("error") or "no reason given",
-        )
-        profile = self.datasets.find(campaign.dataset_profile)
-        current = self.datasets.current(profile) if profile else None
-        if current is not None:
-            self._pin_dataset(session, campaign, current, pinning.APPLIED_CURRENT)
-            return
-        self._conclude_no_dataset(
-            session, campaign, build.get("error") or f"build {row} {status}"
-        )
-
-    def _pin_dataset(
-        self,
-        session: Session,
-        campaign: Campaign,
-        build: DatasetBuild,
-        applied: str,
-        held_by: list[int] | None = None,
-    ) -> None:
-        campaign.dataset_build_id = build.build_id
-        campaign.dataset_sha256 = build.sha256
-        campaign.dataset_pinned_at = _now()
-        campaign.dataset_policy_applied = applied
-        campaign.dataset_build_row = 0
-        self._event(
-            session, "dataset_pinned", campaign_id=campaign.id,
-            payload={
-                "profile": campaign.dataset_profile,
-                "build_id": build.build_id,
-                "sha256": build.sha256,
-                "records": build.records,
-                "window": [build.window_start, build.window_end],
-                "requested": pinning.policy_of(campaign),
-                "applied": applied,
-                "held_by": held_by or [],
-            },
-        )
-        logger.info(
-            "campaign %d pinned %s/%s (%d records, %s)",
-            campaign.id, campaign.dataset_profile, build.build_id, build.records, applied,
-        )
-
-    def _conclude_no_dataset(self, session: Session, campaign: Campaign, reason: str) -> None:
-        """Stop asking. The campaign finishes on its screening evidence.
-
-        Recorded rather than retried: the failures that reach here are refusals
-        with a reason — a profile that does not exist, a collector that will
-        not build from too few records — and none of them resolve by asking
-        again in thirty seconds.
-        """
-        campaign.dataset_policy_applied = pinning.APPLIED_UNAVAILABLE
-        campaign.dataset_build_row = 0
-        self._event(
-            session, "dataset_unavailable", campaign_id=campaign.id,
-            payload={"profile": campaign.dataset_profile, "reason": reason},
-        )
-        logger.error(
-            "campaign %d: no dataset from %s (%s); verification will be skipped",
-            campaign.id, campaign.dataset_profile, reason,
-        )
-
     # -------------------------------------------------------- machine leases
 
     def _advance_leases(self, session: Session) -> None:
-        """Carry a hand-back request through to production being back up.
-
-        Ending a lease is not an instant: runs have to stop, and production has
-        to be restored before the machine is any use to whoever asked for it.
-        The steps are the same for both modes; only whether live runs are
-        waited for or killed differs.
-        """
-        for machine in session.scalars(select(Machine)).all():
+        for node in session.scalars(select(Node)).all():
             try:
-                if lease_expired(machine) and not frozen_by_pause(session, machine):
-                    # Nobody asked, but we said we would hand it back by now.
-                    # Unless a human paused the campaign holding it: pause means
-                    # frozen, so the lease clock stops and the machine is left
-                    # untouched until they resume or end the lease themselves.
-                    self._begin_drain(session, machine, LeaseEndMode.POLITE.value,
+                if lease_expired(node) and not frozen_by_pause(session, node):
+                    self._begin_drain(session, node, LeaseEndMode.POLITE.value,
                                       actor="worker", reason="lease_due")
-                if machine.lease_state != LeaseState.DRAINING.value:
+                if node.lease_state != LeaseState.DRAINING.value:
                     continue
-                self._advance_drain(session, machine)
+                self._advance_drain(session, node)
             except Exception:
-                logger.exception("lease handling for %s failed", machine.name)
+                logger.exception("lease handling for %s failed", node.name)
 
     def _begin_drain(
-        self, session: Session, machine: Machine, mode: str, actor: str, reason: str = ""
+        self, session: Session, node: Node, mode: str, actor: str, reason: str = ""
     ) -> None:
-        machine.lease_state = LeaseState.DRAINING.value
-        machine.lease_end_mode = mode
+        node.lease_state = LeaseState.DRAINING.value
+        node.lease_end_mode = mode
         self._event(
             session, "lease_end_requested",
-            payload={"machine": machine.name, "mode": mode, "reason": reason, "by": actor},
+            payload={"node": node.name, "mode": mode, "reason": reason, "by": actor},
         )
-        logger.info("lease on %s is ending (%s, %s)", machine.name, mode, reason or actor)
+        logger.info("lease on %s is ending (%s, %s)", node.name, mode, reason or actor)
 
-    def _advance_drain(self, session: Session, machine: Machine) -> None:
-        # A live policy session drains like a run does: polite = tell it to
-        # finalize (its contenders still get validated inside what remains of
-        # the clock), eager/deadline = abort it now. Either way the machine is
-        # not released while the container stands.
-        live_session = session.scalars(
-            select(PolicySession).where(
-                PolicySession.machine_id == machine.id,
-                PolicySession.status.not_in([s.value for s in TERMINAL_SESSION_STATES]),
-            )
-        ).first()
-        if live_session is not None:
-            if drain_kills_running(machine):
-                if live_session.abort_requested_at is None:
-                    live_session.abort_requested_at = _now()
-                    self._event(
-                        session, "policy_session_abort_requested",
-                        campaign_id=live_session.campaign_id,
-                        payload={"session_id": live_session.id, "reason": "lease ended"},
-                    )
-            elif live_session.finalize_requested_at is None:
-                live_session.finalize_requested_at = _now()
-                self._event(
-                    session, "policy_session_finalize_requested",
-                    campaign_id=live_session.campaign_id,
-                    payload={"session_id": live_session.id, "reason": "lease draining"},
-                )
-            return
-
+    def _advance_drain(self, session: Session, node: Node) -> None:
         live = session.scalars(
             select(Run).where(
-                # Any node of a run, not just the master: draining a machine
-                # that is a gang's worker must still stop the gang.
-                Run.id.in_(run_ids_on_machine(machine.id)),
+                Run.id.in_(run_ids_on_node(node.id)),
                 Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
             )
         ).all()
 
         if live:
-            if not drain_kills_running(machine):
-                return  # polite: let them finish, start nothing new
+            if not drain_kills_running(node):
+                return
             for run in live:
                 if run.llmbench_submission_id:
                     self.bench.cancel(run.llmbench_submission_id)
                 self._finish(session, run, RunStatus.KILLED, error="lease ended")
-            return  # release on the next tick, once teardown has settled
+            return
 
-        # Nothing of ours is running: the machine goes back as it is.
-        machine.lease_state = LeaseState.RELEASED.value
-        machine.lease_released_at = _now()
-        machine.state = MachineState.AWAY.value
+        node.lease_state = LeaseState.RELEASED.value
+        node.lease_released_at = _now()
+        node.state = NodeState.AWAY.value
         self._event(
             session, "lease_released",
-            payload={"machine": machine.name, "mode": machine.lease_end_mode},
+            payload={"node": node.name, "mode": node.lease_end_mode},
         )
-        logger.info("lease on %s released; machine handed back", machine.name)
-
-    def _campaigns_waiting_on(self, session: Session, machine: Machine) -> list[Campaign]:
-        """Campaigns that would start work on this machine right now."""
-        return campaigns_waiting_on(session, machine, self.settings.default_max_run_minutes)
-
-    def _has_valid_candidates(self, session: Session, campaign: Campaign) -> bool:
-        return has_valid_candidates(session, campaign)
-
-    def _campaigns_using(self, session: Session, machine: Machine) -> list[Campaign]:
-        return campaigns_using(session, machine)
+        logger.info("lease on %s released; node handed back", node.name)
 
     # ------------------------------------------------------- policy sessions
 
-    def _advance_policy_sessions(self, session: Session) -> None:
-        """One step of every live policy session (see orchestrator/policy_session.py).
+    def _release_machine_if_idle(self, session: Session, node: Node) -> None:
+        if node.state != NodeState.RESERVED.value:
+            return
+        if self._live_runs_on(session, node):
+            return
+        if self._teardown_pending_on(session, node):
+            return
+        if node_has_live_session(session, node):
+            return
+        if alloc_book.held_on(session, node):
+            return
+        node.state = NodeState.AVAILABLE.value
 
-        Imported lazily and held on the instance: the engine shares this
-        supervisor's drivers and evaluators, and constructing it per tick
-        would re-resolve both every 10 seconds.
-        """
-        self._sessions().advance_all(session)
-
-    def _release_machine_if_idle(self, session: Session, machine: Machine) -> None:
-        """RESERVED → AVAILABLE, but only when nothing is left holding the box:
-        no live run, no container still tearing down, and no live policy
-        session. Runs, the teardown janitor and sessions each call this on their
-        own terminal path; whichever ends last actually frees it."""
-        if machine.state != MachineState.RESERVED.value:
-            return
-        if self._live_runs_on(session, machine):
-            return
-        if self._teardown_pending_on(session, machine):
-            return
-        if machine_has_live_session(session, machine):
-            return
-        machine.state = MachineState.AVAILABLE.value
+    def _release_allocated_machines(self, session: Session) -> None:
+        reserved = session.scalars(
+            select(Node).where(Node.state == NodeState.RESERVED.value)
+        ).all()
+        for node in reserved:
+            self._release_machine_if_idle(session, node)
 
     def _reap_teardowns(self, session: Session) -> None:
         """Finish tearing down containers that did not go quietly.
@@ -807,14 +564,16 @@ class Supervisor:
         grace = self.settings.teardown_grace_seconds
         giveup = self.settings.teardown_giveup_seconds
         for run in pending:
+            elapsed = (_now() - (_as_utc(run.finished_at) or _now())).total_seconds()
             try:
                 spec = self._spec_for(session, run)
                 driver = self._driver_for(spec.machine)
                 handle = driver.attach(spec)
             except Exception:
                 logger.exception("teardown reap for run %d failed to attach", run.id)
+                if elapsed >= giveup and run.status in TERMINAL_RUN_STATES:
+                    self._quarantine_unreachable_run(session, run)
                 continue
-            elapsed = (_now() - (_as_utc(run.finished_at) or _now())).total_seconds()
             if handle is None:
                 # The container is gone; what can outlive it (a fixed NodePort's
                 # Service) must be too before the run stops holding the port.
@@ -838,19 +597,19 @@ class Supervisor:
                 # rotation would punish the wrong box.
                 try:
                     stuck = driver.unfinished(handle) or [handle]
-                    names = [node.machine.name for node in stuck]
+                    names = [rn.machine.name for rn in stuck]
                 except Exception:
                     logger.exception("could not tell which node of run %d is stuck", run.id)
-                    names = [run.machine.name] if run.machine is not None else []
-                machines = (
-                    session.scalars(select(Machine).where(Machine.name.in_(names))).all()
+                    names = [run.host_node.name] if run.host_node is not None else []
+                nodes = (
+                    session.scalars(select(Node).where(Node.name.in_(names))).all()
                     if names
                     else []
                 )
-                for machine in machines or ([run.machine] if run.machine else []):
+                for node in nodes or ([run.host_node] if run.host_node else []):
                     self._quarantine_machine(
-                        session, machine,
-                        f"run {run.id} on {machine.name} would not tear down after "
+                        session, node,
+                        f"run {run.id} on {node.name} would not tear down after "
                         f"{int(elapsed)}s",
                     )
                 run.teardown_pending = False
@@ -861,28 +620,38 @@ class Supervisor:
                     run.teardown_attempts += 1
                 except Exception:
                     logger.exception("forced teardown for run %d failed", run.id)
-            # else: still inside the graceful window — let the SIGTERM land.
+
+    def _quarantine_unreachable_run(self, session: Session, run: Run) -> None:
+        # No handle means we cannot ask which ranks are still alive. Keep every
+        # assigned node out of rotation, including a legacy master without a rank.
+        ids = {rn.node_id for rn in nodes_of(session, run.id)}
+        ids.add(run.node_id)
+        ids.discard(None)
+        nodes = session.scalars(select(Node).where(Node.id.in_(ids))).all()
+        if not nodes or len(nodes) != len(ids):
+            return
+        for node in nodes:
+            self._quarantine_machine(
+                session, node,
+                f"Run {run.id}: unable to verify teardown. Check the workload before reuse.",
+            )
+        run.teardown_pending = False
+        self._event(
+            session, "run_teardown_quarantined", run_id=run.id, job_id=run.job_id,
+            campaign_id=run.campaign_id, payload={"node_ids": sorted(node.id for node in nodes)},
+        )
 
     def _release_run_machines(self, session: Session, run: Run) -> None:
-        """Offer every machine this run occupied back to the fleet.
-
-        For a single-node run that is the one machine `runs.machine_id` names.
-        For a gang it is EVERY member: releasing only the master leaves the
-        workers reserved for the rest of the deployment's life, which shows up
-        as a group that can never be placed again and nothing to explain it.
-        """
         released = False
-        for node in nodes_of(session, run.id):
-            if node.machine_id is None:
+        for rn in nodes_of(session, run.id):
+            if rn.node_id is None:
                 continue
-            machine = session.get(Machine, node.machine_id)
-            if machine is not None:
-                self._release_machine_if_idle(session, machine)
+            node = session.get(Node, rn.node_id)
+            if node is not None:
+                self._release_machine_if_idle(session, node)
                 released = True
-        if not released and run.machine is not None:
-            # No node rows to read (an old run, or a test double): the master's
-            # own column is still the truth for it.
-            self._release_machine_if_idle(session, run.machine)
+        if not released and run.host_node is not None:
+            self._release_machine_if_idle(session, run.host_node)
 
     def _confirm_teardown(self, session: Session, run: Run) -> None:
         run.teardown_pending = False
@@ -894,24 +663,45 @@ class Supervisor:
         self._release_run_machines(session, run)
 
     def _quarantine_machine(
-        self, session: Session, machine: Machine | None, reason: str
+        self, session: Session, node: Node | None, reason: str
     ) -> None:
-        if machine is None or machine.needs_attention:
+        if node is None or node.needs_attention:
             return
-        machine.needs_attention = True
-        machine.attention_reason = reason
-        machine.attention_at = _now()
+        node.needs_attention = True
+        node.attention_reason = reason
+        node.attention_at = _now()
         self._event(
-            session, "machine_quarantined",
-            payload={"machine": machine.name, "reason": reason},
+            session, "node_quarantined",
+            payload={"node": node.name, "reason": reason},
         )
-        logger.warning("machine %s quarantined: %s", machine.name, reason)
+        logger.warning("node %s quarantined: %s", node.name, reason)
 
     @staticmethod
-    def _machine_info(machine: Machine) -> MachineInfo:
-        return MachineInfo.of(machine)
+    def _machine_info(node: Node) -> MachineInfo:
+        return MachineInfo.of(node)
 
     def _driver_for(self, machine: MachineInfo) -> DeploymentDriver:
+        driver = self._cluster_driver(machine)
+        if machine.cpu_only and isinstance(driver, K8sDriver):
+            if driver.settings.k8s_workload_kind == "deployment":
+                # Preserve the same endpoint and fixed port the scheduler reserved.
+                return driver
+            # Engine charts reserve GPUs. The platform mock runs as a CPU Deployment
+            # in the same namespace, with the same selector, credentials and RBAC.
+            return K8sDriver(
+                api=driver.api,
+                settings=replace(
+                    driver.settings,
+                    k8s_workload_kind="deployment",
+                    k8s_service_nodeport=(
+                        driver.settings.k8s_service_nodeport
+                        if driver.settings.k8s_endpoint == "nodeport" else 0
+                    ),
+                ),
+            )
+        return driver
+
+    def _cluster_driver(self, machine: MachineInfo) -> DeploymentDriver:
         """The driver that reaches this machine.
 
         A machine that names no substrate — and every test that injects a fake
@@ -923,21 +713,26 @@ class Supervisor:
         """
         wanted = machine.driver or self.driver.name
         cluster_id = getattr(machine, "cluster_id", None)
-        # The injected/default driver is only the answer when the machine names
-        # no cluster: two k8s clusters are two different drivers even though
-        # both are substrate "k8s".
-        if wanted == self.driver.name and not cluster_id:
-            return self.driver
         key = (wanted, cluster_id)
         cached = self._drivers.get(key)
-        if wanted == "k8s" and cluster_id and cached is not None:
+        if wanted == "k8s" and cluster_id and cached is not None and hasattr(cached, "settings"):
             # The resolver refreshes DB settings on its TTL. A long-lived
             # worker must adopt edits to the public endpoint without restart.
             if cached.settings != resolve_cluster(cluster_id):
                 cached = None
-        if cached is None:
-            cached = get_driver(wanted, cluster_id=cluster_id)
-            self._drivers[key] = cached
+        if cached is not None:
+            return cached
+        # Injected test doubles (CompletingDriver, NullDriver, etc.) carry a
+        # non-substrate name and take precedence unless a per-(driver, cluster)
+        # entry was explicitly cached in self._drivers.
+        if self.driver.name not in ("ssh_docker", "k8s"):
+            return self.driver
+        # The platform default ssh_docker driver serves every ssh_docker cluster;
+        # k8s clusters each get their own cached driver keyed by cluster_id.
+        if wanted == self.driver.name and (wanted != "k8s" or not cluster_id):
+            return self.driver
+        cached = get_driver(wanted, cluster_id=cluster_id)
+        self._drivers[key] = cached
         return cached
 
     def _process_stop_requests(self, session: Session) -> None:
@@ -958,26 +753,17 @@ class Supervisor:
         ).all()
         for event in stop_events:
             run = live_runs.pop(event.run_id, None)
-            # Already ended earlier in this loop: stopping a policy's launch
-            # stops the benchmarks on it, which have stop requests of their own.
+            # Already ended earlier in this loop: stopping a deployment stops
+            # the benchmarks on it, which have stop requests of their own.
             if run is None or run.status in {s.value for s in TERMINAL_RUN_STATES}:
                 continue
             if run.llmbench_submission_id:
                 self.bench.cancel(run.llmbench_submission_id)
+            # A person stopping a job's run means the job: it is cancelled,
+            # not queued again as if the platform had cut it off.
+            if run.job is not None and run.job.cancel_requested_at is None:
+                run.job.cancel_requested_at = _now()
             self._finish(session, run, RunStatus.KILLED, error=USER_STOP_ERROR)
-            # Stop on the campaign ends what is running, not the search: the
-            # configs it cut off were never measured, so they are queued again
-            # for the next start, charged nothing, as a pause would give them
-            # back. A Stop on one run is a choice about that config and stays
-            # final. A policy's own runs are the policy's to retry.
-            if (
-                (event.payload or {}).get("reason") == "force stop"
-                and run.kind not in (RunKind.POLICY_LAUNCH.value, RunKind.EXTERNAL.value)
-                and run.candidate is not None
-            ):
-                run.failure_class = RELEASED
-                run.error = "stopped with the campaign; measured again when it starts"
-                run.candidate.status = CandidateStatus.VALID.value
 
     def reconcile(self) -> None:
         """On worker startup: re-attach to whatever was in flight."""
@@ -1012,82 +798,15 @@ class Supervisor:
 
     # ------------------------------------------------------------------ plan
 
-    def _plan(self, session: Session) -> None:
-        """Turn a campaign's declared search space into candidate rows.
-
-        By default this is enumeration, not search: every point the space
-        declares, once, in the order the space declares it. Enumerating is
-        worth doing in-process: it is the same expansion `coverage` and the
-        UI's candidate count already use, so what the platform runs and what
-        it told you it would run cannot drift.
-
-        A campaign that wants to be clever about WHICH points to spend the
-        night on names a policy container instead, and then its candidates
-        arrive over the policy session API and this step does nothing
-        (`api/policy_sessions.py`).
-        """
-        campaigns = session.scalars(
-            select(Campaign).where(
-                Campaign.status == CampaignStatus.ACTIVE.value,
-                Campaign.policy_id.is_(None),
-            )
-        ).all()
-        for campaign in campaigns:
-            if not (campaign.search_space or {}):
-                # Nothing declared at all. Not the same as a space whose only
-                # content is a `base`, which is one deliberate configuration —
-                # this is a campaign whose configs arrive some other way.
-                continue
-            points = [CandidateConfig(engine_args=c) for c in expand(campaign.search_space)]
-            existing_hashes = set(
-                session.scalars(
-                    select(Candidate.config_hash).where(Candidate.campaign_id == campaign.id)
-                ).all()
-            )
-            gpu_count = self._validation_gpu_count(session, campaign)
-            for point in points or ():
-                config = point.engine_args
-                if point.hash in existing_hashes:
-                    continue
-                existing_hashes.add(point.hash)
-                error = validate_config(
-                    config,
-                    ValidationContext(
-                        gpu_count=gpu_count,
-                        engine=campaign.engine,
-                        nodes=self._campaign_nodes(session, campaign),
-                    ),
-                )
-                session.add(
-                    Candidate(
-                        campaign_id=campaign.id,
-                        config=config,
-                        config_hash=point.hash,
-                        status=(
-                            CandidateStatus.INVALID.value if error else CandidateStatus.VALID.value
-                        ),
-                        validation_error=error or "",
-                    )
-                )
-                self._event(
-                    session,
-                    "candidate_created" if not error else "candidate_rejected_static",
-                    campaign_id=campaign.id,
-                    payload={"config": config, "error": error or ""},
-                )
-
     # -------------------------------------------------------------- schedule
 
     def _schedule(self, session: Session) -> None:
         """The machine queue: everything waiting to run, in ticket order, one
         run per turn (orchestrator/queue_tickets.py).
 
-        Waiters are every ACTIVE campaign with a run ready to place, every
-        pending policy session without a machine, and whatever enabled plugins
-        add (`Plugin.queue_waiters`). Each keeps a ticket while it waits. A
-        campaign that places a run gives its ticket up and goes to the back,
-        so two campaigns on one machine alternate run by run in arrival order
-        rather than whichever the database lists first draining the queue.
+        Waiters are every queued job outside an allocation, every waiting
+        allocation, and whatever enabled plugins add (`Plugin.queue_waiters`).
+        Each keeps a ticket while it waits.
 
         No queue-jumping: a waiter that cannot be served on a machine it could
         use (busy, or not enough free cards) holds that machine for the rest of
@@ -1097,38 +816,11 @@ class Supervisor:
         machine sharing that port too, so the port goes in ticket order as
         well, whichever registration of the cluster a later waiter would use.
         """
+        # A workspace's jobs run on its allocation's cards, which are its own:
+        # they do not queue again.
+        self._place_allocation_jobs(session)
         book = TicketBook(session)
         entries: list[Entry] = []
-        campaigns = session.scalars(
-            select(Campaign).where(Campaign.status == CampaignStatus.ACTIVE.value)
-        ).all()
-        for campaign in campaigns:
-            if not self._window_allows_new_run(campaign):
-                continue
-
-            # A single-benchmark campaign whose one benchmark is a replay must
-            # not start ANY run — canary, baseline or candidate — until its
-            # dataset build settles, or the first run measures a different slice
-            # of traffic than the last. A staged campaign screens on the cheap
-            # benchmark while the replay dataset builds, so it is NOT held here;
-            # its verify stage waits in _maybe_finish_campaign instead.
-            if not is_staged(campaign) and self._waiting_on_dataset(campaign):
-                continue
-
-            # A policy campaign's runs come from its session; a relaunch
-            # baseline here would eat the session's cards for a whole benchmark.
-            if campaign.policy_id:
-                continue
-
-            # Measure the production reference by launching it, as one more
-            # config the pipeline screens (and later verifies).
-            self._ensure_relaunch_baseline(session, campaign)
-            ticket = book.take(
-                f"campaign:{campaign.id}", campaign_key(session, campaign),
-                label=f"campaign “{campaign.name}”", campaign_id=campaign.id,
-            )
-            entries.append(Entry(ticket, "campaign", campaign))
-
         for plugin in plugins.enabled():
             if plugin.queue_waiters is None:
                 continue
@@ -1142,14 +834,23 @@ class Supervisor:
             except Exception:
                 logger.exception("plugin %s: listing queue waiters failed", plugin.name)
                 book.keep(prefix)
-        engine = self._sessions()
-        for row in engine.waiting(session):
-            ticket = book.take(
-                f"session:{row.id}", session_key(row),
-                label=f"policy session #{row.id}", campaign_id=row.campaign_id,
+        for job in session.scalars(
+            select(Job)
+            .where(
+                Job.status == JobStatus.QUEUED.value,
+                Job.cancel_requested_at.is_(None),
+                Job.allocation_id.is_(None),
             )
-            entries.append(Entry(ticket, "session", row, needs_port=False))
-
+            .order_by(Job.id)
+        ).all():
+            ticket = book.take(f"job:{job.id}", job_key(session, job), label=f"job #{job.id}")
+            entries.append(Entry(ticket, "job", job))
+        for row in alloc_book.waiting(session):
+            ticket = book.take(
+                f"allocation:{row.id}", allocation_key(row), label=f"allocation #{row.id}",
+            )
+            # An allocation holds cards; what it launches takes the port later.
+            entries.append(Entry(ticket, "allocation", row, needs_port=False))
         ordered = book.order(entries)
         queue = deque(ordered)
         blocked: set[int] = set()
@@ -1167,18 +868,16 @@ class Supervisor:
                 except Exception:
                     logger.exception("queue waiter %s failed", entry.item.label)
                     admitted = False
-            elif entry.kind == "session":
-                # Reserved = the session holds its machine and cards; the
-                # pending step launches its container next tick.
-                admitted = engine.try_reserve(session, entry.item, blocked, busy)
+            elif entry.kind == "job":
+                admitted = self.place_job(session, entry.item, blocked=blocked, busy=busy)
+            elif entry.kind == "allocation":
+                admitted = self._grant_allocation(
+                    session, entry.item, blocked=blocked, busy=busy,
+                )
             else:
-                admitted = self._start_one(session, entry.item, blocked=blocked, busy=busy)
+                admitted = False
             if admitted:
                 book.served(entry)
-                if entry.kind == "campaign":
-                    # Keep placing until the machines are full — but its next
-                    # run waits behind everyone already waiting.
-                    queue.append(entry)
                 continue
             held = set(busy)
             if entry.needs_port:
@@ -1209,41 +908,49 @@ class Supervisor:
         cluster's port, an earlier ticket, or the cards themselves."""
         if not entry.busy:
             return ("", "")  # no machine it may use; the campaign page says why
-        machines = sorted(
-            (m for m in (session.get(Machine, mid) for mid in entry.busy) if m is not None),
-            key=lambda m: m.id,
+        nodes = sorted(
+            (n for n in (session.get(Node, nid) for nid in entry.busy) if n is not None),
+            key=lambda n: n.id,
         )
-        if not machines:
+        if not nodes:
             return ("", "")
         campaign_id = (
             entry.item.id if entry.kind == "campaign"
             else getattr(entry.item, "campaign_id", None)
         )
-        for machine in machines:
+        for node in nodes:
             if entry.needs_port:
-                port = port_busy_reason(session, machine, campaign_id=campaign_id)
+                port = port_busy_reason(session, node, campaign_id=campaign_id)
                 if port is not None:
                     return (WaitingFor.NODE_PORT, port)
-        machine = machines[0]
-        ahead = held_by.get(machine.id)
+        node = nodes[0]
+        ahead = held_by.get(node.id)
         if ahead is not None and ahead is not entry:
-            if machine.id not in ahead.busy:
-                # Held for its port: the earlier waiter needs the same cluster's
-                # port, on another of its machines.
+            if node.id not in ahead.busy:
                 return (WaitingFor.NODE_PORT, (
-                    f"behind {ahead.ticket.label}: the node port {machine.name} shares "
+                    f"behind {ahead.ticket.label}: the node port {node.name} shares "
                     "goes to it first"
                 ))
             return (
-                WaitingFor.CARDS, f"behind {ahead.ticket.label}, which waits for {machine.name}",
+                WaitingFor.CARDS, f"behind {ahead.ticket.label}, which waits for {node.name}",
             )
-        why = self._occupancy_reason(session, entry, machine, campaign_id)
-        return (WaitingFor.CARDS, f"{machine.name}: {why}" if why else
-                f"no room on {machine.name} yet")
+        why = self._occupancy_reason(session, entry, node, campaign_id)
+        return (WaitingFor.CARDS, f"{node.name}: {why}" if why else
+                f"no room on {node.name} yet")
 
     def _occupancy_reason(
-        self, session: Session, entry: Entry, machine: Machine, campaign_id: int | None
+        self, session: Session, entry: Entry, node: Node, campaign_id: int | None
     ) -> str | None:
+        if entry.kind == "job":
+            job = entry.item
+            return busy_reason(
+                session, node, cards=job_book.cards_of(job), share=bool(job.share_machine),
+            )
+        if entry.kind == "allocation":
+            row = entry.item
+            return busy_reason(
+                session, node, cards=row.cards, share=bool(row.share_machine),
+            )
         if entry.kind != "campaign":
             return None
         campaign = entry.item
@@ -1257,264 +964,472 @@ class Supervisor:
             return None
         cards = min(config_cards(campaign, c.config) for c in pending)
         return busy_reason(
-            session, machine, cards=cards, share=bool(campaign.share_machine),
+            session, node, cards=cards, share=bool(campaign.share_machine),
             campaign_id=campaign_id,
         )
 
-    def _sessions(self):
-        if self._policy_engine is None:
-            from app.control.orchestrator.policy_session import PolicySessionEngine
-
-            self._policy_engine = PolicySessionEngine(self)
-        return self._policy_engine
-
-
-    def _start_one(
+    def _free_cards_for(
         self,
         session: Session,
-        campaign: Campaign,
+        node: Node,
+        *,
+        share: bool,
+        campaign_id: int | None,
+        blocked: set[int] | frozenset[int],
+        busy: set[int],
+        reasons: dict[str, str] | None = None,
+    ) -> tuple[list[int], list[Run]] | None:
+        def unavailable(reason: str = "busy") -> None:
+            busy.add(node.id)
+            if reasons is not None:
+                reasons[node.name] = reason
+
+        if node.id in blocked and not (
+            campaign_id is not None and holds(session, node, campaign_id)
+        ):
+            return unavailable(alloc_book.EARLIER)
+        held = reservations_on(session, node, exclude_campaign=campaign_id)
+        if held and (not share or any(not r.share for r in held)):
+            return unavailable(alloc_book.EXCLUSIVE)
+        reserved_cards = sum(r.cards for r in held)
+        allocated = alloc_book.held_on(session, node)
+        if allocated and not is_node_pool(node) and (
+            not share or any(not row.share_machine for row in allocated)
+        ):
+            return unavailable(alloc_book.EXCLUSIVE)
+        if port_busy_reason(session, node, campaign_id=campaign_id):
+            return unavailable()
+        if node_hosts_live_gang(session, node.id):
+            return unavailable()
+
+        live = self._live_runs_on(session, node)
+        if live and not self._may_share(session, share, live, node):
+            return unavailable(alloc_book.EXCLUSIVE)
+        blockers = live + self._teardown_pending_on(session, node)
+        run_nodes = self._live_nodes_on(session, node) + self._teardown_pending_nodes_on(
+            session, node
+        )
+        if node.gpu_count > 0 and any(not (rn.gpu_indices or []) for rn in run_nodes):
+            return unavailable()
+
+        if node.gpu_count <= 0:
+            if blockers or held or allocated:
+                return unavailable()
+            return [], blockers
+        taken = {index for rn in run_nodes for index in (rn.gpu_indices or [])}
+        taken |= alloc_book.taken_on(session, node)
+        free = free_indices(node.gpu_count, taken)
+        return free[: max(0, len(free) - reserved_cards)], blockers
+
+    # ------------------------------------------------------------ jobs
+
+    def _job_nodes(self, session: Session, job: Job) -> list[Node]:
+        from app.control import pools as pool_book
+
+        if not job.pool_id and not job.node_ids:
+            job.annotations = {**(job.annotations or {}), "placement_blocker": "missing placement"}
+            return []
+        candidates = pool_book.resolve_placement_nodes(
+            session,
+            pool_id=job.pool_id,
+            node_ids=list(job.node_ids or []) or None,
+            include_away=False,
+        )
+        return [
+            n for n in candidates
+            if not n.needs_attention
+            and accepts_new_work(n)
+            and (is_node_pool(n) or not node_has_live_session(session, n))
+        ]
+
+    def place_job(
+        self,
+        session: Session,
+        job: Job,
         *,
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Place one candidate on one machine, if anything fits. True if it did.
-
-        `blocked` are machines an older waiter is holding; `busy` collects the
-        machines this campaign could use but found occupied, so the queue can
-        hold them for it against everyone behind."""
         busy = set() if busy is None else busy
-        pending = session.scalars(
-            select(Candidate)
-            .where(
-                Candidate.campaign_id == campaign.id,
-                Candidate.status == CandidateStatus.VALID.value,
-            )
-            .order_by(Candidate.id)
-        ).all()
-        # An IN-PLACE baseline rides a Candidate row to reuse the run machinery,
-        # but its run measures the deployed service and never launches. If one
-        # reaches this queue — "Retry failed" re-validating a failed canary, or a
-        # legacy `--__baseline__ <container>` sentinel config — launching it would
-        # render an un-launchable config after a full model load. Retired, not
-        # skipped, so it also cannot keep the campaign out of DONE.
-        #
-        # A RELAUNCH baseline is the deliberate inverse: it carries production's
-        # real engine args and is MEANT to launch — that is how the reference is
-        # measured when production does not already serve it — so it passes
-        # through untouched.
-        for candidate in [c for c in pending if is_in_place_baseline(c)]:
-            candidate.status = CandidateStatus.EXHAUSTED.value
-            pending.remove(candidate)
-            self._event(
-                session, "baseline_candidate_retired", campaign_id=campaign.id,
-                payload={"candidate": candidate.id, "config": candidate.config},
-            )
-            logger.info(
-                "retired in-place baseline candidate %d; it is measured in place, "
-                "not launched", candidate.id,
-            )
-
-        # A verification run takes several times as long as a screening one.
-        # The window check at the top of `_schedule` reserved the screening
-        # figure, which is why this is asked again per candidate: starting an
-        # hour-long replay ninety minutes before the hand-back means killing it
-        # at the cutoff with nothing to show and the slot spent.
-        pending = [c for c in pending if self._window_allows_stage(campaign, stage_of(c))]
-
-        if not pending:
-            self._maybe_finish_campaign(session, campaign)
+        if job.status != JobStatus.QUEUED.value or job.cancel_requested_at is not None:
             return False
-        by_id = {c.id: c for c in pending}
-        placements = [Placement(c.id, config_cards(campaign, c.config)) for c in pending]
+        from app.control import pools as pool_book
 
-        # A group campaign places a GANG, not a run on one machine: the group is
-        # the unit, and the single-machine packer below would put a 2-node config
-        # on one box (or refuse it) — the exact deployment the operator did not
-        # ask for. Handled entirely separately so the two paths cannot half-apply.
-        if campaign.node_group:
-            return self._start_gang(session, campaign, pending, by_id, blocked=blocked, busy=busy)
-
-        for machine in self._usable_machines(session, campaign):
-            if machine.id in blocked and not holds(session, machine, campaign.id):
-                busy.add(machine.id)
-                continue
-            # Admitted to another campaign whose run is not placed yet: held,
-            # exactly as if that run were already here.
-            held = reservations_on(session, machine, exclude_campaign=campaign.id)
-            if held and (not campaign.share_machine or any(not r.share for r in held)):
-                busy.add(machine.id)
-                continue
-            reserved_cards = sum(r.cards for r in held)
-            # Free cards are no use while the cluster's one fixed NodePort is
-            # held elsewhere: the run would only wait for it on these cards.
-            if port_busy_reason(session, machine, campaign_id=campaign.id):
-                busy.add(machine.id)
-                continue
-
-            # A machine deployed as part of a live multi-node run is closed to
-            # single-node work even on cards the gang is not using: its ranks
-            # share the host and the interconnect, and a co-tenant engine would
-            # contend for both, which is the skew the gang's measurement cannot
-            # afford. The other direction — not placing a gang on a member that
-            # is busy — is the group gate. Both are time-scoped: once
-            # the gang finishes, the member is an ordinary machine again, so
-            # grouping a pair of boxes does not reserve them against the
-            # single-node work they do the rest of the night.
-            if machine_hosts_live_gang(session, machine.id):
-                busy.add(machine.id)
-                continue
-
-            live = self._live_runs_on(session, machine)
-            if live and not self._may_share(session, campaign, live, machine):
-                busy.add(machine.id)
-                continue
-            # A container still tearing down holds its cards and port until the
-            # janitor confirms it gone — count it alongside live runs so the
-            # next placement never lands on hardware that is not yet free.
-            blockers = live + self._teardown_pending_on(session, machine)
-            # Card occupancy is read per NODE: on a gang's worker the run row
-            # carries rank 0's cards, and the worker's own node carries its own.
-            # A single-node node mirrors its run, so this is exactly today's
-            # answer for every run that exists.
-            nodes = self._live_nodes_on(session, machine) + self._teardown_pending_nodes_on(
-                session, machine
+        # Jobs queued before rule binding was required must not claim a device.
+        if evaluation_rules_missing(job.benchmark_pin):
+            job_book.refuse(
+                session, job, "evaluation_rules_missing",
+                "No pinned evaluation rules for managed measurement",
             )
-            # A node that recorded no cards holds an unknown set of them — runs
-            # from before per-GPU pinning, and the baseline canary, which
-            # measures production while production owns every card. Unknown
-            # must read as "all", not "none": read as none, the scheduler
-            # placed two experiments on top of a run using the whole machine.
-            if machine.gpu_count > 0 and any(not (n.gpu_indices or []) for n in nodes):
-                busy.add(machine.id)
+            return True
+        plan = job_book.plan_for(job)
+        world = job_book.cards_of(job)
+        if int(job.nodes_count or 1) > 1 or job.gang_name:
+            return self._place_job_gang(session, job, plan, world, blocked, busy)
+        for node in self._job_nodes(session, job):
+            cpu = pool_book.cpu_node(node)
+            problem = self._can_place(node, 0 if cpu else world, {"cpu_only": cpu})
+            if problem:
+                job.annotations = {**(job.annotations or {}), "placement_blocker": problem}
                 continue
-
-            if machine.gpu_count <= 0:
-                # A CPU-only box (the mock/test host) has no cards to divide, so
-                # it hosts exactly one run and pins nothing.
-                if blockers or held:
-                    busy.add(machine.id)
-                    continue
-                chosen, cards = by_id[placements[0].candidate_id], []
+            found = self._free_cards_for(
+                session, node, share=bool(job.share_machine), campaign_id=None,
+                blocked=blocked, busy=busy,
+            )
+            if found is None:
+                continue
+            free, blockers = found
+            if node.gpu_count <= 0:
+                cards: list[int] = []
+            elif len(free) < world:
+                if node.gpu_count >= world:
+                    busy.add(node.id)
+                continue
             else:
-                taken = {index for node in nodes for index in (node.gpu_indices or [])}
-                free = free_indices(machine.gpu_count, taken)
-                # Cards a sharing reservation will take are not ours to use.
-                free = free[: max(0, len(free) - reserved_cards)]
-                placement = choose_next(len(free), placements)
-                if placement is None:
-                    # Wait for it only if something pending fits the machine
-                    # at all; a config wider than the box is not a waiter here.
-                    if choose_next(machine.gpu_count, placements) is not None:
-                        busy.add(machine.id)
-                    continue  # nothing pending fits in what is left
-                chosen = by_id[placement.candidate_id]
-                cards = free[: placement.cards]
-
-            self._create_run(session, campaign, machine, chosen, cards, blockers)
+                cards = free[:world]
+            if "placement_blocker" in (job.annotations or {}):
+                job.annotations = {
+                    k: v for k, v in job.annotations.items() if k != "placement_blocker"
+                }
+            self._create_run(session, plan, node, None, cards, blockers, job=job)
             return True
         return False
 
-    def _start_gang(
+    def _place_allocation_jobs(self, session: Session) -> None:
+        for job in session.scalars(
+            select(Job).where(
+                Job.status == JobStatus.QUEUED.value,
+                Job.cancel_requested_at.is_(None),
+                Job.allocation_id.is_not(None),
+            ).order_by(Job.id)
+        ).all():
+            if job.mode == JobMode.BENCH.value:
+                self._place_on_deployment(session, job)
+                continue
+            row = session.get(Allocation, job.allocation_id)
+            if row is None or row.status != AllocationStatus.HELD.value:
+                continue
+            plan = job_book.plan_for(job)
+            world = job_book.cards_of(job)
+            held_map = dict(row.held_cards or {})
+            if len(held_map) > 1 and int(job.nodes_count or 1) > 1:
+                # Multi-node allocation gang job
+                gang_nodes: list[Node] = []
+                node_plan: list[tuple[Node, list[int]]] = []
+                per_node = world // len(held_map) if world % len(held_map) == 0 else 0
+                ok = per_node > 0
+                for name, held in held_map.items():
+                    node = session.scalars(select(Node).where(Node.name == name)).first()
+                    if node is None or not accepts_new_work(node) or node.needs_attention:
+                        ok = False
+                        break
+                    blockers = self._live_runs_on(session, node) + self._teardown_pending_on(
+                        session, node
+                    )
+                    if blockers or len(held) < per_node:
+                        ok = False
+                        break
+                    gang_nodes.append(node)
+                    node_plan.append((node, list(held[:per_node])))
+                if ok and gang_nodes:
+                    port = self._free_port_across(session, plan, gang_nodes)
+                    master = gang_nodes[0]
+                    pool = session.get(Pool, master.pool_id)
+                    dist_port = (
+                        int(pool.dist_port)
+                        if pool is not None and pool.dist_port
+                        else self._free_dist_port(session, master, exclude={port})
+                    )
+                    self._create_run(
+                        session, plan, master, None, node_plan[0][1], [],
+                        node_plan=node_plan, service_port=port, dist_port=dist_port,
+                        gang_name=row.gang_name or "", job=job,
+                    )
+                continue
+
+            for name, held in held_map.items():
+                node = session.scalars(select(Node).where(Node.name == name)).first()
+                if node is None or port_busy_reason(session, node):
+                    continue
+                if not accepts_new_work(node) or node.needs_attention:
+                    continue
+                live = self._live_runs_on(session, node)
+                blockers = live + self._teardown_pending_on(session, node)
+                mine = [r for r in blockers
+                        if r.job_id and (r.job.allocation_id if r.job else None) == row.id]
+                if node.gpu_count <= 0 or (
+                    row.cards == 0 and (row.annotations or {}).get("cpu_only")
+                ):
+                    if mine:
+                        continue
+                    cards: list[int] = []
+                else:
+                    used = {i for r in mine for rn in nodes_of(session, r.id)
+                            for i in (rn.gpu_indices or [])}
+                    free = [i for i in held if i not in used]
+                    if len(free) < world:
+                        continue
+                    cards = free[:world]
+                self._create_run(session, plan, node, None, cards, blockers, job=job)
+                break
+
+    def _place_on_deployment(self, session: Session, job: Job) -> None:
+        deployment = session.get(Job, job.deployment_id) if job.deployment_id else None
+        engine = job_book.live_run(session, deployment) if deployment is not None else None
+        if deployment is None or deployment.status in JOB_TERMINAL or (
+            deployment.cancel_requested_at is not None
+        ):
+            job_book.refuse(session, job, "deployment_gone",
+                            f"deployment {job.deployment_id} is no longer up")
+            return
+        if engine is None or engine.status != RunStatus.SERVING.value:
+            return
+        busy = session.scalars(
+            select(Run.id).where(
+                Run.launch_run_id == engine.id,
+                Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
+            ).limit(1)
+        ).first()
+        if busy is not None:
+            return
+        run = Run(
+            job_id=job.id,
+            benchmark_slug=job.benchmark_slug,
+            node_id=engine.node_id,
+            pool_id=engine.pool_id,
+            kind=RunKind.EXTERNAL.value,
+            status=RunStatus.HEALTH_CHECK.value,
+            endpoint_url=engine.endpoint_url,
+            gpu_indices=[],
+            service_port=0,
+            launch_run_id=engine.id,
+            started_at=_now(),
+        )
+        session.add(run)
+        session.flush()
+        job_book.placed(job, _now())
+        self._event(session, "run_scheduled", run_id=run.id, job_id=job.id,
+                    payload={"deployment": deployment.id, "engine_run": engine.id,
+                             "endpoint": engine.endpoint_url})
+
+    def _place_job_gang(
         self,
         session: Session,
-        campaign: Campaign,
-        pending: list[Candidate],
-        by_id: dict[int, Candidate],
+        job: Job,
+        plan: job_book.JobPlan,
+        world: int,
+        blocked: set[int] | frozenset[int],
+        busy: set[int],
+    ) -> bool:
+        """Place a multi-node / PP job across a gang inside its Pool."""
+        from app.control import pools as pool_book
+
+        pool = session.get(Pool, job.pool_id) if job.pool_id else None
+        if pool is None:
+            return False
+        wanted = max(2, int(job.nodes_count or 2))
+        candidates = pool_book.resolve_gang_candidates(
+            session,
+            pool,
+            nodes_count=wanted,
+            pinned_node_ids=list(job.node_ids or []) or None,
+            gang_name=job.gang_name or "", blocked=blocked,
+            eligible=lambda n: not self._can_place(n, max(1, world // wanted), {}),
+        )
+        for gname, members in candidates:
+            ready_members = self._gang_members(session, members, None, blocked, busy)
+            if ready_members is None:
+                continue
+            nodes = len(ready_members)
+            per_node_capacity = min(n.gpu_count for n in ready_members)
+            if world < nodes or world % nodes or world // nodes > per_node_capacity:
+                continue
+            per_node = world // nodes
+            node_plan = [(n, list(range(per_node))) for n in ready_members]
+            port = self._free_port_across(session, plan, ready_members)
+            master = ready_members[0]
+            dist_port = (
+                int(pool.dist_port)
+                if pool.dist_port
+                else self._free_dist_port(session, master, exclude={port})
+            )
+            self._create_run(
+                session, plan, master, None, node_plan[0][1], [],
+                node_plan=node_plan, service_port=port, dist_port=dist_port,
+                gang_name=gname, job=job,
+            )
+            return True
+        return False
+
+    def _can_place(
+        self, node: Node, cards: int, context: dict,
+        *, hosts: dict[int, list[str]] | None = None,
+    ) -> str:
+        """Recheck capacity and retain the physical hosts where weights fit."""
+        from app.control import pools as pool_book
+
+        if not accepts_new_work(node) or node.needs_attention or lease_expired(node):
+            return "unavailable, quarantined or draining"
+        if not cards:
+            return "" if context.get("cpu_only") else "no GPU requested"
+        info = self._machine_info(node)
+        driver = self._driver_for(info)
+        if node.driver == "k8s":
+            try:
+                probe = driver.probe_capacity(info)
+                types = probe.get("gpu_types") or []
+                if len(set(types)) > 1 or (probe.get("gpu_type") and node.gpu_type
+                                            and probe["gpu_type"] != node.gpu_type):
+                    return "GPU type changed"
+                record_capacity(node, probe)
+            except Exception:
+                record_capacity(node, {"supported": False})
+        reason = pool_book.capacity_problem(node, cards)
+        if reason:
+            return reason
+        path = context.get("model_path")
+        if path:
+            try:
+                presence = driver.model_presence(
+                    info, image=context.get("image") or "", model_path=path
+                )
+            except Exception as exc:
+                return f"weight check failed: {str(exc)[:160]}"
+            usable, problem = pool_book.weight_hosts(node, presence, cards)
+            if problem:
+                return problem
+            if hosts is not None and usable:
+                hosts[node.id] = usable
+        return ""
+
+    def _grant_allocation(
+        self,
+        session: Session,
+        row: Allocation,
         *,
         blocked: set[int] | frozenset[int] = frozenset(),
         busy: set[int] | None = None,
     ) -> bool:
-        """Place one candidate across the WHOLE node group, or nothing at all.
+        """Reserve exactly the requested shape in one pool. Never expand a stale pin."""
+        from app.control import pools as pool_book
 
-        A gang is not packed into whatever is free: it takes every member at once
-        and exclusively. Its ranks share an interconnect and a host, so a
-        co-tenant engine would contend for both — which is exactly the skew the
-        measurement cannot afford — and a gang on half its members is not a
-        smaller version of the deployment, it is a broken one.
-
-        Waits, rather than falls back: if any member is busy, unleased or not
-        handed over, the campaign simply does not start this tick. The members
-        stay in the single-node fleet the rest of the time, so waiting for them
-        to be free costs the night nothing.
-        """
-        group = self._group_for_campaign(session, campaign)
-        if group is None:
-            return False
-        ranked = members_by_rank(session, group)
-        nodes = len(ranked)
-        if nodes < 2:
-            # A one-member group is one machine; there is no gang to place.
-            # Leaving it to the single-node packer would be right, but the
-            # campaign pinned a group, so say so instead of silently ignoring it.
-            return False
-        members = [machine for _, machine in ranked]
-        if (
-            not self._group_is_idle(session, group)
-            or any(m.id in blocked and not holds(session, m, campaign.id) for m in members)
-            or any(reservations_on(session, m, exclude_campaign=campaign.id) for m in members)
-        ):
-            # Hold every member it could use: a single-node run slipping onto
-            # one as it frees would push the gang back indefinitely.
-            if busy is not None and all(
-                accepts_new_work(m) and not m.needs_attention
-                for m in members
-            ):
-                busy.update(m.id for m in members)
-            return False
-        # Defensive: campaign save refuses a non-ssh group, but a machine's
-        # substrate can be edited afterwards. Launching N separate k8s
-        # Deployments would be N single-node engines, not a gang, so wait rather
-        # than mislaunch.
-        if any((machine.driver or "ssh_docker") != "ssh_docker" for machine in members):
-            logger.info(
-                "node group %s spans a non-ssh substrate; multi-node launch is not "
-                "implemented for it yet", group.name,
+        busy = set() if busy is None else busy
+        context = row.annotations or {}
+        nodes_count = max(1, int(row.nodes_count or 1))
+        candidates = pool_book.grant_nodes(session, {
+            "pool_id": row.pool_id, "node_ids": row.node_ids,
+            "candidate_pool_ids": context.get("candidate_pool_ids"),
+            "gpu_type": context.get("gpu_type"),
+        })
+        if not candidates:
+            alloc_book.release_allocation(
+                session, row, reason="unplaceable: node or pool pin changed"
             )
             return False
-        per_node_capacity = min(machine.gpu_count for machine in members)
-
-        fitting: list[tuple[Candidate, int]] = []
-        for candidate in pending:
-            world = _cards_used(candidate.config)
-            # The world must split evenly and fit on every member; a candidate
-            # that cannot is invalid, not merely unplaceable, and the validator
-            # has already rejected it. Skipping here is the belt to that braces.
-            if world < nodes or world % nodes:
+        waiting: set[int] = set()
+        reasons = {}
+        hosts: dict[int, list[str]] = {}
+        eligible = []
+        for node in candidates:
+            if node.id in blocked or (
+                not is_node_pool(node) and node_has_live_session(session, node)
+            ):
+                waiting.add(node.id)
+                reasons[node.name] = alloc_book.EARLIER if node.id in blocked else "busy"
                 continue
-            if world // nodes > per_node_capacity:
+            problem = self._can_place(node, row.cards, context, hosts=hosts)
+            if problem:
+                reasons[node.name] = problem
                 continue
-            fitting.append((candidate, world // nodes))
-        if not fitting:
-            return False
-        # Widest per-node first, ties by id: the same rule the single-node packer
-        # uses, so a campaign's order is reproducible from the database.
-        candidate, per_node = min(fitting, key=lambda pair: (-pair[1], pair[0].id))
+            if nodes_count > 1 and pool_book.node_blockers(session, node):
+                waiting.add(node.id)
+                reasons[node.name] = "unavailable for gang"
+                continue
+            eligible.append(node)
+        for name, members in pool_book.placement_groups(
+            eligible, nodes_count=nodes_count, gang_name=row.gang_name or "",
+        ):
+            if nodes_count > 1:
+                if self._gang_members(session, members, None, blocked, waiting) is None:
+                    continue
+                grants = {n.name: list(range(row.cards)) for n in members}
+            else:
+                node = members[0]
+                found = self._free_cards_for(
+                    session, node, share=bool(row.share_machine), campaign_id=None,
+                    blocked=blocked, busy=waiting, reasons=reasons,
+                )
+                if found is None:
+                    continue
+                if len(found[0]) < row.cards:
+                    waiting.add(node.id)
+                    reasons[node.name] = alloc_book.SHORTAGE
+                    continue
+                grants = {node.name: found[0][:row.cards]}
+            row.pool_id = members[0].pool_id
+            row.gang_name = name
+            row.annotations = {**context, "placement_blockers": reasons,
+                               "weight_hosts": hosts.get(members[0].id, []),
+                               "assigned_node_ids": [n.id for n in members]}
+            alloc_book.grant(session, row, grants)
+            for n in members:
+                n.state = NodeState.RESERVED.value
+            return True
+        if not pool_book.placement_groups(
+            candidates, nodes_count=nodes_count, gang_name=row.gang_name
+        ):
+            alloc_book.release_allocation(
+                session, row, reason="unplaceable: requested topology changed"
+            )
+        elif all(n.driver != "k8s" and 0 < n.gpu_count < row.cards for n in candidates):
+            alloc_book.release_allocation(
+                session, row, reason=f"unplaceable: no pool node has {row.cards} cards",
+            )
+        row.annotations = {**context, "placement_blockers": reasons}
+        busy.update(waiting)
+        return False
 
-        plan = [(machine, list(range(per_node))) for machine in members]
-        port = self._free_port_across(session, campaign, members)
-        master = members[0]
-        dist_port = self._free_dist_port(session, master, exclude={port})
-        self._create_run(
-            session, campaign, master, candidate, plan[0][1], [],
-            node_plan=plan, service_port=port, dist_port=dist_port,
-            node_group=group.name,
-        )
-        return True
+
+    def _gang_members(
+        self,
+        session: Session,
+        members: list[Node],
+        campaign_id: int | None,
+        blocked: set[int] | frozenset[int],
+        busy: set[int] | None,
+    ) -> list[Node] | None:
+        if len(members) < 2:
+            return None
+        if (
+            not self._nodes_idle_for_gang(session, members)
+            or any(
+                n.id in blocked
+                and not (campaign_id is not None and holds(session, n, campaign_id))
+                for n in members
+            )
+            or any(reservations_on(session, n, exclude_campaign=campaign_id) for n in members)
+        ):
+            if busy is not None and all(
+                accepts_new_work(n) and not n.needs_attention
+                for n in members
+            ):
+                busy.update(n.id for n in members)
+            return None
+        if any((n.driver or "ssh_docker") != "ssh_docker" for n in members):
+            logger.info(
+                "gang %s spans a non-ssh substrate; multi-node launch is not implemented yet",
+                [n.name for n in members],
+            )
+            return None
+        return members
 
     def _free_port_across(
-        self, session: Session, campaign: Campaign, machines: list[Machine]
+        self, session: Session, campaign: Campaign | job_book.JobPlan, nodes: list[Node]
     ) -> int:
-        """A service port free on EVERY member.
-
-        sglang binds the same `--port` on each rank, so a port taken on any one
-        machine is taken for the whole gang. The single-node allocator cannot see
-        that — it knows one host — which is why this exists rather than being a
-        parameter of `_free_port`.
-        """
         used: set[int] = set()
-        for machine in machines:
-            for run in self._live_runs_on(session, machine) + self._teardown_pending_on(
-                session, machine
+        for node in nodes:
+            for run in self._live_runs_on(session, node) + self._teardown_pending_on(
+                session, node
             ):
                 used.add(run.service_port or (run.campaign.service_port if run.campaign else 0))
         used.discard(0)
@@ -1523,18 +1438,11 @@ class Supervisor:
             if port not in used and not 30000 <= port <= 32767:
                 return port
             port += 1
-        return campaign.service_port  # give up; the driver's pre-check will refuse
+        return campaign.service_port
 
     def _free_dist_port(
-        self, session: Session, master: Machine, exclude: set[int] | None = None
+        self, session: Session, master: Node, exclude: set[int] | None = None
     ) -> int:
-        """A rendezvous port free on the master.
-
-        Only the master needs it — that is where every rank dials — but it must
-        not collide with the gang's own service port or with anything a live
-        co-tenant holds there. 0 is not a valid answer: an absent rendezvous
-        would launch the ranks into a rendezvous that never happens.
-        """
         used = set(exclude or ())
         for run in self._live_runs_on(session, master) + self._teardown_pending_on(
             session, master
@@ -1553,23 +1461,30 @@ class Supervisor:
     def _create_run(
         self,
         session: Session,
-        campaign: Campaign,
-        machine: Machine,
-        candidate: Candidate,
+        campaign: Campaign | job_book.JobPlan,
+        node: Node,
+        candidate: Candidate | None,
         cards: list[int],
         blockers: list[Run],
         *,
-        node_plan: list[tuple[Machine, list[int]]] | None = None,
+        node_plan: list[tuple[Node, list[int]]] | None = None,
         service_port: int | None = None,
         dist_port: int = 0,
-        node_group: str = "",
+        gang_name: str = "",
+        job: Job | None = None,
     ) -> None:
-        for member, _ in (node_plan or [(machine, cards)]):
-            member.state = MachineState.RESERVED.value
+        for member, _ in (node_plan or [(node, cards)]):
+            member.state = NodeState.RESERVED.value
         run = Run(
-            campaign_id=campaign.id,
-            candidate_id=candidate.id,
-            machine_id=machine.id,
+            campaign_id=campaign.id if job is None else None,
+            candidate_id=candidate.id if candidate is not None else None,
+            job_id=job.id if job is not None else None,
+            kind=(RunKind.DEPLOYMENT.value
+                  if job is not None and job.mode == JobMode.DEPLOY.value
+                  else RunKind.EXPERIMENT.value),
+            benchmark_slug=job.benchmark_slug if job is not None else "",
+            node_id=node.id,
+            pool_id=node.pool_id,
             status=RunStatus.PENDING.value,
             gpu_indices=cards,
             service_port=(
@@ -1577,27 +1492,24 @@ class Supervisor:
                 else self._free_port(campaign, blockers)
             ),
             dist_port=dist_port,
-            node_group=node_group,
-            # The campaign's files, recorded on the run like its image: what it
-            # mounted is part of what it measured.
+            gang_name=gang_name,
             files=dict(campaign.files or {}),
             started_at=_now(),
         )
-        candidate.status = CandidateStatus.EXHAUSTED.value
+        if candidate is not None:
+            candidate.status = CandidateStatus.EXHAUSTED.value
         session.add(run)
         session.flush()
         run.container_name = f"autotune-run-{run.id}"
-        # The mapper event wrote rank 0 from the run's master columns above. A
-        # gang's WORKERS are the machines `runs.machine_id` does not name, so they
-        # are explicit rows — and they are what every "which machines does this
-        # run occupy" query reads, including the exclusivity rule.
+        if job is not None:
+            job_book.placed(job, _now())
         for rank, (member, member_cards) in enumerate(node_plan or []):
             if rank == 0:
                 continue
             session.add(
                 RunNode(
                     run_id=run.id,
-                    machine_id=member.id,
+                    node_id=member.id,
                     rank=rank,
                     is_master=False,
                     gpu_indices=list(member_cards),
@@ -1609,176 +1521,61 @@ class Supervisor:
         self._event(
             session,
             "run_scheduled",
-            campaign_id=campaign.id,
+            campaign_id=run.campaign_id,
             run_id=run.id,
+            job_id=run.job_id,
             payload={
-                "machine": machine.name,
-                "config": candidate.config,
+                "node": node.name,
+                "pool_id": node.pool_id,
+                "config": candidate.config if candidate is not None else {},
+                "config_id": job.config_id if job is not None else None,
                 "gpus": cards,
                 "port": run.service_port,
                 "sharing_with": [r.id for r in blockers],
-                # A gang's plan, so the audit trail says which boxes were taken
-                # together rather than only which one is the master.
                 "nodes": [member.name for member, _ in (node_plan or [])],
                 "dist_port": dist_port,
-                "node_group": node_group,
+                "gang_name": gang_name,
             },
         )
 
-    def _release_queued_while_paused(self, session: Session) -> None:
-        """A paused campaign gives back its place in the cluster's queue.
+    def _live_runs_on(self, session: Session, node: Node) -> list[Run]:
+        return live_runs_on(session, node)
 
-        On a shared GPU cluster an unplaced run is pure demand: a pod sitting in
-        the scheduler's queue, competing with production for the next card that
-        frees. Pausing is how a human says "prod needs the cluster back", so
-        holding that queue slot is the one thing a paused campaign should not do.
-        The run is withdrawn, its candidate goes back to the pool, and resuming
-        re-submits it — nothing is lost, because an unplaced pod has done no
-        work and holds no hardware.
+    def _teardown_pending_on(self, session: Session, node: Node) -> list[Run]:
+        return teardown_pending_on(session, node)
 
-        Two deliberate limits:
-
-        - Only the UNPLACED. A pod the scheduler has already bound to a node is
-          not competing for cards any more, it won them — killing it would throw
-          away a model load that may be minutes from ready. `placement()`
-          answers this per substrate, and answers "placed" for anything it
-          cannot tell, so an unreadable cluster costs us nothing.
-        - Only what a scheduler can queue. ssh_docker has no queue to leave, and
-          "pause means frozen" is a hard-earned rule there (node-85, 2026-08-19):
-          a pause must leave the box exactly as it is. The default `placement()`
-          says "placed", so those machines are untouched without naming them.
-        """
-        paused = session.scalars(
-            select(Campaign).where(Campaign.status == CampaignStatus.PAUSED.value)
-        ).all()
-        for campaign in paused:
-            runs = session.scalars(
-                select(Run).where(
-                    Run.campaign_id == campaign.id,
-                    Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
-                )
-            ).all()
-            for run in runs:
-                if run.kind in (RunKind.BASELINE.value, RunKind.EXTERNAL.value):
-                    continue  # not ours to withdraw
-                if (
-                    run.status == RunStatus.PENDING.value
-                    and run.waiting_for in (WaitingFor.NODE_PORT, WaitingFor.CARDS)
-                    and run.kind != RunKind.POLICY_LAUNCH.value
-                ):
-                    # Admitted locally but still waiting before submission. A paused
-                    # campaign gives these logical card and port slots back.
-                    self._release_to_queue(session, run)
-                    continue
-                try:
-                    spec = self._spec_for(session, run)
-                    driver = self._driver_for(spec.machine)
-                    # Ask whether this substrate HAS a queue before touching it:
-                    # attach() is an ssh round-trip on a bare-metal box, and a
-                    # paused campaign would otherwise pay one per run per tick
-                    # to be told the same thing forever. A driver that never
-                    # overrode placement() cannot queue, by construction.
-                    if type(driver).placement is DeploymentDriver.placement:
-                        continue
-                    handle = driver.attach(spec)
-                    if handle is None or driver.placement(handle) != "queued":
-                        continue
-                except Exception:
-                    logger.exception("placement check for run %d failed", run.id)
-                    continue
-                self._release_to_queue(session, run)
-
-    def _release_to_queue(self, session: Session, run: Run) -> None:
-        """Withdraw a run and put its candidate back, charging it nothing.
-
-        Distinct from a failure in the one way that matters: `_requeue_if_
-        infrastructure` counts a candidate's past runs to bound its retries, and
-        a run WE took back says nothing about whether the config can work. Left
-        uncounted, pausing three times would otherwise exhaust a candidate that
-        has never once been tried.
-        """
-        run.failure_class = RELEASED
-        self._finish(
-            session, run, RunStatus.KILLED,
-            error="withdrawn while the campaign was paused; the cluster queue slot "
-                  "was given back and this candidate will be submitted again on resume",
-        )
-        run.candidate.status = CandidateStatus.VALID.value
-        self._event(
-            session, "run_released_to_queue",
-            campaign_id=run.campaign_id, run_id=run.id,
-            payload={"candidate_id": run.candidate_id, "reason": "campaign_paused"},
-        )
-        logger.info(
-            "withdrew queued run %d (candidate %d) — campaign paused",
-            run.id, run.candidate_id,
-        )
-
-    def _live_runs_on(self, session: Session, machine: Machine) -> list[Run]:
-        """Runs occupying this machine, whether as master or as a worker.
-
-        Membership now comes from `run_nodes`, not `runs.machine_id`: a gang's
-        worker machines are occupied by a run whose `machine_id` points at the
-        master, and a query on the run row alone would see those machines as
-        free. For a single-node run — every run until multi-node launches — the
-        rank-0 node aliases `machine_id`, so the answer is identical.
-        """
-        return live_runs_on(session, machine)
-
-    def _teardown_pending_on(self, session: Session, machine: Machine) -> list[Run]:
-        """Terminal runs on this machine whose container is not yet confirmed
-        gone. Finished for every other purpose, but still holding their cards
-        and port until the janitor sees them vanish — so a placement never
-        lands on hardware a dying container has not released."""
-        return teardown_pending_on(session, machine)
-
-    def _live_nodes_on(self, session: Session, machine: Machine) -> list[RunNode]:
-        """The live NODES on this machine — what its cards and port are held by.
-
-        The card math needs the node's own `gpu_indices`, not the run's: on a
-        gang's worker those are different (rank 0's cards live in the run row),
-        and reading the run's would under-count the worker's occupancy.
-        """
+    def _live_nodes_on(self, session: Session, node: Node) -> list[RunNode]:
         return list(
             session.scalars(
                 select(RunNode)
                 .join(Run, Run.id == RunNode.run_id)
                 .where(
-                    RunNode.machine_id == machine.id,
+                    RunNode.node_id == node.id,
                     Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
                 )
             ).all()
         )
 
-    def _teardown_pending_nodes_on(self, session: Session, machine: Machine) -> list[RunNode]:
-        """`_teardown_pending_on` at node granularity, for the same card math."""
+    def _teardown_pending_nodes_on(self, session: Session, node: Node) -> list[RunNode]:
         return list(
             session.scalars(
                 select(RunNode)
                 .join(Run, Run.id == RunNode.run_id)
                 .where(
-                    RunNode.machine_id == machine.id,
+                    RunNode.node_id == node.id,
                     Run.teardown_pending.is_(True),
                 )
             ).all()
         )
 
     def _may_share(
-        self, session: Session, campaign: Campaign, live: list[Run], machine: Machine
+        self, session: Session, share: bool, live: list[Run], node: Node
     ) -> bool:
-        """Both sides must opt in: a campaign that wants the machine to itself
-        gets it, and never has someone else's run land on top of it. A node
-        pool is always shared: nobody has it to themselves, and the scheduler
-        keeps pods off each other's cards."""
-        if is_node_pool(machine):
+        if is_node_pool(node):
             return True
-        if not campaign.share_machine:
+        if not share:
             return False
-        campaign_ids = {run.campaign_id for run in live}
-        others = session.scalars(
-            select(Campaign).where(Campaign.id.in_(campaign_ids or {0}))
-        ).all()
-        return all(other.share_machine for other in others)
+        return all(job_book.shares(session, run) for run in live)
 
     def _free_port(
         self, campaign: Campaign, live: list[Run], reserved: set[int] | None = None
@@ -1807,92 +1604,6 @@ class Supervisor:
             port += 1
         return campaign.service_port  # give up; the driver's pre-check will refuse
 
-    def _campaign_baseline(
-        self, session: Session, campaign: Campaign, machine: Machine | None = None
-    ) -> Baseline | None:
-        """The production reference for what this campaign tunes, resolved by
-        card type."""
-        return resolve_baseline(
-            session, campaign.served_model_name, campaign.engine,
-            self._campaign_card_type(session, campaign, machine),
-        )
-
-    def _campaign_card_type(
-        self, session: Session, campaign: Campaign, machine: Machine | None = None
-    ) -> str:
-        """A machine pins the card type; without one, the first usable
-        machine's does — a campaign's machines are one card type in practice."""
-        if machine is not None and machine.gpu_type:
-            return machine.gpu_type
-        return next(
-            (m.gpu_type for m in self._usable_machines(session, campaign) if m.gpu_type), ""
-        )
-
-    def _has_baseline_candidate(
-        self, session: Session, campaign: Campaign, stage: str
-    ) -> bool:
-        """Has this campaign already got every baseline for `stage` — measured
-        in place or relaunched, run or still pending? Created once per stage
-        (twice for a latency campaign: `baseline_repeats`)."""
-        return self._baseline_count(session, campaign, stage) >= baseline_repeats(
-            _stage_objective(campaign, stage))
-
-    def _baseline_count(self, session: Session, campaign: Campaign, stage: str) -> int:
-        candidates = session.scalars(
-            select(Candidate).where(Candidate.campaign_id == campaign.id)
-        ).all()
-        return sum(1 for c in candidates if is_baseline_candidate(c) and stage_of(c) == stage)
-
-    def _add_baselines(
-        self, session: Session, campaign: Campaign, baseline: Baseline, kind: str, stage: str
-    ) -> int:
-        """Add the baselines `stage` still lacks; returns how many."""
-        have = self._baseline_count(session, campaign, stage)
-        want = baseline_repeats(_stage_objective(campaign, stage))
-        for repeat in range(have + 1, want + 1):
-            self._add_baseline_candidate(session, campaign, baseline, kind, repeat=repeat)
-        return max(0, want - have)
-
-    def _add_baseline_candidate(
-        self, session: Session, campaign: Campaign, baseline: Baseline, kind: str,
-        repeat: int = 1,
-    ) -> Candidate:
-        """A baseline the pipeline launches and measures itself, at one stage.
-
-        `is_baseline` is what keeps it out of the search's own ranking (it is the
-        reference, not a competitor) while the leaderboard reads it as that
-        stage's anchor. `kind` places the stage: SEARCH screens, VERIFICATION
-        verifies."""
-        candidate = Candidate(
-            campaign_id=campaign.id,
-            config=dict(baseline.engine_args or {}),
-            config_hash=f"baseline-{kind}-{baseline.id}" + (f"-{repeat}" if repeat > 1 else ""),
-            kind=kind,
-            is_baseline=True,
-            status=CandidateStatus.VALID.value,
-        )
-        session.add(candidate)
-        session.flush()
-        self._event(
-            session, "baseline_relaunch_scheduled", campaign_id=campaign.id,
-            payload={"baseline_id": baseline.id, "stage": stage_of(candidate),
-                     "config": candidate.config, "repeat": repeat},
-        )
-        return candidate
-
-    def _ensure_relaunch_baseline(self, session: Session, campaign: Campaign) -> None:
-        """Measure the baseline by relaunching it. One screen baseline now; the
-        verify baseline is added with the shortlist in `_schedule_verification`,
-        once there is a dataset to pin."""
-        if not campaign.run_baseline_canary:
-            return
-        if self._has_baseline_candidate(session, campaign, SCREEN):
-            return
-        baseline = self._campaign_baseline(session, campaign)
-        if baseline is None:
-            return
-        self._add_baselines(session, campaign, baseline, CandidateKind.SEARCH.value, SCREEN)
-
     # --------------------------------------------------------------- advance
 
     def _advance_runs(self, session: Session) -> None:
@@ -1920,10 +1631,8 @@ class Supervisor:
         driver = self._driver_for(spec.machine)
 
         if run.status == RunStatus.PENDING.value:
-            # The cluster's one fixed NodePort, held by a run on any machine of
-            # it: wait as for cards, rather than have k8s refuse the Service.
-            machine = session.get(Machine, run.machine_id) if run.machine_id else None
-            held = port_busy_reason(session, machine, exclude_run=run.id) if machine else None
+            node = session.get(Node, run.node_id) if run.node_id else None
+            held = port_busy_reason(session, node, exclude_run=run.id) if node else None
             if held:
                 self._note_placement(session, run, held, WaitingFor.NODE_PORT)
                 return
@@ -1981,6 +1690,15 @@ class Supervisor:
                 # teardown there is nothing left to ask, and asking every tick
                 # would put an ssh round-trip on the readiness poll.
                 self._snapshot_environment(run, handle)
+                if run.job_id and run.job.workspace_id:
+                    from app.workspaces.engines import placement_error
+
+                    problem = placement_error(session, run.job, run.env_snapshot or {})
+                    if problem:
+                        self._capture_failure(
+                            session, run, handle, failure_class="configuration", error=problem,
+                        )
+                        return
                 self._transition(session, run, RunStatus.HEALTH_CHECK)
             elif state == DeploymentState.CRASHED:
                 self._capture_failure(session, run, handle)
@@ -1988,25 +1706,27 @@ class Supervisor:
                 # Two clocks: a cold image pull gets a generous budget, the
                 # model load a tighter one from when its container started — so a
                 # slow first pull no longer trips a false ready_timeout.
-                timed_out, why, waiting = self._startup_timed_out(run, driver, handle)
+                timed_out, why, waiting, kind = self._startup_timed_out(run, driver, handle)
                 if timed_out:
                     self._capture_failure(
                         session, run, handle, failure_class="ready_timeout", error=why,
                     )
                 else:
-                    # Queued for cards, or no longer queued — either way say so
-                    # before the status transition, so a run that has been
-                    # waiting since 19:40 reads as waiting and not as a launch
-                    # that has been LAUNCHING for three hours.
-                    self._note_placement(
-                        session, run, waiting, WaitingFor.CARDS if waiting else "",
-                    )
+                    # Queued, or no longer queued — either way say so before
+                    # the status transition, so a run that has been waiting
+                    # since 19:40 reads as waiting and not as a launch that has
+                    # been LAUNCHING for three hours. WHAT it waits for comes
+                    # from the substrate: cards that are busy clear on their
+                    # own, a pod no node matches does not, and calling the
+                    # second one "waiting for cards" sent readers to look at a
+                    # busy cluster instead of at the labels.
+                    self._note_placement(session, run, waiting, kind if waiting else "")
                     if run.status == RunStatus.LAUNCHING.value:
                         self._transition(session, run, RunStatus.WAITING_READY)
                 # STARTING within budget → keep waiting
 
         elif run.status == RunStatus.HEALTH_CHECK.value:
-            campaign = run.campaign
+            campaign = plan_of(run)
             outcome = self._health_outcome(run, campaign.served_model_name)
             if outcome is None:
                 return
@@ -2017,8 +1737,9 @@ class Supervisor:
                 why = (outcome.raw or {}).get("failure_class") or "health_check"
                 self._fail(session, run, why, outcome.error)
                 return
-            if run.kind == RunKind.POLICY_LAUNCH.value:
-                # A delegated launch is FOR the policy, not for a benchmark:
+            if run.kind in HELD_KINDS:
+                # A delegated launch (or a workspace's deployment) is FOR the
+                # policy (the agent), not for a benchmark:
                 # healthy means hold it here until released. Benchmarks of it
                 # are separate EXTERNAL runs pointed at this endpoint.
                 if handle is not None:
@@ -2026,15 +1747,19 @@ class Supervisor:
                 self._transition(session, run, RunStatus.SERVING)
                 return
             try:
+                context = self._bench_context(run)
                 bench_ref = self.bench.start(
                     run.endpoint_url,
                     campaign.served_model_name,
-                    self._bench_context(run),
+                    context,
                 )
             except EvaluatorBusy as exc:
                 # Quota/cordon — the config is fine, the platform is busy.
                 # Stay in HEALTH_CHECK and try again next tick.
                 logger.info("run %d waiting for the benchmark platform: %s", run.id, exc)
+                return
+            except SubmissionUnconfirmed as exc:
+                self._fail(session, run, "submission_unknown", str(exc))
                 return
             except EvaluatorRejected as exc:
                 # The benchmark platform refused this endpoint (preflight) —
@@ -2042,13 +1767,17 @@ class Supervisor:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
             run.llmbench_submission_id = bench_ref
+            run.benchmark_receipt = context.get("receipt") or None
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
-            outcome = self.bench.poll(run.llmbench_submission_id)
+            pin = (run.job.benchmark_pin if run.job else None) or {}
+            kwargs = {"managed": True} if pin.get("measurement_only") else {}
+            outcome = self.bench.poll(run.llmbench_submission_id, **kwargs)
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
+            outcome = checked_outcome(run, outcome)
             self._record_result(session, run, "llmbench", outcome)
             if outcome.status == EvalStatus.PASSED:
                 self._finish(session, run, RunStatus.SUCCEEDED)
@@ -2125,7 +1854,7 @@ class Supervisor:
     def _advance_baseline(self, session: Session, run: Run) -> None:
         """A run against an endpoint the platform did not launch: health-check
         then benchmark it. No launch, no teardown."""
-        campaign = run.campaign
+        campaign = plan_of(run)
         served_model = campaign.served_model_name
 
         if run.status == RunStatus.HEALTH_CHECK.value:
@@ -2156,23 +1885,31 @@ class Supervisor:
                 self._fail(session, run, "endpoint_unhealthy", outcome.error)
                 return
             try:
+                context = self._bench_context(run)
                 bench_ref = self.bench.start(
-                    run.endpoint_url, served_model, self._bench_context(run)
+                    run.endpoint_url, served_model, context
                 )
             except EvaluatorBusy as exc:
                 logger.info("baseline run %d waiting for the platform: %s", run.id, exc)
+                return
+            except SubmissionUnconfirmed as exc:
+                self._fail(session, run, "submission_unknown", str(exc))
                 return
             except EvaluatorRejected as exc:
                 self._fail(session, run, "bench_preflight", str(exc)[:2000])
                 return
             run.llmbench_submission_id = bench_ref
+            run.benchmark_receipt = context.get("receipt") or None
             self._transition(session, run, RunStatus.BENCHING)
 
         elif run.status == RunStatus.BENCHING.value:
-            outcome = self.bench.poll(run.llmbench_submission_id)
+            pin = (run.job.benchmark_pin if run.job else None) or {}
+            kwargs = {"managed": True} if pin.get("measurement_only") else {}
+            outcome = self.bench.poll(run.llmbench_submission_id, **kwargs)
             if outcome.status == EvalStatus.RUNNING:
                 _note_progress(run, outcome)
                 return
+            outcome = checked_outcome(run, outcome)
             self._record_result(session, run, "llmbench", outcome)
             if outcome.status == EvalStatus.PASSED:
                 self._finish(session, run, RunStatus.SUCCEEDED)
@@ -2182,72 +1919,82 @@ class Supervisor:
     # --------------------------------------------------------------- enforce
 
     def _enforce_windows(self, session: Session) -> None:
+        """Each live job run against its job's deadline and cancel."""
         live_runs = session.scalars(
-            select(Run).where(Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]))
+            select(Run).where(
+                Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
+                Run.job_id.is_not(None),
+            )
         ).all()
-        why: dict[int, str] = {}
         for run in live_runs:
-            window_end = _as_utc(run.campaign.window_end)
-            if window_end is not None and _now() >= window_end:
-                if run.llmbench_submission_id:
-                    self.bench.cancel(run.llmbench_submission_id)
-                timing.record_cut(session, run, stage_of_run(run), _now())
-                # A window a plugin shut to stop the campaign (a Hub abort) is
-                # a stop, not the clock: say which.
-                if run.campaign_id not in why:
-                    why[run.campaign_id] = (
-                        stop_reason(session, run.campaign) or "window cutoff"
-                    )
-                self._finish(session, run, RunStatus.KILLED, error=why[run.campaign_id])
+            self._enforce_job(session, run)
+
+    def _enforce_job(self, session: Session, run: Run) -> None:
+        """Stop a job's run at its job's deadline, or when the job is
+        cancelled; jobs.sync then ends the job."""
+        job = run.job
+        if job is None:
+            return
+        deadline = _as_utc(job.deadline)
+        if job.cancel_requested_at is not None:
+            error = "cancelled"
+        elif deadline is not None and _now() >= deadline:
+            error = f"the job's {job.max_minutes}-minute limit ran out"
+        else:
+            return
+        if run.llmbench_submission_id:
+            self.bench.cancel(run.llmbench_submission_id)
+        self._finish(session, run, RunStatus.KILLED, error=error)
 
     # --------------------------------------------------------------- helpers
 
     def _bench_context(self, run: Run) -> dict:
         """Metadata for the benchmark platform: what config is under test and
         on what hardware (the latter drives card-normalized metrics there)."""
-        campaign = run.campaign
-        config = run.candidate.config
+        campaign = plan_of(run)
+        config = config_of(run)
         stage = stage_of_run(run)
         config_summary = " ".join(f"{k}={v}" for k, v in sorted(config.items()))
+        if run.job is not None:
+            config_summary = f"config {run.job.config.config_hash[:20]}"
         label = "BASELINE" if run.kind == RunKind.BASELINE.value else "autotune"
         if stage == VERIFY:
             label = "VERIFY"
+        # A committed run survives a worker restart. Its own creation time
+        # also separates run counters of independent AutoTune installations.
+        created = _as_utc(run.created_at)
+        if run.id is None or created is None:
+            raise EvaluatorRejected("A persisted run is required before submitting to LLMBench")
+        identity = f"autotune-run-v1/{run.id}/{created.astimezone(UTC).isoformat()}"
         context: dict = {
+            "submission_key": hashlib.sha256(identity.encode()).hexdigest(),
             # Per stage, not per campaign: the whole point of the second stage
             # is that it is a different, more expensive benchmark.
             # A probe names its own; None -> the platform default.
             "benchmark_slug": run.benchmark_slug or _benchmark_slug(campaign, stage) or None,
             "description_summary": f"{label} run {run.id}: {config_summary}"[:100],
             "description_detail": (
-                f"Automated tuning run from the LLM AutoTune platform.\n\n"
-                f"- campaign: {campaign.name} (#{campaign.id})\n"
-                f"- engine: {campaign.engine}\n"
+                "Automated tuning run from the LLM AutoTune platform.\n\n"
+                + (f"- job: #{run.job_id}\n" if run.job_id is not None
+                   else f"- campaign: {campaign.name} (#{campaign.id})\n")
+                + f"- engine: {campaign.engine}\n"
                 f"- image: {campaign.image}\n"
                 f"- model: {campaign.model_path}\n"
                 f"- config: `{config}`\n"
                 f"- launch command: `{run.launch_command}`\n"
             ),
         }
-        if run.machine is not None:
-            # Cards the CONFIG actually uses, not the whole box: the platform's
-            # card-normalized metrics are only comparable across tp/dp/pp
-            # variants if each is credited with the GPUs it occupies. A baseline
-            # now carries production's real engine args, so it is counted the
-            # same way as any candidate — no special case.
+        if run.host_node is not None:
             cards = config_cards(campaign, config)
-            # `cards` is the config's WORLD size (tp×dp×pp), which is the whole
-            # deployment for a single node and the total across the gang for a
-            # multi-node one. LLMBench card-normalizes per machine, so the two
-            # numbers it gets are the per-node width and the node count — for a
-            # single-node run that is (cards, 1), exactly as before.
             session = Session.object_session(run)
-            machine_count = len(nodes_of(session, run.id)) if session is not None else 1
+            engine_run = run.launch_run_id or run.id
+            machine_count = len(nodes_of(session, engine_run)) if session is not None else 1
             machine_count = max(1, machine_count)
             context["hardware"] = {
                 "cards_per_machine": max(1, cards // machine_count)
-                if cards else (run.machine.gpu_count or None),
+                if cards else (run.host_node.gpu_count or None),
                 "machine_count": machine_count,
-                "card_type": run.machine.gpu_type or None,
+                "card_type": run.host_node.gpu_type or None,
             }
         # Who the submission is listed under on LLMBench, and the way back: a
         # row on its leaderboard should lead to the campaign that produced it.
@@ -2255,10 +2002,18 @@ class Supervisor:
         owner = None
         if session is not None and campaign.owner_id:
             owner = session.get(User, campaign.owner_id)
-        context["contributor"] = f"autotune:{owner.username}" if owner else "autotune"
+        if run.job is not None and run.job.created_by:
+            context["contributor"] = f"autotune:{run.job.created_by}"
+        else:
+            context["contributor"] = f"autotune:{owner.username}" if owner else "autotune"
         ui = self.settings.public_ui_url.rstrip("/")
         if ui:
-            context["source_url"] = f"{ui}/campaigns/{campaign.id}"
+            # A job's run opens on the runs page; an old campaign's link
+            # redirects there too (the UI's /campaigns/:id route).
+            context["source_url"] = (
+                f"{ui}/runs?run={run.id}" if run.job_id is not None
+                else f"{ui}/campaigns/{campaign.id}"
+            )
         # What plugins add to the submission (`Plugin.submission_extras`): a
         # different listing name or way back, or fields of their own.
         if session is not None:
@@ -2274,6 +2029,12 @@ class Supervisor:
                     if key in extra:
                         context[key] = extra.pop(key)
                 context.setdefault("extra_body", {}).update(extra)
+        if run.job is not None:
+            if isinstance(self.bench, LLMBenchEvaluator) and not (
+                (run.job.benchmark_pin or {}).get("benchmark_hash")
+            ):
+                raise EvaluatorRejected("Unverified benchmark. Please re-submit this job.")
+            apply_pin(context, run.job.benchmark_pin or {})
         return context
 
     def _node_assignments(self, session: Session, run: Run) -> list[NodeAssignment]:
@@ -2286,27 +2047,27 @@ class Supervisor:
         mapper event disabled).
         """
         assignments: list[NodeAssignment] = []
-        for node in nodes_of(session, run.id):
-            machine = session.get(Machine, node.machine_id) if node.machine_id else None
-            if machine is None:
+        for rn in nodes_of(session, run.id):
+            node = session.get(Node, rn.node_id) if rn.node_id else None
+            if node is None:
                 continue
-            info = self._machine_info(machine)
+            info = self._machine_info(node)
             assignments.append(
                 NodeAssignment(
                     machine=info,
-                    gpu_indices=list(node.gpu_indices or []),
-                    rank=node.rank,
-                    container_name=node.container_name
+                    gpu_indices=list(rn.gpu_indices or []),
+                    rank=rn.rank,
+                    container_name=rn.container_name
                     or f"autotune-run-{run.id}"
-                    + ("" if node.rank == 0 else f"-r{node.rank}"),
+                    + ("" if rn.rank == 0 else f"-r{rn.rank}"),
                     data_host=info.interior_host,
                 )
             )
         if assignments:
             return assignments
-        if run.machine is None:
+        if run.host_node is None:
             return []
-        info = self._machine_info(run.machine)
+        info = self._machine_info(run.host_node)
         return [
             NodeAssignment(
                 machine=info,
@@ -2317,41 +2078,50 @@ class Supervisor:
             )
         ]
 
-    def _group_for_run(self, session: Session, run: Run) -> MachineGroup | None:
-        if not run.node_group:
-            return None
-        return session.scalars(
-            select(MachineGroup).where(MachineGroup.name == run.node_group)
-        ).first()
+    def _pool_for_run(self, session: Session, run: Run) -> Pool | None:
+        if run.pool_id:
+            return session.get(Pool, run.pool_id)
+        if run.host_node is not None:
+            return run.host_node.pool or session.get(Pool, run.host_node.pool_id)
+        return None
 
     def _spec_for(self, session: Session, run: Run) -> LaunchSpec:
-        campaign = run.campaign
-        machine = run.machine
-        assert machine is not None
+        campaign = plan_of(run)
+        config = config_of(run)
+        node = run.host_node
+        assert node is not None
         nodes = self._node_assignments(session, run)
-        master_info = nodes[0].machine if nodes else self._machine_info(machine)
-        # The group is the fabric authority: its env and mounts apply to every
-        # rank, and its NCCL settings win over a campaign's because they describe
-        # the interconnect the boxes are actually wired with.
-        # The config's own `env.<NAME>` keys go over the campaign's env; the
-        # group's fabric settings still win over both.
+        allocation = (
+            session.get(Allocation, run.job.allocation_id)
+            if run.job and run.job.allocation_id and not run.gpu_indices else None
+        )
+        cpu_only = bool(
+            allocation and allocation.cards == 0 and (allocation.annotations or {}).get("cpu_only")
+        )
+        if cpu_only:
+            for assignment in nodes:
+                assignment.machine = assignment.machine.model_copy(
+                    update={"gpu_count": 0, "gpu_type": "CPU", "cpu_only": True}
+                )
+        master_info = nodes[0].machine if nodes else self._machine_info(node)
         stored = base_recipe(campaign)
-        # Every run carries its recipe: the LLMService driver launches it as
-        # is. The flat fields below are for the drivers that take them
-        # (ssh_docker, the Deployment kind), which apply flags and env only.
-        recipe = run_recipe(campaign, run.candidate.config or {}, run.image or "")
+        recipe = run_recipe(campaign, config, run.image or "")
         if stored is not None:
-            engine_args, config_env = dict(recipe.flags()), dict(recipe.env())
+            engine_args, config_env = job_book.engine_args(recipe), dict(recipe.env())
         else:
-            flat, _ = split_flat(run.candidate.config or {})
+            flat, _ = split_flat(config)
             engine_args, config_env = split_env(flat)
         env = {**(campaign.extra_env or {}), **config_env}
         volumes = dict(campaign.extra_volumes or {})
-        group = self._group_for_run(session, run)
-        if group is not None:
-            env.update(group.extra_env or {})
-            env.update(group.nccl_env or {})
-            volumes = merge_volumes(volumes, group.extra_volumes or {})
+        pool = self._pool_for_run(session, run)
+        if cpu_only:
+            env["NVIDIA_VISIBLE_DEVICES"] = "void"
+            volumes = {}
+        elif pool is not None:
+            env.update(pool.extra_env or {})
+            if len(nodes) > 1:
+                env.update(pool.nccl_env or {})
+            volumes = merge_volumes(volumes, pool.extra_volumes or {})
         if len(nodes) > 1:
             # A gang needs TWO process groups on the same fabric, and the second
             # one is easy to forget: torch's Gloo backend rendezvouses on the
@@ -2535,7 +2305,7 @@ class Supervisor:
         # offers back every member, not just the master.
         if cleaned:
             self._release_run_machines(session, run)
-        if run.kind == RunKind.POLICY_LAUNCH.value:
+        if run.kind in HELD_KINDS:
             self._stop_benchmarks_of(session, run)
 
     def _stop_benchmarks_of(self, session: Session, launch: Run) -> None:
@@ -2621,8 +2391,10 @@ class Supervisor:
         """
         if run.kind == RunKind.BASELINE.value:
             return  # a measurement of something we did not launch; not ours to retry
-        if run.kind in (RunKind.POLICY_LAUNCH.value, RunKind.EXTERNAL.value):
-            return  # the policy decides whether to retry its own requests
+        if run.kind in HELD_KINDS or run.kind == RunKind.EXTERNAL.value:
+            return  # the policy (or the job) decides whether to retry its own requests
+        if run.candidate is None:
+            return  # a job queues itself again (jobs.sync)
         if not is_infrastructure(run.failure_class):
             return
         attempts = (
@@ -2743,7 +2515,7 @@ class Supervisor:
         return driver.logs(handle, tail=self.settings.log_lines) or ""
 
     def _snapshot_logs(self, session: Session) -> None:
-        """Save the end of each live engine's and policy's log, every
+        """Save the end of each live engine's log, every
         `log_snapshot_seconds` and a few per tick, so a container that vanishes
         before its final read still leaves its last lines."""
         interval = self.settings.log_snapshot_seconds
@@ -2758,16 +2530,11 @@ class Supervisor:
                 Run.kind.not_in([RunKind.BASELINE.value, RunKind.EXTERNAL.value]),
             )
         ).all()
-        live: dict[tuple[str, int], object] = {("run", r.id): r for r in runs}
-        for policy_session in self._sessions().with_container(session):
-            live[("policy", policy_session.id)] = policy_session
+        live: dict[tuple[str, int], Run] = {("run", r.id): r for r in runs}
         for key in self._log_snapshots.due(list(live), interval):
             self._log_snapshots.mark(key)
             try:
-                if key[0] == "run":
-                    self._save_run_log(live[key], self._read_engine_log(session, live[key]))
-                else:
-                    self._sessions().snapshot_log(session, live[key])
+                self._save_run_log(live[key], self._read_engine_log(session, live[key]))
             except Exception:
                 logger.exception("saving the log of %s %d failed", *key)
 
@@ -2811,18 +2578,13 @@ class Supervisor:
             snapshot = dict(self._driver_for(handle.machine).environment(handle))
         except Exception:
             logger.exception("environment snapshot for run %d failed", run.id)
-        if run.machine is not None and run.machine.gpu_type:
-            snapshot.setdefault("machine_gpu_type", run.machine.gpu_type)
-        # A definitive card type for this run: the card it ACTUALLY landed on
-        # (from the driver's node read) wins over the machine's declared type,
-        # which can be stale or, for a node-pool machine, one of several. The
-        # leaderboard reads this to refuse ranking an H100 run against an A100
-        # baseline. Falls back to the machine's type when the substrate cannot
-        # say (a bare-metal box, or an unreadable node).
+        if run.host_node is not None and run.host_node.gpu_type:
+            snapshot.setdefault("machine_gpu_type", run.host_node.gpu_type)
         card_type = snapshot.get("card_type") or (
-            run.machine.gpu_type if run.machine is not None else ""
+            run.host_node.gpu_type if run.host_node is not None else ""
         )
         if card_type:
+            snapshot["card_type_source"] = "driver" if snapshot.get("card_type") else "machine"
             snapshot["card_type"] = card_type
         snapshot["gpu_indices"] = list(run.gpu_indices or [])
         run.env_snapshot = snapshot
@@ -2845,7 +2607,7 @@ class Supervisor:
         started = _as_utc(run.started_at)
         return _now() - started > timedelta(minutes=self._ready_minutes(run))
 
-    def _startup_timed_out(self, run: Run, driver, handle) -> tuple[bool, str, str]:
+    def _startup_timed_out(self, run: Run, driver, handle) -> tuple[bool, str, str, str]:
         """Has a coming-up run overrun its budget — and if so, which one.
 
         Two clocks (see Settings.image_pull_timeout_minutes): while the pod is
@@ -2854,11 +2616,13 @@ class Supervisor:
         started. A substrate that cannot tell the phases apart ('unknown') keeps
         the old single ready-timeout.
 
-        Returns (timed_out, why, waiting): `waiting` is a human reason the run
-        is QUEUED rather than late — set only for placement the substrate calls
-        transient, which never times out at all."""
+        Returns (timed_out, why, waiting, kind): `waiting` is a human reason
+        the run is QUEUED rather than late — set only for placement the
+        substrate calls transient, which never times out at all — and `kind`
+        is the WaitingFor value it reads as (busy cards, or no matching node).
+        """
         if run.started_at is None:
-            return (False, "", "")
+            return (False, "", "", "")
         started = _as_utc(run.started_at)
         now = _now()
         try:
@@ -2873,8 +2637,8 @@ class Supervisor:
         if status.get("phase") == "running" and running_since is not None:
             if now - running_since > ready_limit:
                 return (True, f"engine not ready {ready_minutes} "
-                              "min after its container started", "")
-            return (False, "", "")
+                              "min after its container started", "", "")
+            return (False, "", "", "")
         if status.get("phase") == "pulling":
             # Ask the cluster why the pod is not running yet, from the first
             # half minute rather than only once the pull budget is spent: a pod
@@ -2887,9 +2651,9 @@ class Supervisor:
                     early = None
                 if early is not None:
                     if is_transient_placement(early[0]):
-                        return (False, "", early[1])
+                        return (False, "", early[1], waiting_kind_for(early[0]))
                     if early[0] == "unplaceable":
-                        return (True, early[1], "")
+                        return (True, early[1], "", "")
             if now - started > pull_limit:
                 # Prefer the substrate's own reason (e.g. the unschedulable pod's
                 # "0/N nodes available: …") over a generic timeout — a pod stuck
@@ -2909,24 +2673,17 @@ class Supervisor:
                     # SAYING what is happening; the machine's lease is the real
                     # bound, and drains the run like any other when it ends.
                     if is_transient_placement(reason[0]):
-                        return (False, "", reason[1])
-                    return (True, reason[1], "")
+                        return (False, "", reason[1], waiting_kind_for(reason[0]))
+                    return (True, reason[1], "", "")
                 return (True, f"pod still not running {self.settings.image_pull_timeout_minutes} "
-                              "min after launch (scheduling / image pull)", "")
-            return (False, "", "")
+                              "min after launch (scheduling / image pull)", "", "")
+            return (False, "", "", "")
         # Unknown substrate: the original single-timeout behaviour, unchanged.
         if now - started > ready_limit:
-            return (True, f"not ready after {ready_minutes} min", "")
-        return (False, "", "")
+            return (True, f"not ready after {ready_minutes} min", "", "")
+        return (False, "", "", "")
 
     def _record_result(self, session: Session, run: Run, source: str, outcome) -> None:
-        if source == "llmbench" and is_probe(run):
-            # A probe measured a workload of the policy's choosing. Its result
-            # is kept under its own source and goes back to the policy as it
-            # is: not judged by the campaign's objective, not a trial, not
-            # held to the campaign's dataset, and no reason to judge the
-            # campaign's results again.
-            source = PROBE
         result = Result(
             run_id=run.id,
             source=source,
@@ -2935,547 +2692,35 @@ class Supervisor:
             metrics=outcome.metrics,
             raw=outcome.raw,
         )
-        # Resolve the objective now, against the objective this campaign had
-        # when the run was measured. Only the benchmark reports the metrics an
-        # objective names; a health probe has nothing to score.
-        #
-        # Which objective depends on the STAGE: a verification run submits to a
-        # different benchmark, whose metric names the screening objective does
-        # not contain. Scoring it against the campaign's own objective yields
-        # None, which every reader downstream takes to mean "this run measured
-        # nothing" — the expensive stage would produce no usable evidence at all.
         if source == "llmbench":
-            # Through a Reader, so an objective may name measures
-            # (output_tpm_per_gpu, ttft_ms@p99) as well as raw LLMBench keys.
-            reader = reader_for(
-                outcome.metrics, outcome.raw, run.candidate.config if run.candidate else None,
-                run.campaign,
-            )
-            # A quality floor relative to production is resolved against
-            # production's score so far (app/quality.py).
-            objective = _stage_objective(run.campaign, stage_of_run(run))
-            stored = quality.judge(session, run.campaign, objective, reader).as_dict()
-            result.objective_value = stored["objective_value"]
-            result.feasible = stored["feasible"]
-            result.constraints = stored["constraints"]
-            result.breaches = stored["breaches"]
-            self._check_dataset(session, run, outcome.metrics)
-            if run.policy_session_id is not None:
-                self._record_policy_trial(session, run, stored, outcome.metrics)
+            # A benchmark result is a measurement of the config the run ran,
+            # on the benchmark LLMBench stamped it with (app/ledger). It is
+            # judged by whoever asked for it (a Hub track, an agent), against
+            # its own objective, not here.
+            config = ledger_configs.of_run(session, run)
+            result.config_id = config.id if config is not None else None
+            result.benchmark_hash = str((outcome.raw or {}).get("benchmark_config_hash") or "")[:16]
+            result.method = "llmbench"
+            result.feasible = result.passed
         session.add(result)
-        if source == "llmbench" and quality.is_production(run.candidate, run.campaign) and any(
-            quality.relative_redlines(_stage_objective(run.campaign, stage))
-            for stage in (SCREEN, VERIFY)
-        ):
-            # Production's score moved: every result held to it is judged again.
-            session.flush()
-            quality.rescore(
-                session, run.campaign,
-                lambda r: _stage_objective(r.campaign, stage_of_run(r)),
-            )
 
-    def _record_policy_trial(
-        self, session: Session, run: Run, stored: dict, metrics: dict
-    ) -> None:
-        """A platform-measured benchmark becomes a trial with `source:
-        "platform"` — the observability stream the UI shows live and the
-        cross-night history a policy warm-starts from (docs/api/policy-contract
-        .md). The policy self-reports only its OWN benchmarks; these it does not,
-        so if the platform does not record them the trial ledger stays empty.
-
-        Idempotent on the run: `_record_result` runs once per completion, but a
-        redelivery must not double-count."""
-        key = f"platform-run-{run.id}"
-        already = session.execute(
-            select(PolicyTrial.id).where(PolicyTrial.idempotency_key == key)
-        ).first()
-        if already is not None:
-            return
-        candidate = session.get(Candidate, run.candidate_id) if run.candidate_id else None
-        seq = session.execute(
-            select(func.count(PolicyTrial.id)).where(
-                PolicyTrial.session_id == run.policy_session_id
-            )
-        ).scalar_one()
-        session.add(
-            PolicyTrial(
-                session_id=run.policy_session_id,
-                campaign_id=run.campaign_id,
-                seq=seq + 1,
-                config=(candidate.config if candidate else {}),
-                config_hash=(candidate.config_hash if candidate else ""),
-                source="platform",
-                run_id=run.id,
-                reported_metrics=metrics,
-                reported_objective_value=stored["objective_value"],
-                reported_feasible=stored["feasible"],
-                idempotency_key=key,
-            )
-        )
-
-    def _check_dataset(self, session: Session, run: Run, metrics: dict) -> None:
-        """Verify the run replayed the dataset its campaign pinned.
-
-        Owning the profile is what makes the pin hold; reading it back off
-        every result is what makes it provable — and it is the only check that
-        survives a mistake on either side, including a benchmark quietly
-        pointed at a different profile.
-
-        A mismatch does not fail the run. The measurement is real and stays in
-        the store; it simply cannot be ranked against numbers taken with a
-        different instrument, which is a question for whoever reads the
-        leaderboard, not a reason to throw an hour of GPU time away.
-        """
-        found = pinning.mismatch(run.campaign, metrics)
-        if found is None:
-            return
-        build_id, sha = found
-        self._event(
-            session, "dataset_mismatch", campaign_id=run.campaign_id, run_id=run.id,
-            payload={
-                "profile": run.campaign.dataset_profile,
-                "pinned": run.campaign.dataset_build_id,
-                "replayed": build_id,
-                "replayed_sha256": sha,
-            },
-        )
-        logger.warning(
-            "run %d replayed %s but campaign %d pinned %s — not comparable",
-            run.id, build_id or sha, run.campaign_id, run.campaign.dataset_build_id,
-        )
-    def _usable_machines(self, session: Session, campaign: Campaign) -> list[Machine]:
-        """Machines this campaign is allowed to place work on.
-
-        Campaigns pin machines by name because they are tied to a model, an
-        image and a GPU layout — running one on an arbitrary free box (as
-        happened live: an sglang campaign landed on the CPU-only platform host)
-        wastes a slot at best.
-
-        RESERVED is included: it means "some run is live here", which with
-        machine sharing no longer implies the machine is full. AWAY does mean
-        hands off — it has not been handed over to the platform.
-
-        A DRAINING machine is excluded even though it is still ours: its lease
-        holder has been told no further work will start, and a placement made
-        after that promise is a placement that has to be killed to keep it. A
-        quarantined machine (needs_attention) is excluded too: the platform
-        could not confirm it clean, so it is held for a human rather than handed
-        to the next run on top of whatever is still stuck on it.
-        """
-        query = select(Machine).where(
-            Machine.state != MachineState.AWAY.value,
-            Machine.needs_attention.is_(False),
-        )
-        allowed = campaign.machine_names or []
-        if allowed:
-            query = query.where(Machine.name.in_(allowed))
-        machines = session.scalars(query.order_by(Machine.id)).all()
-        # A machine hosting a live policy session is that session's exclusively
-        # for the night — accepts_new_work cannot see this (it has no DB
-        # session), so it is asked here. The session's own campaign gets the
-        # machine back through the session engine, not through this list.
-        # The exception is a policy campaign that shares: its session takes a
-        # card slice next to the tenants already there, and the session engine
-        # (`_allocation_on`) decides whether there is room. Classic campaigns
-        # keep the exclusion — the classic scheduler only sees a session's RUNS,
-        # not the idle cards it has reserved, and would place on top of them.
-        joins = bool(campaign.share_machine and campaign.policy_id is not None)
-        return [
-            m
-            for m in machines
-            if accepts_new_work(m)
-            and (joins or is_node_pool(m) or not machine_has_live_session(session, m))
-        ]
-    def _startable_slots(self, session: Session, campaign: Campaign) -> int:
-        """Upper bound on runs this campaign could start on the next tick.
-
-        One slot per free card — the most a tp=1 candidate could occupy. Cards
-        are the only capacity signal available before a config exists, and
-        over-estimating here just means a slightly deeper queue, never an
-        overcommitted machine: placement is still decided by the packer.
-        """
-        group = self._group_for_campaign(session, campaign)
-        if group is not None:
-            # A gang runs on the whole group or not at all, so the group's idle
-            # capacity is the answer — and it is 0 while any member is busy,
-            # which is exactly what `_start_gang` will find.
-            if not self._group_is_idle(session, group):
-                return 0
-            return sum(m.gpu_count for _, m in members_by_rank(session, group) if m.gpu_count > 0)
-        slots = 0
-        for machine in self._usable_machines(session, campaign):
-            # A member of a live gang contributes no single-node slots while the
-            # gang runs — the same closure `_start_one` applies, so the proposal
-            # budget and the packer agree on the capacity.
-            if machine_hosts_live_gang(session, machine.id):
-                continue
-            live = self._live_runs_on(session, machine)
-            if live and not self._may_share(session, campaign, live, machine):
-                continue
-            if machine.gpu_count <= 0:
-                slots += 0 if live else 1  # CPU-only box hosts exactly one run
-                continue
-            taken = {
-                index
-                for node in self._live_nodes_on(session, machine)
-                for index in (node.gpu_indices or [])
-            }
-            slots += len(free_indices(machine.gpu_count, taken))
-        return slots
-
-    def _group_is_idle(self, session: Session, group: MachineGroup) -> bool:
-        """Could this group host a gang RIGHT NOW?
-
-        Every member ours, handed over, un-quarantined, with no run and no
-        policy session on it. A gang is exclusive — its ranks share an
-        interconnect and a host — so "enough free cards" is not the bar; idle is.
-        """
-        for _, machine in members_by_rank(session, group):
-            if not accepts_new_work(machine) or machine.needs_attention:
+    def _nodes_idle_for_gang(self, session: Session, members: list[Node]) -> bool:
+        for node in members:
+            if not accepts_new_work(node) or node.needs_attention:
                 return False
-            if machine.gpu_count <= 0:
+            if node.gpu_count <= 0:
                 return False
-            if machine_has_live_session(session, machine):
+            if node_has_live_session(session, node):
                 return False
-            if self._live_runs_on(session, machine) or self._teardown_pending_on(session, machine):
+            if self._live_runs_on(session, node) or self._teardown_pending_on(session, node):
+                return False
+            if alloc_book.held_on(session, node):
                 return False
         return True
 
-    def _campaign_nodes(self, session: Session, campaign: Campaign) -> int:
-        """How many machines this campaign's runs span. 1 unless it pins a group."""
-        group = self._group_for_campaign(session, campaign)
-        if group is None:
-            return 1
-        return max(1, len(members_by_rank(session, group)))
-
-    def _group_for_campaign(self, session: Session, campaign: Campaign) -> MachineGroup | None:
-        if not campaign.node_group:
-            return None
-        return session.scalars(
-            select(MachineGroup).where(MachineGroup.name == campaign.node_group)
-        ).first()
-
-    def _validation_gpu_count(self, session: Session, campaign: Campaign) -> int:
-        """The GPUs one candidate may ask for and still be placeable.
-
-        Validating against the whole fleet is wrong the moment the fleet is
-        heterogeneous: a campaign pinned to a 4-card box would accept a tp=8
-        candidate because some OTHER machine has eight cards. The candidate is
-        then marked valid, never fits anywhere the campaign is allowed to run,
-        and the scheduler retries it forever — the campaign cannot even finish,
-        because a pending candidate keeps it out of DONE.
-
-        For a node group this is the group's TOTAL: `tp=16` across two 8-card
-        boxes is exactly the deployment the group exists for, and judging it
-        against one box would reject it. The per-node split is then checked
-        separately (`_check_multi_node_shape`), because "fits in total" and
-        "divides evenly" are different questions.
-        """
-        group = self._group_for_campaign(session, campaign)
-        if group is not None:
-            counts = [m.gpu_count for _, m in members_by_rank(session, group) if m.gpu_count > 0]
-            if counts:
-                return min(counts) * len(counts)
-            return 0
-        machines = self._usable_machines(session, campaign)
-        counts = [m.gpu_count for m in machines if m.gpu_count > 0]
-        if counts:
-            return max(counts)
-        # No pinned machine reports any cards (a CPU-only test host, or a fleet
-        # not described yet). validate_config treats <= 0 as "capacity unknown"
-        # and skips the fit check rather than rejecting everything.
-        return 0 if machines else 8
-
-    def _window_allows_new_run(self, campaign: Campaign) -> bool:
-        return window_allows_new_run(campaign, self.settings.default_max_run_minutes)
-
-    def _window_allows_stage(self, campaign: Campaign, stage: str) -> bool:
-        return window_allows_run_of(
-            campaign,
-            timing.window_minutes(
-                campaign, stage,
-                _stage_max_run_minutes(campaign, stage, self.settings.default_max_run_minutes),
-                self.settings.default_max_run_minutes,
-            ),
-        )
-
-    def _not_planned_yet(self, session: Session, campaign: Campaign) -> bool:
-        """A campaign _plan will enumerate that has no candidate at all yet."""
-        if campaign.policy_id is not None or not (campaign.search_space or {}):
-            return False
-        if next(iter(expand(campaign.search_space)), None) is None:
-            return False
-        return session.scalars(
-            select(Candidate.id).where(Candidate.campaign_id == campaign.id).limit(1)
-        ).first() is None
-
-    def _maybe_finish_campaign(self, session: Session, campaign: Campaign) -> None:
-        pending = session.scalars(
-            select(Candidate).where(
-                Candidate.campaign_id == campaign.id,
-                Candidate.status.in_(
-                    [CandidateStatus.PENDING.value, CandidateStatus.VALID.value]
-                ),
-            ).limit(1)
-        ).first()
-        live = session.scalars(
-            select(Run).where(
-                Run.campaign_id == campaign.id,
-                Run.status.not_in([s.value for s in TERMINAL_RUN_STATES]),
-            ).limit(1)
-        ).first()
-        if pending is None and live is None and self._not_planned_yet(session, campaign):
-            # It became active after this tick's _plan ran (the API commits
-            # between the two steps): nothing is pending because nothing has
-            # been enumerated yet, not because the search is over. The next
-            # tick plans it. Finishing it here ended a campaign that had never
-            # run anything.
-            return
-        if pending is None and live is None:
-            # The search is out of ideas — but the leader may only be leading
-            # by noise. Queue repeats of the best candidates before calling it.
-            if self._schedule_confirmations(session, campaign):
-                return
-            # A campaign that pins its dataset has nothing to verify against
-            # until the pin lands. Holding here rather than finishing is the
-            # point: the build is seconds to minutes away, and calling the
-            # campaign done would throw away the expensive stage entirely.
-            if self._waiting_on_dataset(campaign):
-                return
-            # Cheap evidence is in and settled; now spend the expensive
-            # benchmark on the few candidates that earned it. Deliberately
-            # after confirmation: a config leading on one lucky sample would
-            # otherwise consume a slot that costs an hour rather than minutes.
-            if self._schedule_verification(session, campaign):
-                return
-            campaign.status = CampaignStatus.DONE.value
-            self._event(session, "campaign_done", campaign_id=campaign.id)
-
-    def _waiting_on_dataset(self, campaign: Campaign) -> bool:
-        """Is a stage that will replay still waiting to learn what it replays?
-
-        Not staged-only any more: when the single benchmark IS the replay, the
-        primary stage waits here too, so its first run does not measure a
-        different slice of traffic than its last. True while the build is in
-        flight; False once it has pinned (to the fresh build, or an older one
-        when the build failed) or concluded no build is coming — a campaign must
-        not sit out its window waiting for a dataset that has already said no.
-        """
-        if not pinning.uses_pinning(campaign):
-            return False
-        if pinning.is_pinned(campaign):
-            return False
-        return campaign.dataset_policy_applied != pinning.APPLIED_UNAVAILABLE
-
     # --------------------------------------------------------- confirmation
 
-    def _ranked_screen_configs(
-        self, session: Session, campaign: Campaign
-    ) -> list[tuple[str, list[Run], float]]:
-        """Configurations this campaign has screened, best first.
-
-        Screening runs only. A verification run measures the same config
-        against a different benchmark, so its objective value is on another
-        scale entirely — averaging the two would produce a number that means
-        nothing, and comparing configs by it would rank whichever ones happened
-        to reach the second stage.
-        """
-        runs = [
-            run
-            for run in session.scalars(
-                select(Run).where(
-                    Run.campaign_id == campaign.id,
-                    Run.kind == RunKind.EXPERIMENT.value,
-                )
-            ).all()
-            # The baseline is measured on the same benchmark but is not a search
-            # point: it must not take a shortlist slot, nor be ranked against the
-            # configs it exists to be the reference for.
-            if stage_of(run.candidate) == SCREEN and not is_baseline_candidate(run.candidate)
-        ]
-        if not runs:
-            return []
-        results = {
-            result.run_id: result
-            for result in session.scalars(
-                select(Result)
-                .where(
-                    Result.run_id.in_([r.id for r in runs]),
-                    Result.source == "llmbench",
-                )
-                .order_by(Result.id)
-            ).all()
-        }
-
-        by_config: dict[str, list[Run]] = {}
-        for run in runs:
-            by_config.setdefault(run.candidate.config_hash, []).append(run)
-
-        ranked: list[tuple[str, list[Run], float]] = []
-        for config_hash, group in by_config.items():
-            values = [
-                summary.objective_value
-                for summary in (
-                    summary_of(results.get(run.id), campaign.objective)
-                    for run in group
-                    if run.status == RunStatus.SUCCEEDED.value
-                )
-                if summary.feasible and summary.objective_value is not None
-            ]
-            if values:
-                # Rank on the mean of what we have. A config leading on one
-                # lucky sample is exactly what this exists to catch, so it must
-                # not be ranked on its best sample.
-                ranked.append((config_hash, group, sum(values) / len(values)))
-        ranked.sort(key=lambda row: sort_key(row[2], campaign.objective))
-        return ranked
-
-    def _schedule_confirmations(self, session: Session, campaign: Campaign) -> bool:
-        """Re-run the best candidates so a winner is a measurement, not a draw.
-
-        One benchmark per config is the weakest part of a night's evidence.
-        Measurement noise on this rig is ~0.25%, which is small — but node-24
-        also produced a config that passed every functional check on one run
-        and regressed on another at the same settings. A single sample cannot
-        tell "fastest" from "fastest that night", and promoting the second is
-        how a tuner loses trust.
-
-        Returns True when it queued work, which keeps the campaign ACTIVE for
-        another pass. Bounded by construction: attempts are counted from runs
-        that already exist, so once a config has `confirm_repeats` of them
-        nothing further is created and the campaign finishes.
-        """
-        if campaign.confirm_top_k <= 0:
-            return False
-        target = max(1, campaign.confirm_repeats)
-        ranked = self._ranked_screen_configs(session, campaign)
-        if not ranked:
-            return False
-
-        created = 0
-        for config_hash, group, value in ranked[: campaign.confirm_top_k]:
-            # Every attempt counts, not just the successful ones: a config
-            # whose repeats keep failing must stop being retried, and the
-            # infrastructure retry path already covers blameless failures.
-            missing = target - len(group)
-            if missing <= 0:
-                continue
-            root = min(run.candidate_id for run in group)
-            source = session.get(Candidate, root)
-            for _ in range(missing):
-                session.add(
-                    Candidate(
-                        campaign_id=campaign.id,
-                        config=source.config,
-                        # Same hash on purpose: this is the same point, so a
-                        # search must keep reading it as already explored.
-                        config_hash=config_hash,
-                        status=CandidateStatus.VALID.value,
-                        kind=CandidateKind.CONFIRMATION.value,
-                        repeat_of=root,
-                    )
-                )
-                created += 1
-            self._event(
-                session,
-                "confirmation_scheduled",
-                campaign_id=campaign.id,
-                payload={
-                    "config": source.config,
-                    "repeats": missing,
-                    "measured_so_far": len(group),
-                    "mean_objective": value,
-                },
-            )
-        if created:
-            logger.info(
-                "queued %d confirmation run(s) for campaign %d", created, campaign.id
-            )
-        return created > 0
-
     # --------------------------------------------------------- verification
-
-    def _schedule_verification(self, session: Session, campaign: Campaign) -> bool:
-        """Send the best screened configs to the expensive benchmark.
-
-        A synthetic sweep with random tokens cannot see prefix cache reuse, and
-        real traffic is 16-64K-token prompts against a service whose cache hit
-        rate decides most of its throughput. So the sweep's ranking is a
-        shortlist, not an answer: this re-measures the top of it against
-        replayed production requests, and that measurement is what the report
-        crowns.
-
-        One verification per config, ever. Not because one measurement is
-        enough — it is the same single-sample weakness confirmation exists to
-        fix — but because a repeat costs the better part of an hour, and a
-        campaign that silently spent a second night on it would be worse than
-        one that says plainly what it measured. Anyone wanting more raises
-        `verify_top_k` and reads the spread across configs.
-        """
-        if not is_staged(campaign):
-            return False
-        if self._waiting_on_dataset(campaign):
-            return False
-        ranked = self._ranked_screen_configs(session, campaign)
-        if not ranked:
-            return False
-
-        already = set(
-            session.scalars(
-                select(Candidate.config_hash).where(
-                    Candidate.campaign_id == campaign.id,
-                    Candidate.kind == CandidateKind.VERIFICATION.value,
-                )
-            ).all()
-        )
-        created = 0
-        for config_hash, group, value in ranked[: campaign.verify_top_k]:
-            if config_hash in already:
-                continue
-            root = min(run.candidate_id for run in group)
-            source = session.get(Candidate, root)
-            session.add(
-                Candidate(
-                    campaign_id=campaign.id,
-                    config=source.config,
-                    # Same hash as the point it verifies, for the same reason a
-                    # confirmation carries it: this is not new territory.
-                    config_hash=config_hash,
-                    status=CandidateStatus.VALID.value,
-                    kind=CandidateKind.VERIFICATION.value,
-                    repeat_of=root,
-                )
-            )
-            created += 1
-            self._event(
-                session,
-                "verification_scheduled",
-                campaign_id=campaign.id,
-                payload={
-                    "config": source.config,
-                    "benchmark": campaign.verify_benchmark_slug,
-                    "screened_over": len(group),
-                    "mean_screen_objective": value,
-                },
-            )
-        # And the baseline is verified too — always, not as part of the
-        # shortlist but as the reference the verify stage is ranked against.
-        # Without it the expensive stage has no drift-robust anchor, which is
-        # the whole reason a second stage measures real traffic at all.
-        if campaign.run_baseline_canary and not self._has_baseline_candidate(
-            session, campaign, VERIFY
-        ):
-            baseline = self._campaign_baseline(session, campaign)
-            if baseline is not None:
-                created += self._add_baselines(
-                    session, campaign, baseline, CandidateKind.VERIFICATION.value, VERIFY
-                )
-        if created:
-            logger.info(
-                "queued %d verification run(s) for campaign %d against %s",
-                created, campaign.id, campaign.verify_benchmark_slug,
-            )
-        return created > 0
 
     def _event(self, session: Session, kind: str, **kwargs) -> None:
         payload = kwargs.pop("payload", {})

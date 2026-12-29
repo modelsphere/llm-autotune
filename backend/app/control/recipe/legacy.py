@@ -21,6 +21,7 @@ It writes what the run would have had, in the chart's spelling:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.control.engines.base import MODEL_MOUNT
@@ -47,11 +48,31 @@ def chart_range(engine: str) -> str:
     return f">={CHART_MINIMUMS.get(engine, '0.0.0')}"
 
 
+# OCI container image reference grammar (registry with optional port or IPv6,
+# lowercase repository path, optional case-sensitive tag, optional digest).
+_IMAGE_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_IMAGE_HOST = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
+_IMAGE_REFERENCE = re.compile(
+    rf"(?:(?:{_IMAGE_HOST}(?:\.{_IMAGE_HOST})*|\[[a-fA-F0-9:]+\])(?::[0-9]+)?/)?"
+    rf"{_IMAGE_COMPONENT}(?:/{_IMAGE_COMPONENT})*"
+    r"(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?"
+    r"(?:@(?:sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128}))?"
+)
+
+
+def validate_image(image: str) -> str:
+    """Validate and strip an OCI container image reference (max 255 chars)."""
+    cleaned = (image or "").strip()
+    if len(cleaned) > 255 or not _IMAGE_REFERENCE.fullmatch(cleaned):
+        raise ValueError("invalid container image reference (maximum 255 characters)")
+    return cleaned
+
+
 def split_image(image: str) -> tuple[str, str, str]:
     """repository, tag, digest from `repo[:tag][@sha256:...]`. The tag
     separator is the last colon after the last slash, so a registry port
     survives."""
-    ref, _, digest = (image or "").partition("@")
+    ref, _, digest = (image or "").strip().partition("@")
     slash, colon = ref.rfind("/"), ref.rfind(":")
     if colon > slash:
         return ref[:colon], ref[colon + 1 :], digest
@@ -92,6 +113,11 @@ def from_fields(
     repository, tag, digest = split_image(image)
     values: dict[str, Any] = {
         "image": {"repository": repository, "tag": tag},
+        # Empty name and context length included, as every recipe built from
+        # these fields always had them: they are part of its identity
+        # (config_hash), which a run recorded when it launched. The launch
+        # names the model when the config does not (jobs.plan_for), and the
+        # catalog export leaves the name out (servedName says it).
         "model": {
             "name": served_model_name,
             "gpus": str(per_node),

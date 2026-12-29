@@ -158,6 +158,17 @@ def test_policy_node_selector_is_per_cluster_and_falls_back_to_the_install():
     assert inherited.k8s_policy_node_selector == "kubernetes.io/hostname=cpu-a"
 
 
+def test_weights_probe_image_is_per_cluster_and_falls_back_to_the_install():
+    defaults = get_settings().model_copy(update={
+        "k8s_weights_probe_image": "registry.internal/tools/busybox:1.37.0",
+    })
+    own = K8sClusterSettings.from_row(
+        _row(weights_probe_image="registry.cluster-b/probe:2"), defaults)
+    assert own.k8s_weights_probe_image == "registry.cluster-b/probe:2"
+    inherited = K8sClusterSettings.from_row(_row(weights_probe_image=""), defaults)
+    assert inherited.k8s_weights_probe_image == "registry.internal/tools/busybox:1.37.0"
+
+
 def test_driver_cache_separates_two_clusters(monkeypatch):
     """`get_driver` must hand back a different driver per cluster, or two k8s
     clusters would share one client. The DB resolver is stubbed — this is about

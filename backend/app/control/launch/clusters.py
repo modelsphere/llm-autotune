@@ -45,6 +45,7 @@ _OVERRIDABLE: tuple[str, ...] = (
     "k8s_chart_credentials_secret",
     "k8s_endpoint",
     "k8s_image_mirror",
+    "k8s_weights_probe_image",
     "k8s_site_values",
     "k8s_scheduler_name",
     "k8s_gpu_request_resource",
@@ -149,6 +150,7 @@ class K8sClusterSettings:
     k8s_chart_credentials_secret: str = ""
     k8s_endpoint: str = "dns"
     k8s_image_mirror: str = ""
+    k8s_weights_probe_image: str = ""
     k8s_site_values: str = ""
     k8s_scheduler_name: str = ""
     k8s_gpu_request_resource: str = ""
@@ -221,6 +223,8 @@ class K8sClusterSettings:
             values["k8s_chart_repo"] = repo
         if (policy := (getattr(row, "policy_node_selector", "") or "").strip()):
             values["k8s_policy_node_selector"] = policy
+        if (probe_image := (getattr(row, "weights_probe_image", "") or "").strip()):
+            values["k8s_weights_probe_image"] = probe_image
         values["k8s_api_mode"] = "unavailable" if not row.api_mode else row.api_mode
         return cls(
             cluster_id=row.id,

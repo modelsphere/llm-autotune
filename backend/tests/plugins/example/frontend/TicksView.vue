@@ -4,7 +4,7 @@ import { onMounted, ref } from 'vue'
 import { api, useI18n } from '@/plugins/api'
 
 const { t } = useI18n()
-const ticks = ref<{ ticks: number; active_campaigns: number | null } | null>(null)
+const ticks = ref<{ ticks: number; active_jobs: number | null } | null>(null)
 
 onMounted(async () => {
   ticks.value = (await api.get('/example/ticks')).data

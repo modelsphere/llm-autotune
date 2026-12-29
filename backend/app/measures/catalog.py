@@ -9,14 +9,10 @@ another. A rate called `*_card_norm` is per eight cards, not per card. Anyone
 writing an objective, a redline or a policy had to know all of that.
 
 A measure is the platform's name for one idea, with a unit, a direction and a
-meaning that hold for every module that can report it. The adapters
-(`app.measures.adapters`) translate each module's raw keys into measures; the
-raw keys stay stored and addressable, for audit and for anything this
-vocabulary does not cover.
+meaning that hold for every module that can report it. The old query spellings are listed in
+`app.measures.names`. Point values and units come from `app.evaluation.point_values`.
 
-Some measures take a statistic (`ttft_ms@p99`): which ones a module reports is
-part of the module's adapter, never assumed. A statistic a module does not
-report is absent — never interpolated from its neighbours, never 0.
+Some measures take a statistic (`ttft_ms@p99`). An unreported statistic is absent.
 
 Some take a qualifier: the prompt-length bucket a replay splits TTFT by
 (`ttft_ms@p90[32k_64k]`), or the task an accuracy suite scored

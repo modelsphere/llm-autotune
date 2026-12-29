@@ -30,6 +30,9 @@ class MachineInfo(BaseModel):
     ssh_user: str = "root"
     ssh_port: int = 22
     gpu_count: int = 8
+    # A platform CPU check can run on a GPU host without exposing its devices or weights.
+    cpu_only: bool = False
+    gpu_type: str = ""
     # The address the ENGINE uses to reach this machine for inter-node traffic
     # (dist-init / NCCL), when that is not the same as `host` — `host` is the
     # ssh target and the address LLMBench is given. Empty = `host`, which is
@@ -79,11 +82,14 @@ class MachineInfo(BaseModel):
             ssh_user=machine.ssh_user,
             ssh_port=machine.ssh_port,
             gpu_count=machine.gpu_count,
+            gpu_type=getattr(machine, "gpu_type", "") or "",
             data_host=getattr(machine, "data_host", "") or "",
             nccl_ifname=getattr(machine, "nccl_ifname", "") or "",
             driver=machine.driver,
             cluster_id=getattr(machine, "cluster_id", None),
-            node_selector=machine.node_selector,
+            node_selector=getattr(machine, "effective_node_selector", None)
+            or getattr(machine, "node_selector", "")
+            or "",
         )
 
 
@@ -275,6 +281,11 @@ class WaitingFor(StrEnum):
     """What a queued run waits for: the resource it starts on once freed."""
 
     CARDS = "cards"
+    # No node MATCHES what the pod asks for — a pool or product label it
+    # requires that nothing carries, a taint it does not tolerate. Cards are
+    # not the shortage, so waiting for one to free up is the wrong thing to be
+    # told: nothing frees up until the ask or the labels change.
+    PLACEMENT = "placement"
     # The cluster's one fixed NodePort (`service_nodeport`), held by another run
     # or another Service.
     NODE_PORT = "node_port"

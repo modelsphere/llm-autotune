@@ -31,21 +31,18 @@ divide a throughput yourself. When the configs use different GPU counts, say so
 once in 1.2 (e.g. "from 2 to 8 GPUs per instance") and nowhere else — the
 normalization already makes their throughput comparable.
 
-**2. The SLO decides which concurrency counts.** A sweep raises concurrency
-step by step. A level *meets the SLO* only when both hold: TTFT at the SLO's
-percentile is at or under its limit, **and** per-request generation speed is at
-or above its minimum (`benchmark.platform.slo`; `meets_slo` on each level).
-Latency and per-request speed are limits, not goals.
+**2. Check the selection policy per module.** For GuideLLM `slo_best`
+grids and BFCL grids, the eligible point with the highest total TPM wins,
+with ties going to lower concurrency. Ranking then reads the configured
+metric at that point. Output throughput can peak elsewhere. GuideLLM `auto`
+uses only the final confirmation point. Grid `fixed` uses the specified
+level and `peak` takes peak total TPM before checking the limits.
 
-**3. Each config is read at its own best concurrency within SLO** — among the
-levels that met the SLO, the one with the highest normalized throughput
-(`best_level`). It is not always the highest passing concurrency, and the two
-configs usually land on different ones. What bounds it is the lowest measured
-concurrency that missed the SLO (the search may measure a few levels past it;
-quote the lowest miss). If every measured level met the SLO, the search ran to
-its concurrency limit, and the report says the highest measured concurrency
-still met the SLO. An agentic (replay) scenario runs at one fixed concurrency, so the
-SLO does not choose its level.
+**3. Quote the chart point from `best_level`.** For the selected concurrency
+use the same scenario's `metrics.reported_concurrency` when recorded. Older
+reports may have a different chart point or lack selection evidence.
+Do not infer a selection from the curve, claim a probe was confirmed or
+assume a recorded selection means the run qualified.
 
 ## Blocks, not numbers
 
@@ -75,11 +72,11 @@ languages. Do not write it, paraphrase it or restate it:
   and the `summary` and `quality` tables one over them ("Table 1. …"),
   numbered in order. `check` refuses a caption you write yourself.
 - **Definitions.** What TTFT, per-request generation speed and normalized
-  throughput mean, the SLO limits, and how the best concurrency is chosen
-  (`table type: slo`).
+  throughput mean (`table type: slo`) and the measurement method
+  (`table type: scenarios`).
 - **Notes under tables:** what "—" means in the diff, that sweeps use random
-  prompts, what the quality run is for, and that throughput at each config's
-  own best concurrency is a serving capacity, not a per-request speedup.
+  prompts, what the quality run is for and how the chart point relates
+  to the selected concurrency.
 
 What is yours: the title, the section headings exactly as the structure gives
 them, the scenario names and descriptions, and the paragraphs that read this
@@ -143,9 +140,8 @@ nothing about the result.
   hashes, API field names (`comparable`, `best.overall`, `score_card_norm`, …),
   campaigns, or how the dataset was collected. Configs are **Baseline**
   and **Optimized** (or the names the person gives, passed as `--labels`).
-- **Throughput in prose is normalized throughput at the best concurrency
-  within SLO** (`best_level.total_tps_per_machine`, ideas 1 and 3), nothing
-  else.
+- **Sweep throughput in prose uses the normalized value at the chart
+  concurrency** (`best_level.total_tps_per_machine`).
 - Round for reading: throughput to 3 significant figures, per-request
   generation speed to one decimal, percentages to one decimal (half up: 119.85
   is 119.9), latency in whole ms below 10 s and seconds (one decimal) above,
@@ -169,7 +165,8 @@ nothing about the result.
 | normalized throughput | 归一化吞吐 |
 | normalized output throughput | 归一化输出吞吐 |
 | per-request generation speed (OTPS / request) | 单请求生成速度(OTPS / request) |
-| best concurrency within SLO | SLO 内最佳并发 |
+| chart concurrency | 图表并发 |
+| selected concurrency | 选定并发 |
 | concurrency | 并发 |
 | time to first token (TTFT) | 首 token 延迟(TTFT) |
 | time per output token (TPOT) | 每输出 token 耗时(TPOT) |
@@ -234,13 +231,13 @@ type: scenarios
 
 ## <2. Experimental results | 2. 实验结果>
 
-### <2.1 Serving capacity under the SLO | 2.1 SLO 约束下的服务容量>
+### <2.1 Measured serving capacity | 2.1 实测服务容量>
 
 ```table
 type: summary
 ```
 
-<One paragraph: per scenario, the best concurrency and normalized throughput
+<One paragraph: per scenario, the chart concurrency and normalized throughput
 from Baseline to Optimized with the change in percent, all bold.>
 
 ### <2.2 Concurrency scaling and latency trade-offs | 2.2 并发扩展与延迟权衡>
@@ -252,11 +249,9 @@ type: sweep
 scenario: <scenario key from blocks.md>
 ```
 
-<One paragraph reading the two figures at each config's best concurrency: TTFT
-and per-request generation speed with their changes, and where the SLO stops
-the search — the first concurrency that misses it and the value there against
-the limit, or, if none missed, that the highest measured concurrency still met
-the SLO (idea 3). Nothing the figures do not show.>
+<Read the two figures at each configuration's chart concurrency. Report
+TTFT and per-request generation speed when recorded. Describe a limit or a
+search stopping reason only when the measurement records it.>
 
 #### <2.2.N <Agentic dataset (concurrency N)>> *(only if blocks.md has it)*
 

@@ -218,38 +218,6 @@ def test_the_probe_asks_about_every_policy_image():
 # -- the parity finding -------------------------------------------------------
 
 
-def test_matching_production_passes():
-    assert pf.parity_check([], "prod-container").status == pf.PASS
-
-
-def test_differing_from_production_warns_and_never_blocks():
-    """Running with engine defaults is a legitimate thing to measure, and
-    sometimes the whole point. It should be a decision, not a discovery at 3am."""
-    missing = [{"flag": "enable_metrics", "production": True, "container": "prod"}]
-    check = pf.parity_check(missing, "prod")
-    assert check.status == pf.WARN
-    assert "enable_metrics" in check.detail
-
-
-def test_a_long_parity_list_is_truncated_rather_than_dumped():
-    """Twelve flags on one line is the wall of text this replaced."""
-    missing = [
-        {"flag": f"flag_{i}", "production": True, "container": "prod"} for i in range(12)
-    ]
-    check = pf.parity_check(missing, "prod")
-    assert "+4 more" in check.detail
-
-
-def test_a_valued_flag_shows_its_value_and_a_boolean_does_not():
-    missing = [
-        {"flag": "chunked_prefill_size", "production": 16384, "container": "p"},
-        {"flag": "enable_metrics", "production": True, "container": "p"},
-    ]
-    detail = pf.parity_check(missing, "p").detail
-    assert "chunked_prefill_size=16384" in detail
-    assert "enable_metrics," in detail or detail.endswith("enable_metrics")
-
-
 # -- the benchmark ------------------------------------------------------------
 
 
@@ -310,16 +278,6 @@ def test_an_unreachable_benchmark_platform_is_skipped_not_failed():
 
 
 # -- the search space ---------------------------------------------------------
-
-
-def test_a_space_with_no_candidates_blocks():
-    assert pf.space_check(0, []).status == pf.FAIL
-
-
-def test_a_malformed_space_blocks_with_its_own_reason():
-    check = pf.space_check(4, ["tied group columns differ in length"])
-    assert check.status == pf.FAIL
-    assert "tied group" in check.detail
 
 
 # -- the verdict --------------------------------------------------------------

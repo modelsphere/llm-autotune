@@ -1,0 +1,109 @@
+[User guide](README.md) › **Arena**
+
+# Enter or organize a tournament
+
+## Enter an agent
+
+1. Open **Arena → Agent Registry**. Register a hosted agent version. Pin each
+   container image by digest, including helper containers.
+2. Run the smoke check using a tournament with an available pool. This CPU
+   check exercises the agent workflow. It consumes no GPU allocation and
+   contributes no leaderboard score.
+3. Open the tournament while registration is **Open**. In **Enrolled Agents**
+   choose **Enroll agent**, select the verified version and review the
+   parameters. Check whether the new entry replaces an earlier version.
+   Replacement stops its pending and active runs and moves the old entry to
+   history.
+4. Follow the agent in **Leaderboard**. Each track gets its own managed
+   workspace. The schedule determines when a queued evaluation can start.
+
+Withdrawing stops pending and active runs. Existing results remain eligible
+for ranking. **Restore** can queue the remaining tracks when the tournament
+allows it.
+
+If a new version is missing, choose **Refresh** in **Enrolled Agents**. This
+updates the version list and checks whether registration is still open.
+
+## Read the standings
+
+The score column follows the tournament formula. A value of 1.25× means a
+speedup of 25% over the reference. A track cell shows the measured change
+when available. A score floor can make the overall score differ from the
+measured change.
+
+Under the current rules, execution failures count toward completed coverage.
+An entry needs the required coverage and at least one qualifying track to
+rank. The default floor gives failures and below-reference results 1×.
+Organizers can select zero for failures where the formula supports it.
+
+For equal scores, read the displayed resource costs from left to right. The
+smaller value wins at the first difference. Equal scores with equal configured
+costs share a rank. A recorded zero dollar amount can also mean the endpoint
+has no configured rates. Sorting by efficiency preserves official ranks.
+
+For tournaments using legacy scoring, organizers can review the suggested
+rules in **Settings**. Compare the rank and score changes before confirming
+the upgrade. **Archived standings** keeps the previous leaderboard.
+
+## Review a result
+
+Select a track cell for its run, configuration, objective and reference.
+The **Arena Run #** identifies one agent's evaluation on this track. Within
+the workspace each measurement attempt has its own **Run #** and logs.
+**Tuned** identifies the track revision used during tuning. **Scored**
+identifies the revision used for the current judgement. Check earlier
+judgements when a rule changed. For a failure, inspect the reason and, where
+available, open the [workspace](workspaces.md#check-progress) for the logs.
+Administrators and regular users viewing their own entries can open the
+workspace. Contestant accounts use the details shown on the leaderboard.
+
+If the tournament requires approval, an organizer can choose **Approve
+handoff**. Look for the **Hub Entry #** on the cell. If the connection drops,
+refresh the leaderboard and check for the receipt before trying again.
+
+## Organize a first tournament
+
+1. Have the platform administrator set up [isolated Arena hosting and verify
+   the network policy](../../deploy/arena/README.zh.md) before accepting
+   third-party images. The CPU check uses the same hosted agent environment
+   as the competition. It also needs the locked LLMBench benchmark
+   `autotune-quickstart-v1` or permission to create it automatically.
+2. Choose **Arena → New tournament**. Set the resource pool and per-workspace
+   limits. If the agent uses an LLM, verify its endpoint. Use a token limit
+   when pricing is unavailable. Review coverage, failure scoring, tie-breakers
+   and **Hub handoff**. Creating the tournament leaves it in **Draft**.
+3. Choose **Tracks → Adopt track** and select a shared Baseline Hub track.
+   Confirm its weight. A pool selected here overrides the tournament pool
+   for this track only. If the track has no confirmed reference, supply a
+   baseline config ID and use **Refresh** to check initialization. If it
+   fails, review the Hub entry and confirm a valid reference in Hub. Verify
+   the reference measurement, starting config and pinned revision. Run
+   **Preflight** to check the resource assignment.
+4. As an administrator, choose **Agent Registry → Run check** and select
+   the draft. With no tournament pool, the check uses the first active track
+   with an available pool. If a check is stuck in the queue, check the pool
+   and isolated hosting setup. A successful check confirms the agent workflow.
+   Verify GPU execution and network isolation separately before public entry.
+5. Choose **Open** to accept entries and start dispatching runs according
+   to the schedule. Check each active track on the leaderboard.
+
+### Update a track
+
+**Edit track** changes the shared Hub publication. Use **Dry-run preview**
+to review affected tournaments before publishing. **Follow compatible
+changes** lets an open tournament adopt compatible updates and rejudge
+saved measurements. **Manual** keeps the current revision until you switch.
+
+Use **Tracks → Refresh → Pin & Sync** to review a revision for this tournament.
+Breaking changes require separate confirmation in each tournament. If a
+reference is missing, confirm it in Hub first. Already running workspaces
+keep their tuning revision and can continue consuming resources. Pause and
+wait for them to finish before applying a switch if capacity is limited.
+
+### Finish a tournament
+
+**Pause** and **Close** both stop new entries and launches. Active runs
+continue. During a pause, restores, retries and backfills can queue. After
+closing, reopen the tournament to allow these actions. Review pending results
+and approve any Hub handoffs before **Archive**. Archiving cancels queued
+runs, permanently freezes the leaderboard and closes approvals.

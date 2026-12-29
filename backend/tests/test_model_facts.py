@@ -6,8 +6,6 @@ whose language model sits under text_config)."""
 
 from app.control.engines import model_facts as mf
 from app.control.launch.base import LaunchDeferred
-from app.db.models import ModelConfig
-from tests.test_policy_sessions import _boot, night  # noqa: F401  (night is a fixture)
 
 DEEPSEEK_LIKE = {
     "architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3",
@@ -83,16 +81,3 @@ def test_reading_a_models_config():
         mf.read_model(_Driver(LaunchDeferred("pulling")), object(), "x", "/m", 60)
 
 
-async def test_the_facts_reach_the_policy(night):  # noqa: F811
-    supervisor, driver, http = night
-    async with http.db() as session:
-        session.add(ModelConfig(model_path="/models/m", status="ok",
-                                facts=mf.facts_of(HYBRID_LIKE), config=HYBRID_LIKE, notes=[]))
-        await session.commit()
-    policy = await _boot(supervisor, driver, http)
-    manifest = (await policy.get("/session")).json()
-    assert manifest["model"]["facts"]["draft_layers"] == 1
-    vocab = (await policy.get("/engine/vocabulary")).json()
-    assert vocab["status"] == "none"  # no image read yet; the model's facts are here anyway
-    assert vocab["model_facts"]["experts"] == 512
-    assert vocab["model_config_json"]["model_type"] == "qwen3_next"

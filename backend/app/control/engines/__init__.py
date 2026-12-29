@@ -12,6 +12,9 @@ ADAPTER_REGISTRY: dict[str, type[EngineAdapter]] = {
     "vllm": VLLMAdapter,
 }
 
+# The engines a config may name.
+ALLOWED_ENGINES = frozenset(ADAPTER_REGISTRY)
+
 
 def get_adapter(engine: str) -> EngineAdapter:
     try:

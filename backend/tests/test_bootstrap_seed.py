@@ -84,11 +84,10 @@ def test_every_seed_step_runs_when_users_already_exist(monkeypatch):
         session.add(User(username="ana", password_hash="x", role="admin"))
         session.commit()
     ran: list[str] = []
-    monkeypatch.setattr(bootstrap, "_seed_policies", lambda e: ran.append("policies"))
     monkeypatch.setattr(bootstrap, "_register_local_cluster", lambda e: ran.append("cluster"))
     monkeypatch.setattr(bootstrap, "_ensure_screen_benchmark", lambda: ran.append("benchmark"))
     bootstrap._seed(engine)
-    assert ran == ["policies", "cluster", "benchmark"]
+    assert ran == ["cluster", "benchmark"]
     with Session(engine) as session:
         assert session.query(User).count() == 1
         assert session.query(Objective).count() == len(bootstrap.BUILTIN_OBJECTIVES)
@@ -98,6 +97,7 @@ def test_schema_only_migrates_and_seeds_nothing(monkeypatch):
     # The chart's pre-upgrade Job: the schema before any new pod starts, and
     # nothing that needs the new release's settings (the seed follows later).
     steps: list[str] = []
+    monkeypatch.setattr(bootstrap.plugins, "enabled", lambda: ())
     monkeypatch.setattr(bootstrap, "create_engine", lambda url: object())
     monkeypatch.setattr(bootstrap, "_wait_for_database", lambda e: steps.append("wait"))
     monkeypatch.setattr(bootstrap, "_platform_schema", lambda e, c: steps.append("schema"))
@@ -127,7 +127,7 @@ IN_CLUSTER = dict(
 def test_an_empty_in_cluster_install_registers_its_cluster_and_one_machine(monkeypatch):
     from app.control.launch.clusters import K8sClusterSettings
     from app.core.config import get_settings
-    from app.db.models import Cluster, Machine
+    from app.db.models import Cluster, Node
 
     settings = _settings(monkeypatch, **IN_CLUSTER)
     engine = _engine()
@@ -135,7 +135,7 @@ def test_an_empty_in_cluster_install_registers_its_cluster_and_one_machine(monke
     bootstrap._register_local_cluster(engine)  # every deploy: still one of each
     with Session(engine) as session:
         cluster = session.query(Cluster).one()
-        machine = session.query(Machine).one()
+        machine = session.query(Node).one()
         assert (cluster.name, cluster.in_cluster, cluster.namespace, cluster.endpoint) == (
             "local", True, "llm-autotune-runs", "dns")
         assert (cluster.chart_repo, cluster.image_mirror) == (
@@ -149,18 +149,18 @@ def test_an_empty_in_cluster_install_registers_its_cluster_and_one_machine(monke
 
 
 def test_the_cluster_alone_when_its_machines_are_registered_by_hand(monkeypatch):
-    from app.db.models import Cluster, Machine
+    from app.db.models import Cluster, Node
 
     _settings(monkeypatch, **IN_CLUSTER, auto_register_machine=False, local_cluster_name="gpu-a")
     engine = _engine()
     bootstrap._register_local_cluster(engine)
     with Session(engine) as session:
         assert session.query(Cluster).one().name == "gpu-a"
-        assert session.query(Machine).count() == 0
+        assert session.query(Node).count() == 0
     # Its machines get registered later; deleting them never brings one back.
     bootstrap._register_local_cluster(engine)
     with Session(engine) as session:
-        assert session.query(Machine).count() == 0
+        assert session.query(Node).count() == 0
 
 
 def test_a_described_fleet_is_left_alone(monkeypatch):
@@ -176,42 +176,3 @@ def test_a_described_fleet_is_left_alone(monkeypatch):
         assert [c.name for c in session.query(Cluster)] == ["theirs"]
 
 
-def test_default_policies_are_added_once_and_never_overwritten(monkeypatch):
-    import json
-
-    from app.db.models import Policy
-
-    image = "docker.io/4pdosc/llm-autotune-policy-random-search:0.1.1"
-    _settings(monkeypatch, default_policies=json.dumps([
-        {"name": "random-search", "image": image, "description": "Samples at random."},
-        {"name": "broken"},
-    ]))
-    engine = _engine()
-    bootstrap._seed_policies(engine)  # no admin yet: waits
-    with Session(engine) as session:
-        assert session.query(Policy).count() == 0
-        session.add(User(username="ana", password_hash="x", role="admin"))
-        session.commit()
-    bootstrap._seed_policies(engine)
-    with Session(engine) as session:
-        policy = session.query(Policy).one()
-        assert (policy.name, policy.image, policy.version) == ("random-search", image, "0.1.1")
-        assert not policy.gpus_in_container and not policy.needs_model
-        policy.image = "registry.example/random-search:mine"
-        session.commit()
-    bootstrap._seed_policies(engine)
-    with Session(engine) as session:
-        assert session.query(Policy).one().image == "registry.example/random-search:mine"
-
-
-def test_default_policies_that_are_not_a_list_seed_nothing(monkeypatch):
-    from app.db.models import Policy
-
-    _settings(monkeypatch, default_policies='{"name": "x"}')
-    engine = _engine()
-    with Session(engine) as session:
-        session.add(User(username="ana", password_hash="x", role="admin"))
-        session.commit()
-    bootstrap._seed_policies(engine)
-    with Session(engine) as session:
-        assert session.query(Policy).count() == 0

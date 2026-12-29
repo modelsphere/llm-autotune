@@ -41,13 +41,20 @@ Prepare each GPU cluster with its admin kubeconfig:
 deploy/gpu-cluster.sh            # on the GPU cluster's context; --namespace NS
 ```
 
-It creates a namespace for engine and policy pods, a ServiceAccount allowed
-only to manage those (Deployments, Services, Jobs, TuningRuns) and read their
-pods, logs and events, read-only access to nodes, and a kubeconfig carrying
-only that account's token. It never grants write access to nodes: no cordon,
-label or taint. With `--count-free-cards` it may also list pods in every
-namespace, so the platform can show how many cards other workloads leave free;
-a pod listing includes other teams' pod specs, so it is off by default. On
+The script creates the namespace and a ServiceAccount for engine workloads.
+Its kubeconfig carries only that account's token. The account can read nodes
+and namespace quotas. Two additional grants are opt-in.
+
+- `--count-free-cards` allows listing pods across namespaces and HAMi
+  GPUDevices. Pod listings include other teams' pod specifications.
+- `--host-agents` allows managing StatefulSets, Secrets and persistent volume
+  claims in the workload namespace.
+
+Use `--full-permissions` to request both grants. Options apply in order, so
+`--full-permissions --no-host-agents` enables only inventory reads.
+`--no-count-free-cards` disables the cluster-wide inventory grant.
+
+On
 **Resources ▸ Add GPU cluster**, upload the kubeconfig (encrypted at rest with
 `jwtSecret`) and register each GPU type as a pool, or each node as its own
 machine ([Node pools](guide/machines.md#node-pools)).

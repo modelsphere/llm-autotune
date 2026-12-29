@@ -2,19 +2,54 @@ import axios from 'axios'
 
 export const api = axios.create({ baseURL: '/api' })
 
+export const TOKEN_KEY = 'autotune_token'
+let session: { readonly token: string | null } | undefined
+
+/** A tab's forms and permissions belong to the account that opened them. */
+export function bindSession(state: { readonly token: string | null }) {
+  session = state
+  function check() {
+    if (state.token !== localStorage.getItem(TOKEN_KEY)) location.reload()
+  }
+  window.addEventListener('storage', event => {
+    if (event.key === TOKEN_KEY || event.key === null) check()
+  })
+  window.addEventListener('pageshow', check)
+}
+
+function authorization() {
+  const token = localStorage.getItem(TOKEN_KEY)
+  // The storage event may still be queued. Never send an old form as a new account.
+  if (session && token !== session.token) throw new axios.CanceledError('Session changed')
+  return token ? `Bearer ${token}` : undefined
+}
+
+function checkResponse(sent: unknown) {
+  if (sent !== authorization()) throw new axios.CanceledError('Session changed')
+}
+
+// Bind the request before a later microtask can observe another account.
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('autotune_token')
-  if (token) config.headers.Authorization = `Bearer ${token}`
+  const header = authorization()
+  if (header) config.headers.Authorization = header
   return config
-})
+}, error => { throw error }, { synchronous: true })
+
+function expireSession(sent: unknown) {
+  if (!sent || location.pathname === '/login') return
+  checkResponse(sent)
+  localStorage.removeItem(TOKEN_KEY)
+  const wanted = location.pathname + location.search + location.hash
+  location.replace('/login?redirect=' + encodeURIComponent(wanted))
+}
 
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    checkResponse(response.config.headers.Authorization)
+    return response
+  },
   (error) => {
-    if (error.response?.status === 401 && location.pathname !== '/login') {
-      localStorage.removeItem('autotune_token')
-      location.href = '/login'
-    }
+    if (error.response?.status === 401) expireSession(error.config?.headers?.Authorization)
     return Promise.reject(error)
   },
 )
@@ -25,8 +60,8 @@ api.interceptors.response.use(
 export async function postLines(
   url: string, onEvent: (event: any) => void, signal?: AbortSignal, body?: unknown,
 ): Promise<void> {
-  const token = localStorage.getItem('autotune_token')
-  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+  const header = authorization()
+  const headers: Record<string, string> = header ? { Authorization: header } : {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch(`/api${url}`, {
     method: 'POST',
@@ -35,10 +70,7 @@ export async function postLines(
     signal,
   })
   if (!response.ok || !response.body) {
-    if (response.status === 401 && location.pathname !== '/login') {
-      localStorage.removeItem('autotune_token')
-      location.href = '/login'
-    }
+    if (response.status === 401) expireSession(header)
     let detail = `${response.status} ${response.statusText}`
     try {
       const body = await response.json()
@@ -50,6 +82,7 @@ export async function postLines(
   let pending = ''
   for (;;) {
     const { value, done } = await reader.read()
+    checkResponse(header)
     if (done) break
     pending += value
     const lines = pending.split('\n')
@@ -62,6 +95,9 @@ export async function postLines(
 // -- typed helpers -----------------------------------------------------------
 
 export interface Machine {
+  pool_id: number
+  pool_name: string
+  ready: boolean
   id: number
   name: string
   host: string
@@ -85,13 +121,13 @@ export interface Machine {
   state: 'away' | 'available' | 'reserved'
   notes: string
   gpus_busy: number
-  /** k8s: a pool of nodes (a GPU type, not one hostname); runs go to any of
-   *  them with room. The rest is read from the cluster for display: nodes,
-   *  the most cards one node takes, cards free now (null = unknown). */
-  pool: boolean
+  /** Free after accounting for active runs and held allocations. */
+  gpus_free?: number
   node_count: number
   node_gpu_max: number
   gpu_free: number | null
+  node_gpu_total?: number | null
+  capacity_issue?: string | null
   capacity_checked_at: string | null
   /** Who lent us this machine and until when. `none` = never leased. */
   lease_state: LeaseState
@@ -102,11 +138,6 @@ export interface Machine {
   lease_end_mode: '' | 'polite' | 'eager'
   lease_deadline_at: string | null
   lease_released_at: string | null
-  /** Node group this machine belongs to, and its rank in it (0 = master).
-   *  '' = not grouped. Membership is a topology, not a reservation: a grouped
-   *  machine is still schedulable for single-node work. */
-  group: string
-  group_rank: number | null
   /** k8s only: which cluster row this machine lands in. null = the platform
    *  default cluster (the AUTOTUNE_K8S_* env). */
   cluster_id: number | null
@@ -139,6 +170,7 @@ export interface Cluster {
   chart_credentials_secret: string
   endpoint: 'dns' | 'nodeport'
   image_mirror: string
+  weights_probe_image: string
   site_values: string
   /** The scheduler engine pods name; empty = the cluster's default. LLMService runs. */
   scheduler_name: string
@@ -179,8 +211,10 @@ export interface Cluster {
   last_probe: Record<string, any>
   last_probe_at: string | null
   created_at: string | null
-  /** How many machines name this cluster. */
-  machine_count: number
+  /** Resources registered in this cluster. */
+  node_count: number
+  pool_count: number
+  driver: string
   /** Whether this is the cluster AutoTune runs in (told apart by its CA);
    *  null when it cannot tell. A run's Service name resolves only there. */
   same_cluster: boolean | null
@@ -200,6 +234,7 @@ export interface ClusterInput {
   chart_credentials_secret?: string
   endpoint?: string
   image_mirror?: string
+  weights_probe_image?: string
   site_values?: string
   scheduler_name?: string
   gpu_request_resource?: string
@@ -226,108 +261,7 @@ export interface ClusterInput {
   engine_memory_limit?: string
 }
 
-/** A node group: the multi-node resource. A named, ordered set of machines that
- *  can be deployed as ONE gang, with `members[0]` the master. */
-export interface MachineGroupMember {
-  name: string
-  rank: number
-  is_master: boolean
-  host: string
-  /** The address the engine uses for inter-node traffic; falls back to `host`. */
-  data_host: string
-  gpu_count: number
-  gpu_type: string
-  driver: string
-  leased: boolean
-  state: string
-  needs_attention: boolean
-  gpus_busy: number
-  /** When this member's lease is promised back. */
-  lease_due_at: string | null
-}
-
-export interface MachineGroup {
-  id: number
-  name: string
-  driver: string
-  nccl_env: Record<string, string>
-  dist_port: number
-  extra_env: Record<string, string>
-  extra_volumes: Record<string, string>
-  notes: string
-  members: MachineGroupMember[]
-  node_count: number
-  /** Every member leased, usable and cleared — i.e. deployable right now.
-   *  Advisory: the scheduler re-checks at launch. */
-  deployable: boolean
-  /** One line per reason it is not deployable ("node-26 is not leased"). */
-  blockers: string[]
-  /** Non-blocking: a member's lease runs out soon, so a gang could be cut short. */
-  warnings: string[]
-  created_at: string | null
-}
-
-/** One machine's preflight row, from `POST /machine-groups/{id}/preflight`. */
-export interface PreflightRow {
-  machine: string
-  ok: boolean
-  failed: number
-  warnings: number
-  checks: {
-    key: string
-    label: string
-    status: 'pass' | 'warn' | 'fail' | 'skip'
-    detail: string
-    hint: string
-  }[]
-}
-
-export interface MachineGroupPreflight {
-  machines: PreflightRow[]
-  ok: boolean
-  note: string
-}
-
-export interface MachineGroupInput {
-  name?: string
-  members: string[]
-  driver?: string
-  nccl_env?: Record<string, string>
-  dist_port?: number
-  extra_env?: Record<string, string>
-  extra_volumes?: Record<string, string>
-  notes?: string
-}
-
 export type LeaseState = 'none' | 'active' | 'draining' | 'released'
-
-/** The external view of a machine, from `/machines/{name}/lease`. Shaped for a
- *  fleet manager rather than for this UI, which is why `readiness` collapses
- *  several of our internal states into the one word a caller acts on. */
-export interface LeaseStatus {
-  machine: string
-  host: string
-  gpu_count: number
-  gpus_in_use: number
-  state: string
-  lease_state: LeaseState
-  lease_holder: string
-  leased_at: string | null
-  lease_due_at: string | null
-  lease_end_mode: string
-  lease_deadline_at: string | null
-  lease_released_at: string | null
-  readiness: 'busy' | 'idle' | 'returnable'
-  returnable_at: string | null
-  live_runs: {
-    run_id: number
-    campaign_id: number
-    status: string
-    gpus: number[]
-    started_at: string | null
-  }[]
-  stage: { headline: string; detail: string; step: number; state: string }
-}
 
 export interface ApiKey {
   id: number
@@ -363,10 +297,10 @@ export interface CampaignSchedule {
   finished: boolean
 }
 
-/** Where a machine is in its lease, from `/machines/lifecycle` — the same
+/** Where a machine is in its lease, from `/v1/nodes/lifecycle` — the same
  *  predicates the worker acts on, so the page never guesses. */
 export interface MachineLifecycle {
-  machine_id: number
+  node_id: number
   /** Index into the `steps` array the same endpoint returns. */
   step: number
   state: 'waiting' | 'working' | 'blocked' | 'done'
@@ -536,9 +470,14 @@ export interface PreflightResult {
 
 export interface Run {
   id: number
-  campaign_id: number
-  candidate_id: number
-  machine_id: number | null
+  /** Permission for the current user. Older servers omit this flag. */
+  can_stop?: boolean
+  /** The job it measured; an old run has a campaign instead. */
+  job_id?: number | null
+  campaign_id: number | null
+  candidate_id: number | null
+  node_id: number | null
+  pool_id: number | null
   kind: string // experiment | policy_launch | external (| baseline, before 0.2.0)
   /** screen = the cheap benchmark every candidate gets; verify = the expensive
    *  one only the shortlist gets. Their metrics share no names. */
@@ -561,8 +500,10 @@ export interface Run {
   created_at: string
   /** Set while the run is queued. */
   waiting_since?: string | null
-  /** What it waits for: cards, the cluster's one fixed NodePort, or its image. */
-  waiting_for?: '' | 'cards' | 'node_port' | 'image'
+  /** What it waits for: cards, the cluster's one fixed NodePort, its image, or
+   *  `placement` — no node matches a label its pod requires, which is the one
+   *  wait that does not clear on its own. */
+  waiting_for?: '' | 'cards' | 'node_port' | 'image' | 'placement'
   /** What the cluster or the queue last said about it. */
   waiting_reason?: string
   /** The k8s node its pod landed on, once it did. */
@@ -1075,9 +1016,7 @@ export interface Candidate {
   is_baseline?: boolean
 }
 
-/** A production reference config, keyed by (served model, engine, card type).
- *  Campaigns compare their candidates against it. Managed on the Baselines
- *  page or upserted automatically when a machine is handed over. */
+/** Legacy campaign reference returned by the Baselines API. */
 export interface Baseline {
   id: number
   served_model_name: string
@@ -1129,6 +1068,48 @@ export interface Policy {
 
 // -- settings (admin) -----------------------------------------------------------
 
+export interface AgentHostingSettings {
+  llm_endpoint: number | null
+  allow_self_service_registration: boolean
+  allowed_image_registries: string[]
+  require_digest_pin: boolean
+  max_agent_kinds_per_user: number
+  max_versions_per_kind: number
+  max_containers_per_agent: number
+  max_container_cpu_cores: number
+  max_container_memory_gi: number
+  max_pod_cpu_cores: number
+  max_pod_memory_gi: number
+  volume_gi: number
+}
+
+export interface ArenaSettings {
+  max_enrollments_per_user: number
+  max_concurrent_per_user: number
+  smoke_check_timeout_minutes: number
+  smoke_check_max_concurrent: number
+  default_max_concurrent_runs: number
+  default_max_concurrent_per_agent: number
+}
+
+export interface PlatformSettingsCategories {
+  integrations: {
+    victorialogs_url: string
+    victorialogs_install: string
+    catalog_url: string
+    catalog_index_install: string
+    catalog_index_url: string
+    catalog_has_token: boolean
+    catalog_writable: boolean
+    catalog_url_rewrites: { from: string; to: string }[]
+  }
+  llm: {
+    reports_llm_endpoint_id: number | null
+  }
+  agent_hosting: AgentHostingSettings
+  arena: ArenaSettings
+}
+
 /** GET/PUT /settings. A URL left empty falls back to the install's value. */
 export interface PlatformSettings {
   victorialogs_url: string
@@ -1142,6 +1123,7 @@ export interface PlatformSettings {
   reports_llm_endpoint_id: number | null
   /** How the catalog export rewrites this platform's links, first match wins. */
   catalog_url_rewrites: { from: string; to: string }[]
+  categories?: PlatformSettingsCategories
 }
 
 export interface PlatformCheck {
@@ -1161,10 +1143,40 @@ export interface LlmEndpoint {
   base_url: string
   model: string
   has_api_key: boolean
+  input_price_per_1m: number | null
+  cached_input_price_per_1m: number | null
+  output_price_per_1m: number | null
+  currency: string
   /** "reports", and "policy:<name>" for each policy that uses it. */
   used_by: string[]
   created_at: string | null
   updated_at: string | null
+}
+
+export interface ResourcePool {
+  id: string
+  pool_id: number
+  cluster_id: number
+  cluster_name: string
+  name: string
+  description: string
+  gpu_type: string
+  driver: string
+  ready_count: number
+  nodes: Machine[]
+  gang_mode: 'dynamic' | 'explicit'
+  gang_groups: { name: string; nodes: string[] }[]
+}
+
+export interface PoolPreflight {
+  ok: boolean
+  all_ok: boolean
+  homogeneity_error: string
+  nodes: {
+    node: string
+    ok: boolean
+    checks: { key: string; status: string; detail: string }[]
+  }[]
 }
 
 export interface LlmTest {
@@ -1216,15 +1228,6 @@ export interface PolicySessionDetail {
   trials: unknown[]
   contenders: { id: number; status?: string }[]
   waiting: string
-}
-
-/** What the platform did for a campaign, one line per recorded step. */
-export async function fetchCampaignActivity(campaignId: number): Promise<string> {
-  return (await api.get(`/campaigns/${campaignId}/activity`, { responseType: 'text' })).data
-}
-
-export async function fetchPolicySessionLog(sessionId: number): Promise<string> {
-  return (await api.get(`/policy-sessions/${sessionId}/log`, { responseType: 'text' })).data
 }
 
 /** Hand the browser a text file to download (log export). */

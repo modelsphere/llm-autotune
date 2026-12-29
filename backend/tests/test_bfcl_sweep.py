@@ -64,6 +64,16 @@ def test_selection_respects_all_floors_and_completion_and_keeps_every_level():
     assert best_level_of(scenario, cards=2, ttft_percentile="p90", gate=None) == {}
 
 
+def test_grid_without_selected_point_does_not_show_fixed_mode_default():
+    _, metrics, report = sample()
+    metrics.pop("bfcl_v4.reported_concurrency")
+    summary = scenarios_of(metrics, [report], "p90")[0]
+    assert summary["case_concurrency"] is None
+    assert summary["concurrency_grid"] == [1, 4, 8]
+    fixed = {"module": "bfcl_v4", "params": {"concurrency": 2}}
+    assert scenarios_of({}, [fixed], "p90")[0]["case_concurrency"] == 2
+
+
 def test_grid_validation_and_fixed_identity_remain_compatible():
     assert "concurrency_grid" not in document(BenchmarkSpec(kind="bfcl"))["modules"][0]["params"]
     for grid in ([1, 1], [8, 1], [0, 4], [1, 129]):

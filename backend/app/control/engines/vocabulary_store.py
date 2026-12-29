@@ -46,18 +46,21 @@ _REFRESH_AFTER = timedelta(days=1)
 # registry or docs: a ROCm or AITER switch does nothing on an NVIDIA card.
 _HARDWARE_WORDS: tuple[tuple[str, str], ...] = (
     (r"\b(AMD|ROCM|ROCm|HIP|AITER|MI\d{3}X?)\b|_(ROCM|AITER|HIP)_|^(SGLANG_)?AITER", "amd"),
-    (r"\b(NPU|Ascend|ASCEND)\b|_NPU_|_ASCEND_", "npu"),
+    (r"\b(NPU|npu|Ascend|ASCEND)\b|_NPU_|_ASCEND_", "npu"),
     (r"\b(Apple|MLX|MPS|Silicon)\b|_MLX_|_MPS_", "apple"),
     (r"\b(XPU|Gaudi|HPU)\b|_XPU_|_HPU_", "intel"),
     (r"\b(TPU|XLA)\b|_TPU_|_XLA_", "tpu"),
 )
 
 
-def probe_command(engine: str) -> str:
+def probe_command(engine: str, accelerator: str = "unknown") -> str:
     """The shell line that runs the probe with the image's own Python."""
+    if engine not in {"sglang", "vllm"} or accelerator not in {"unknown", "ascend", "nvidia"}:
+        raise ValueError("unknown engine or accelerator")
     blob = base64.b64encode(zlib.compress(_PROBE.read_bytes(), 9)).decode()
     code = f"import base64,zlib;exec(zlib.decompress(base64.b64decode('{blob}')))"
-    return f'python3 -c "{code}" {engine} || python -c "{code}" {engine}'
+    args = f'-c "{code}" {engine} {accelerator}'
+    return f"python3 {args} || python {args}"
 
 
 def parse_output(text: str) -> dict[str, Any]:
@@ -216,7 +219,8 @@ def ingest(
             if doc and not entry.get("section"):
                 entry["section"] = doc["section"]
             entry["hardware"] = list(hardware_of(
-                name, entry.get("section") or "", (doc or {}).get("section", "")
+                name, entry.get("section") or "", (doc or {}).get("section", ""),
+                (entry.get("where") or "").replace("/", " ")
             ))
         else:
             continue
@@ -235,17 +239,24 @@ def ingest(
 # -- reading an image, and keeping what it said -----------------------------------
 
 
-def needs_reading(db, engine: str, image: str) -> bool:
+def accelerator_of(machine) -> str:
+    from app.hardware import hardware_tags
+
+    tags = hardware_tags(getattr(machine, "gpu_type", ""))
+    return next((v for v in ("ascend", "nvidia") if v in tags), "unknown")
+
+
+def needs_reading(db, engine: str, image: str, accelerator: str = "") -> bool:
     """No vocabulary for the image, a failed read over an hour old, or a good
     one over a day old (its tag may point at another build by now)."""
     from app.db.models import EngineVocabulary
 
-    row = db.execute(
-        select(EngineVocabulary)
-        .where(EngineVocabulary.engine == engine, EngineVocabulary.image == image)
-        .order_by(EngineVocabulary.id.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    query = select(EngineVocabulary).where(
+        EngineVocabulary.engine == engine, EngineVocabulary.image == image
+    )
+    if accelerator:
+        query = query.where(EngineVocabulary.probe["accelerator"].as_string() == accelerator)
+    row = db.scalars(query.order_by(EngineVocabulary.id.desc()).limit(1)).first()
     if row is None:
         return True
     created = row.created_at if row.created_at.tzinfo else row.created_at.replace(tzinfo=UTC)
@@ -259,22 +270,28 @@ def read_image(driver, machine, engine: str, image: str) -> dict[str, Any]:
     from app.control.launch.base import LaunchDeferred
 
     settings = get_settings()
+    accelerator = accelerator_of(machine)
     try:
         text, digest = driver.run_in_image(
-            machine, image, probe_command(engine), settings.engine_vocab_timeout_seconds
+            machine, image, probe_command(engine, accelerator),
+            settings.engine_vocab_timeout_seconds,
         )
         payload = parse_output(text)
     except LaunchDeferred:
         raise
     except Exception as exc:  # noqa: BLE001 — recorded as a failed read
         return {"engine": engine, "image": image, "status": "failed", "entries": [],
+                "probe": {"accelerator": accelerator},
                 "notes": [f"could not read the image: {str(exc)[:1500]}"]}
     docs, doc_note = (None, "")
     if any(e.get("kind") == "env" for e in payload.get("entries") or []):
         docs, doc_note = fetch_docs(engine, payload.get("engine_version") or "")
     entries, notes = ingest(engine, payload, docs)
+    if len(digest) > 128:
+        digest = digest.split("@")[-1]
     return {
         "engine": engine, "image": image, "image_digest": digest[:128],
+        "probe": {**(payload.get("probe") or {}), "accelerator": accelerator},
         "engine_version": str(payload.get("engine_version") or "")[:64],
         "status": payload.get("status") or "ok", "entries": entries,
         "notes": [*(payload.get("notes") or []), *notes, *([doc_note] if doc_note else [])],

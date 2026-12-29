@@ -389,3 +389,38 @@ def test_a_flag_with_several_values_in_extra_args():
     assert recipe_args.set_flag("sglang", ["--tp-size=2"], "cuda_graph_bs_decode", [8, 16]) == [
         "--tp-size=2", "--cuda-graph-bs-decode", "8", "16",
     ]
+
+
+def test_validate_image_and_digest_pinned_chart_values():
+    import pytest
+
+    from app.control.recipe.legacy import validate_image
+
+    digest = "sha256:" + "a" * 64
+    site = Site(namespace="test", chart_repo="charts")
+
+    # Digest-only image passes validation and pins chart tag via site_layer.
+    ref = validate_image(f"  registry:5000/team/app@{digest} ")
+    assert ref == f"registry:5000/team/app@{digest}"
+    recipe = from_fields(
+        engine="vllm", image=ref, served_model_name="demo", engine_args={"tp": 2},
+    )
+    assert recipe_problems(recipe) == []
+    values = effective_values(layers(recipe, site, RunPlan(run_id=1, release="demo")))
+    assert values["image"]["repository"] == "registry:5000/team/app"
+    assert values["image"]["tag"] == f"latest@{digest}"
+    assert recipe.image == ref
+
+    # Tag + digest also stays pinned in chart values (not dropped by site_layer).
+    pinned = from_fields(
+        engine="vllm",
+        image=f"registry:5000/team/app:v1.2@{digest}",
+        served_model_name="demo",
+        engine_args={"tp": 2},
+    )
+    pinned_values = effective_values(layers(pinned, site, RunPlan(run_id=2, release="demo")))
+    assert pinned_values["image"]["tag"] == f"v1.2@{digest}"
+
+    for bad in ("", "   ", "Upper/Repo:v1", "repo:tag with space", "a" * 256):
+        with pytest.raises(ValueError):
+            validate_image(bad)

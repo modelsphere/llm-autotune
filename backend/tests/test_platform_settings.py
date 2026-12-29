@@ -13,12 +13,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import catalog_export as catalog_api
 from app.api import settings as settings_api
-from app.control.orchestrator.policy_session import llm_endpoint_env, redact_secrets
 from app.core import platform_settings as ps
 from app.core.auth import create_token
 from app.core.config import get_settings
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, LlmEndpoint, Policy, Result, Run, User
+from app.db.models import Campaign, Candidate, Policy, Result, Run, User
 from app.main import app
 
 _counter = count()
@@ -58,6 +57,34 @@ async def stack():
         yield http, plain, factory
     app.dependency_overrides.clear()
     await engine.dispose()
+
+
+async def test_about_is_admin_only_and_identifies_the_serving_api(stack, monkeypatch):
+    http, plain, _ = stack
+    path = "/api/settings/about"
+    assert (await plain.get(path)).status_code == 403
+    assert (await plain.get(path, headers={"Authorization": ""})).status_code == 401
+
+    env = get_settings()
+    monkeypatch.setattr(env, "git_sha", "ABCD0123" * 5)
+    monkeypatch.setattr(env, "dist_sha", "0123456")
+    monkeypatch.setattr(env, "image_tag", "d-0123456-abcd012")
+    res = await http.get(path)
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-store"
+    assert res.json() == {
+        "version": (await http.get("/api/openapi.json")).json()["info"]["version"],
+        "git_sha": "abcd0123" * 5,
+        "dist_sha": "0123456",
+        "image_tag": "d-0123456-abcd012",
+    }
+
+    monkeypatch.setattr(env, "git_sha", "")
+    monkeypatch.setattr(env, "dist_sha", "HEAD")
+    monkeypatch.setattr(env, "image_tag", "private.example/image:latest")
+    assert (await http.get(path)).json() == {
+        "version": app.version, "git_sha": None, "dist_sha": None, "image_tag": None,
+    }
 
 
 # -- external platforms --------------------------------------------------------------
@@ -251,41 +278,6 @@ async def test_the_test_call_sends_the_key_and_reports_the_answer(stack, monkeyp
         lambda r: httpx.Response(401, text=f"bad key {LLM_KEY}")))
     out = (await http.post(f"/api/llm-endpoints/{endpoint['id']}/test")).json()
     assert not out["ok"] and "401" in out["message"] and LLM_KEY not in out["message"]
-
-
-async def test_a_policy_names_an_endpoint_and_its_container_gets_it(stack):
-    http, _, factory = stack
-    endpoint = (await http.post("/api/llm-endpoints", json={
-        "name": "agent", "base_url": "https://llm.example/v1/", "model": "glm-5",
-        "api_key": LLM_KEY,
-    })).json()
-    policy = {"name": "llm-agent", "image": "agent:1", "llm_endpoint_id": endpoint["id"],
-              "env": {"LLM_MODEL": "old-model", "OTHER": "1"}}
-    res = await http.post("/api/policies", json=policy)
-    assert res.status_code == 201, res.text
-    assert res.json()["llm_endpoint_id"] == endpoint["id"]
-    missing = await http.post("/api/policies", json={**policy, "name": "x", "llm_endpoint_id": 999})
-    assert missing.status_code == 422
-
-    async with factory() as s:
-        row = await s.get(Policy, res.json()["id"])
-        ep = await s.get(LlmEndpoint, endpoint["id"])
-
-    class _Db:
-        def get(self, model, key):
-            return ep if model is LlmEndpoint and key == ep.id else None
-
-    plain = llm_endpoint_env(_Db(), row, secret=False)
-    secret = llm_endpoint_env(_Db(), row, secret=True)
-    assert plain == {"LLM_BASE_URL": "https://llm.example/v1", "LLM_MODEL": "glm-5"}
-    assert secret == {"LLM_API_KEY": LLM_KEY}
-    env = {**row.env, **plain, **secret}
-    assert env["LLM_MODEL"] == "glm-5" and env["OTHER"] == "1", "the endpoint wins over env"
-    command = f"docker run -e LLM_API_KEY={LLM_KEY} agent:1"
-    assert LLM_KEY not in redact_secrets(command, "", secret)
-
-    row.llm_endpoint_id = None
-    assert llm_endpoint_env(_Db(), row, secret=False) == {}
 
 
 # -- publishing to the catalog ---------------------------------------------------------
@@ -549,7 +541,9 @@ async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack
     calls: list = []
     monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls))
     await http.put("/api/settings", json={"catalog_url": CATALOG})
-    assert (await plain.get("/api/campaigns/9/recipe-outputs")).json() == []
+    # Run 102 is campaign 9's run: this line lists a run's records, as the
+    # campaigns route they were listed under is gone.
+    assert (await plain.get("/api/runs/102/recipe-outputs")).json() == []
 
     # An earlier revision, found in the variant's history: a newer one is out.
     first = await plain.post("/api/catalog-export/recipe-outputs", json=_output())
@@ -562,7 +556,7 @@ async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack
     current = await plain.post("/api/catalog-export/recipe-outputs",
                                json=_output(version="1.1.0", digest=V2))
     assert current.status_code == 200
-    listed = (await plain.get("/api/campaigns/9/recipe-outputs")).json()
+    listed = (await plain.get("/api/runs/102/recipe-outputs")).json()
     assert [(o["version"], o["digest"]) for o in listed] == [("1.0.0", V1), ("1.1.0", V2)]
     async with factory() as s:
         from sqlalchemy import select
@@ -572,7 +566,7 @@ async def test_a_recipe_output_is_kept_at_its_revision_and_registered_once(stack
         kinds = [(e.kind, e.run_id, e.payload["recipe_output"]["version"])
                  for e in (await s.execute(published)).scalars()]
     assert kinds == [("catalog_published", 102, "1.0.0"), ("catalog_published", 102, "1.1.0")]
-    assert (await plain.get("/api/campaigns/404/recipe-outputs")).status_code == 404
+    assert (await plain.get("/api/runs/404/recipe-outputs")).status_code == 404
 
 
 async def test_a_recipe_output_is_refused_with_the_reason(stack, monkeypatch):
@@ -605,4 +599,38 @@ async def test_a_recipe_output_is_refused_with_the_reason(stack, monkeypatch):
     monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published(calls, down=True))
     res = await post()
     assert res.status_code == 503 and "retry" in res.text
-    assert (await plain.get("/api/campaigns/9/recipe-outputs")).json() == []
+    assert (await plain.get("/api/runs/102/recipe-outputs")).json() == []
+
+
+async def test_a_job_runs_recipe_output_is_recorded_by_its_run(stack, monkeypatch):
+    """A run a job measured has no campaign: it is registered by run alone and
+    listed under the run."""
+    from app.db.models import ConfigRecord, Job
+
+    http, plain, factory = stack
+    await _seed(factory)
+    async with factory() as s:
+        config = ConfigRecord(config_hash="c1", recipe={}, files={})
+        s.add(config)
+        await s.flush()
+        job = Job(config_id=config.id, benchmark_slug="bench-82", model_path="/m")
+        s.add(job)
+        await s.flush()
+        s.add(Run(id=201, job_id=job.id, env_snapshot={"card_type": "H800"}))
+        s.add(Result(run_id=201, source="llmbench", objective_value=1300.0, feasible=True,
+                     metrics={"request_output_tps": 1300.0}))
+        await s.commit()
+        job_id = job.id
+    monkeypatch.setattr(catalog_api, "_publish_transport", lambda: _published([]))
+    await http.put("/api/settings", json={"catalog_url": CATALOG})
+
+    res = await plain.post("/api/catalog-export/recipe-outputs",
+                           json=_output(campaign_id=None, run_id=201))
+    assert res.status_code == 200, res.text
+    assert (res.json()["campaign_id"], res.json()["job_id"]) == (None, job_id)
+    refused = await plain.post("/api/catalog-export/recipe-outputs", json=_output(run_id=201))
+    assert refused.status_code == 422 and f"job {job_id}, not a campaign" in refused.text
+    listed = (await plain.get("/api/runs/201/recipe-outputs")).json()
+    assert [(o["run_id"], o["version"]) for o in listed] == [(201, "1.0.0")]
+    assert (await plain.get("/api/runs/102/recipe-outputs")).json() == []
+    assert (await plain.get("/api/runs/999/recipe-outputs")).status_code == 404

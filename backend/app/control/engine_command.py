@@ -220,11 +220,59 @@ def engine_of_command(command: Any) -> str:
     """Which engine a captured command launches — "sglang", "vllm", or "" when
     it cannot be told. Read from the launcher the command names, so a captured
     service can be filed under the same engine a campaign declares."""
-    text = (command if isinstance(command, str) else json.dumps(command or [])).lower()
-    if "sglang" in text:
-        return "sglang"
-    if "vllm" in text:
-        return "vllm"
+    return parse_launch_command(command)["engine"]
+
+
+def _shell_segments(script: str) -> list[list[str]]:
+    """Split a shell `-c` script on `&&`, `||`, `;`, or newlines into command
+    token lists while preserving quotes."""
+    lexer = shlex.shlex(
+        _LINE_CONTINUATION.sub(" ", script.strip()),
+        posix=True,
+        punctuation_chars=";&|\n",
+    )
+    lexer.whitespace_split = True
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in lexer:
+        if token in (";", "&&", "||", "|", "&", "\n"):
+            if current:
+                segments.append(current)
+                current = []
+        elif token.strip():
+            current.append(token.strip())
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _launcher_engine(tokens: list[str]) -> str:
+    """Read the executable or Python module, ignoring image and option values."""
+    for index, token in enumerate(tokens):
+        if token in ("exec", "env", "sudo") or "=" in token:
+            continue
+        name = token.rsplit("/", 1)[-1].lower()
+        if name in ("sglang", "vllm"):
+            return name
+        args = tokens[index + 1:]
+        if name in ("sh", "bash") and len(args) >= 2 and (
+            args[0].startswith("-") and "c" in args[0][1:]
+        ):
+            try:
+                for segment in _shell_segments(args[1]):
+                    found = _launcher_engine(segment)
+                    if found:
+                        return found
+            except ValueError:
+                return ""
+            return ""
+        if name.startswith("python") and "-m" in args:
+            module_index = args.index("-m") + 1
+            if module_index < len(args):
+                engine = args[module_index].partition(".")[0].lower()
+                if engine in ("sglang", "vllm"):
+                    return engine
+        break
     return ""
 
 
@@ -288,7 +336,7 @@ def parse_launch_command(command: Any) -> dict[str, Any]:
         tokens = []
 
     out: dict[str, Any] = {
-        "engine": engine_of_command(command),
+        "engine": "",
         "image": "",
         "served_model_name": "",
         "model_path": "",
@@ -304,6 +352,8 @@ def parse_launch_command(command: Any) -> dict[str, Any]:
     engine_tokens = tokens
     if "docker" in tokens[:2] and "run" in tokens[:3]:
         engine_tokens = _split_docker_run(tokens, out)
+
+    out["engine"] = _launcher_engine(engine_tokens)
 
     # vllm's newer CLI takes the model as a positional the flag parser skips.
     if len(engine_tokens) >= 3 and engine_tokens[0].rsplit("/", 1)[-1] == "vllm" \

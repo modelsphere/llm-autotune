@@ -19,9 +19,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api import agent as agent_api
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, Machine, Result, Run, User
+from app.db.models import Campaign, Candidate, ConfigRecord, Job, Node, Result, Run, User
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
+from tests.resources import resource_pool
 
 _counter = count()
 
@@ -50,6 +51,7 @@ def _levels(base_tps: float) -> dict:
             "ttft_p99_ms": 500 + 80 * c,
             "tpot_p50_ms": 15.0,
             "http_status_200": 20,
+            "uptime": 1.0,
         }
     return out
 
@@ -159,7 +161,7 @@ async def stack():
     app.dependency_overrides[agent_api._enabled] = lambda: None
     async with factory() as s:
         s.add(User(id=1, username="admin", password_hash="x", role="admin"))
-        s.add(Machine(id=1, name="node-5", host="10.0.0.5", gpu_type="H100", gpu_count=8))
+        s.add(Node(pool=resource_pool(), id=1, name="node-5", host="10.0.0.5",  gpu_count=8))
         s.add(Campaign(
             id=1, owner_id=1, name="GLM · H100", engine="sglang", image=IMAGE,
             model_path="/mnt/models/GLM-5.2", served_model_name="glm-5.2",
@@ -193,7 +195,7 @@ async def _seed_run(
         ))
         status = "launching" if running else ("failed" if failed else "succeeded")
         s.add(Run(
-            id=run_id, campaign_id=1, candidate_id=run_id, machine_id=1, status=status,
+            id=run_id, campaign_id=1, candidate_id=run_id, node_id=1, status=status,
             gpu_indices=[0, 1], service_port=28200,
             launch_command=(
                 "" if running else f"docker run -d --name autotune-run-{run_id} {IMAGE} …"
@@ -318,19 +320,21 @@ async def test_results_come_at_four_resolutions(stack):
     assert res["status"] == "measured" and res["passed"] is True
     head = res["headline"]
     assert head["ranking_metric"] == f"{SWEEP}.output_tpm_card_norm"
+    assert res["objective_value"] == head["ranking_value"]
     assert head["ranking_value"] == res["metrics"][f"{SWEEP}.output_tpm_card_norm"]
     assert head["peak_concurrency"] == 8 and head["meets_gate"] is True
     assert head["quality"] == {"opencompass.gsm8k": 0.93}
     (scenario,) = res["scenarios"]
     assert scenario["label"] == "8k + 1k" and scenario["input_tokens"] == 8000
-    assert scenario["summary"]["concurrency"] == 8 and scenario["summary"]["meets_gate"] is True
+    assert scenario["summary"]["concurrency"] == 4 and scenario["summary"]["meets_gate"] is True
+    assert head["reported_concurrency"] == scenario["best_level"]["concurrency"] == 4
     assert [lv["concurrency"] for lv in scenario["levels"]] == [1, 2, 4, 8]
     assert scenario["levels"][0]["metrics"]["ttft_p50_ms"] == 340
-    assert scenario["metrics"]["reported_concurrency"] == 8
+    assert scenario["metrics"]["reported_concurrency"] == 4
     assert res["quality"][0]["scores"] == {"gsm8k": 0.93}
     # The same results in measures, which name a number the same in every module.
     sweep = next(m for m in res["measures"] if m["scenario"] == SWEEP)
-    # c8 is what LLMBench reported, but it missed the SLO: measures read c4.
+    # All views use the selected c4. The original c8 is preserved in raw evidence.
     assert sweep["kind"] == "sweep" and sweep["operating_level"] == "c4"
     assert sweep["points"]["c1"]["ttft_ms@p50"] == 340
     assert next(m for m in res["measures"] if m["scenario"] == "opencompass")["kind"] == "quality"
@@ -340,6 +344,7 @@ async def test_results_come_at_four_resolutions(stack):
     assert roles[("opencompass", "gsm8k")]["ok"] is True
     assert res["failure"] is None
     raw = (await http.get(f"/api/agent/v1/runs/{ids['A']}/results/raw")).json()
+    assert raw["runs"][0]["metrics_json"]["reported_concurrency"] == 8
     assert raw["runs"][0]["metrics_json"]["c1"]["output_tps"] == 45.0
 
 
@@ -365,29 +370,6 @@ async def test_a_failed_run_answers_with_a_failure_block_and_a_running_one_says_
 
 
 # ------------------------------------------------------------------ campaigns
-
-
-async def test_the_campaign_document_names_every_run_a_comparison_can_pick(stack):
-    http, factory = stack
-    ids = await _seed_five(factory)
-    listed = (await http.get("/api/agent/v1/campaigns")).json()
-    assert [c["id"] for c in listed] == [1]
-    assert listed[0]["run_count"] == 5
-    assert listed[0]["ranking_metric"] == f"{SWEEP}.output_tpm_card_norm"
-
-    doc = (await http.get("/api/agent/v1/campaigns/1")).json()
-    assert doc["kind"] == "campaign" and doc["baseline_run_id"] == ids["A"]
-    rows = {r["run_id"]: r for r in doc["runs"]}
-    assert set(rows) == set(ids.values())
-    assert rows[ids["C"]]["engine_args"]["mem_fraction_static"] == 0.85
-    assert rows[ids["A"]]["is_baseline"] is True
-    assert rows[ids["E"]]["cards"] == 4
-    assert rows[ids["D"]]["headline"]["ranking_value"] > rows[ids["A"]]["headline"][
-        "ranking_value"
-    ]
-    # The campaign's benchmark is the frozen document, with no run attached.
-    assert doc["benchmark"]["run_id"] is None
-    assert doc["benchmark"]["modules"][0]["params"]["input_tokens"] == 8000
 
 
 # ------------------------------------------------------------------ comparison
@@ -486,7 +468,7 @@ async def test_markdown_rendering(stack):
         f"|  | GLM · H100 · run {ids['A']} | GLM · H100 · run {ids['C']} "
         f"| GLM · H100 · run {ids['D']} |"
     )
-    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c8" in summary
+    assert "| 8k + 1k throughput |" in summary and "tok/s/GPU @ c4" in summary
     assert "(+50.0%)" in summary and "| quality: gsm8k |" in summary
     assert "| ranked by: " in summary
 
@@ -628,7 +610,39 @@ async def test_a_replay_is_a_scenario_with_metrics_instead_of_levels(stack):
 # ------------------------------------------------------------------ reports
 
 
-async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack):
+async def test_report_handles_job_backed_runs_and_lost_history(stack):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    base, opt = ids["A"], ids["C"]
+    async with factory() as session:
+        config = ConfigRecord(config_hash="report-config")
+        session.add(config)
+        await session.flush()
+        run = await session.get(Run, opt)
+        run.job = Job(config_id=config.id, benchmark_slug=SLUG, benchmark_pin=None)
+        await session.commit()
+    url = "/api/agent/v1/reports"
+    created = await http.post(url, json={
+        "baseline_run_id": base, "attempt_run_ids": [opt],
+        "title": "Original", "markdown": "Saved text",
+    })
+    assert created.status_code == 201, created.text
+    saved = created.json()
+    detail = f"{url}/{saved['id']}"
+    assert (await http.get(detail + "/compatibility")).json()["matches"]
+    async with factory() as session:
+        await session.delete(await session.get(Run, opt))
+        await session.commit()
+    check = await http.get(detail + "/compatibility")
+    assert check.status_code == 200 and check.json()["matches"] is False
+    assert check.json()["missing_run_id"] == opt
+    assert (await http.get(detail)).json()["comparison"] == saved["comparison"]
+    pair = {"current_baseline": base, "current_attempt": opt}
+    assert (await http.get(url, params=pair)).json() == []
+    assert (await http.get(detail + "/export.html")).status_code == 200
+
+
+async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack, monkeypatch):
     http, factory = stack
     ids = await _seed_five(factory)
     png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
@@ -647,15 +661,200 @@ async def test_a_saved_report_freezes_the_comparison_and_serves_its_assets(stack
     assert [a["run_id"] for a in saved["comparison"]["attempts"]] == [ids["C"], ids["D"]]
     assert saved["created_by_name"] == "admin"
 
+    def must_not_rejudge(*args, **kwargs):
+        pytest.fail("opening a saved report must not invoke the current judge")
+
+    monkeypatch.setattr("app.agent.parts.evaluate_track", must_not_rejudge)
     listed = (await http.get("/api/agent/v1/reports", params={"campaign_id": 1})).json()
     assert [x["id"] for x in listed] == [saved["id"]]
     detail = (await http.get(f"/api/agent/v1/reports/{saved['id']}")).json()
-    assert detail["markdown"].startswith("# Report")
+    assert detail["comparison"] == saved["comparison"]
+    assert detail["markdown"] == saved["markdown"]
     asset = await http.get(f"/api/agent/v1/reports/{saved['id']}/assets/output_tps.png")
     assert asset.status_code == 200 and asset.headers["content-type"] == "image/png"
     assert asset.content.startswith(b"\x89PNG")
     missing = await http.get(f"/api/agent/v1/reports/{saved['id']}/assets/nope.png")
     assert missing.status_code == 404
+
+
+async def test_report_survives_machine_capacity_refresh(stack):
+    from app.agent.comparison import comparison_digest
+    from app.api.catalog_export import _matches_snapshot
+    from app.db.models import AgentReport
+    from app.schemas.agent import ComparisonDocument
+
+    http, factory = stack
+    ids = await _seed_five(factory)
+    query = {"baseline": ids["A"], "attempts": f"{ids['C']},{ids['D']}"}
+    path = "/api/agent/v1/comparison"
+    original = (await http.get(path, params=query)).json()
+    async with factory() as session:
+        machine = await session.get(Node, 1)
+        machine.gpu_count = 15
+        await session.commit()
+
+    current = (await http.get(path, params=query)).json()
+    for run in [current["baseline"], *current["attempts"]]:
+        assert run["environment"]["machine"]["gpu_count"] == 15
+    assert current["snapshot_digest"] == original["snapshot_digest"]
+    body = {
+        "title": "Capacity refresh", "baseline_run_id": ids["A"],
+        "attempt_run_ids": [ids["C"], ids["D"]], "markdown": "Report body",
+        "comparison_digest": original["snapshot_digest"],
+    }
+    for suffix, expected in [("?dry_run=true", 200), ("", 201)]:
+        response = await http.post(f"/api/agent/v1/reports{suffix}", json=body)
+        assert response.status_code == expected, response.text
+
+    # Existing reports carry the pre-fix digest. Export rehashes their frozen data.
+    original["snapshot_digest"] = "0" * 64
+    report = AgentReport(comparison=original)
+    assert _matches_snapshot(report, current["snapshot_digest"])
+    changed = ComparisonDocument.model_validate(current)
+    changed.attempts[1].launch.cards += 1
+    assert comparison_digest(changed) != current["snapshot_digest"]
+
+
+async def test_comparison_digest_ignores_volatile_live_and_presentation_fields(stack, monkeypatch):
+    from app.agent.comparison import comparison_digest
+    from app.core.config import get_settings
+    from app.schemas.agent import ComparisonDocument
+
+    http, factory = stack
+    ids = await _seed_five(factory)
+    query = {"baseline": ids["A"], "attempts": f"{ids['C']},{ids['D']}"}
+    original = (await http.get("/api/agent/v1/comparison", params=query)).json()
+    digest = original["snapshot_digest"]
+
+    # Live settings (LLMBench URL), Node row, and Campaign title can change
+    # after measurement without invalidating an existing report.
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llmbench_web_url", "https://renamed-bench.example.com")
+    async with factory() as session:
+        machine = await session.get(Node, 1)
+        machine.name = "renamed-host"
+        machine.gpu_count = 15
+        machine.pool.cluster.driver = "k8s"
+        campaign = await session.get(Campaign, 1)
+        campaign.name = "Renamed Campaign"
+        await session.commit()
+
+    refreshed = (await http.get("/api/agent/v1/comparison", params=query)).json()
+    assert refreshed["benchmark"]["llmbench"]["url"].startswith("https://renamed-bench.example.com")
+    assert refreshed["baseline"]["environment"]["machine"]["name"] == "renamed-host"
+    assert refreshed["baseline"]["launch"]["origin"]["campaign_name"] == "Renamed Campaign"
+    assert refreshed["snapshot_digest"] == digest
+
+    # Mutate every Tier 1 (live admin/metadata) and Tier 2 (display/rendered)
+    # field on a document copy; the digest must stay identical.
+    mutated = copy.deepcopy(original)
+    mutated["links"]["self"] = "/api/agent/v1/comparison?changed=1"
+    mutated["catalog"] = {
+        "throughput": {"key": "throughput", "label": "Reworded", "unit": "tok/s", "help": "New"}
+    }
+    mutated["group"] = {
+        "kind": "track", "slug": "demo-track", "name": "Original Title",
+        "model_name": "m", "served_model_name": "m", "precision": "fp8",
+        "gpu_type": "H800", "page_path": "/baseline-hub/tracks/demo-track",
+    }
+    mutated["benchmark"]["platform"]["extensions"] = {
+        "track_slug": "demo-track", "template": "tpl-a",
+        "reference": {"submission_id": 1}, "board_columns": [{"key": "a"}],
+    }
+    mutated["extensions"]["autoreport"] = {
+        "bfcl_benchmarks": {"1": copy.deepcopy(mutated["benchmark"])}
+    }
+    mutated["baseline"]["launch"]["origin"]["extensions"] = {
+        "submission_name": "base", "notes": "note-a", "submitted_by": "alice",
+        "page_path": "/baseline-hub/1",
+        "bfcl_report_ranking": {"metric": "tpm", "value": 10.0, "eligible": True, "columns": ["a"]},
+    }
+    base_doc = ComparisonDocument.model_validate(mutated)
+    base_digest = comparison_digest(base_doc)
+
+    drifted = copy.deepcopy(mutated)
+    drifted["group"]["name"] = "Updated Title"
+    drifted["group"]["page_path"] = "/tracks/demo-track"
+    for bench in (
+        drifted["benchmark"],
+        drifted["extensions"]["autoreport"]["bfcl_benchmarks"]["1"],
+    ):
+        bench["llmbench"]["url"] = "https://other.example/benchmarks/x"
+        bench["llmbench"]["submission_url"] = "https://other.example/submissions/x"
+        bench["llmbench"]["config_hash_recorded"] = "deadbeef"
+        bench["llmbench"]["drifted"] = True
+        bench["llmbench"]["benchmark_id"] = 999
+        for mod in bench["modules"]:
+            mod["label"] = "Reformatted module label"
+        bench["platform"]["gate_text"] = "Reworded SLO gate"
+        bench["platform"]["max_run_minutes"] = 999
+        bench["platform"]["extensions"]["board_columns"] = [{"key": "b"}]
+        bench["platform"]["extensions"]["reference"] = {"submission_id": 42}
+        bench["platform"]["extensions"]["template"] = "tpl-b"
+    if drifted["best"]["overall"]:
+        drifted["best"]["overall"]["label"] = "Different winner label"
+    for row in drifted["best"]["per_scenario"]:
+        row["label"] = "Different scenario winner label"
+    for s in drifted["series"]:
+        s["scenario_label"] = "Reworded series scenario"
+        for line in s["lines"]:
+            line["label"] = "Different line label"
+    for run in [drifted["baseline"], *drifted["attempts"]]:
+        run["label"] = "Different run label"
+        run["environment"]["machine"] = {
+            "name": "deleted", "gpu_type": "", "gpu_count": 0, "driver": "ssh_docker",
+        }
+        run["launch"]["rendered"]["engine_command"] = "sglang serve --reformatted"
+        run["launch"]["rendered"]["serve_command"] = "sglang serve \\\n  --reformatted"
+        run["launch"]["rendered"]["engine_flags"] = {"tp": "--tp-size"}
+        run["launch"]["origin"]["campaign_name"] = "Other Campaign"
+        orig_ext = run["launch"]["origin"]["extensions"]
+        orig_ext["submission_name"] = "renamed"
+        orig_ext["notes"] = "edited notes"
+        orig_ext["submitted_by"] = "bob"
+        orig_ext["page_path"] = "/other/1"
+        if "bfcl_report_ranking" in orig_ext:
+            orig_ext["bfcl_report_ranking"]["columns"] = ["b", "c"]
+        run["results"]["links"] = {"self": "/other"}
+        for sc in run["results"]["scenarios"]:
+            sc["label"] = "Reformatted scenario label"
+        for dk in ("deltas", "deltas_vs_previous"):
+            if dk in run:
+                for sc in run[dk]["scenarios"]:
+                    sc["label"] = "Reformatted delta label"
+    assert comparison_digest(ComparisonDocument.model_validate(drifted)) == base_digest
+
+    # Substantive changes MUST still invalidate the digest.
+    def changed_copy():
+        return ComparisonDocument.model_validate(copy.deepcopy(mutated))
+
+    c = changed_copy()
+    c.benchmark.llmbench.config_hash_frozen = "changed-frozen"
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.benchmark.platform.quality_floors = {"gpqa": 0.9}
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.benchmark.platform.slo = {"ttft_ms": 500}
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.baseline.launch.rendered.docker_command = "docker run different"
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.baseline.environment.gpu_indices = [0, 1, 2, 3]
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.baseline.launch.origin.extensions["bfcl_report_ranking"]["eligible"] = False
+    assert comparison_digest(c) != base_digest
+
+    c = changed_copy()
+    c.attempts[0].results.headline.ranking_value = 999999.0
+    assert comparison_digest(c) != base_digest
 
 
 async def test_report_save_requires_matching_comparison_snapshot_when_provided(stack):
@@ -1023,7 +1222,7 @@ async def test_bfcl_report_separates_accuracy_from_telemetry_and_compares_protoc
 
 
 @pytest.mark.parametrize("variant", [
-    "fixed", "minimize", "scan", "different_objective",
+    "fixed", "minimize", "scan", "different_objective", "same_threshold",
     "max_total_seconds", "max_generation_tokens",
     "infeasible_attempt", "none_feasible", "different_protocol", "different_hash",
 ])
@@ -1046,6 +1245,8 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
             candidate.kind = "verification"
         for rid, tpm in ((baseline, 12000), (attempt, 9000)):
             params = {"concurrency": 2 if rid == baseline or variant == "scan" else 8}
+            if variant == "same_threshold":
+                params["min_cache_usage_coverage"] = 0.0 if rid == baseline else 0
             if rid == attempt and variant == "scan":
                 params["concurrency_grid"] = [1, 4]
             if variant == "max_total_seconds":

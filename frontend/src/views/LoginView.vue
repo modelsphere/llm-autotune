@@ -20,7 +20,7 @@ const { t } = useI18n()
 function afterLogin(): string {
   const wanted = route.query.redirect
   const path = typeof wanted === 'string' ? wanted : ''
-  return path.startsWith('/') && !path.startsWith('//') ? path : '/campaigns'
+  return path.startsWith('/') && !path.startsWith('//') ? path : '/runs'
 }
 
 const username = ref('')

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.control.launch.pod_keys import normalize_pod_keys
 
+DriverKind = Literal["k8s", "ssh_docker"]
 ApiMode = Literal["client", "kubectl", "unavailable"]
 # "deployment" and "custom" are deprecated: kept running, no new features.
 WorkloadKind = Literal["llmservice", "deployment", "custom"]
@@ -23,6 +24,7 @@ class ClusterIn(BaseModel):
     one rather than erasing it — the form never has the plaintext to re-send."""
 
     name: str = Field(..., min_length=1, max_length=64)
+    driver: DriverKind = "k8s"
     notes: str = ""
     api_mode: ApiMode = "client"
     # The scoped kubeconfig YAML. Stored encrypted; "" on edit = keep existing.
@@ -36,6 +38,7 @@ class ClusterIn(BaseModel):
     chart_credentials_secret: str = Field("", max_length=253)
     endpoint: EndpointMode = "dns"
     image_mirror: str = Field("", max_length=255)
+    weights_probe_image: str = Field("", max_length=255)
     site_values: str = ""
     scheduler_name: str = Field("", max_length=253)
     gpu_request_resource: str = Field("", max_length=253)
@@ -75,7 +78,7 @@ class ClusterIn(BaseModel):
             raise ValueError("must not be empty")
         return v.strip()
 
-    @field_validator("namespace")
+    @field_validator("namespace", "weights_probe_image")
     @classmethod
     def _strip(cls, v: str) -> str:
         return v.strip()
@@ -114,6 +117,14 @@ class LocalityOut(BaseModel):
     same_cluster: bool | None
 
 
+class MachineScope(BaseModel):
+    """A product pool or one of its nodes. Require the selector the admin saw."""
+
+    current_selector: str
+    product: str = Field(min_length=1)
+    hostname: str | None = Field(None, min_length=1)
+
+
 class RegisterNodes(BaseModel):
     """GPU nodes of a cluster to register as machines, by hostname label."""
 
@@ -135,6 +146,7 @@ class ClusterOut(BaseModel):
 
     id: int
     name: str
+    driver: str = "k8s"
     notes: str
     api_mode: str
     has_kubeconfig: bool = False
@@ -145,6 +157,7 @@ class ClusterOut(BaseModel):
     chart_credentials_secret: str = ""
     endpoint: str = "dns"
     image_mirror: str = ""
+    weights_probe_image: str = ""
     site_values: str = ""
     scheduler_name: str = ""
     gpu_request_resource: str = ""
@@ -177,9 +190,6 @@ class ClusterOut(BaseModel):
     last_probe: dict[str, Any] = {}
     last_probe_at: datetime | None = None
     created_at: datetime | None = None
-    # How many machines name this cluster — the UI's "in use" signal, and what
-    # makes a delete worth refusing.
-    machine_count: int = 0
-    # Whether this is the cluster AutoTune itself runs in (locality.py), which
-    # decides whether a run's Service name resolves. None = cannot tell.
+    pool_count: int = 0
+    node_count: int = 0
     same_cluster: bool | None = None

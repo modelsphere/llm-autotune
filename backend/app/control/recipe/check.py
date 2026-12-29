@@ -13,7 +13,7 @@ publish writes. The rules are the chart's and the catalog's, checked offline:
   lws, extraArgs under commandOverride);
 - parallelism against the cards the pods claim (shape.py);
 - a card count written twice: under model.gpus and again under resources;
-- an image with no tag, which would deploy the chart's default engine.
+- an image with neither tag nor digest, which would deploy the chart's default engine.
 
 Rendering the chart (`helm template`) catches the rest, where the binary and
 the chart are available; see render.py.
@@ -161,9 +161,10 @@ def recipe_problems(recipe: Recipe) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     values = recipe.values
     image = values.get("image") or {}
-    if not image.get("repository") or not str(image.get("tag") or "").strip():
+    tag = str(image.get("tag") or "").strip()
+    if not image.get("repository") or not (tag or recipe.image_digest):
         out.append(
-            problem("not_renderable", "the image needs a repository and a tag", "values.image")
+            problem("not_renderable", "image needs repository and tag or digest", "values.image")
         )
     lists = [("", values.get("extraArgs"))] + [
         (f"{role}.", recipe.role(role).get("extraArgs")) for role in ROLES

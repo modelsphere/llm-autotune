@@ -18,7 +18,6 @@ from math import ceil
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
 from app.db.models import Campaign, Event, Run, RunKind, RunStatus
 from app.staging import SCREEN, VERIFY
 
@@ -96,27 +95,6 @@ def _launched_at(session: Session, run: Run) -> datetime | None:
     return placed if _minutes(launched, placed) > 0 else launched
 
 
-def record_cut(session: Session, run: Run, stage: str, moment: datetime) -> None:
-    """A run the window cut off still says something: whatever it got through
-    took at least this long. Kept as a sample, so the next night reserves at
-    least as much and a too-short estimate corrects itself instead of cutting
-    every night's last run."""
-    if run.campaign is None:
-        return
-    seen = _transitions(session, run)
-    began = seen.get(RunStatus.BENCHING.value) or (
-        run.started_at if run.kind == RunKind.EXTERNAL.value else None
-    )
-    if began is not None:
-        _push(run.campaign, _bench_key(stage), _minutes(began, moment))
-    elif run.kind in _LAUNCHED and run.waiting_since is None:
-        # A run cut while still queued for cards never started; it says
-        # nothing about how long a startup takes.
-        launched = _launched_at(session, run)
-        if launched is not None:
-            _push(run.campaign, STARTUP, _minutes(launched, moment))
-
-
 def record_finished(session: Session, run: Run, stage: str, moment: datetime) -> None:
     """A benchmark came back: how long the measurement itself took."""
     if run.campaign is None or run.kind == RunKind.POLICY_LAUNCH.value:
@@ -170,44 +148,6 @@ _ASSUMED_DECODE_TOKENS_PER_SECOND = 40
 _REPLAY_CAP_TRUSTED_SECONDS = 2 * 3600
 
 
-def estimate_benchmark_minutes(benchmark: dict) -> float | None:
-    """How long a benchmark takes, from its own parameters, as LLMBench lists
-    it. None when any module's length cannot be told from its parameters."""
-    total = 0.0
-    for module in benchmark.get("modules") or []:
-        name = str(module.get("module_name") or "").split("#")[0]
-        params = module.get("params_json") or module.get("params") or {}
-        if name == "perf_guidellm_sweep" and params.get("search_mode", "grid") == "grid":
-            levels = [c for c in str(params.get("concurrencies", "")).split(",") if c.strip()]
-            if not levels:
-                return None
-            run = float(params.get("max_seconds", 300))
-            per_slot = int(params.get("requests_per_concurrency") or 0)
-            if per_slot:
-                # Counted levels end when their sample is in: each slot sends its
-                # requests one after another, at a modest decode speed.
-                run = min(run, per_slot * float(params.get("output_tokens", 512))
-                          / _ASSUMED_DECODE_TOKENS_PER_SECOND)
-            per_level = run + float(params.get("warmup_seconds", 30)) + _LEVEL_OVERHEAD_SECONDS
-            total += len(levels) * per_level / 60
-        elif name == get_settings().llmbench_replay_module or name == "replay":
-            cap = float(params.get("max_seconds", 0) or 0)
-            if not 0 < cap <= _REPLAY_CAP_TRUSTED_SECONDS:
-                return None
-            total += cap / 60
-        else:
-            return None
-    return total or None
-
-
-def set_priors(campaign: Campaign, priors: dict[str, float | None]) -> None:
-    """Keep the estimates a campaign starts from, by stage, until its runs
-    replace them with measurements."""
-    timing = dict(campaign.run_timing or {})
-    timing[PRIOR] = {_bench_key(stage): round(m, 2) for stage, m in priors.items() if m}
-    campaign.run_timing = timing
-
-
 def _prior_bench(campaign: Campaign, stage: str) -> float | None:
     return ((campaign.run_timing or {}).get(PRIOR) or {}).get(_bench_key(stage))
 
@@ -230,26 +170,6 @@ def run_minutes(campaign: Campaign, stage: str = SCREEN) -> int | None:
     if prior is not None:
         return ceil((prior + _startup_or_bound(campaign)) * MARGIN)
     return None
-
-
-def validation_minutes(campaign: Campaign) -> tuple[int | None, int | None]:
-    """(benchmark, startup) for validating one policy contender. Validation runs
-    the verify suite; a campaign with no second benchmark verifies on its
-    screen benchmark, so the search runs already measured it."""
-    single = not (campaign.verify_benchmark_slug or "").strip()
-    bench = bench_minutes(campaign, VERIFY)
-    if bench is None and single:
-        bench = bench_minutes(campaign, SCREEN)
-    if bench is None:
-        bench = _prior_bench(campaign, VERIFY) or (
-            _prior_bench(campaign, SCREEN) if single else None)
-    startup = startup_minutes(campaign)
-    if startup is None and bench is not None:
-        startup = _startup_or_bound(campaign)
-    return (
-        ceil(bench * MARGIN) if bench is not None else None,
-        ceil(startup * MARGIN) if startup is not None else None,
-    )
 
 
 def summary(campaign: Campaign) -> dict[str, float | int | None]:

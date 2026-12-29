@@ -22,12 +22,14 @@ from app import plugins
 from app.control.orchestrator.supervisor import Supervisor
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, User
+from app.db.models import Job, User
+from app.ledger import configs
 from tests.fakes import NullDriver, StubEvaluator
+from tests.test_jobs import RECIPE
 
 example_plugin = pytest.importorskip("example_plugin")
 from example_plugin.models import Base as PluginBase  # noqa: E402
-from example_plugin.models import CampaignLabel, Setting, TickNote  # noqa: E402
+from example_plugin.models import Setting, TickNote  # noqa: E402
 
 _counter = count()
 
@@ -53,10 +55,10 @@ def test_its_migrations_build_its_schema_beside_the_platforms(tmp_path):
 
     tables = set(inspect(engine).get_table_names())
     assert set(PluginBase.metadata.tables) <= tables
-    assert "campaigns" in tables
+    assert "jobs" in tables
     with engine.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version_example"))
-        assert version.scalar() == "example_001"
+        assert version.scalar() == "example_002"
         # `alembic check` for the plugin: its migrations and its models agree,
         # and the platform's tables are none of its business.
         context = MigrationContext.configure(
@@ -96,7 +98,7 @@ def test_its_tick_step_runs_in_the_workers_tick(tmp_path, monkeypatch):
 
     with factory() as session:
         notes = session.scalars(select(TickNote)).all()
-    assert [n.active_campaigns for n in notes] == [0, 0]
+    assert [n.active_jobs for n in notes] == [0, 0]
 
 
 @pytest_asyncio.fixture
@@ -122,13 +124,14 @@ async def client():
     app.dependency_overrides[get_async_session] = _session
     async with factory() as session:
         user = User(id=1, username="admin", password_hash="x", role="admin")
+        from app.db.models import Cluster, Node, Pool
+
         session.add(user)
-        session.add(
-            Campaign(
-                id=7, owner_id=1, name="c", engine="sglang", image="img",
-                model_path="/models/m", served_model_name="m", search_space={},
-            )
-        )
+        session.add(Cluster(id=1, name="example", driver="ssh_docker"))
+        session.add(Pool(id=1, name="example", gpu_type="A100", cluster_id=1))
+        session.add(Node(id=1, pool_id=1, name="node-1", host="node-1", gpu_count=8))
+        config = await session.run_sync(lambda s: configs.record(s, RECIPE))
+        config_id = config.id
         session.add(Setting(key="greeting", value="hello"))
         await session.commit()
         token = create_token(user)
@@ -137,6 +140,7 @@ async def client():
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
         http.headers["Authorization"] = f"Bearer {token}"
         http.db = factory
+        http.config_id = config_id
         yield http
     app.dependency_overrides.clear()
     await engine.dispose()
@@ -149,13 +153,8 @@ async def test_its_routes_are_mounted_under_api_and_behind_login(client):
     }
     assert (await client.get("/api/example/ticks")).json() == {
         "ticks": 0,
-        "active_campaigns": None,
+        "active_jobs": None,
     }
-    put = await client.put("/api/example/campaigns/7/label", json={"label": "nightly"})
-    assert put.status_code == 200
-    async with client.db() as session:
-        assert (await session.get(CampaignLabel, 7)).label == "nightly"
-
     anonymous = await client.get(
         "/api/example/ticks", headers={"Authorization": ""}
     )
@@ -166,53 +165,38 @@ async def test_the_platforms_routes_are_untouched(client):
     assert (await client.get("/api/health")).json() == {"status": "ok"}
 
 
-async def test_it_runs_work_as_a_managed_campaign_the_list_keeps_apart(client):
-    spec = {
-        "name": "measure m", "engine": "sglang", "image": "img", "model_path": "/m",
-        "served_model_name": "m", "search_space": {"base": {"tp": 1}},
-    }
-    made = await client.post("/api/example/measurements", json={"spec": spec, "hours": 1})
+async def test_it_submits_and_cancels_a_job_visible_through_the_product_api(client):
+    body = {"config_id": client.config_id, "benchmark": "smoke", "node_ids": [1]}
+    made = await client.post("/api/example/measurements", json=body)
     assert made.status_code == 200, made.text
-    campaign_id = made.json()["campaign_id"]
-
-    detail = (await client.get(f"/api/campaigns/{campaign_id}")).json()
-    assert detail["status"] == "active" and detail["window_end"]
-    assert detail["managed_by"] == {
-        "plugin": "example", "label": "Measurement for admin", "link": "/example/ticks"}
-    listed = [c["id"] for c in (await client.get("/api/campaigns")).json()]
-    assert campaign_id not in listed and 7 in listed, "hidden from the list by default"
-    only = [c["id"] for c in (await client.get("/api/campaigns?managed=only")).json()]
-    assert only == [campaign_id]
-    both = [c["id"] for c in (await client.get("/api/campaigns?managed=include")).json()]
-    assert set(both) == {7, campaign_id}
-
-    stopped = await client.post(f"/api/example/measurements/{campaign_id}/stop")
-    assert stopped.json() == {"campaign_id": campaign_id, "done": True}
-    assert (await client.get(f"/api/campaigns/{campaign_id}")).json()["status"] == "done"
-
-    refused = await client.post(
-        "/api/example/measurements", json={"spec": {**spec, "engine": "trt"}})
-    assert refused.status_code == 422 and "engine" in refused.text
+    job = made.json()
+    assert job["status"] == "queued"
+    assert job["origin"] == {"kind": "example", "ref": "1"}
+    path = f"/api/v1/jobs/{job['id']}"
+    assert (await client.get(path)).json()["config"]["id"] == str(client.config_id)
+    stopped = await client.post(f"/api/example/measurements/{job['id']}/stop")
+    assert stopped.json()["status"] == "cancelled"
+    assert (await client.get(path)).json()["status"] == "cancelled"
 
 
-async def test_a_campaign_is_created_and_read_with_its_label(client):
-    body = {
-        "name": "labelled", "engine": "sglang", "image": "img", "model_path": "/m",
-        "served_model_name": "m", "search_space": {"grid": {"tp": [1]}},
-        "extensions": {"example": {"label": "nightly"}},
-    }
-    created = await client.post("/api/campaigns", json=body)
-    assert created.status_code == 200, created.text
-    campaign_id = created.json()["id"]
-    assert created.json()["extensions"] == {"example": {"label": "nightly"}}
+async def test_a_refused_measurement_leaves_no_job(client):
+    body = {"config_id": client.config_id, "benchmark": "smoke", "node_ids": []}
+    response = await client.post("/api/example/measurements", json=body)
+    assert response.status_code == 422 and "node_ids" in response.text
     async with client.db() as session:
-        assert (await session.get(CampaignLabel, campaign_id)).label == "nightly"
+        assert await session.scalar(select(Job.id)) is None
 
-    spec = (await client.get(f"/api/campaigns/{campaign_id}/spec")).json()
-    assert spec["extensions"] == {"example": {"label": "nightly"}}
 
-    refused = await client.post(
-        "/api/campaigns", json={**body, "extensions": {"example": {"label": ""}}}
+async def test_only_the_submitter_can_cancel_the_plugins_measurement(client):
+    body = {"config_id": client.config_id, "benchmark": "smoke", "node_ids": [1]}
+    job = (await client.post("/api/example/measurements", json=body)).json()
+    async with client.db() as session:
+        user = User(id=2, username="other", password_hash="x", role="user")
+        session.add(user)
+        await session.commit()
+        other = create_token(user)
+    response = await client.post(
+        f"/api/example/measurements/{job['id']}/stop", headers={"Authorization": f"Bearer {other}"}
     )
-    assert refused.status_code == 422
-    assert "label must be 1 to 64 characters" in refused.text
+    assert response.status_code == 404
+    assert (await client.get(f"/api/v1/jobs/{job['id']}")).json()["status"] == "queued"

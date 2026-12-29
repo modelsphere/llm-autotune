@@ -11,14 +11,34 @@ function asList(value: unknown): string[] {
 export function useQueryFilters(keys: string[]) {
   const route = useRoute()
   const router = useRouter()
-  const selected = ref<Record<string, string[]>>(
-    Object.fromEntries(keys.map((k) => [k, asList(route.query[k])])))
-  const search = ref(typeof route.query.q === 'string' ? route.query.q : '')
+  const fromUrl = () => Object.fromEntries(keys.map(k => [k, asList(route.query[k])]))
+  const searchFromUrl = () => typeof route.query.q === 'string' ? route.query.q : ''
+  const selected = ref<Record<string, string[]>>(fromUrl())
+  const search = ref(searchFromUrl())
+
+  // Same-path navigation reuses the component. Opening a drawer must not
+  // reset its list, but navigating back to the unfiltered URL must.
+  function matches(query: Record<string, string[]>) {
+    return keys.every(k => {
+      const values = selected.value[k] ?? []
+      return values.length === query[k].length && values.every((v, i) => v === query[k][i])
+    })
+  }
+  watch(() => route.query, () => {
+    const next = fromUrl()
+    if (!matches(next)) selected.value = next
+    if (search.value.trim() !== searchFromUrl()) search.value = searchFromUrl()
+  })
 
   watch([selected, search], () => {
-    const query: Record<string, string | string[]> = {}
-    for (const key of keys) if (selected.value[key]?.length) query[key] = selected.value[key]
+    if (matches(fromUrl()) && search.value.trim() === searchFromUrl()) return
+    const query = { ...route.query }
+    for (const key of keys) {
+      if (selected.value[key]?.length) query[key] = selected.value[key]
+      else delete query[key]
+    }
     if (search.value.trim()) query.q = search.value.trim()
+    else delete query.q
     void router.replace({ query })
   }, { deep: true })
 

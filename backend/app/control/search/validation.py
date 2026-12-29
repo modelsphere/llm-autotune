@@ -226,10 +226,3 @@ CHECKS: list[CheckFn] = [
 ]
 
 
-def validate_config(args: dict[str, Any], ctx: ValidationContext) -> str | None:
-    """Returns an error string for the first failed check, or None if valid."""
-    for check in CHECKS:
-        error = check(args, ctx)
-        if error is not None:
-            return error
-    return None

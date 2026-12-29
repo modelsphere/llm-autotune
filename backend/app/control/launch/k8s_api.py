@@ -89,6 +89,14 @@ class K8sError(RuntimeError):
     driver's timeouts."""
 
 
+class K8sForbidden(K8sError):
+    """The service account lacks permission for this request."""
+
+
+class HamiInventoryMissing(K8sError):
+    """The cluster does not serve the GPUDevice collection."""
+
+
 def port_taken(error: object) -> bool:
     """A Service refused for a NodePort that another Service already holds,
     in any namespace: the cluster says so in these words, whoever holds it."""
@@ -274,7 +282,14 @@ class KubectlApi(K8sApi):
             args += ["-l", label_selector]
         result = self._run(args)
         if result.returncode != 0:
-            raise K8sError(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
+            if resource == HAMI_DEVICES and (
+                f'the server doesn\'t have a resource type "{HAMI_DEVICES}"' in result.stderr
+                or 'the server doesn\'t have a resource type "gpudevices"' in result.stderr
+                or "Error from server (NotFound)" in result.stderr
+            ):
+                raise HamiInventoryMissing(result.stderr.strip())
+            error = K8sForbidden if "Error from server (Forbidden)" in result.stderr else K8sError
+            raise error(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
         try:
             return json.loads(result.stdout).get("items", [])
         except (json.JSONDecodeError, AttributeError):
@@ -286,7 +301,8 @@ class KubectlApi(K8sApi):
             "--field-selector", _UNFINISHED_PODS,
         ])
         if result.returncode != 0:
-            raise K8sError(f"kubectl get pods -A failed: {result.stderr.strip()[:500]}")
+            error = K8sForbidden if "Error from server (Forbidden)" in result.stderr else K8sError
+            raise error(f"kubectl get pods -A failed: {result.stderr.strip()[:500]}")
         try:
             return json.loads(result.stdout).get("items", [])
         except (json.JSONDecodeError, AttributeError):
@@ -425,6 +441,10 @@ class ClientApi(K8sApi):
             return "pod"
         if kind == "ConfigMap":
             return "configmap"
+        if kind == "StatefulSet":
+            return "statefulset"
+        if kind == "Secret":
+            return "secret"
         if kind == "LLMService":
             return LLMSVC_RESOURCE
         return f"{self.cluster.k8s_cr_plural}.{self.cluster.k8s_cr_group}"
@@ -517,6 +537,17 @@ class ClientApi(K8sApi):
                 lambda item: self._core.create_namespaced_config_map(self._ns, item),
                 lambda name, item: self._core.replace_namespaced_config_map(name, self._ns, item),
             )
+        # A hosted agent's pod (app/workspaces/hosting.py).
+        if kind == "StatefulSet":
+            return (
+                lambda item: self._apps.create_namespaced_stateful_set(self._ns, item),
+                lambda name, item: self._apps.replace_namespaced_stateful_set(name, self._ns, item),
+            )
+        if kind == "Secret":
+            return (
+                lambda item: self._core.create_namespaced_secret(self._ns, item),
+                lambda name, item: self._core.replace_namespaced_secret(name, self._ns, item),
+            )
         g, v, plural = (
             (LLMSVC_GROUP, LLMSVC_VERSION, LLMSVC_PLURAL) if kind == "LLMService" else self._cr()
         )
@@ -579,6 +610,11 @@ class ClientApi(K8sApi):
                 return self._sanitize(self._core.read_namespaced_config_map(name, self._ns))
             if resource == "endpoints":
                 return self._sanitize(self._core.read_namespaced_endpoints(name, self._ns))
+            if resource == "statefulset":
+                return self._sanitize(self._apps.read_namespaced_stateful_set(name, self._ns))
+            if resource == "secret":
+                found = self._sanitize(self._core.read_namespaced_secret(name, self._ns))
+                return {k: v for k, v in found.items() if k not in ("data", "stringData")}
             if resource == LLMSVC_RESOURCE:
                 return self._custom.get_namespaced_custom_object(
                     LLMSVC_GROUP, LLMSVC_VERSION, self._ns, LLMSVC_PLURAL, name
@@ -608,6 +644,12 @@ class ClientApi(K8sApi):
                 self._core.delete_namespaced_pod(name, self._ns, grace_period_seconds=0)
             elif resource == "configmap":
                 self._core.delete_namespaced_config_map(name, self._ns)
+            elif resource == "statefulset":
+                self._apps.delete_namespaced_stateful_set(
+                    name, self._ns, propagation_policy="Background"
+                )
+            elif resource == "secret":
+                self._core.delete_namespaced_secret(name, self._ns)
             elif resource == LLMSVC_RESOURCE:
                 self._custom.delete_namespaced_custom_object(
                     LLMSVC_GROUP, LLMSVC_VERSION, self._ns, LLMSVC_PLURAL, name
@@ -632,6 +674,10 @@ class ClientApi(K8sApi):
                 resp = self._core.list_namespaced_service(self._ns, **kwargs)
             elif resource == "nodes":
                 resp = self._core.list_node(**kwargs)
+            elif resource == "networkpolicies":
+                return self._custom.list_namespaced_custom_object(
+                    "networking.k8s.io", "v1", self._ns, resource, **kwargs
+                )["items"]
             elif resource == "resourcequotas":
                 resp = self._core.list_namespaced_resource_quota(self._ns, **kwargs)
             elif resource == LLMSVC_RESOURCE:
@@ -659,7 +705,10 @@ class ClientApi(K8sApi):
             else:
                 raise K8sError(f"client list of '{resource}' is not supported")
         except self._ApiException as exc:
-            raise K8sError(f"client list {resource} failed: {exc.reason}") from exc
+            if resource == HAMI_DEVICES and exc.status == 404:
+                raise HamiInventoryMissing(exc.reason) from exc
+            error = K8sForbidden if exc.status == 403 else K8sError
+            raise error(f"client list {resource} failed: {exc.reason}") from exc
         return [self._sanitize(item) for item in resp.items]
 
     def list_cluster_pods(self) -> list[dict]:
@@ -667,7 +716,8 @@ class ClientApi(K8sApi):
         try:
             resp = self._core.list_pod_for_all_namespaces(field_selector=_UNFINISHED_PODS)
         except self._ApiException as exc:
-            raise K8sError(f"client list pods in all namespaces failed: {exc.reason}") from exc
+            error = K8sForbidden if exc.status == 403 else K8sError
+            raise error(f"client list pods in all namespaces failed: {exc.reason}") from exc
         return [self._sanitize(item) for item in resp.items]
 
     def can_i(self, verb: str, resource: str, group: str = "") -> bool | None:
@@ -830,7 +880,7 @@ def get_k8s_api(cluster: K8sClusterSettings | Any | None = None) -> K8sApi:
         )
     if cfg.is_default:
         return ClientApi(cfg) if mode == "client" else KubectlApi(cfg)
-    key = f"{mode}:{cfg.cache_key}"
+    key = f"{mode}:{cfg.cache_key}:{cfg.k8s_namespace}"
     hit = _transports.get(key)
     if hit is None:
         hit = ClientApi(cfg) if mode == "client" else KubectlApi(cfg)

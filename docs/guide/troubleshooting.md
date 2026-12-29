@@ -149,8 +149,20 @@ needs a higher **Model load limit**, under **1 Model → Advanced** when the
 campaign is created. Otherwise the log usually shows the engine stalled or
 crashed.
 
-**`bench_preflight`.** LLMBench could not reach the engine. LLMBench's pods
-need to reach the GPU nodes' NodePorts, like the platform's.
+**`submission_unknown`** means the request may already be running. AutoTune stops
+automatic submission attempts. Sign in to LLMBench as the submitting account
+or ask its operator to check **My submissions** (`GET /submissions/me`).
+Match the run number in the description, source link if configured,
+benchmark version, model and time. Check the submission detail by ID.
+Wait for any active copy to finish or cancel it through LLMBench. Confirm
+there is no other active copy before starting a new job. Retrying a failed
+job creates a new run and can spend GPU time again.
+
+**`bench_preflight`** covers endpoint and request refusals. Check the run error.
+For connectivity errors, LLMBench's pods need access to the engine endpoint.
+For a version or dataset conflict, check the pinned inputs before resubmitting.
+For a submission identity or protocol conflict, check the existing submission
+and the [upgrade sequence](../upgrading.md#benchmark-submissions).
 
 **`image_pull` or `mount_failed` on one machine only.** That node lacks the
 image access or the weights. The run is retried elsewhere; pin the campaign to

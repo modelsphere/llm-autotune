@@ -100,6 +100,9 @@ GET /api/machines/node-24/lease
 }
 ```
 
+Each entry in `live_runs` has a `run_id`. Its `campaign_id` is `null` for a
+Job run and an integer for a Campaign run.
+
 **`readiness` is the field to poll.** It answers the only question an external
 scheduler has:
 

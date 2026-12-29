@@ -19,6 +19,11 @@ async function load() {
   reports.value = (await api.get('/agent/v1/reports')).data
 }
 const first = useFirstLoad(load)
+function retry() {
+  if (first.loading) return
+  first.loading = true
+  void first.run()
+}
 
 onMounted(first.run)
 </script>
@@ -32,11 +37,15 @@ onMounted(first.run)
         </h1>
         <span class="muted">{{ t('reports.subtitle') }}</span>
       </div>
-      <div class="actions"><PluginSlot name="reports.actions" :props="{ reload: load }" /></div>
+      <div class="actions"><PluginSlot name="reports.actions" :props="{ reload: first.run }" /></div>
     </div>
-    <PluginSlot name="reports.sections" :props="{ reload: load }" />
+    <PluginSlot name="reports.sections" :props="{ reload: first.run }" />
 
-    <el-table :data="reports" v-loading="first.loading" :empty-text="first.emptyText(t('reports.empty'))"
+    <el-alert v-if="first.error" type="error" :title="first.error" :closable="false" show-icon>
+      <el-button link type="primary" :loading="first.loading" @click="retry">{{ t('common.retry') }}</el-button>
+    </el-alert>
+    <el-table v-if="!first.error || reports.length" :data="reports"
+      v-loading="first.loading" :empty-text="first.emptyText(t('reports.empty'))"
       v-bind="reportRows" class="clickable">
       <el-table-column :label="t('reports.title')" min-width="280">
         <template #default="{ row }">
@@ -49,9 +58,7 @@ onMounted(first.run)
       </el-table-column>
       <el-table-column :label="t('reports.campaign')" min-width="140">
         <template #default="{ row }">
-          <router-link v-if="row.campaign_id" :to="`/campaigns/${row.campaign_id}`">
-            #{{ row.campaign_id }}
-          </router-link>
+          <span v-if="row.campaign_id">#{{ row.campaign_id }}</span>
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>

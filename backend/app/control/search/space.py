@@ -46,7 +46,6 @@ shown before a campaign starts and the candidates it actually creates must not
 be two separate derivations that can drift apart.
 """
 
-import fnmatch
 import json
 from dataclasses import dataclass
 from itertools import product
@@ -299,104 +298,12 @@ def swept_keys(search_space: dict[str, Any]) -> list[str]:
     return sorted(keys)
 
 
-def deviations(config: dict[str, Any], search_space: dict[str, Any]) -> list[dict[str, Any]]:
-    """Where a config steps outside the declared space. Informational, never a
-    rejection: external policies are allowed to deviate if they declare it, and
-    this is the shared definition of "deviate" — the platform badges with it,
-    and the policy SDK ports it so both sides agree before a launch is spent.
-
-    Kinds, one per finding:
-        unknown                the space never mentions this parameter
-        off_grid               a grid/tied/stepped value not among the declared ones
-        out_of_range           a range parameter outside its [min, max]
-        base_override          a `base` (fixed-on-every-run) parameter changed
-        conditional_violation  present although its gating condition does not hold
-
-    Judged against the RAW submitted config on purpose: canonicalization prunes
-    a conditionally-inactive key, and pruning is precisely what would hide that
-    the policy sent it.
-    """
-    space = search_space or {}
-    base: dict[str, Any] = space.get("base") or {}
-    grid = _grid(space)
-    tied_columns: dict[str, list[Any]] = {}
-    for group in tied_groups(space):
-        for key, values in group.items():
-            tied_columns.setdefault(key, []).extend(values)
-    ranges = {spec.name: spec for spec in range_specs(space)}
-    gated = conditions(space)
-    pruned = prune_inactive(config, space)
-
-    out: list[dict[str, Any]] = []
-    for param in sorted(config):
-        value = config[param]
-        if param in gated and param not in pruned:
-            out.append({"param": param, "kind": "conditional_violation", "value": value})
-            continue
-        if param in grid or param in tied_columns:
-            declared = grid.get(param, []) + tied_columns.get(param, [])
-            if not any(_same_value(value, v) for v in declared):
-                out.append({"param": param, "kind": "off_grid", "value": value})
-        elif param in ranges:
-            spec = ranges[param]
-            numeric = _as_float(value)
-            if numeric is None or not (spec.minimum <= numeric <= spec.maximum):
-                out.append({"param": param, "kind": "out_of_range", "value": value})
-            elif not any(_same_value(value, v) for v in spec.values()):
-                out.append({"param": param, "kind": "off_grid", "value": value})
-        elif param in base:
-            if not _same_value(value, base[param]):
-                out.append({"param": param, "kind": "base_override", "value": value})
-        elif param not in gated:
-            out.append({"param": param, "kind": "unknown", "value": value})
-    return out
-
-
 # Parameters a policy may not change on its own, by default: both benchmark
 # suites measure speed, not answers, so each would score as a "win" while
 # changing what the deployment returns or can do. The list is data
 # (control/engines/labels/common.yaml, `forbidden`); a campaign replaces it in
 # its policy settings (`forbidden_params`), and an empty list forbids nothing.
 DEFAULT_FORBIDDEN_PARAMS: tuple[str, ...] = default_forbidden()
-
-
-def forbidden_hits(
-    config: dict[str, Any],
-    search_space: dict[str, Any],
-    patterns: list[str] | tuple[str, ...],
-    engine: str = "",
-    anchor: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Forbidden parameters a config changes.
-
-    A forbidden parameter may still appear: with the value the campaign
-    already runs — the space's `base`, or, for a recipe campaign, the flag the
-    recipe sets (`anchor`) — since the policy left it alone, or when the
-    campaign's own space sweeps it (its author chose to tune it, so it is not
-    the policy's doing). Any other value, or the key appearing where neither
-    sets it, is a hit. Keys are matched in canonical spelling, so an alias
-    spelling of a forbidden flag cannot slip past the list.
-    """
-    if not patterns:
-        return []
-    from app.control.engines.flags import normalize_args
-
-    space = search_space or {}
-    base, _ = normalize_args(engine, {**(anchor or {}), **dict(space.get("base") or {})})
-    swept = set(normalize_args(engine, {k: None for k in swept_keys(space)})[0])
-    normalized, _ = normalize_args(engine, dict(config))
-    out: list[dict[str, Any]] = []
-    for param in sorted(normalized):
-        if param in swept:
-            continue
-        pattern = next((p for p in patterns if fnmatch.fnmatchcase(param, p)), None)
-        if pattern is None:
-            continue
-        value = normalized[param]
-        if param in base and _same_value(value, base[param]):
-            continue
-        out.append({"param": param, "pattern": pattern, "value": value})
-    return out
 
 
 def axis_product(search_space: dict[str, Any]) -> int:
@@ -436,44 +343,6 @@ def candidate_count(search_space: dict[str, Any]) -> int:
     if conditions(search_space) and product <= MAX_SPACE_CANDIDATES:
         return len(expand(search_space))
     return product
-
-
-def space_errors(search_space: dict[str, Any]) -> list[str]:
-    """Mistakes that make a space mean something other than it looks like.
-
-    Checked before saving, because every one of them silently changes the
-    candidate list rather than failing loudly.
-    """
-    errors = []
-    grid = _grid(search_space)
-    seen: dict[str, str] = dict.fromkeys(grid, "the grid")
-    for index, group in enumerate(tied_groups(search_space), start=1):
-        where = f"tied group {index}"
-        lengths = {k: len(v) for k, v in group.items() if v}
-        if len(lengths) < 2:
-            errors.append(f"{where} ties fewer than two parameters — sweep it in the grid instead")
-        if len(set(lengths.values())) > 1:
-            spelled = ", ".join(f"{k} has {n}" for k, n in sorted(lengths.items()))
-            errors.append(f"{where}: tied parameters need the same number of values ({spelled})")
-        for key in lengths:
-            if key in seen:
-                errors.append(f"{key} appears in both {seen[key]} and {where}")
-            else:
-                seen[key] = where
-
-    errors += _range_errors(search_space, seen)
-    errors += _condition_errors(search_space, seen)
-
-    # Last, and on the cheap product: a space this large cannot be expanded to
-    # be checked, so the check has to not need expanding.
-    total = axis_product(search_space)
-    if too_large(search_space):
-        errors.append(
-            f"this space expands to {total:,} configurations, over the "
-            f"{MAX_SPACE_CANDIDATES:,} limit — widen a step or drop an axis "
-            "(a night runs on the order of twenty)"
-        )
-    return errors
 
 
 def _range_errors(search_space: dict[str, Any], seen: dict[str, str]) -> list[str]:

@@ -5,14 +5,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CatalogVariantIn(BaseModel):
     """One config to publish as a variant: a measured run (a campaign's
-    baseline, its winner, or any other run with a benchmark result)."""
+    baseline, its winner, or any other run with a benchmark result), or a
+    config from the shared record (/api/v1/configs), published with the
+    evidence of the run behind its newest feasible measurement (on
+    `benchmark_hash`, when given). Exactly one of the two."""
 
-    run_id: int
+    run_id: int | None = None
+    config_id: int | None = None
+    benchmark_hash: str = ""
     role: str = ""  # baseline | optimized | ""
     # A human name for the provenance lines; the campaign's name and the run
     # id when empty.
@@ -26,6 +31,17 @@ class CatalogVariantIn(BaseModel):
     nodes: int | None = None  # pods per group; 1 when empty
     # The tag to publish when the run's image was named by digest alone.
     image_tag: str = ""
+    # The catalog already publishes this config as this variant: its file is
+    # not written again, and the export names it (a tuning entry's baseline,
+    # an origin's "from") at its published version. An error when the catalog
+    # has no such variant.
+    published_as: str = ""
+
+    @model_validator(mode="after")
+    def _one_source(self) -> CatalogVariantIn:
+        if (self.run_id is None) == (self.config_id is None):
+            raise ValueError("give exactly one of run_id and config_id")
+        return self
 
 
 class CatalogExportRequest(BaseModel):
@@ -178,9 +194,11 @@ _DIGEST = r"^sha256:[0-9a-f]{64}$"
 
 
 class RecipeOutputIn(BaseModel):
-    """A recipe saved to the catalog from a measured run, to record (#146)."""
+    """A recipe saved to the catalog from a measured run, to record (#146).
+    `campaign_id`, when given, must be the run's campaign; a run a job
+    measured has none."""
 
-    campaign_id: int
+    campaign_id: int | None = None
     run_id: int
     catalog: str = Field(min_length=1, max_length=128)  # its name to the caller
     model: str = Field(min_length=1, max_length=256)
@@ -190,7 +208,8 @@ class RecipeOutputIn(BaseModel):
 
 
 class RecipeOutputOut(BaseModel):
-    campaign_id: int
+    campaign_id: int | None
+    job_id: int | None = None
     run_id: int
     candidate_id: int | None
     catalog: str

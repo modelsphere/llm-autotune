@@ -1,18 +1,11 @@
 # Plugins
 
-A plugin adds to LLM AutoTune without changing it: its own API routes and
-pages, work the worker does every tick, tables of its own, and work it runs
-on the platform's machines as managed campaigns. It is a Python package
-installed into the platform's environment, kept in its own repository, and
-upgraded independently of the platform.
+A plugin can add routes, pages, worker steps and its own tables.
+It can also submit measurement jobs. Install the Python package in the
+platform environment and list its name in `AUTOTUNE_PLUGINS`.
 
-A new search strategy is not a plugin: it is a
-[policy](api/policy-contract.md), a container the platform talks to over
-HTTP. It needs no Python inside the platform, can be written in any
-language, and can be registered without a redeploy.
-
-The [example plugin](../backend/tests/plugins/example) uses every hook. It is
-the place to start: copy it and rename it.
+The [example plugin](../backend/tests/plugins/example) shows how to register
+routes, count active jobs on each worker tick, seed settings and migrate data.
 
 ## What a plugin is
 
@@ -35,7 +28,7 @@ plugin = Plugin(
     name="example",
     api_version=PLUGIN_API_VERSION,
     routers=(router,),
-    tick_steps=(note_active_campaigns,),
+    tick_steps=(note_active_jobs,),
     migrations=str(Path(__file__).parent / "migrations"),
     on_bootstrap=seed,
 )
@@ -47,13 +40,11 @@ Every hook is optional:
 |---|---|
 | `routers` | mounts each FastAPI router under `/api`, after the platform's own routes, so a plugin cannot shadow one |
 | `tick_steps` | calls each `step(supervisor, session)` at the start of every worker tick, so whatever a step starts is planned, scheduled and advanced in the same tick. Each step runs in a savepoint: one that raises is logged and its writes rolled back, and the tick goes on |
+| `check_upgrade(connection, rolling)` | reads the existing schema and checks migration inputs before Core or any plugin migrates. `rolling` means the previous release may still serve requests. Raise to stop the upgrade. Leave this optional hook free of writes. |
 | `migrations` | upgrades the plugin's own Alembic directory to head on every deploy, after the platform's schema and before seeding. The worker waits for it as it waits for the platform's |
 | `on_bootstrap(engine)` | runs after the platform's own seeding on every deploy. Like that seeding, it should only add what is missing; if it fails, the failure is logged and the deploy goes on |
-| `on_campaign_created(session, campaign, data)` | receives `extensions[<plugin name>]` of a new campaign, in the same transaction; raising `ExtensionRefused` refuses the campaign with that message. See [Campaign extensions](#campaign-extensions) |
-| `campaign_extensions(session, campaigns)` | returns `{campaign_id: data}`, shown on the campaign as `extensions[<plugin name>]` |
 | `queue_waiters(supervisor, session)` | the plugin's waiters (`QueueWaiter`) in the machine queue, served in arrival order with the platform's own. See [The machine queue](#the-machine-queue) |
-| `reservations(session, machine)` | machines the plugin holds (`Reservation`) for a campaign whose run is not placed yet; everyone else treats them as taken |
-| `queue_arrival(session, campaign)` | when a campaign joined the queue, for one that stands for an older request |
+| `reservations(session, machine)` | machines the plugin holds (`Reservation`) for work awaiting placement; everyone else treats them as taken |
 | `submission_extras(session, run, context)` | fields for the run's LLMBench submission; `contributor` and `source_url` replace the platform's, anything else is added to the body |
 | `run_overlay(session, run, campaign)` | what the plugin knows about a run it started for a request of its own, for the run's agent documents (`RunOverlay`, see [Runs in the agent API](#runs-in-the-agent-api)) |
 | `finalize_comparison(document, benchmarks)` | amend the JSON comparison before the agent API returns or saves it. The benchmark parts are keyed by run ID. Put report data under `document["extensions"][plugin_name]` and keep the hook deterministic so the same inputs produce the same snapshot digest. Hook failures abort the comparison. |
@@ -64,97 +55,47 @@ Every hook is optional:
 entry-point name. `requires` names other plugins it builds on (see
 [Plugins that build on others](#plugins-that-build-on-others)).
 
-## Managed campaigns
+## Measurement jobs
 
-A plugin that needs something measured (one config on one machine, or a
-policy searching a space) runs it as a **managed campaign**. It doesn't build
-campaign rows or drive the scheduler. It hands the platform a campaign spec,
-the same body `POST /api/campaigns` takes and a campaign's YAML export holds,
-and the platform runs it like any other campaign: the machine queue, leases,
-windows, benchmarks and results are the platform's.
-
-```python
-from datetime import timedelta
-
-from app.plugin_api import Owner, create_managed_campaign, stop_managed_campaign
-
-campaign = create_managed_campaign(
-    session,
-    owner=Owner(plugin="example", label="Request #4", link="/example/requests/4"),
-    owner_id=user.id,
-    spec={"name": "...", "engine": "sglang", "image": "...", "model_path": "...",
-          "served_model_name": "...", "search_space": {"base": {"tp": 2}},
-          "benchmark_slug": "..."},
-    start_for=timedelta(hours=2),
-)
-```
-
-- **Same rules as any campaign.** The spec is checked by the rules the API
-  applies (`campaign_errors`), and a broken one raises
-  `ManagedCampaignRefused` with the reason; nothing is created. A managed
-  campaign names its benchmarks by slug (`benchmark_spec` is refused: making
-  a benchmark is a call to LLMBench, which does not belong in a tick).
-- **Started or not.** `start_for` starts it now and holds it open that long,
-  as Force start does. Without it the campaign is created as the API creates
-  one (DRAFT, or SCHEDULED when the spec has a nightly window).
-- **Its owner is on record.** The campaign list leaves managed campaigns out
-  unless asked (`GET /api/campaigns?managed=include|only`, and a switch on
-  the Campaigns page when plugins are installed). The campaign's page says
-  what it runs for and links to `Owner.link`.
-- **Reading progress.** The plugin keeps the campaign id and reads the
-  platform's own rows: the campaign's status, its runs and their results.
-- **Starting it later.** A campaign created without `start_for` waits until
-  `start_managed_campaign(session, campaign, plugin=..., start_for=...,
-  machine_names=[...])` starts it, optionally on the machines the plugin
-  chose (a plugin that hands out machines one campaign at a time).
-- **Moving its end.** `extend_managed_campaign(session, campaign, plugin=...,
-  until=...)` moves the end of a running campaign's window, for work whose
-  clock should start when it is placed rather than when it was started.
-- **One dataset for several.** `pin_managed_dataset(session, campaign,
-  plugin=..., build=..., applied=...)` gives a campaign a dataset build
-  before it measures, so campaigns that must compare (and are started one
-  after another) measure on the same one: a campaign holding a build, started
-  or not, keeps it from being rebuilt. `build=None` clears it.
-- **Closing it.** `stop_managed_campaign(session, campaign, plugin=...)` shuts
-  the window now, so the platform ends whatever is still running the way it
-  ends any campaign's runs at the end of a window, and aborts a live policy
-  session. It returns True once the campaign is DONE, which is when nothing
-  of it is running; call it again on a later tick until then.
-- **Only its own.** Each of these refuses (`ManagedCampaignRefused`) a
-  campaign the plugin does not own.
-- **On the record.** `record_event(session, kind, plugin=..., ...)` adds to
-  the platform's event log, which a campaign's Activity tab and the reports
-  read. Pass `actor=` (a username) for something a person asked for;
-  without it the event is the plugin's own.
-
-## Campaign extensions
-
-A plugin keeps its own fields about a campaign through `extensions`, keyed
-by plugin name, on every way a campaign is made and read:
+Import a config through `POST /api/v1/configs/import`. Given that config's
+ID, the example accepts a request like this at `POST /api/example/measurements`.
 
 ```json
-POST /api/campaigns
-{"name": "...", "search_space": {...}, "extensions": {"example": {"label": "nightly"}}}
+{"config_id": 7, "benchmark": "smoke", "node_ids": [4]}
 ```
 
-- **Creating:** each plugin's `on_campaign_created` gets its part and saves
-  it in its own side table. A key that no enabled plugin takes is refused
-  with a 422, not dropped: a campaign that runs without what its author asked
-  for is worse than one that does not start.
-- **Reading:** every endpoint that returns a campaign shows
-  `extensions[<plugin name>]`, from `campaign_extensions`. It is asked once
-  for a whole list of campaigns. A plugin that fails to read is logged and
-  left out.
-- **Copying:** `GET /api/campaigns/{id}/spec`, YAML export and clone carry
-  the extensions, so a copy is created with them again. A clone can override
-  them like any other field.
+Use the public services inside a synchronous session, or pass the operation to
+`AsyncSession.run_sync` as the [example routes](../backend/tests/plugins/example/example_plugin/api.py)
+do. The caller commits the transaction.
+
+```python
+from app.plugin_api import ConfigRecord, create_job, job_out
+
+config = session.get(ConfigRecord, config_id)
+if config is None:
+    raise ValueError("unknown config")
+job = create_job(
+    session, config=config, benchmark_slug="smoke", node_ids=[4],
+    origin_kind="example", origin_ref=str(principal.user.id), actor=principal.actor,
+)
+result = job_out(session, job)
+```
+
+This minimal example assumes a benchmark with a native verdict. For a
+measurement-only benchmark, supply a sealed `benchmark_pin` with the
+published evaluation rules. A job without those rules stops before
+placement. See [Check one job](guide/runs.md#check-one-job) for the
+equivalent API request using a target revision.
+
+Handle `JobRefused` by rolling back the transaction. Read a submitted job at
+`GET /api/v1/jobs/{id}`. Before calling `cancel_job(session, job, actor=...)`,
+verify the origin and the caller's access. Queued jobs can stop immediately.
+The worker handles teardown for a running job.
 
 ## The machine queue
 
-The worker hands machines out through one queue, oldest waiter first, one
-run per turn: campaigns with a run ready, policy sessions without a machine,
-and whatever plugins add. A campaign that places a run goes to the back, so
-two campaigns on one machine alternate. A waiter that cannot fit a machine it
+The worker serves jobs, allocations and plugin requests in arrival order.
+A waiter that cannot fit a machine it
 could use holds that machine for the rest of the pass, so a wide request is
 not starved by a stream of narrow ones. On a cluster with a fixed NodePort it
 holds every machine sharing that port too, so the port also goes in order.
@@ -169,9 +110,8 @@ A plugin joins the queue with `queue_waiters`. Each `QueueWaiter` has an
 - otherwise add to `busy` the machines it could use once they free up, and
   return False.
 
-A waiter that admits a campaign to a machine usually reports that machine
-through `reservations` until the campaign's first run is placed. Placement,
-policy sessions and every other waiter count a reservation as taken.
+A plugin holding a machine for pending work reports it through
+`reservations`. Other waiters treat a reserved machine as taken.
 `busy_reason(session, machine, cards=, share=)` answers "why can't a run of
 this width go here right now" from the same accounting, the fixed NodePort
 included: a reservation on a machine of the same cluster holds the port.
@@ -243,8 +183,6 @@ export default plugin
   works anywhere.
 - **`slots`** fill the places the app marks with `<PluginSlot>`:
   - `account.cards`: cards on the account page, with props `me` and `reload`;
-  - `campaign-detail.sections`: sections above a campaign's tabs, with props
-    `campaign` and `reload`;
   - `reports.actions`: buttons in the Reports page's header, and
     `reports.sections`: sections above its list, both with prop `reload`
     (refreshes the list).
@@ -258,10 +196,13 @@ behave like them:
   `error`, and a table's empty text while it loads), `PageLoading` (a
   spinner, or the error with a retry) and `all` (requests at once, not in a
   row);
-- **At a glance:** `FactTile`, `ScoreBars`, `ConfigChips`, `FlagChips`, the
-  status helpers (`campaignStatus`, `runStatus`, `failureLabel`);
-- **Forms:** `WorkloadPicker`, `NightlyWindow`, `InfoHint`;
-- **Runs and results:** `CampaignRuns`, `LogDialog`, `CatalogExportDialog`;
+- **At a glance:** `FactTile`, `ConfigChips`, `FlagChips`, the status
+  helpers (`runStatus`, `runLabel`, `isLive`, `failureLabel`);
+- **Forms:** `InfoHint`;
+- **Runs and results:** `RunList` (a job's runs, or an old campaign's;
+  `CampaignRuns` is the same component under its old name), `RunDrawer`
+  (one run: launch, results, error, and its log as it grows), `LogDialog`,
+  `CatalogExportDialog`;
 - **Links:** `LinkButton`, `BackLink`.
 
 Keep a plugin's forms to what most people change, and put the rest under an
@@ -287,7 +228,7 @@ startup, with a message that says which.
 To put a plugin into the image, build on top of the platform's:
 
 ```dockerfile
-FROM docker.io/4pdosc/llm-autotune-backend:0.3.0
+FROM docker.io/4pdosc/llm-autotune-backend:0.5.0-rc.1
 COPY my-plugin /plugins/my-plugin
 RUN uv pip install --python /app/.venv/bin/python /plugins/my-plugin
 ```
@@ -300,20 +241,17 @@ get the plugin.
 `app.plugin_api` and nothing else. Every other module in `app` is private to
 the platform and can change in any release. It offers:
 - **the hooks** and their types;
-- **managed campaigns**: `create_managed_campaign`, `start_managed_campaign`,
-  `extend_managed_campaign`, `pin_managed_dataset`, `stop_managed_campaign`,
-  `owners_of`, `record_event`, and the spec type `CampaignCreate`;
-- **the platform's tables**, to read: `Campaign`, `Run`, `Result`, `Machine`,
-  `Event`, `User`… and their status enums;
+- **jobs** with `create_job`, `cancel_job`, `job_out`, `job_runs` and `job_measurement_of`
+- **the platform's tables** including `ConfigRecord`, `Job`, `Workspace`, `Run`,
+  `Result`, `Machine`, `Event` and `User`
 - **users, sessions, settings and secrets**: the login dependencies, the
   database sessions, `get_settings`, `encrypt_secret` / `decrypt_secret`;
 - **machines and the queue**: lease and availability checks
   (`machine_warnings`, and `preflight.lease_check` to show one), `busy_reason`,
   `reservations_on`, the queue keys, `preflight`;
-- **the search space, engines and configs**: `expand`, `space_errors`,
+- **engines and configs** including
   `cards_used`, `LaunchConfig`, `parse_launch_command`, the flag helpers;
 - **recipes**: `Recipe`, `parse_recipe`, `recipe_problems`, `recipe_shape`;
-  a managed campaign given a `recipe` launches it unchanged;
 - **measuring**: objectives (`direction`, `target_metric`, `sort_key`),
   `summary_of`, `Gate`, `scenarios`, `LLMBenchClient`, dataset pinning;
 - **the agent API's run documents**: `load_run`, the document parts and
@@ -322,7 +260,7 @@ the platform and can change in any release. It offers:
 With it come three rules:
 - **The platform's tables are read-only to a plugin.** It reads them freely
   and changes them only through the services above: work it needs run is a
-  managed campaign, and what it wants on the record goes through
+  job, and what it wants on the record goes through
   `record_event`.
 - **A plugin's own tables point at the platform's only by primary key** (see
   [Data](#data)).
@@ -354,7 +292,7 @@ being replaced keeps working for one release first.
   history and each plugin's advance independently, and each history's
   `alembic check` compares only its own tables.
 - **Data about a platform row goes in a side table.** Key the table by the
-  platform row's primary key (`ForeignKey(Campaign.id)`). Never add a column
+  platform row's primary key (`ForeignKey(Job.id)`). Never add a column
   to a platform table.
 - **Foreign keys point only at primary keys** of the platform's tables. The
   platform treats changing those as a breaking change.

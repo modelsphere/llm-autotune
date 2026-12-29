@@ -1,0 +1,15 @@
+schema_version: '2'
+kind: minimal
+version: 1.0.0
+contract: '1'
+hosting: hosted
+pod:
+  containers:
+  - name: agent
+    image: registry.example.org/autotune/minimal@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    cpu: '1'
+    memory: 2Gi
+    env:
+      AUTOTUNE_API: '{api}'
+      AUTOTUNE_WORKSPACE: '{workspace}'
+      AUTOTUNE_TOKEN: '{token}'

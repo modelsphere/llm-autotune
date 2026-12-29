@@ -49,6 +49,11 @@ class NullDriver(DeploymentDriver):
         self.restarts: dict[str, int] = {}
         self.replacements: dict[str, int] = {}
 
+    def probe_capacity(self, machine):
+        return {"supported": True, "node_count": 1, "gpu_count": machine.gpu_count,
+                "gpu_free": machine.gpu_count, "node_gpu_max": machine.gpu_count,
+                "gpu_type": machine.gpu_type}
+
     def exec_in(self, handle, command, timeout):
         # (1.9) Commands a policy ran in an engine, and a canned answer.
         self.execs = getattr(self, "execs", [])

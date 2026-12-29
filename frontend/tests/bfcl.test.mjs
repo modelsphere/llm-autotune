@@ -7,13 +7,14 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: `export * from './src/utils/workload.ts';
-      export { bfclTable, qualityTable, summaryTable } from './src/report/tables.ts';
-      export { bfclChart } from './src/report/charts.ts';`,
+      export { bfclTable, qualityTable, summaryTable, scenariosTable, sloTable } from './src/report/tables.ts';
+      export { bfclChart, sweepThroughputChart } from './src/report/charts.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, write: false, platform: 'node', format: 'esm',
 })
-const { defaultWorkload, specOf, bfclTable, qualityTable, summaryTable, bfclChart } =
+const { defaultWorkload, specOf, bfclTable, qualityTable, summaryTable, bfclChart,
+  scenariosTable, sloTable, sweepThroughputChart } =
   await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString('base64')}`)
 
 function comparison() {
@@ -102,4 +103,76 @@ test('partial scans show counts and point failures; cancellation stays explicit'
   assert.match(table, /Point timeout &lt;3&gt;/)
   scenario.summary.sweep_canceled = 1
   assert.match(bfclTable(doc, 'en', new Map()), /Canceled/)
+})
+
+test('BFCL distinguishes a reported selection from a matching historical or canceled level', () => {
+  const doc = comparison()
+  doc.attempts = []
+  const s = doc.baseline.results.scenarios[0]
+  s.levels = [{ concurrency: 2, metrics: { total_tpm: 1200, valid: 1 } }]
+  const table = (lang) => bfclTable(doc, lang, new Map())
+  assert.equal(sloTable(doc, 'en'), '')
+  assert.match(table('en'), />Measured</)
+  assert.doesNotMatch(table('zh'), /已选定|最佳合格点/)
+  s.metrics.reported_concurrency = 2
+  assert.match(table('en'), />Selected</)
+  assert.match(table('zh'), /已选定/)
+  assert.match(table('zh'), /总 TPM.*排名指标/)
+  s.summary.sweep_canceled = 1
+  assert.doesNotMatch(table('en'), />Selected</)
+  assert.match(table('zh'), /已取消/)
+  s.summary.sweep_canceled = 0
+  s.levels[0].metrics.valid = 0
+  assert.match(table('en'), />Failed</)
+  s.levels[0].metrics = { total_tpm: 1200, valid: 1, eligible: 0 }
+  assert.match(table('en'), />Below requirements</)
+})
+
+test('GuideLLM describes each frozen policy and keeps chart values distinct from selection and ranking', () => {
+  const doc = comparison()
+  const key = 'perf_guidellm_sweep#2'
+  const params = { search_mode: 'grid' }
+  doc.benchmark.modules = [{ key, params }]
+  doc.benchmark.platform.ranking_metric = key + '/output_tpm'
+  doc.attempts = []
+  doc.baseline.results.scenarios = [{
+    key, kind: 'sweep', input_tokens: 512, output_tokens: 128,
+    metrics: { reported_concurrency: 2 }, summary: {},
+    best_level: { concurrency: 2, total_tps_per_gpu: 80 },
+    levels: [
+      { concurrency: 2, metrics: { total_tps_mean: 160, output_tps_mean: 50 } },
+      { concurrency: 8, metrics: { total_tps_mean: 120, output_tps_mean: 100 } },
+    ],
+  }]
+  const scenario = (lang) => scenariosTable(doc, lang, { [key]: { description: 'QA' } })
+  const summary = (lang) => summaryTable(doc, lang, new Map())
+  assert.match(scenario('zh'), /QA.*满足 SLO.*总 TPM.*目标指标.*输出吞吐/)
+  assert.match(scenario('en'), /highest total TPM.*target metric/)
+  assert.doesNotMatch(sloTable(doc, 'en'), /Maximize|Optimization objective/)
+  assert.match(sloTable(doc, 'zh'), /归一化总吞吐/)
+  assert.match(summary('zh'), /选定并发.*图表并发.*>2<.*>2<.*>640</)
+  params.report_level = 'fixed'
+  params.fixed_level = 2
+  assert.match(scenario('en'), /configured concurrency of 2/)
+  params.report_level = 'peak'
+  assert.match(scenario('zh'), /先取总 TPM 最高的档位/)
+  params.search_mode = 'auto'
+  assert.match(scenario('zh'), /最终确认点.*探测点/)
+  assert.match(scenario('en'), /final confirmation point/)
+  assert.doesNotMatch(scenario('en'), /Search limit/)
+  params.search_max_concurrency = 16
+  assert.match(scenario('en'), /Search limit of 16/)
+  const chart = sweepThroughputChart(doc, 'en', new Map(), key, 850)
+  assert.equal(chart.series[0].markLine.data[0].xAxis, 2)
+  assert.doesNotMatch(JSON.stringify(chart), /best concurrency/i)
+  delete params.search_mode
+  delete params.report_level
+  const s = doc.baseline.results.scenarios[0]
+  s.metrics.reported_concurrency = 8
+  assert.match(summary('en'), /Selected concurrency.*Chart concurrency.*>8<.*>2<.*>640</)
+  delete s.metrics.reported_concurrency
+  doc.baseline.results.headline.reported_concurrency = 8
+  assert.match(scenario('en'), /Selection method unavailable/)
+  assert.doesNotMatch(summary('zh'), /<th[^>]*>选定并发|最佳并发/)
+  assert.match(summary('zh'), />2<.*>640</)
 })

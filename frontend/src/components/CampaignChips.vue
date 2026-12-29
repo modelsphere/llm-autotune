@@ -34,7 +34,8 @@ const hidden = computed(() => sorted.value.length - shown.value.length)
 
 <template>
   <div class="chips">
-    <router-link v-for="c in shown" :key="c.id" :to="`/campaigns/${c.id}`" class="chip"
+    <router-link v-for="c in shown" :key="c.id" class="chip"
+      :to="{ path: '/runs', query: { campaign: c.id } }"
       :class="{ holding: holding.includes(c.id) }"
       :title="`${c.name} — ${c.status}${holding.includes(c.id) ? t('datasets.chips.measuring') : ''}`">
       <el-icon v-if="holding.includes(c.id)" class="lock"><Lock /></el-icon>

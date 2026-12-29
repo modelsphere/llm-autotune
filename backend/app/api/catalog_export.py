@@ -19,7 +19,6 @@ import zipfile
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,7 +59,7 @@ from app.db.models import (
     Candidate,
     CatalogEnvCategory,
     Event,
-    Machine,
+    Node,
     Policy,
     RecipeOutput,
     Result,
@@ -137,9 +136,9 @@ async def _latest_result(session: AsyncSession, run_id: int) -> Result | None:
 async def _card_type(session: AsyncSession, run: Run) -> str:
     snap = run.env_snapshot or {}
     card = snap.get("card_type") or snap.get("machine_gpu_type") or ""
-    if not card and run.machine_id:
-        machine = await session.get(Machine, run.machine_id)
-        card = machine.gpu_type if machine is not None else ""
+    if not card and run.node_id:
+        node = await session.get(Node, run.node_id)
+        card = node.gpu_type if node is not None else ""
     return normalize_gpu_type(card or "")
 
 
@@ -164,8 +163,135 @@ def _launched_recipe(campaign: Campaign, candidate: Candidate, run: Run) -> Reci
     return recipe
 
 
+async def _run_of_config(session: AsyncSession, item: CatalogVariantIn) -> int:
+    """The run whose measurement publishes a config: its newest feasible one
+    (any newest one when none is feasible), on the given benchmark if any."""
+    query = select(Result).where(
+        Result.config_id == item.config_id, Result.method == "llmbench"
+    )
+    if item.benchmark_hash:
+        query = query.where(Result.benchmark_hash == item.benchmark_hash)
+    result = (
+        await session.execute(query.order_by(Result.feasible.desc(), Result.id.desc()).limit(1))
+    ).scalar_one_or_none()
+    if result is None:
+        on = f" on benchmark {item.benchmark_hash}" if item.benchmark_hash else ""
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"config {item.config_id} has no measurement{on}; nothing to publish it with",
+        )
+    return result.run_id
+
+
+def _job_source(session, run: Run, item: CatalogVariantIn) -> tuple[VariantSource, str] | None:
+    """A run a workspace job made: the job's config is the recipe it launched
+    (with the served name it launched under), the workspace's target says what
+    was measured. None for a run no job made."""
+    from app.control.orchestrator.jobs import plan_for
+    from app.db.models import Job, Workspace
+    from app.workspaces import core
+
+    job = session.get(Job, run.job_id) if run.job_id else None
+    if job is None:
+        return None
+    config = job.config
+    if config.files:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"config {config.id} mounts files into its engine ({', '.join(sorted(config.files))}); "
+            "publishing a configuration with files is not supported yet",
+        )
+    result = session.scalars(select(Result).where(Result.run_id == run.id)
+                             .order_by(Result.id.desc()).limit(1)).first()
+    if result is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"run {run.id} has no benchmark result; nothing was measured")
+    plan = plan_for(job)
+    recipe = Recipe.model_validate(plan.recipe)
+    ws = session.get(Workspace, job.workspace_id) if job.workspace_id else None
+    doc = core.target_document(session, ws) if ws is not None and ws.target_id else {}
+    overlay = None
+    if ws is not None:
+        # A workspace's job: its target says what was measured, and the
+        # workspace (its start, its agent) where the config came from.
+        objective = doc.get("objective") or {}
+        metric = str(objective.get("metric") or "")
+        value = core._reader(job, result).get(metric) if metric else None
+        start = str((ws.search or {}).get("start")) == str(config.id)
+        agent = ws.agent or {}
+        made = {"tool": "manual"} if start else {
+            "tool": "autotune", "by": job.created_by or "",
+            **({"policy": f"{agent['kind']}@{agent.get('version') or '0'}".lower()}
+               if agent.get("kind") else {})}
+    else:
+        # Any other job (a Hub entry, a one-off measurement): what the plugin
+        # that started it judges it by, as for a campaign's run; the
+        # comparison with the baseline fills the rest (_attach_comparison).
+        from app import plugins
+
+        overlay = plugins.run_overlay(session, run, None)
+        metric = str(overlay.ranking_metric or "") if overlay is not None else ""
+        objective = {**((overlay.platform.objective or {}) if overlay is not None
+                        and overlay.platform is not None else {}),
+                     **({"target_metric": metric} if metric else {})}
+        value = overlay.ranking_value if overlay is not None else None
+        if value is None:
+            value = result.objective_value
+        if value is None and metric:
+            value = (result.metrics or {}).get(metric)
+        objective = {"metric": metric, "direction": direction(objective) if objective
+                     else "maximize"}
+        made = _made_by_plugin(overlay) or {"tool": "manual"}
+    card = normalize_gpu_type(config.gpu_type or doc.get("card_type") or "")
+    source = VariantSource(
+        recipe=recipe,
+        config=LaunchConfig.from_recipe(recipe, model_path=job.model_path or "",
+                                        served_model_name=plan.served_model_name, gpu_type=card),
+        role=item.role,
+        label=item.label or (f"workspace {ws.id} config {config.id}" if ws is not None
+                             else f"config {config.id}"),
+        nodes=item.nodes or 1,
+        evidence={
+            "metric": metric,
+            "value": value if isinstance(value, (int, float)) else None,
+            "benchmark": job.benchmark_slug,
+            "dataset_build": (dataset_of(result.metrics or {}) or ("", ""))[0],
+            "feasible": result.feasible,
+            "direction": objective.get("direction") or "maximize",
+        },
+        image_digest=_digest_of(run.env_snapshot, run.image or recipe.image),
+        origin={"kind": "workspace_job" if ws is not None else "job",
+                "workspace_id": ws.id if ws is not None else None,
+                "job_id": job.id, "run_id": run.id},
+        id=item.id,
+        description=item.description,
+        gpu_product=list(item.gpu_product),
+        image_tag=item.image_tag.strip(),
+        published_as=item.published_as.strip(),
+    )
+    if ws is not None and made.get("tool") == "autotune":
+        ui = _platform().get("platform")
+        if ui:
+            made["url"] = f"{ui}/workspaces/{ws.id}"
+    source.made = {k: v for k, v in {**made, **_platform()}.items() if v}
+    group = overlay.group if overlay is not None else None
+    if group is not None and group.kind == "track" and group.slug:
+        source.origin["track_slug"] = group.slug
+    return source, plan.served_model_name
+
+
 async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[VariantSource, str]:
     run = await session.get(Run, item.run_id)
+    if run is not None and getattr(run, "job_id", None):
+        found = await session.run_sync(lambda s: _job_source(s, s.get(Run, run.id), item))
+        if found is not None:
+            found[0].load_seconds = await _load_seconds(session, run.id)
+            if found[0].origin.get("track_slug"):
+                # A Hub entry's run: its route limit from its sweeps, as for a
+                # campaign's run of a track.
+                found[0].highest_slo_concurrency = highest_slo_concurrency(
+                    await load_run(session, run.id))
+            return found
     campaign = await session.get(Campaign, run.campaign_id) if run is not None else None
     candidate = await session.get(Candidate, run.candidate_id) if run is not None else None
     if run is None or campaign is None or candidate is None:
@@ -212,6 +338,7 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
         description=item.description,
         gpu_product=list(item.gpu_product),
         image_tag=item.image_tag.strip(),
+        published_as=item.published_as.strip(),
     )
     # Reuse the existing plugin overlay: the public platform never imports hub tables.
     bundle = await load_run(session, run.id)
@@ -222,6 +349,21 @@ async def _from_run(session: AsyncSession, item: CatalogVariantIn) -> tuple[Vari
     source.made = await _made(session, campaign, candidate, bundle.overlay if bundle else None)
     source.made.update(_platform())
     return source, campaign.served_model_name
+
+
+def _made_by_plugin(overlay) -> dict:
+    """Where a run's config came from, as the plugin that launched it says
+    (its overlay's catalog_tool, submitted_by and page_path); {} when none did."""
+    from app.core.config import get_settings
+
+    extra = dict(overlay.origin or {}) if overlay is not None else {}
+    if not extra.get("catalog_tool"):
+        return {}
+    ui = get_settings().public_ui_url.rstrip("/")
+    made = {"tool": str(extra["catalog_tool"]), "by": str(extra.get("submitted_by") or "")}
+    if ui and extra.get("page_path"):
+        made["url"] = ui + "/" + str(extra["page_path"]).lstrip("/")
+    return {k: v for k, v in made.items() if v}
 
 
 _POLICY_REF = re.compile(r"[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z._+-]*")
@@ -244,12 +386,9 @@ async def _made(session: AsyncSession, campaign: Campaign, candidate: Candidate,
     from app.core.config import get_settings
 
     ui = get_settings().public_ui_url.rstrip("/")
-    extra = dict(overlay.origin or {}) if overlay is not None else {}
-    if extra.get("catalog_tool"):
-        made = {"tool": str(extra["catalog_tool"]), "by": str(extra.get("submitted_by") or "")}
-        if ui and extra.get("page_path"):
-            made["url"] = ui + "/" + str(extra["page_path"]).lstrip("/")
-        return {k: v for k, v in made.items() if v}
+    by_plugin = _made_by_plugin(overlay)
+    if by_plugin:
+        return by_plugin
     if is_baseline_candidate(candidate) or not candidate.config:
         return {"tool": "manual"}
     owner = await session.get(User, campaign.owner_id) if campaign.owner_id else None
@@ -295,6 +434,10 @@ async def _attach_comparison(
     base = next((s for s in sources if s.role == "baseline"), None)
     tuned = [src for src in sources if src.role == "optimized"]
     if base is None or not tuned:
+        return None
+    if any(s.origin.get("kind") == "workspace_job" for s in sources):
+        # A workspace's jobs carry the target's objective, measured on one
+        # benchmark: that is the comparison, not a campaign's throughput sweep.
         return None
     base_bundle = await load_run(session, int(base.origin["run_id"]))
     attempts = []
@@ -382,17 +525,7 @@ def _public(report: AgentReport) -> AgentReport:
 
 
 def _matches_snapshot(report: AgentReport, digest: str | None) -> bool:
-    if digest is None:
-        return False
-    # The frozen copy is re-hashed rather than trusting the digest stored with
-    # it: that one was taken before Postgres stored the document, and JSONB
-    # does not keep every float as written (no negative zero).
-    frozen = report.comparison or {}
-    try:
-        comparison = ComparisonDocument.model_validate(frozen)
-    except ValidationError:
-        return False
-    return cmp.comparison_digest(comparison) == digest
+    return cmp.matches_snapshot(report.comparison or {}, digest)
 
 
 async def _report_for(
@@ -484,13 +617,18 @@ async def _saved_report(
 
 
 async def _export(
-    body: CatalogExportRequest, session: AsyncSession, *, with_report: bool = True
+    body: CatalogExportRequest, session: AsyncSession, *, with_report: bool = True,
+    index_url: str | None = None,
 ) -> CatalogExport:
     """The export. Without a report (with_report=False, as publishing has it:
-    the catalog server takes no report) no tuning entry is recorded."""
+    the catalog server takes no report) no tuning entry is recorded.
+    `index_url`: the catalog to compare with, when not the install's (a pull
+    request compares with the repository it goes to)."""
     sources: list[VariantSource] = []
     model_names: list[str] = []
     for item in body.variants:
+        if item.config_id is not None:
+            item.run_id = await _run_of_config(session, item)
         source, model_name = await _from_run(session, item)
         sources.append(source)
         model_names.append(model_name)
@@ -501,7 +639,7 @@ async def _export(
 
     name = body.name.strip() or slug(next((n for n in model_names if n), ""))
     existing, note = (
-        await lookup(resolved.catalog_index_url, name, body.hf.strip())
+        await lookup(index_url or resolved.catalog_index_url, name, body.hf.strip())
         if body.use_catalog
         else (None, "")
     )
@@ -650,7 +788,8 @@ def _publish_transport():
 
 def recipe_output_out(row: RecipeOutput) -> RecipeOutputOut:
     return RecipeOutputOut(
-        campaign_id=row.campaign_id, run_id=row.run_id, candidate_id=row.candidate_id,
+        campaign_id=row.campaign_id, job_id=row.job_id, run_id=row.run_id,
+        candidate_id=row.candidate_id,
         catalog=row.catalog, catalog_url=row.catalog_url, model=row.model,
         variant=row.variant, version=row.version, digest=row.digest,
         created_by=row.created_by, created_at=row.created_at,
@@ -681,20 +820,24 @@ async def register_recipe_output(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Record that a recipe saved to the model catalog came from a measured
-    run of a campaign, at the exact revision the catalog confirms: `version`
+    run (a campaign's or a job's), at the exact revision the catalog confirms: `version`
     at `digest` (sha256 of the variant file's bytes), now or earlier in the
     variant's history. The catalog is the one set in Settings. Registering
     the same revision again returns the record already kept."""
-    campaign = await session.get(Campaign, body.campaign_id)
-    if campaign is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no campaign {body.campaign_id}")
+    campaign = None
+    if body.campaign_id is not None:
+        campaign = await session.get(Campaign, body.campaign_id)
+        if campaign is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no campaign {body.campaign_id}")
     run = await session.get(Run, body.run_id)
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no run {body.run_id}")
-    if run.campaign_id != campaign.id:
+    if campaign is not None and run.campaign_id != campaign.id:
+        whose = (f"campaign {run.campaign_id}" if run.campaign_id
+                 else f"job {run.job_id}, not a campaign")
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"run {run.id} belongs to campaign {run.campaign_id}, not {campaign.id}",
+            f"run {run.id} belongs to {whose}, not campaign {campaign.id}",
         )
     if run.files:
         raise HTTPException(
@@ -728,7 +871,8 @@ async def register_recipe_output(
     if existing is not None:
         return recipe_output_out(existing)
     row = RecipeOutput(
-        campaign_id=campaign.id, run_id=run.id, candidate_id=run.candidate_id,
+        campaign_id=run.campaign_id, job_id=run.job_id, run_id=run.id,
+        candidate_id=run.candidate_id,
         catalog=body.catalog, catalog_url=catalog_url, model=body.model,
         variant=body.variant, version=body.version, digest=body.digest,
         created_by=principal.actor,
@@ -737,12 +881,14 @@ async def register_recipe_output(
     output = {
         "catalog": body.catalog, "catalog_url": catalog_url, "model": body.model,
         "variant": body.variant, "version": body.version, "digest": body.digest,
-        "campaign_id": campaign.id, "run_id": run.id, "candidate_id": run.candidate_id,
+        "campaign_id": run.campaign_id, "job_id": run.job_id, "run_id": run.id,
+        "candidate_id": run.candidate_id,
     }
     session.add(
         Event(
             actor=principal.actor,
-            campaign_id=campaign.id,
+            campaign_id=run.campaign_id,
+            job_id=run.job_id,
             run_id=run.id,
             kind="catalog_published",
             payload={"model": body.model, "catalog": catalog_url, "ok": True,

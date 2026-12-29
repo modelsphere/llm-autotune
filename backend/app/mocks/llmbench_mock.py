@@ -9,6 +9,10 @@ in a background thread (models list + a few chat completions), then
 metrics — so an unreachable or broken endpoint fails the submission, like the
 real platform. Nothing it reports measures anything.
 
+This is a single-account, in-memory mock of native benchmark submissions.
+Its digests identify its own fixtures and snapshots. Use LLMBench for managed
+measurements, metric previews, multi-point BFCL scans or durable replay.
+
 Run standalone:
     uv run uvicorn app.mocks.llmbench_mock:app --port 28101
 Point the worker at it:
@@ -26,14 +30,16 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import threading
 import time
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import yaml
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
 app = FastAPI(title="Mock LLMBench")
@@ -41,6 +47,7 @@ app = FastAPI(title="Mock LLMBench")
 _lock = threading.Lock()
 _submissions: dict[int, dict[str, Any]] = {}
 _next_id = 1
+_receipts: dict[str, tuple[str, int]] = {}
 
 # Card normalization baseline, as LLMBench's throughput modules declare it.
 CARD_NORM_BASELINE = 8
@@ -132,15 +139,52 @@ def me():
 
 # Group tags per slug, as LLMBench files benchmarks in its list.
 _group_tags: dict[str, list[str]] = {}
+_versions: dict[str, str] = {}
+
+
+def _digest(value: Any) -> str:
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _identity(slug: str, modules: list[dict]) -> dict:
+    # Only the catalog determines a benchmark's identity. Group tags and an
+    # incoming request's expected_* fields have no bearing on it.
+    benchmark_id = list(BENCHMARKS).index(slug) + 1
+    config = [slug, _versions.get(slug, "1"), modules]
+    return {
+        "benchmark_id": benchmark_id, "benchmark_slug": slug,
+        "benchmark_config_hash": _digest(config)[:8],
+        "benchmark_digest": _digest(["mock-native-v1", benchmark_id, config]),
+        "measurement_only": False,
+    }
+
+
+# Built-in fixtures are sealed. Imported benchmarks can be locked reversibly
+# by ensure_document before the v1 setup flow seals them permanently.
+_sealed = {slug: _identity(slug, mods)["benchmark_digest"] for slug, mods in BENCHMARKS.items()}
+
+
+def _slug(benchmark_id: int) -> str:
+    if not 1 <= benchmark_id <= len(BENCHMARKS):
+        raise HTTPException(404, "Benchmark not found")
+    return list(BENCHMARKS)[benchmark_id - 1]
 
 
 def _benchmark_out(slug: str) -> dict[str, Any]:
-    return {"id": list(BENCHMARKS).index(slug) + 1, "slug": slug, "name": slug,
+    identity = _identity(slug, BENCHMARKS[slug])
+    return {"id": identity["benchmark_id"], "slug": slug, "name": slug,
             "status": "active", "is_locked": slug in _locked,
+            "version": _versions.get(slug, "1"), "measurement_only": False,
+            "sealed_digest": _sealed.get(slug),
             "group_tags": _group_tags.get(slug, []),
             "created_by_user_id": MOCK_ACCOUNT["id"],
-            "config_hash": hashlib.sha256(slug.encode()).hexdigest()[:8],
-            "modules": [{k: v for k, v in m.items() if k != "id"} for m in BENCHMARKS[slug]]}
+            "config_hash": identity["benchmark_config_hash"], "modules": BENCHMARKS[slug]}
+
+
+@app.post("/benchmarks/admin/benchmarks/metric-preview")
+def metric_preview():
+    raise HTTPException(422, "Mock LLMBench has no metric catalog or managed measurements")
 
 
 @app.post("/benchmarks/admin/benchmarks/import")
@@ -151,23 +195,29 @@ async def import_benchmark(request: Request):
     raw = header + await request.body()
     part = next(iter(email.message_from_bytes(raw, policy=email.policy.HTTP).iter_parts()))
     doc = yaml.safe_load(part.get_payload(decode=True))
+    if doc.get("measurement_only", False) is not False:
+        raise HTTPException(422, "Mock LLMBench only supports native benchmarks")
     slug = doc["slug"]
-    if slug in BENCHMARKS:
-        raise HTTPException(409, f"Benchmark slug '{slug}' already exists")
-    BENCHMARKS[slug] = [
-        {"id": 100 + len(BENCHMARKS) * 10 + i, "module_name": m["module_name"],
-         "params_json": m.get("params") or {}, "metric_configs": m.get("metric_configs") or [],
-         "weight": m.get("weight", 1.0), "order_index": i}
-        for i, m in enumerate(doc.get("modules") or [])
-    ]
-    _group_tags[slug] = list(doc.get("group_tags") or [])
-    return _benchmark_out(slug)
+    with _lock:
+        if slug in BENCHMARKS:
+            raise HTTPException(409, f"Benchmark slug '{slug}' already exists")
+        modules = sorted(doc.get("modules") or [], key=lambda m: m.get("order_index", 0))
+        BENCHMARKS[slug] = [
+            {"id": 100 + len(BENCHMARKS) * 10 + i, "module_name": m["module_name"],
+             "params_json": m.get("params") or {}, "metric_configs": m.get("metric_configs") or [],
+             "weight": m.get("weight", 1.0), "order_index": i,
+             "skip_if_prev_failed": m.get("skip_if_prev_failed", False)}
+            for i, m in enumerate(modules)
+        ]
+        _versions[slug] = str(doc.get("version", "1"))
+        _group_tags[slug] = list(doc.get("group_tags") or [])
+        return _benchmark_out(slug)
 
 
 @app.put("/benchmarks/admin/benchmarks/{benchmark_id}")
 async def update_benchmark(benchmark_id: int, request: Request):
     """Only grouping, the one change LLMBench takes on a locked benchmark."""
-    slug = list(BENCHMARKS)[benchmark_id - 1]
+    slug = _slug(benchmark_id)
     body = await request.json()
     if body.get("group_tags") is not None:
         _group_tags[slug] = list(body["group_tags"])
@@ -187,9 +237,27 @@ def module_descriptor(name: str):
 
 @app.put("/benchmarks/admin/benchmarks/{benchmark_id}/lock")
 def toggle_lock(benchmark_id: int):
-    slug = list(BENCHMARKS)[benchmark_id - 1]
-    _locked.symmetric_difference_update({slug})
-    return _benchmark_out(slug)
+    with _lock:
+        slug = _slug(benchmark_id)
+        if slug in _sealed:
+            raise HTTPException(409, "Cannot unlock a sealed benchmark")
+        _locked.symmetric_difference_update({slug})
+        return _benchmark_out(slug)
+
+
+@app.put("/benchmarks/admin/benchmarks/{benchmark_id}/seal")
+def seal(benchmark_id: int, expected_config_hash: str, expected_preview_digest: str | None = None):
+    with _lock:
+        slug = _slug(benchmark_id)
+        identity = _identity(slug, BENCHMARKS[slug])
+        digest = identity["benchmark_digest"]
+        if (expected_preview_digest is not None
+                or expected_config_hash != identity["benchmark_config_hash"]
+                or _sealed.get(slug, digest) != digest):
+            raise HTTPException(409, "Cannot verify the requested benchmark or metric preview")
+        _sealed[slug] = digest
+        _locked.add(slug)
+        return _benchmark_out(slug)
 
 
 @app.get("/benchmarks")
@@ -387,7 +455,7 @@ def _sweep_metrics(seed: int, cards: int) -> dict[str, Any]:
     }
 
 
-def _replay_metrics(seed: int, cards: int) -> dict[str, Any]:
+def _replay_metrics(seed: int, cards: int, dataset: dict) -> dict[str, Any]:
     output_tpm = (600.0 + seed % 400) * 60
     return {
         "uptime": 1.0,
@@ -405,8 +473,8 @@ def _replay_metrics(seed: int, cards: int) -> dict[str, Any]:
         "output_tpm_card_norm": output_tpm * CARD_NORM_BASELINE / cards,
         # Which build this run replayed: LLMBench stamps the build id and the
         # FIRST 16 hex characters of its sha256.
-        "dataset_id": _current_build.get("build_id", ""),
-        "dataset_sha256": _current_build.get("sha256", "")[:16],
+        "dataset_id": dataset.get("build_id", ""),
+        "dataset_sha256": dataset.get("sha256", "")[:16],
     }
 
 
@@ -462,21 +530,16 @@ def _runs(submission: dict[str, Any], not_passed: bool) -> list[dict[str, Any]]:
     seed = int(hashlib.sha256(str(submission["id"]).encode()).hexdigest()[:8], 16)
     cards = _cards(submission)
     runs = []
-    for mod in BENCHMARKS.get(submission["slug"], BENCHMARKS["autotune-screen-v1"]):
+    for mod in submission["modules"]:
+        params = mod["params_json"]
         if mod["module_name"] == "replay":
-            if not _current_build:
-                _new_build()
-            metrics = _replay_metrics(seed, cards)
-            if (mod["params_json"] or {}).get("schedule") == "timed":
+            metrics = _replay_metrics(seed, cards, params.get("dataset_resolved", {}))
+            if params.get("schedule") == "timed":
                 metrics = {**metrics, **_timed_metrics(seed)}
-            params = {**mod["params_json"], "dataset_resolved": {
-                "build_id": _current_build["build_id"], "sha256": _current_build["sha256"]}}
         elif mod["module_name"] == "bfcl_v4":
-            params = dict(mod["params_json"])
             metrics = _bfcl_metrics(seed, params)
         else:
             metrics = _sweep_metrics(seed, cards)
-            params = dict(mod["params_json"])
         runs.append({
             "id": submission["id"] * 10 + mod["order_index"],
             "module_name": mod["module_name"],
@@ -525,23 +588,95 @@ def preflight(body: PreflightBody):
     return {"ok": ok, "endpoint_tested": body.endpoint_url, "checks": checks}
 
 
-@app.post("/submissions/benchmarks/{slug}/submit", status_code=202)
-def submit(slug: str, body: SubmitBody):
+def _replay_dataset(params: dict) -> dict | None:
+    if params.get("dataset_source") == "auto":
+        if params.get("dataset_profile") != PROFILE["name"]:
+            raise HTTPException(409, "Unknown rolling profile")
+        build = _current_build.copy() or _new_build()
+        return {k: build[k] for k in ("build_id", "sha256")}
+    if path := params.get("dataset_path"):
+        for frozen in [FROZEN, *IMPORTED]:
+            if path == frozen["path"]:
+                return {"build_id": frozen["source_build_id"], "sha256": frozen["sha256"]}
+        raise HTTPException(409, "Unknown frozen dataset")
+    return None
+
+
+def _snapshot(slug: str, extra: dict, submission_id: int) -> tuple[list[dict], dict]:
+    modules = deepcopy(BENCHMARKS[slug])
+    if not modules or any(m["module_name"] not in {
+        "perf_guidellm_sweep", "replay", "bfcl_v4",
+    } for m in modules):
+        raise HTTPException(409, "No native mock for this workload")
+    identity = _identity(slug, modules)
+    if slug in _sealed and _sealed[slug] != identity["benchmark_digest"]:
+        raise HTTPException(409, "Sealed benchmark changed")
+    checks = {"expected_" + key: identity[key] for key in (
+        "benchmark_id", "benchmark_config_hash", "benchmark_digest", "measurement_only",
+    )}
+    hashes = []
+    for mod in modules:
+        params = mod["params_json"]
+        if mod["module_name"] == "replay":
+            params.pop("dataset_resolved", None)
+            if dataset := _replay_dataset(params):
+                params["dataset_resolved"] = dataset
+                hashes.append(dataset["sha256"])
+        elif mod["module_name"] == "bfcl_v4" and params.get("concurrency_grid"):
+            raise HTTPException(409, "Mock LLMBench does not support BFCL scans")
+    if len(hashes) == 1:
+        checks["expected_dataset_sha256"] = hashes[0]
+    for key, value in extra.items():
+        if key not in checks or type(value) is not type(checks[key]) or value != checks[key]:
+            raise HTTPException(409, "Unsupported submission option or stale benchmark pin")
+    return modules, {
+        **identity, "id": submission_id, "status": "queued", "extra_params": extra,
+        "execution_digest": _digest([submission_id, identity, modules, extra]),
+    }
+
+
+@app.get("/submissions/idempotency")
+def submission_capabilities(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"supported": True}
+
+
+_KEY_HEADER = {"name": "Idempotency-Key", "in": "header",
+               "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}}
+
+
+@app.put("/submissions/benchmarks/{slug}/submit", status_code=202,
+         openapi_extra={"parameters": [{**_KEY_HEADER, "required": True}]})
+@app.post("/submissions/benchmarks/{slug}/submit", status_code=202,
+          openapi_extra={"parameters": [{**_KEY_HEADER, "required": False}]})
+def submit(slug: str, body: SubmitBody, request: Request):
     global _next_id
-    busy = _busy_status()
-    if busy:
-        raise HTTPException(
-            busy,
-            "Active submission limit reached (8/8)." if busy == 429
-            else "The platform is updating; new submissions are paused.",
-        )
-    if slug not in BENCHMARKS:
-        raise HTTPException(404, "Benchmark not found")
+    keys = request.headers.getlist("Idempotency-Key")
+    if keys or request.method == "PUT":
+        if len(keys) != 1 or not re.fullmatch(r"[!-~]{1,128}", keys[0]):
+            raise HTTPException(422, "Use one Idempotency-Key of 1–128 visible ASCII characters")
+    key = keys[0] if keys else None
+    digest = _digest([slug, body.model_dump(mode="json")])
     with _lock:
+        if key and key in _receipts:
+            identity, previous = _receipts[key]
+            if digest != identity:
+                raise HTTPException(409, "Idempotency-Key already used for a different request")
+            return _submissions[previous]["receipt"]
+        busy = _busy_status()
+        if busy:
+            raise HTTPException(
+                busy,
+                "Active submission limit reached (8/8)." if busy == 429
+                else "The platform is updating. New submissions are paused.",
+            )
+        if slug not in BENCHMARKS:
+            raise HTTPException(404, "Benchmark not found")
         submission_id = _next_id
+        modules, receipt = _snapshot(slug, body.extra_params or {}, submission_id)
         _next_id += 1
         submission = {
-            "id": submission_id, "slug": slug,
+            "id": submission_id, "modules": modules, "receipt": receipt,
             "endpoint_url": body.endpoint_url, "endpoint_model": body.model,
             "description_summary": body.description_summary,
             "cards_per_machine": body.cards_per_machine, "machine_count": body.machine_count,
@@ -551,8 +686,10 @@ def submit(slug: str, body: SubmitBody):
             "error": "",
         }
         _submissions[submission_id] = submission
+        if key:
+            _receipts[key] = digest, submission_id
     threading.Thread(target=_probe_endpoint, args=(submission,), daemon=True).start()
-    return {"id": submission_id, "status": "queued"}
+    return receipt
 
 
 @app.get("/submissions/{submission_id}")
@@ -560,8 +697,8 @@ def get_submission(submission_id: int):
     submission = _submissions.get(submission_id)
     if submission is None:
         raise HTTPException(404, "no such submission")
-    base = {"id": submission_id, "benchmark_slug": submission["slug"],
-            "source_url": submission["source_url"], "runs": []}
+    base = {**submission["receipt"], "source_url": submission["source_url"],
+            "run_attempts": 1, "runs": []}
     if submission["canceled"]:
         return {**base, "status": "canceled", "passed": None, "score_total": None,
                 "error": "canceled"}

@@ -58,9 +58,10 @@ def _config(**overrides) -> LaunchConfig:
     return LaunchConfig(**{**base, **overrides}).normalized()
 
 
-def _pair() -> list[VariantSource]:
-    baseline = _config()
+def _pair(**overrides) -> list[VariantSource]:
+    baseline = _config(**overrides)
     tuned = _config(
+        **overrides,
         engine_args={**baseline.engine_args, "mem_fraction_static": 0.88, "context_length": 131072}
     )
     return [
@@ -113,7 +114,7 @@ def test_a_baseline_and_its_optimized_sibling_are_two_variant_files():
     assert base["chart"] == {"name": "sglang", "version": ">=0.8.0"}, "the catalog's minimum"
     assert tuned["description"] == (
         "Tuned by LLM AutoTune: TP2 on two H100 GPUs, single node."
-        " +25% on the tuning benchmark vs the baseline variant."
+        " +25.0% on the tuning benchmark (tps) vs the baseline variant."
     )
     assert base["image"] == {
         "repository": "registry.example.com:5000/team/sglang",
@@ -527,7 +528,7 @@ def test_a_republished_variant_is_its_next_version_or_no_file_at_all():
 
 def test_measured_route_updates_a_published_recipe_and_is_stable_on_reexport():
     name = "qwen3.5-35b-a3b"
-    src = _pair()[0]
+    src = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")[0]
     first = build_catalog_entry([src], _opts(name=name)).variants[0].document
     first = first | {"id": "existing", "description": "Published description"}
     src.recipe = Recipe.from_variant(first)
@@ -549,7 +550,7 @@ def test_measured_route_updates_a_published_recipe_and_is_stable_on_reexport():
 
 
 def test_explicit_route_changes_are_published_alongside_measured_peers():
-    src = _pair()[0]
+    src = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")[0]
     src.highest_slo_concurrency = 5
     first = build_catalog_entry([src], _opts()).variants[0].document
     first["values"]["modelRoute"]["nginx"]["outputConfigMap"] = "old"
@@ -599,7 +600,7 @@ def test_legacy_reexport_with_changed_serving_config_drops_old_limit():
 
 @pytest.mark.parametrize("concurrency, expected_limit", [(None, 3), (5, 8)])
 def test_reexport_respects_explicit_peers(concurrency, expected_limit):
-    src = _pair()[0]
+    src = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")[0]
     src.highest_slo_concurrency = 8
     first = build_catalog_entry([src], _opts(name="qwen3.5-35b-a3b")).variants[0]
     src.id = first.id
@@ -623,7 +624,7 @@ def test_reexport_respects_explicit_peers(concurrency, expected_limit):
 
 @pytest.mark.parametrize("second_concurrency, expected_files", [(5, 1), (6, 0), (8, 0)])
 def test_reexports_to_the_same_path_coalesce_or_conflict(second_concurrency, expected_files):
-    base, optimized = _pair()
+    base, optimized = _pair(image="docker.io/lmsysorg/sglang:v0.5.15-cu129")
     base.highest_slo_concurrency = 8
     first = build_catalog_entry([base], _opts(name="qwen3.5-35b-a3b")).variants[0]
     published = _published(**{first.id: {"version": first.version, "document": first.document}})
@@ -831,6 +832,30 @@ def test_unknown_cards_and_dev_tags_are_flagged_not_guessed():
     assert pinned.errors == []
 
 
+def test_digest_only_and_non_sha256_recipes_fail_catalog_export_cleanly():
+    from app.control.recipe.legacy import from_fields
+
+    sha256 = "sha256:" + "c" * 64
+    sha512 = "sha512:" + "d" * 128
+    digest_only = from_fields(
+        engine="sglang",
+        image=f"registry.example.com/team/sglang@{sha256}",
+        served_model_name="qwen",
+        engine_args={"tp": 2},
+    )
+    out = build_catalog_entry([VariantSource(_config(), recipe=digest_only)], _opts())
+    assert any("has no tag" in err for err in out.errors)
+
+    bad_digest = from_fields(
+        engine="sglang",
+        image=f"registry.example.com/team/sglang:v1@{sha512}",
+        served_model_name="qwen",
+        engine_args={"tp": 2},
+    )
+    out2 = build_catalog_entry([VariantSource(_config(), recipe=bad_digest)], _opts())
+    assert any("only sha256 image digests" in err for err in out2.errors)
+
+
 def test_speculative_and_quantized_configs_are_described_and_tagged():
     cfg = _config(
         engine_args={
@@ -996,7 +1021,8 @@ async def test_preview_exports_a_baseline_run_and_a_tuned_run(stack):
         for leak in ("run 101", '"run_id": 101', "qwen3.5 h800", "/models/Qwen", "/api/agent"):
             assert leak not in f["text"], (f["path"], leak)
     tuned = yaml.safe_load(out["files"][1]["text"])
-    assert "+20% on the tuning benchmark vs the baseline variant" in tuned["description"]
+    assert ("+20.0% on the tuning benchmark (request_output_tps) vs the baseline variant"
+            in tuned["description"])
 
 
 async def test_a_plugin_check_makes_the_export_invalid_and_adds_its_warnings(stack, monkeypatch):
@@ -1477,6 +1503,55 @@ def test_an_export_replaces_its_own_variant_s_recorded_origin_and_keeps_the_othe
     ]
 
 
+# -- by config id (the shared config record) ---------------------------------------
+
+
+async def test_a_config_publishes_with_the_run_behind_its_measurement(stack):
+    from sqlalchemy import select
+
+    from app.ledger.backfill import link_results
+
+    http, factory = stack
+    await _seed(factory)
+    async with factory() as s:
+        await s.run_sync(link_results)
+        configs = {
+            r.run_id: r.config_id
+            for r in (await s.execute(select(Result))).scalars()
+        }
+    by_run = await http.post(
+        "/api/catalog-export/preview", json={"variants": PAIR, "hf": HF, "use_catalog": False}
+    )
+    by_config = await http.post(
+        "/api/catalog-export/preview",
+        json={
+            "variants": [
+                {"config_id": configs[101], "role": "baseline"},
+                {"config_id": configs[102], "role": "optimized", "label": "tuned"},
+            ],
+            "hf": HF,
+            "use_catalog": False,
+        },
+    )
+    assert by_config.status_code == 200, by_config.text
+    assert [f["text"] for f in by_config.json()["files"]] == [
+        f["text"] for f in by_run.json()["files"]
+    ], "the same files as exporting the runs that measured them"
+
+
+async def test_a_config_needs_one_source_and_a_measurement(stack):
+    from app.db.models import ConfigRecord
+
+    http, factory = stack
+    async with factory() as s:
+        s.add(ConfigRecord(id=5, config_hash="sha256:x", recipe={}, files={}))
+        await s.commit()
+    both = await http.post("/api/catalog-export/preview", json={
+        "variants": [{"run_id": 101, "config_id": 5}], "hf": HF, "use_catalog": False})
+    unmeasured = await http.post("/api/catalog-export/preview", json={
+        "variants": [{"config_id": 5}], "hf": HF, "use_catalog": False})
+    assert both.status_code == 422
+    assert unmeasured.status_code == 409 and "has no measurement" in unmeasured.json()["detail"]
 def test_a_rounded_delta_is_never_negative_zero():
     import math
 

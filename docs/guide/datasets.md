@@ -32,7 +32,8 @@ Press **New dataset**.
   last day of traffic with their request counts; another name can be typed.
 - **Nodes** (optional): only requests these backends served, as an IP (any
   port on it) or `IP:port`. The list shows the backends serving the chosen
-  model. Empty takes the model's traffic from every node.
+  model. Changing the model or log store clears the node selection. Review
+  the new choices before saving. Empty takes traffic from every node.
 - **Kind**:
   - **Fixed sample size**: single requests spread over the most recent
     hours, for a replay at a fixed concurrency. The window is split into
@@ -80,6 +81,11 @@ sample, which takes seconds to minutes.
 | **ID** | from the name | the dataset's name on LLMBench, which cannot be changed later |
 
 ## The page
+
+Use **Refresh** to check the latest collection status. If a request fails,
+use **Try again** in the affected section. A failed refresh keeps the last
+available data on screen with a warning. Wait for the dataset list to load
+successfully before editing, deleting or collecting a sample.
 
 At the top, four totals: the datasets, the requests in their samples, what is
 being collected (or held steady for campaigns), and the campaigns that replay
@@ -134,17 +140,12 @@ campaign (paused campaigns included) is measuring on it. The card says it
 campaign's later replay runs would use the new sample and be marked not
 comparable.
 
-## Using a dataset in a campaign
+## Inspecting previous runs
 
-On the **Benchmark** step of New campaign, select **Replay**, then the
-dataset. **New dataset…** at the bottom of the list sets one up without
-leaving the wizard.
-
-![Choosing a dataset on the Benchmark step](images/wizard-replay-dataset.png)
-
-**Requests** limits how many requests of the sample each run replays (0 for
-all), and **Concurrency** sets how many are in flight at once
-([Creating a campaign](campaigns.md#4-benchmark)).
+A campaign link opens its filtered run history. Select a run to inspect
+the configuration and results. For new tuning, [start a workspace](workspaces.md)
+and verify the benchmark on the target revision. Creating a dataset here
+does not change the benchmark used by an existing workspace.
 
 ## Frozen datasets
 
@@ -157,17 +158,14 @@ pin and nothing to resample.
 - **Frozen datasets**, below the cards, shows them: how many requests, the size,
   where each came from (the profile and sample it was taken from), when it was
   frozen, and the campaigns here that replay it. *imported* marks an import.
-- To use one, choose it under **Frozen** in the **Replay** dataset list of a
-  campaign's workload. The campaign page shows it as the replay dataset.
 - **Import or download on LLMBench** opens LLMBench's datasets page, where an
   admin freezes a sample, downloads a frozen dataset or a sample's file, and
   **Import…** brings a downloaded file into another installation.
 
-To replay another installation's traffic here: on that installation's
-LLMBench, download the sample (or the frozen dataset) from its datasets page;
-on this one's, **Import…** the file. It then appears under **Frozen
-datasets** and in the workload's list. This needs an LLMBench whose service
-accounts may read frozen datasets.
+To replay another installation's traffic here, download the sample or frozen
+dataset from its LLMBench datasets page. Use **Import…** on this installation
+and check **Frozen datasets**. The LLMBench service account needs permission
+to read frozen datasets.
 
 ---
 

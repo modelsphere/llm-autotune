@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.evaluation.point_values import MACHINE_GPUS, normalized_tps
 from app.schemas.agent import ComparisonDocument, ComparisonRun, Delta
 
 _SUMMARY_COLUMNS = (
-    ("tpm_card_norm", "Total tok/min/GPU"),
-    ("output_tpm_card_norm", "Output tok/min/GPU"),
+    ("tpm_card_norm", f"Total tok/min ({MACHINE_GPUS} GPUs)"),
+    ("output_tpm_card_norm", f"Output tok/min ({MACHINE_GPUS} GPUs)"),
     ("concurrency", "Concurrency"),
     ("request_output_tps", "Per-request tok/s"),
     ("ttft_ms", "TTFT (ms)"),
@@ -91,14 +92,6 @@ def headline_table(doc: ComparisonDocument) -> str:
     return table(headers, rows)
 
 
-def per_gpu_tps(tpm_card_norm: Any) -> float | None:
-    """Tokens per second per GPU from a card-normalized TPM (which is per
-    minute, scaled to an 8-card machine)."""
-    if not isinstance(tpm_card_norm, int | float) or isinstance(tpm_card_norm, bool):
-        return None
-    return float(tpm_card_norm) / 60.0 / 8.0
-
-
 def _pct_note(d: Delta | None) -> str:
     if d is None or d.pct is None:
         return ""
@@ -119,13 +112,25 @@ def summary_table(doc: ComparisonDocument) -> str:
         return pick(att.deltas) if att is not None else None
 
     for base_s in doc.baseline.results.scenarios:
+        if base_s.summary.get("schedule") == "timed":
+            for key, title in (
+                ("equivalent_tpm", "Equivalent TPM"),
+                ("schedule_lag_p99_s", "Send lag p99 (s)"),
+                ("fell_behind", "Fell behind"),
+            ):
+                rows.append([f"{base_s.key} · {title}", *[
+                    fmt(next((s.summary.get(key) for s in r.results.scenarios
+                              if s.key == base_s.key), None)) for r in runs
+                ]])
+            continue
         cells = []
         for r in runs:
             s = next((x for x in r.results.scenarios if x.key == base_s.key), None)
             if s is None or r.results.status != "measured":
                 cells.append("—")
                 continue
-            tps = per_gpu_tps(s.summary.get("tpm_card_norm"))
+            rate = normalized_tps(s.summary, "tpm", r.launch.cards)
+            tps = rate / MACHINE_GPUS if rate is not None else None
             conc = s.summary.get("concurrency")
             level = f" @ c{conc:g}" if isinstance(conc, int | float) else ""
             d = delta_of(r, lambda ds, k=base_s.key: next(
@@ -208,11 +213,16 @@ def level_tables(doc: ComparisonDocument) -> dict[str, dict[str, str]]:
 # how fast the first token came (overall, then by prompt length), whether it
 # stayed up. A TTFT bucket no request landed in is dropped per table.
 _REPLAY_ROWS = (
+    "equivalent_tpm",
+    "schedule_lag_p99_s",
+    "fell_behind",
     "score_card_norm",
     "total_tpm_card_norm",
     "output_tpm_card_norm",
     "uncached_input_tpm",
-    "cached_tpm",
+    "cached_input_tpm",
+    "input_tpm",
+    "total_tpm",
     "output_tpm",
     "cache_hit_rate",
     "output_tps_mean",
@@ -225,6 +235,7 @@ _REPLAY_ROWS = (
         for stat in ("p50", "p90")
     ),
     "total_time_p50_ms",
+    "total_time_p90_ms",
     "total_time_p99_ms",
     "uptime",
     "unfinished_rate",
@@ -256,6 +267,12 @@ def replay_tables(doc: ComparisonDocument) -> dict[str, str]:
         for metric in _REPLAY_ROWS:
             values = [by_run[r.run_id].get(metric) for r in runs]
             if all(v is None for v in values):
+                continue
+            if metric == "fell_behind":
+                rows.append([
+                    "Fell behind", *[fmt(bool(v) if v is not None else None) for v in values],
+                    *(["—"] * len(doc.attempts)),
+                ])
                 continue
             bucket_count = metric.rsplit("_", 2)[0] + "_count"
             if metric.startswith("ttft_") and metric.count("_") > 2 and not any(

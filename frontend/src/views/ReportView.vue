@@ -8,9 +8,13 @@ import { ElMessage } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type AgentReportDetail } from '../api/client'
+import PageLoading from '../components/PageLoading.vue'
 import { useI18n } from '../i18n'
 import type { Comparison } from '../report/data'
 import { renderReport } from '../report/render'
+import ReportProvenance from '../report/ReportProvenance.vue'
+import { apiErrorText } from '../utils/apiError'
+import { reportErrorCode } from '../utils/reportError'
 import { exactTime } from '../utils/time'
 
 const LANG_NAMES: Record<string, string> = { en: 'English', zh: '中文' }
@@ -20,6 +24,8 @@ const route = useRoute()
 const router = useRouter()
 const report = ref<AgentReportDetail | null>(null)
 const missing = ref(false)
+const loadError = ref('')
+const rendererMissing = ref(false)
 const exporting = ref(false)
 const body = ref<HTMLElement | null>(null)
 let assetUrls: string[] = []
@@ -36,12 +42,15 @@ async function load() {
   cleanup()
   report.value = null
   missing.value = false
+  loadError.value = ''
+  rendererMissing.value = false
   const id = route.params.id
   let detail: AgentReportDetail
   try {
     detail = (await api.get(`/agent/v1/reports/${id}`)).data
-  } catch {
-    missing.value = true
+  } catch (error) {
+    if (await reportErrorCode(error) === 'no_such_report') missing.value = true
+    else loadError.value = apiErrorText(error, t('reports.unavailable'))
     return
   }
   // An <img> cannot send the auth header: fetch each asset, hand over blob URLs.
@@ -107,11 +116,13 @@ async function downloadSource() {
 async function exportHtml() {
   if (!report.value) return
   exporting.value = true
+  rendererMissing.value = false
   try {
     await save(`/agent/v1/reports/${report.value.id}/export.html`, `${slug()}-${report.value.id}.html`)
     ElMessage.success(t('reports.exported'))
-  } catch {
-    ElMessage.error(t('reports.exportFailed'))
+  } catch (error) {
+    if (await reportErrorCode(error) === 'renderer_not_built') rendererMissing.value = true
+    else ElMessage.error(t('reports.exportFailed'))
   } finally {
     exporting.value = false
   }
@@ -134,9 +145,7 @@ onBeforeUnmount(cleanup)
         <span v-if="report" class="muted tiny meta">
           <template v-if="report.campaign_id">
             {{ t('reports.campaign') }}:
-            <router-link :to="`/campaigns/${report.campaign_id}`">
-              #{{ report.campaign_id }}
-            </router-link>
+            #{{ report.campaign_id }}
             ·
           </template>
           <template v-if="report.group">
@@ -174,11 +183,14 @@ onBeforeUnmount(cleanup)
       </div>
     </div>
 
+    <ReportProvenance v-if="report?.group?.kind === 'track'" :key="report.id" :report="report" />
     <el-alert v-if="report && !report.comparable" type="warning" :closable="false" show-icon
       :title="t('reports.notComparableHint')" class="warn" />
+    <el-alert v-if="report && rendererMissing" type="warning" :closable="false" show-icon
+      :title="t('reports.rendererMissing')" class="warn" />
 
     <p v-if="missing" class="muted">{{ t('reports.missing') }}</p>
-    <p v-else-if="!report" class="muted">{{ t('reports.loading') }}</p>
+    <PageLoading v-else-if="!report" :error="loadError" @retry="load" />
     <div v-show="report" ref="body" class="report-body" />
   </div>
 </template>

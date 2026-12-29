@@ -108,18 +108,6 @@ async def get_baseline(
     return _out(await _get(session, baseline_id))
 
 
-@router.get("/{baseline_id}/as-campaign")
-async def baseline_as_campaign(
-    baseline_id: int,
-    _: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_async_session),
-):
-    """This baseline as the fields a new campaign starts from —
-    the knobs become the search space's fixed base."""
-    baseline = await _get(session, baseline_id)
-    return LaunchConfig.from_baseline(baseline).as_campaign_fields()
-
-
 async def _identity_clash(
     session: AsyncSession,
     served_model_name: str,

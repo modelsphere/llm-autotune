@@ -1,15 +1,8 @@
 {{- $fullName := include "llm-autotune.fullname" . -}}
-# On an upgrade, migrate the schema BEFORE any pod is replaced. Run after them
-# (as the migrate Job does), the new API served requests against the old
-# schema until the migration caught up, and answered 500: long enough to end a
-# policy session that was running through the upgrade. The pods still running
-# meanwhile are the old release's, and the migrations only add (a column, a
-# table), so the old code keeps working on the new schema.
-#
-# Not on install: there is no database before the release's objects exist,
-# and the migrate Job creates it. It runs with the settings already in the
-# cluster (the previous release's ConfigMap and Secret), which name the same
-# database.
+# The old pods are still live during pre-upgrade. Refuse changes that need
+# downtime before modifying the database. See docs/upgrading.md for the
+# one-time offline transition from machines to nodes and Track revisions.
+# The previous release's ConfigMap and Secret identify the database.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -43,7 +36,7 @@ spec:
         - name: schema
           image: {{ include "llm-autotune.backendImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["python", "-m", "app.db.bootstrap", "--schema-only"]
+          command: ["python", "-m", "app.db.bootstrap", "--schema-only", "--rolling-upgrade"]
           {{- include "llm-autotune.env" . | nindent 10 }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}

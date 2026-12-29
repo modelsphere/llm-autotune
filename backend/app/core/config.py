@@ -6,6 +6,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AUTOTUNE_", env_file=".env", extra="ignore")
 
+    # Image build metadata. A distribution can wrap a different public commit.
+    git_sha: str = ""
+    dist_sha: str = ""
+    image_tag: str = ""
+
     database_url: str = "postgresql+asyncpg://autotune:autotune@127.0.0.1:28432/autotune"
     sync_database_url: str = "postgresql+psycopg2://autotune:autotune@127.0.0.1:28432/autotune"
 
@@ -17,6 +22,7 @@ class Settings(BaseSettings):
     # Whether anyone who can open the UI may create an account on the sign-in
     # page. Off: an admin adds users on the Account page.
     allow_signup: bool = True
+    contestant_signup: bool = False
 
     # Installed plugins to enable, comma-separated entry-point names
     # (app/plugins.py, docs/plugins.md). Installed but unlisted ones stay off.
@@ -48,7 +54,7 @@ class Settings(BaseSettings):
     # LLMBench; set it only for a build of LLMBench that names it otherwise.
     llmbench_replay_module: str = "replay"
     # A build of LLMBench whose modules go by other names maps each onto the
-    # family whose metrics it reports (app/measures/adapters.py), as JSON:
+    # family whose metrics it reports (app/measures/names.py), as JSON:
     # {"my_sweep": "perf_guidellm_sweep"}. Families: perf_guidellm_sweep,
     # perf_guidellm, replay, agentic, opencompass, functional_acceptance,
     # tool_call_success, hallucination, case_truncation.
@@ -68,15 +74,15 @@ class Settings(BaseSettings):
     # The window a drafted campaign runs in when its author names none
     # (POST /campaigns/draft). Empty = no clock: the draft starts when started.
     default_daily_start: str = ""
-    default_daily_end: str = ""
-    default_schedule_timezone: str = ""
     # Run LLMBench's own endpoint probe before submitting (near-free, and it
     # tests reachability from the benchmark platform's network position).
     llmbench_preflight: bool = True
-    # Ride out a flaky intranet: every LLMBench call retries transient faults
-    # (connect/read timeouts, resets, DNS failures, and 502/504 from a gateway
-    # in front of it) before giving up. Generous by design — a blip should never
-    # fail an otherwise-good run. Backoff is exponential: 2s, 4s, 8s, 16s, capped
+    # Use only with a fully drained, older LLMBench. Never switch protocols
+    # while a run can be retried, including after a supervisor restart.
+    llmbench_legacy_submit: bool = False
+    # Reads and keyed writes retry transient network faults and HTTP 502/504.
+    # An ambiguous legacy POST stops the run for manual reconciliation.
+    # Backoff is exponential: 2s, 4s, 8s, 16s, capped
     # at 20s, so five attempts wait ~30s in total before conceding.
     llmbench_max_attempts: int = 5
     llmbench_retry_backoff_seconds: float = 2.0
@@ -93,18 +99,13 @@ class Settings(BaseSettings):
     static_dir: str = ""
 
     # Where a person's BROWSER reaches this platform — the UI's own address
-    # (its nginx, port 28080 on the deploy stack), NOT `public_api_url`, which
-    # is the API container as GPU machines see it and serves no page of the
-    # app. Used to build links we hand to other systems: a run's page, carried
-    # through to the benchmark platform's submission list so a row there can
-    # point back at what produced it. Empty means no link is sent.
+    # (its nginx, port 28080 on the deploy stack), not the API container's,
+    # which serves no page of the app. Used to build links we hand to other
+    # systems: a run's page, carried through to the benchmark platform's
+    # submission list so a row there can point back at what produced it.
+    # Empty means no link is sent.
     public_ui_url: str = ""
 
-    # Below this, a difference from the baseline is not distinguishable from
-    # run-to-run variance. Measured on node-24 with the long benchmark: four runs
-    # of the same config spanned 0.24%, so 1% is ~4x the observed noise.
-    # Raise it for shorter/noisier benchmarks.
-    report_noise_threshold_pct: float = 1.0
     # The agent API (/api/agent/v1) and the Reports pages. Off by default: not
     # yet proven on tuning campaigns.
     agent_api_enabled: bool = False
@@ -126,40 +127,6 @@ class Settings(BaseSettings):
     # the window's tail — and the first cut run teaches the real length.
     default_max_run_minutes: int = 240
 
-    # -- policy sessions (docs/api/policy-contract.md) ------------------------
-    #
-    # The URL a policy container on a GPU host uses to reach THIS platform —
-    # the one thing the platform cannot infer about itself. Injected into every
-    # policy container as AUTOTUNE_API_URL; the campaign preflight curls
-    # <public_api_url>/api/health from the machine to prove the path exists
-    # before a night depends on it. Empty = policy campaigns refuse to start
-    # on any machine `internal_api_url` does not cover.
-    public_api_url: str = ""
-    # The API's address inside its own cluster (its Service name), which the
-    # chart always sets. Handed to a policy on AutoTune's OWN cluster instead of
-    # `public_api_url`; a policy anywhere else (an external cluster, an ssh
-    # machine) cannot resolve it and gets `public_api_url`.
-    internal_api_url: str = ""
-    # Search policies registered on install when none has the name: a JSON list
-    # of {name, image, version?, description?, repoUrl?, gpusInContainer?,
-    # needsModel?}. The chart's `defaultPolicies` writes it.
-    default_policies: str = ""
-    policy_heartbeat_interval_seconds: int = 30
-    policy_heartbeat_timeout_seconds: int = 180
-    # A wedged policy (silent but container alive) is failed at 2x the timeout;
-    # a dead container is failed as soon as the driver reports it gone.
-    policy_finalize_grace_seconds: int = 300
-    # Productivity watchdog default when a campaign does not set its own
-    # search_idle_timeout_s: how long a SEARCHING session may sit with nothing
-    # running and no delegated request before earning an idle strike.
-    policy_search_idle_seconds: int = 300
-    # A session's token lasts until its window's end plus this grace (and
-    # follows the window when it moves), then dies; once the session ends, the
-    # grace counts from then. The max applies only to a session with no
-    # window to bound it.
-    policy_token_grace_hours: int = 1
-    policy_token_max_hours: int = 48
-    policy_state_max_bytes: int = 16 * 1024 * 1024
     # Two clocks for a run that is coming up, because pulling a cold multi-GB
     # engine image is not the same failure as a wedged model load:
     #
@@ -179,10 +146,6 @@ class Settings(BaseSettings):
     # Substrates that cannot distinguish the two phases (ssh_docker) fall back to
     # the campaign's single ready timeout, unchanged.
     image_pull_timeout_minutes: int = 45
-    # How long a launched policy container may take to send its first
-    # heartbeat. A small image with no model in it: minutes, not the hours an
-    # engine may need.
-    policy_start_timeout_minutes: int = 30
     # The engine vocabulary (control/engines/vocabulary_store.py): how long the
     # job that reads an image's flags and env vars may take (it imports the
     # engine, torch included), and where the engine's docs are fetched from to
@@ -191,6 +154,7 @@ class Settings(BaseSettings):
     # The fetch is optional: empty, unreachable or a missing page falls back
     # to the nearest shipped version.
     engine_vocab_timeout_seconds: int = 900
+    engine_reference_db: str = ""
     engine_docs_url_sglang: str = (
         "https://raw.githubusercontent.com/sgl-project/sglang/v{version}"
         "/docs/docs/references/environment_variables.mdx"
@@ -312,6 +276,11 @@ class Settings(BaseSettings):
     # The site's engine-image mirror ("" = as written): an image is pulled as
     # <mirror>/<last path component>, swiss's rule for the same images.
     k8s_image_mirror: str = ""
+    # Fallback container image (providing `sh` and `test`) for Kubernetes
+    # weights probes when no engine image is named (e.g. custom-image tracks
+    # without recommended images). Empty = docker.io/library/busybox:1.37.0
+    # (rewritten through k8s_image_mirror when set).
+    k8s_weights_probe_image: str = ""
     # Chart values every engine on this cluster gets (JSON), under the run's
     # own: resources a quota demands, securityContext, shm.
     k8s_site_values: str = ""
@@ -452,7 +421,6 @@ class Settings(BaseSettings):
     # nodes reach what the policy calls, such as an agent policy's LLM
     # endpoint. A self-serving policy follows its machine's selector instead.
     k8s_policy_node_selector: str = ""
-
 
 @lru_cache
 def get_settings() -> Settings:

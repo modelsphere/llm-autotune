@@ -1,102 +1,113 @@
 # BFCL V4 工具调用调优
 
-AutoTune 支持 LLMBench 的 `bfcl_v4` 模块，可以作为独立负载，也可以在 sweep/replay 后附加质量检测。运行和官方评分由 LLMBench 完成，AutoTune 不需要安装 BFCL Python 环境。LLMBench 服务必须部署包含该模块及其运行依赖的版本，推理端点需要支持原生流式工具调用，并配置匹配模型的 tool-call parser。
+用 **Hub 赛道**提交成绩，或用 [AutoTune Job](runs.md) 单独测量一份已保存的配置。
+两种提交都可以为独立的 `bfcl_v4` 基准指定多档并发。需要 Agent 持续搜索时，
+请使用 [Workspace](workspaces.md)。已有 Campaign 记录可从 Runs 查看。
 
-默认安装脚本固定的 LLMBench v0.3.0 尚未包含 BFCL。使用 BFCL 时，API 和 worker 均需部署包含该模块的 LLMBench 镜像。
+请先确认 LLMBench 的 API 和 worker 都支持 BFCL、仅测量和多档扫描。
+推理端点需支持原生流式工具调用，并配置与模型匹配的工具调用解析器。
+基准决定题集、每类题数、重试、时间预算和采集要求。Smoke 题集每类仅一题，
+适合检查流程。比较性能时请固定题集、样本数、超时和重试策略。
 
-在新建调优任务的负载选择中选 **BFCL V4**。选择固定题集、每类题数、题目并发、超时、重试和遥测覆盖率要求。独立 BFCL 默认按 `bfcl_v4/total_tpm_per_gpu`（输入加输出的总 TPM 除以实际 GPU 数）从高到低排名，生成的 benchmark 会自动将 `total_tpm` 加入必报指标；缺失 token usage 时 LLMBench 会指出缺失的指标。也提供 BFCL accuracy 内置目标；生产调优应为准确率配置经过校准的红线。
+可在 AutoTune 的 `/api/docs` 查看接口，脚本可使用[账号的 API 密钥](account.md#api-keys)。
+以下示例中的配置 ID、版本、模型、基准和资源池都需要换成实际值。
+每次提交新的 Job 或 Hub 条目时请设置唯一的 `Idempotency-Key`。
+如果响应丢失，用同一键和原请求重试。修改档位或配置后请使用新键。
 
-如需保留原来的性能负载，在质量检测中选择 **BFCL V4**。默认只测生产配置和入围候选，也可选择每轮测量。质量底线使用 `bfcl_v4/accuracy[overall]`，例如允许比生产低 5 个百分点时，保存的红线为：
+## 提交到 Hub 赛道
 
-```json
-{"metric": "bfcl_v4/accuracy[overall]", "op": ">=", "relative_to": "production", "value": -0.05}
-```
-
-生产均分仅使用相同 BFCL 题集、每类题数及生成设置的测量。对应生产分数尚不存在时，候选不会通过相对底线；生产结果到达后会重新评分。API 支持同时追加 OpenCompass `quality` 和 `bfcl_quality`，界面选择其中一个。独立 BFCL 负载已经测量工具调用质量，不能再追加一个 `bfcl_quality`。
-
-## API 配置
-
-`POST /api/campaigns` 的负载字段可写为：
+1. 读取 `GET /api/v1/hub/tracks/{slug}`，确认赛道已开放，基准仅含一个 BFCL 模块。
+   将 `current_revision_id` 填入下方的 `expected_track_revision`。
+2. 向 `POST /api/v1/hub/tracks/{slug}/entries` 提交已保存的配置和扫描范围。
 
 ```json
 {
-  "benchmark_spec": {
-    "kind": "bfcl",
-    "bfcl": {
-      "task_set": "bfcl-v4-tool-use-v1",
-      "cases_per_category": 20,
-      "concurrency": 2,
-      "request_timeout_seconds": 120,
-      "max_seconds": 1800,
-      "request_retries": 0,
-      "probe_endpoint": false,
-      "required_metrics": ["accuracy", "passed_cases_per_hour", "ttft_p90_ms"],
-      "min_ttft_coverage": 1,
-      "min_usage_coverage": 0,
-      "min_cache_usage_coverage": 0
-    }
-  },
-  "objective": {
-    "target_metric": "bfcl_v4/total_tpm_per_gpu",
-    "direction": "maximize",
-    "redlines": [{"metric": "bfcl_v4/accuracy[overall]", "op": ">=", "value": 0.8}]
-  }
+  "config": "27",
+  "expected_track_revision": "07d3178e05514154",
+  "bfcl_sweep": {"min": 1, "max": 8, "points": 5}
 }
 ```
 
-`0.8` 只是准确率底线示例，应根据生产端点校准。附加质量检测时，将相同 BFCL 参数放在 `benchmark_spec.bfcl_quality` 下，主负载仍使用 `kind: sweep` 或 `kind: replay`。验证阶段对应 `verify_benchmark_spec`，独立 BFCL 验证未指定排名指标时也默认按每卡总 TPM 排名。
+返回 `202` 后检查 `bfcl_sweep.resolved_concurrencies`，本例为 `[1, 3, 5, 6, 8]`。
+通过 `GET /api/v1/hub/tracks/{slug}/entries/{id}` 跟踪状态。若新提交因赛道版本变化
+返回 `409`，刷新赛道并复核规则后再提交。基于旧条目创建新版本时，省略 `bfcl_sweep`
+会继承旧条目的扫描计划，显式传 `null` 才会清除覆盖。
+回执中的 `bfcl_sweep: {}` 表示没有提交级覆盖。如果已发布的基准包含
+`concurrency_grid`，仍会按该网格扫描。只有没有预设网格时才使用固定
+`concurrency`。比较两次成绩前，先核对执行参数和实际测量点。
 
-已有 benchmark 仍可以直接填写 slug。管理员可通过 `POST /api/benchmarks/ensure` 创建和锁定模板 `autotune-bfcl-v4-tool-use-v1` 或 `autotune-bfcl-v4-multi-turn-long-context-v1`。自动生成的 benchmark 使用包含 BFCL 参数的哈希 slug；原有未包含 BFCL 的配置保持原来的 slug。
+## 单独测量一个配置
 
-手动验证 `POST /api/campaigns/{id}/validate` 支持：
+使用已封存、已启用的仅测量基准时，LLMBench 负责执行和官方判题，AutoTune 按指定
+Target 的规则选档和判定。已持有匹配的 Target 时可直接提交 Job。使用 LLMBench
+原生计分基准时则省略 `target`。独立 Job 不会自动提交到 Hub 榜单。
+
+调用 `POST /api/v1/targets` 创建独立目标。以下示例按每卡总 TPM 排名，要求整体准确率
+至少为 0.8。请根据同一题集和生成配置的参考测量校准这个绝对下限。例如参考准确率为
+0.85，允许下降 5 个百分点时，填入 `0.8`。创建或修改 Target 时使用旧 Campaign 的
+`relative_to` 或 `factor` 指定相对阈值会返回 `422`，请改用绝对值。
 
 ```json
-{"configs": [{"tp": 2}], "machine": "gpu-node", "quality_metrics": ["bfcl_v4/accuracy[overall]"], "quality_max_drop": 5}
+{
+  "model": {"hf_id": "Qwen/Qwen3-8B"},
+  "model_path": "/models/qwen",
+  "card_type": "H100",
+  "benchmark": "bfcl-tool-use-v1",
+  "objective": {"metric": "bfcl_v4/total_tpm_per_gpu", "direction": "maximize"},
+  "redlines": [{"metric": "bfcl_v4/accuracy[overall]", "op": ">=", "value": 0.8}]
+}
 ```
 
-此时验证 benchmark 必须包含 BFCL。原来的 `quality_tasks` OpenCompass 参数继续兼容。
+将返回的 `id` 和 `revision` 填入下面的 `target`，保留相同的基准 slug 和模型路径。
+向 `POST /api/v1/jobs` 提交测量请求。
 
-## 指标及结果解释
+```json
+{
+  "config": "27",
+  "benchmark": "bfcl-tool-use-v1",
+  "target": {"id": "6", "revision": 1},
+  "model_path": "/models/qwen",
+  "pool": "lab",
+  "bfcl_sweep": {"min": 1, "max": 8, "points": 5}
+}
+```
+
+返回 `202` 后核对 `benchmark_pin.bfcl_concurrency_grid`，通过 `GET /api/v1/jobs/{id}`
+查看本次测量。省略 `bfcl_sweep` 或传 `null` 时使用基准默认配置。详情中的 `done`
+表示完成测量。对于仅测量 Job，请查看 `qualification.status` 和
+`qualification.reported_concurrency.bfcl_v4`。缺少合格判定时不要推断为通过。
+
+## 扫描和选档
+
+- `bfcl_sweep` 在 1 至 128 的整数范围内线性选取 2 至 16 个不同档位。范围内需有足够的
+  整数，且档位受服务端上限约束。Job 和 Hub 的提交接口都不接受原始 grid 或 `extra_params`。
+  与其他模块组合的基准不能在提交时覆盖 BFCL 扫描计划。
+- 同一部署按升序逐档执行，档位间共用端点缓存。`case_concurrency` 是同时运行的用例数。
+  一道多轮题可能顺序发起多次 HTTP 请求，重试还会增加请求次数。固定并发只记录一个点。
+  自动对比报告要求双方都采用固定并发或都采用扫描，即使扫描覆盖了同一个固定并发值。
+- `max_seconds` 是每档预算。总预算默认是档位数乘以每档预算，基准可设置
+  `max_total_seconds`，总预算上限为 47 小时。请区分执行超时和未开始的档位。
+- AutoTune 从通过采集要求和评测约束的点中选择总 TPM 最高的点，同值时选择并发较低的点。
+  排名读取选定点上的目标值。例如并发 2 和 8 均达标，总 TPM 分别为 9,600 和 7,200，
+  输出 TPM 分别为 3,000 和 6,000。系统选择并发 2，若以输出 TPM 排名就使用 3,000。
+- 部分点失败或超时后，仍有可用点且整次提交满足赛道要求时可以入榜。主动取消的提交不能入榜。
+  已完成判题的档位也可能缺少必需指标或采集覆盖率不足。AutoTune 会跳过带有
+  `point_diagnostics[point_id].collection_issues` 的点。可选读数缺失时查看对应原因，不要填零。
+
+## 核对指标和单位
+
+对仅测量基准，使用 `GET /api/v1/benchmarks/{slug}/metrics?instance=bfcl_v4`
+查看封存的指标、统计量、维度和单位。以下示例使用独立 BFCL 的实例名。
 
 | 指标 | 含义 |
 | --- | --- |
-| `bfcl_v4/accuracy[overall]` | 官方评分通过的题目比例，0–1 |
-| `bfcl_v4/accuracy[multi_turn_long_context]` | 长上下文多轮类别的准确率；其他类别用相同写法 |
-| `bfcl_v4/passed_cases_per_hour` | 通过题数除以生成耗时，不包含评分耗时 |
-| `bfcl_v4/ttft_ms@p90` | 首个正文或工具调用 token 的延迟，不包含 reasoning token |
-| `bfcl_v4/e2e_latency_ms@p90` | 单次 HTTP 请求端到端延迟 |
-| `bfcl_v4/total_tpm_per_gpu` | 输入加输出 TPM，除以实际 GPU 数 |
-| `bfcl_v4/ttft_coverage` | 成功请求中具有 TTFT 样本的比例 |
-| `bfcl_v4/input_usage_coverage`、`output_usage_coverage`、`cache_usage_coverage` | 对应 usage 遥测的覆盖率 |
+| `bfcl_v4/accuracy[overall]` | 整体官方判题准确率，范围 0 至 1 |
+| `bfcl_v4/total_token_rate` | 生成阶段的输入加输出 token 数除以生成耗时，单位为 token/s，要求输入和输出 usage 覆盖完整 |
+| `bfcl_v4/total_tpm_per_gpu` | 每分钟输入加输出 token 数除以实际 GPU 数 |
+| `bfcl_v4/ttft@p90` | 到首个生成 token 的延迟 P90，包含推理 token，单位为毫秒 |
+| `bfcl_v4/bfcl.answer_ttft@p90` | 到首个回答文本或工具调用的延迟 P90，单位为毫秒。旧别名为 `bfcl_v4/ttft_ms@p90` |
+| `bfcl_v4/e2e_latency@p90` | 单次 HTTP 请求端到端延迟 P90，单位为毫秒 |
 
-原始指标如 `bfcl_v4.accuracy` 仍可访问。缺失遥测不会被填成零，也不会推导模块未报告的 ITL 或 TTFT mean。题目并发不等于 HTTP 并发：多轮题内请求按顺序执行，重试还会增加 HTTP attempt 数；报告分别保留 `case_concurrency` 和 `active_http_peak`。
-
-报告支持 `table` 的 `type: bfcl` 和 `chart` 的 `type: bfcl`（附 `scenario: bfcl_v4`），展示准确率、每小时通过题数和遥测。质量表只包含 BFCL 的准确率，吞吐和 coverage 不会被误显示为质量分数。
-
-题集包括两题 smoke、五类 tool-use 和独立 multi-turn-long-context。Smoke 只能每类一题；其余每类支持 1–200 题。默认自动生成配置使用每类 20 题；不要用极小样本判断微小精度变化。比较时保持题集、样本数、超时和重试策略一致。独立 BFCL 的默认 campaign 目标是每卡总 TPM，报告按 campaign 配置的目标和方向排名。LLMBench artifact 中的 manifest 还记录 BFCL revision 和 `protocol_hash`，跨 LLMBench 升级比较时应核对这些信息。
-
-## 单个 run 内的多并发扫描
-
-独立 BFCL 负载可增加 `concurrency_grid`，例如：
-
-```json
-{"kind":"bfcl","bfcl":{"task_set":"bfcl-v4-multi-turn-long-context-v1","concurrency_grid":[1,3,5,6,8],"max_seconds":1800,"max_total_seconds":9000}}
-```
-
-单次部署、单个 run 和一个 LLMBench 模块按升序执行全部点。固定并发字段在扫描时不参与执行。
-每点单独生成题目结果、官方评分和遥测，保存为 `c<N>`；报告展示完整 TPM/准确率曲线及点表。
-顶层指标来自满足 benchmark redline 的最高总 TPM 有效点。部分点失败、超时或总预算耗尽时，
-只要仍有有效且达标的点就可以入榜；没有达标点则不能入榜。用户主动取消时，整次提交
-不能入榜，即使已有达标点。报告保留有效/计划点数、各点失败原因，并标记部分完成或取消。
-
-默认从 **Hub BFCL 赛道**提交扫描并生成自动报告。对仍适用赛道规则的扫描，Hub 榜单和自动报告使用赛道生效的准确率下限及评测红线，从达标点中选实测总 TPM 最高的点。管理员可以在确认基线时校准准确率下限。
-
-直接创建普通 campaign 时，如果只在 campaign 目标中额外设置准确率下限，平台会先按 benchmark 红线选点，再按 campaign 目标判断整次运行是否合格。若所选点未通过额外下限，即使同次扫描有其他达标点，也可能判为不合格。
-
-`max_seconds` 是每点预算，总预算默认是点数乘每点预算，也可用 `max_total_seconds` 指定。
-同一次扫描共用端点缓存，不清缓存，不增加合成 warmup；比较时保持扫描顺序和协议一致。
-同一 benchmark 下，其余协议参数一致时，独立 BFCL 可以比较不同 grid 的扫描，也可以比较不同并发的固定运行。**暂不支持固定并发与 `concurrency_grid` 扫描混比**，即使扫描包含该固定并发点。省略 grid 使用固定并发。
-
-需要部署支持扫描的 LLMBench 版本。提交级扫描参数为
-`extra_params.bfcl_concurrency_grid`，不能与单值 concurrency override 同时使用；
-LLMBench 冻结实际生效的 grid，AutoTune 保留全部点及实际选中的题目并发。
+原生报告中的 `passed_cases_per_hour`、`ttft_coverage` 和各项 usage 覆盖率
+不一定出现在仅测量指标目录中。配置目标和红线前应先核对该版本的实际能力。
+跨版本比较时还应核对归档里的 BFCL revision 和 `protocol_hash`。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n, type Locale } from './i18n'
 import { pluginNav, type NavItem } from './plugins'
@@ -12,48 +12,33 @@ const router = useRouter()
 
 const { t, locale, setLocale } = useI18n()
 
-const activeMenu = computed(() => '/' + route.path.split('/')[1])
+const activeMenu = computed(() => {
+  const primary = '/' + route.path.split('/')[1]
+  const children = topNav.value.find((item) => item.path === primary)?.children
+  return children?.find((child) => child.path === route.path)?.path ?? primary
+})
 /** The menu, with whatever installed plugins add, each group in `order`.
- *  The top row is where people work all day: campaigns, their runs, the
- *  production traffic they replay, the machines they run on. The Library holds what a campaign is built from,
- *  set up once and reused, each entry saying what it is. */
+ *  The top row is where people work all day: runs, the production traffic
+ *  they replay, the machines they run on. The Library holds what is set up
+ *  once and reused, each entry saying what it is. */
 const NAV: NavItem[] = [
-  { path: '/campaigns', label: 'nav.campaigns', group: 'top', order: 10 },
+  { path: '/workspaces', label: 'nav.workspaces', group: 'top', order: 18 },
   { path: '/runs', label: 'nav.runs', group: 'top', order: 20 },
   { path: '/datasets', label: 'nav.datasets', group: 'top', order: 25 },
   { path: '/resources', label: 'nav.resources', group: 'top', order: 30 },
   ...(AGENT_REPORTS ? [{ path: '/reports', label: 'nav.reports', group: 'top' as const, order: 50 }] : []),
-  { path: '/search-spaces', label: 'nav.searchSpaces', hint: 'nav.hint.searchSpaces', group: 'library', order: 10 },
-  { path: '/objectives', label: 'nav.objectives', hint: 'nav.hint.objectives', group: 'library', order: 20 },
-  { path: '/policies', label: 'nav.policies', hint: 'nav.hint.policies', group: 'library', order: 40 },
-  { path: '/baselines', label: 'nav.baselines', hint: 'nav.hint.baselines', group: 'library', order: 50 },
 ]
 function navOf(group: NavItem['group']): NavItem[] {
-  return [...NAV.filter((n) => n.group === group), ...pluginNav(group)]
+  return [...NAV.filter((n) => n.group === group),
+    ...pluginNav(group)]
     .sort((a, b) => a.order - b.order)
 }
 const libraryNav = navOf('library')
-const topNav = navOf('top')
+const contestant = computed(() => auth.user?.role === 'contestant')
+const topNav = computed(() => navOf('top').filter((item) => !contestant.value || item.path === '/arena'))
 /** A sub-menu does not light up from its child being active the way a
  *  top-level item does, so the Library is marked active by hand. */
 const inLibrary = computed(() => libraryNav.some((n) => n.path === activeMenu.value))
-
-/** The store only learned who you are at login, so a reload left `user` null
- *  and the menu had no name to show. Fetch it whenever there is a token and no
- *  user — on start, and again after logging back in. A token the server no
- *  longer accepts is a session that has ended, so say so rather than sitting
- *  there with a broken menu. */
-async function ensureUser() {
-  if (!auth.isAuthenticated || auth.user) return
-  try {
-    await auth.fetchMe()
-  } catch {
-    auth.logout()
-    router.push('/login')
-  }
-}
-onMounted(ensureUser)
-watch(() => auth.token, ensureUser)
 
 const initial = computed(() => (auth.user?.username ?? '?').charAt(0).toUpperCase())
 
@@ -61,6 +46,7 @@ function onCommand(command: string) {
   if (command === 'account') router.push('/account')
   else if (command === 'keys') router.push('/api-keys')
   else if (command === 'settings') router.push('/settings')
+  else if (command === 'about') router.push('/about')
   else if (command === 'logout') logout()
 }
 
@@ -103,13 +89,21 @@ function logout() {
   <el-container>
     <el-header v-if="auth.isAuthenticated" class="topbar">
       <span class="brand">LLM AutoTune</span>
-      <el-menu mode="horizontal" :default-active="activeMenu" :ellipsis="false" router
+      <el-menu mode="horizontal" :default-active="activeMenu" router
         class="nav-menu">
-        <el-menu-item v-for="item in topNav" :key="item.path" :index="item.path">
-          <a :href="href(item.path)" class="menu-link" @click="onNavLinkClick">{{
-            t(item.label) }}</a>
-        </el-menu-item>
-        <el-sub-menu index="library" popper-class="library-menu" :class="{ 'is-active-group': inLibrary }">
+        <template v-for="item in topNav" :key="item.path">
+          <el-sub-menu v-if="item.children?.length" :index="'group:' + item.path"
+            :class="{ 'is-active-group': item.children.some(child => child.path === activeMenu) }">
+            <template #title>{{ t(item.label) }}</template>
+            <el-menu-item v-for="child in item.children" :key="child.path" :index="child.path">
+              <a :href="href(child.path)" class="menu-link" @click="onNavLinkClick">{{ t(child.label) }}</a>
+            </el-menu-item>
+          </el-sub-menu>
+          <el-menu-item v-else :index="item.path">
+            <a :href="href(item.path)" class="menu-link" @click="onNavLinkClick">{{ t(item.label) }}</a>
+          </el-menu-item>
+        </template>
+        <el-sub-menu v-if="!contestant && libraryNav.length" index="library" popper-class="library-menu" :class="{ 'is-active-group': inLibrary }">
           <template #title>{{ t('nav.library') }}</template>
           <el-menu-item v-for="item in libraryNav" :key="item.path" :index="item.path">
             <a :href="href(item.path)" class="menu-link" @click="onNavLinkClick">
@@ -119,7 +113,6 @@ function logout() {
           </el-menu-item>
         </el-sub-menu>
       </el-menu>
-      <span class="spacer" />
       <!-- Two languages, so a segmented control rather than a dropdown: the
            choice is visible and one click away, not hidden behind a menu. -->
       <el-radio-group :model-value="locale" size="small" class="lang"
@@ -131,8 +124,8 @@ function logout() {
       <!-- API keys moved in here from the main nav: it is an account-level
            credential, not one of the working pages, and the top row is for the
            things people move between all day. -->
-      <el-dropdown ref="userMenu" trigger="click" @command="onCommand">
-        <span class="user-trigger">
+      <el-dropdown ref="userMenu" trigger="click" placement="bottom-end" @command="onCommand">
+        <span class="user-trigger" :aria-label="auth.user?.username">
           <span class="avatar">{{ initial }}</span>
           <span class="who">{{ auth.user?.username ?? '' }}</span>
           <span class="caret">▾</span>
@@ -146,7 +139,7 @@ function logout() {
                  inline because the menu is teleported out of this component,
                  where scoped selectors no longer reach it. -->
             <el-dropdown-item disabled>
-              <span style="font-size: 12px">
+              <span style="font-size: 12px; max-width: calc(100vw - 60px); overflow-wrap: anywhere; white-space: normal">
                 {{ t('nav.signedInAs') }} <b>{{ auth.user?.username ?? '' }}</b>
                 <el-tag v-if="auth.user?.role" size="small" effect="plain"
                   style="margin-left: 6px">{{ auth.user.role }}</el-tag>
@@ -156,13 +149,17 @@ function logout() {
               <a :href="href('/account')" class="dropdown-link"
                 @click="onMenuLinkClick($event, '/account')">{{ t('nav.account') }}</a>
             </el-dropdown-item>
-            <el-dropdown-item command="keys">
+            <el-dropdown-item v-if="!contestant" command="keys">
               <a :href="href('/api-keys')" class="dropdown-link"
                 @click="onMenuLinkClick($event, '/api-keys')">{{ t('nav.apiKeys') }}</a>
             </el-dropdown-item>
             <el-dropdown-item v-if="auth.user?.role === 'admin'" command="settings">
               <a :href="href('/settings')" class="dropdown-link"
                 @click="onMenuLinkClick($event, '/settings')">{{ t('nav.settings') }}</a>
+            </el-dropdown-item>
+            <el-dropdown-item v-if="auth.user?.role === 'admin'" command="about">
+              <a :href="href('/about')" class="dropdown-link"
+                @click="onMenuLinkClick($event, '/about')">{{ t('about.title') }}</a>
             </el-dropdown-item>
             <el-dropdown-item divided command="logout">
               {{ t('nav.logOut') }}
@@ -203,8 +200,8 @@ function logout() {
 .nav-menu {
   --el-menu-horizontal-height: 55px;
   --el-menu-item-font-size: 14px;
-}
-.nav-menu {
+  min-width: 0;
+  flex: 1;
   border-bottom: none;
 }
 /* Element's sub-menu title only colours itself when the menu is OPEN, so a
@@ -214,8 +211,20 @@ function logout() {
   color: var(--el-menu-active-color);
   border-bottom: 2px solid var(--el-menu-active-color);
 }
-.spacer {
-  flex: 1;
+@media (max-width: 760px) {
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    gap: 0 10px;
+    padding: 8px 12px 0;
+  }
+  .brand { margin-right: auto; font-size: 14px; }
+  .nav-menu {
+    order: 1;
+    flex-basis: 100%;
+    --el-menu-horizontal-height: 44px;
+  }
+  .user-trigger .who { display: none; }
 }
 .nav-progress {
   position: fixed;
@@ -241,6 +250,7 @@ function logout() {
   to { left: 100%; }
 }
 .lang {
+  flex-shrink: 0;
   margin-right: 4px;
 }
 .user-trigger {

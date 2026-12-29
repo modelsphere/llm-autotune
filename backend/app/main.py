@@ -5,59 +5,63 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app import plugins
+from app import __version__, plugins
 from app.api import (
     agent,
     api_keys,
     auth,
     baselines,
     benchmarks,
-    campaigns,
     catalog,
     catalog_export,
     clusters,
     datasets,
-    leases,
-    machine_groups,
-    machines,
-    objectives,
-    policies,
-    policy_sessions,
     runs,
-    search_spaces,
     settings,
+    v1,
 )
+from app.api.v1 import benchmarks as v1_benchmarks
+from app.api.v1 import configs as v1_configs
+from app.api.v1 import handoffs as v1_handoffs
+from app.api.v1 import jobs as v1_jobs
+from app.api.v1 import llm_proxy as v1_llm_proxy
+from app.api.v1 import nodes as v1_nodes
+from app.api.v1 import pools as v1_pools
+from app.api.v1 import setup as v1_setup
+from app.api.v1 import workspaces as v1_workspaces
 from app.core.config import get_settings
 
 DESCRIPTION = """
-Automated parameter search for LLM inference engines (sglang, vLLM).
+Measures and tunes LLM serving (sglang, vLLM) on GPU cards the platform holds.
 
-A **campaign** searches a **search space** against an **objective**, on machines
-the platform has been **leased**. Each point becomes a **run**: a container is
-launched with those engine arguments, benchmarked by LLMBench, and scored.
+* **Product API, `/api/v1`**: the contract for clients and agents. A
+  **workspace** is one tuning run: Setup turns a model and a workload into a
+  locked benchmark, an agent launches **deployments** on the workspace's cards
+  and measures configs with **jobs**, the platform checks the best one and
+  **hands it off**. Its errors are `{"error": {"code", "message", "problems"}}`.
+* **Platform routes, `/api/...`**: machines and their leases, clusters, datasets,
+  benchmarks, runs, catalog export, settings.
+* **Plugins** add their own routes, e.g. the Baseline Hub under
+  `/api/baseline-hub` (moving to `/api/v1/hub`).
 
 ### Authentication
 
-Two credentials, both accepted on the lease endpoints:
-
-* **`Authorization: Bearer <jwt>`** — for people. `POST /api/auth/login`.
-* **`X-API-Key: atk_…`** — for services. Minted at `POST /api/api-keys`, shown
-  once. Everything else takes the bearer token only.
+* **`Authorization: Bearer <jwt>`**, for people: `POST /api/auth/login`.
+* **An API key `atk_...`**, for services: minted at `POST /api/api-keys`, shown
+  once, sent as `X-API-Key` or as `Authorization: Bearer atk_...`.
 
 ### Integrating a fleet manager
 
-The **machine leases** section is the surface built for external callers. The
-short version:
+Lease an existing node after registering its cluster and pool.
 
 ```
-POST /api/machines/lease           {"name": "node-24", "host": "…", "due_at": …}
-GET  /api/machines/node-24/lease     -> readiness: busy | idle | returnable
-POST /api/machines/node-24/lease/end {"mode": "polite"}
+POST /api/v1/nodes/node-24/lease     {"due_at": "2027-03-01T00:00:00Z"}
+GET  /api/v1/nodes/node-24           -> readiness, pool_id, live_runs
+POST /api/v1/nodes/node-24/lease/end {"mode": "polite"}
 ```
 
 Ending a lease is asynchronous. The machine is yours when `readiness` reads
-`returnable` — by which point the production service we found on it has been
-put back and verified.
+`returnable`: nothing the platform started is left on it.
 """
 
 def _cors_origins() -> list[str]:
@@ -81,10 +85,7 @@ TAGS = [
         "leasing is idempotent, and both credential types are accepted.",
     },
     {"name": "api keys", "description": "Mint and revoke service credentials."},
-    {"name": "campaigns", "description": "Search runs: schedule, candidates, results, reports."},
     {"name": "machines", "description": "Fleet inventory and the production-baseline lifecycle."},
-    {"name": "search spaces", "description": "Reusable parameter grids."},
-    {"name": "objectives", "description": "What 'better' means: a target metric plus redlines."},
     {
         "name": "datasets",
         "description": "Replay datasets: samples of production traffic, collected by LLMBench "
@@ -96,6 +97,15 @@ TAGS = [
         "description": "Measured runs as model-catalog files (catalog.swiss/v2), to publish "
         "by pull request.",
     },
+    {"name": "Setup", "description": "Product API: what a tuning run is built from (models, "
+     "endpoints, machines, pools, datasets, benchmarks, targets) and a workspace's setup "
+     "and brief."},
+    {"name": "Workspaces", "description": "Product API: tuning runs, their agent, "
+     "deployments, results, messages, events and report."},
+    {"name": "Ledger", "description": "Product API: configs, jobs (one measurement each) and "
+     "the engine vocabulary."},
+    {"name": "Hand-off", "description": "Product API: a checked config sent to a Hub track, "
+     "the model catalog or a pull request."},
     {"name": "auth", "description": "Login and the current user."},
     {
         "name": "agent",
@@ -103,6 +113,7 @@ TAGS = [
         "comparisons, saved reports. Contract: docs/api/agent-api.md.",
     },
 ]
+
 
 
 class SpaStaticFiles(StaticFiles):
@@ -121,7 +132,7 @@ class SpaStaticFiles(StaticFiles):
 
 app = FastAPI(
     title="LLM AutoTune",
-    version="0.3.0",
+    version=__version__,
     description=DESCRIPTION,
     openapi_tags=TAGS,
     # The interactive docs are the integration guide for the lease API, so they
@@ -141,26 +152,30 @@ app.add_middleware(
 
 api_prefix = "/api"
 app.include_router(auth.router, prefix=api_prefix)
-# Before machines: both mount under /machines, and the lease routes use literal
-# path segments ("/lease") that must not be swallowed by an id parameter.
-app.include_router(leases.router, prefix=api_prefix)
 app.include_router(api_keys.router, prefix=api_prefix)
-app.include_router(machines.router, prefix=api_prefix)
-app.include_router(machine_groups.router, prefix=api_prefix)
-app.include_router(clusters.router, prefix=api_prefix)
-app.include_router(campaigns.router, prefix=api_prefix)
 app.include_router(runs.router, prefix=api_prefix)
-app.include_router(search_spaces.router, prefix=api_prefix)
-app.include_router(objectives.router, prefix=api_prefix)
 app.include_router(datasets.router, prefix=api_prefix)
 app.include_router(benchmarks.router, prefix=api_prefix)
 app.include_router(baselines.router, prefix=api_prefix)
 app.include_router(catalog.router, prefix=api_prefix)
 app.include_router(catalog_export.router, prefix=api_prefix)
-app.include_router(policies.router, prefix=api_prefix)
-app.include_router(policy_sessions.router, prefix=api_prefix)
 app.include_router(agent.router, prefix=api_prefix)
 app.include_router(settings.router, prefix=api_prefix)
+
+
+# The product API (docs/rework/openapi.yaml), with its own error shape.
+v1.install(app)
+app.include_router(clusters.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_pools.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_nodes.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_setup.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_configs.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_configs.engine_router, prefix=v1.V1_PREFIX)
+app.include_router(v1_benchmarks.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_jobs.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_workspaces.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_handoffs.router, prefix=v1.V1_PREFIX)
+app.include_router(v1_llm_proxy.router, prefix=v1.V1_PREFIX)
 # After the platform's own, so a plugin cannot shadow a platform route.
 plugins.mount(app, plugins.enabled(), api_prefix)
 

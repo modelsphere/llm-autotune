@@ -29,7 +29,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.datasets.profiles import DatasetBuild, same_dataset
+from app.datasets.profiles import same_dataset
 from app.db.models import Campaign, CampaignStatus
 from app.metrics_catalog import REPLAY
 
@@ -67,10 +67,6 @@ def is_pinned(campaign: Campaign) -> bool:
     return bool(campaign.dataset_build_id)
 
 
-def policy_of(campaign: Campaign) -> str:
-    return campaign.dataset_policy or REBUILD_AT_START
-
-
 def holders(session: Session, profile: str, build_id: str) -> list[Campaign]:
     """Campaigns that would be harmed by rebuilding this build.
 
@@ -91,22 +87,6 @@ def holders(session: Session, profile: str, build_id: str) -> list[Campaign]:
             )
         ).all()
     )
-
-
-def decide(policy: str, current: DatasetBuild | None, held_by: list[Campaign]) -> str:
-    """What to do at a campaign's first measurement.
-
-    Nothing published yet forces a build whatever the policy says: `use_current`
-    cannot be honoured when there is no current, and the alternative is a
-    verification stage that fails at submit time with "no published build".
-    """
-    if current is None:
-        return DECIDE_REBUILD
-    if held_by:
-        return DECIDE_ADOPT
-    if policy == REBUILD_AT_START:
-        return DECIDE_REBUILD
-    return DECIDE_TAKE_CURRENT
 
 
 def dataset_of(metrics: dict[str, Any]) -> tuple[str, str] | None:

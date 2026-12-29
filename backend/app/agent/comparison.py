@@ -13,6 +13,8 @@ import hashlib
 import json
 from typing import Any
 
+from pydantic import ValidationError
+
 from app import metrics_catalog, plugins
 from app.agent.loader import RunBundle
 from app.agent.parts import (
@@ -404,6 +406,9 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
                 known = (is_bfcl and field in _BFCL_PROTOCOL_FIELDS) or (
                     bv is not None and av is not None
                 )
+                # JSON stores the same numeric threshold as e.g. 0 or 0.0.
+                if type(bv) in (int, float) and type(av) in (int, float) and bv == av:
+                    continue
                 if known and str(bv) != str(av):
                     reasons.append(NotComparableReason(
                         code="module_params_differ", run_id=rid, module=key, field=field,
@@ -630,7 +635,125 @@ def _canonical(value: Any) -> Any:
     return value
 
 
+def _strip_volatile_benchmark(bench: Any) -> None:
+    """Drop live/admin/display fields from a benchmark part before hashing."""
+    if not isinstance(bench, dict):
+        return
+    llmbench = bench.get("llmbench")
+    if isinstance(llmbench, dict):
+        for key in ("url", "submission_url", "config_hash_recorded", "drifted", "benchmark_id"):
+            llmbench.pop(key, None)
+    for mod in bench.get("modules") or ():
+        if isinstance(mod, dict):
+            mod.pop("label", None)
+    platform = bench.get("platform")
+    if isinstance(platform, dict):
+        platform.pop("gate_text", None)
+        platform.pop("max_run_minutes", None)
+        ext = platform.get("extensions")
+        if isinstance(ext, dict):
+            for key in ("board_columns", "reference", "template"):
+                ext.pop(key, None)
+
+
+def _strip_volatile_fields(snapshot: dict[str, Any]) -> None:
+    """Strip live DB, deployment URL, and code-formatted display fields from
+    the canonical comparison snapshot so capacity probes, track/machine admin
+    edits, URL changes, and display copy tweaks do not invalidate reports whose
+    underlying configs, frozen environment, benchmark rules, and measurements
+    are unchanged."""
+    group = snapshot.get("group")
+    if isinstance(group, dict):
+        group.pop("name", None)
+        group.pop("page_path", None)
+
+    _strip_volatile_benchmark(snapshot.get("benchmark"))
+    extensions = snapshot.get("extensions")
+    if isinstance(extensions, dict):
+        autoreport = extensions.get("autoreport")
+        if isinstance(autoreport, dict):
+            bfcl_benches = autoreport.get("bfcl_benchmarks")
+            if isinstance(bfcl_benches, dict):
+                for bench in bfcl_benches.values():
+                    _strip_volatile_benchmark(bench)
+
+    best = snapshot.get("best")
+    if isinstance(best, dict):
+        overall = best.get("overall")
+        if isinstance(overall, dict):
+            overall.pop("label", None)
+        for row in best.get("per_scenario") or ():
+            if isinstance(row, dict):
+                row.pop("label", None)
+
+    for series in snapshot.get("series") or ():
+        if not isinstance(series, dict):
+            continue
+        series.pop("scenario_label", None)
+        for line in series.get("lines") or ():
+            if isinstance(line, dict):
+                line.pop("label", None)
+
+    for run in [snapshot.get("baseline"), *(snapshot.get("attempts") or ())]:
+        if not isinstance(run, dict):
+            continue
+        run.pop("label", None)
+        env = run.get("environment")
+        if isinstance(env, dict):
+            # Live Machine row (name, gpu_type, gpu_count, driver) drifts on
+            # capacity probes, renames, and fleet cleanup. Keep launch.cards,
+            # assigned gpu_indices, and the frozen env_snapshot hashed.
+            env.pop("machine", None)
+        launch = run.get("launch")
+        if isinstance(launch, dict):
+            rendered = launch.get("rendered")
+            if isinstance(rendered, dict):
+                for key in ("engine_command", "serve_command", "engine_flags"):
+                    rendered.pop(key, None)
+            origin = launch.get("origin")
+            if isinstance(origin, dict):
+                origin.pop("campaign_name", None)
+                orig_ext = origin.get("extensions")
+                if isinstance(orig_ext, dict):
+                    for key in ("submission_name", "notes", "submitted_by", "page_path"):
+                        orig_ext.pop(key, None)
+                    bfcl_rank = orig_ext.get("bfcl_report_ranking")
+                    if isinstance(bfcl_rank, dict):
+                        bfcl_rank.pop("columns", None)
+        results = run.get("results")
+        if isinstance(results, dict):
+            results.pop("links", None)
+            for sc in results.get("scenarios") or ():
+                if isinstance(sc, dict):
+                    sc.pop("label", None)
+        for delta_key in ("deltas", "deltas_vs_previous"):
+            deltas = run.get(delta_key)
+            if isinstance(deltas, dict):
+                for sc in deltas.get("scenarios") or ():
+                    if isinstance(sc, dict):
+                        sc.pop("label", None)
+
+
 def comparison_digest(doc: ComparisonDocument) -> str:
-    snapshot = _canonical(doc.model_dump(mode="json", exclude={"snapshot_digest", "rendered"}))
+    snapshot = _canonical(
+        doc.model_dump(mode="json", exclude={"snapshot_digest", "rendered", "links", "catalog"})
+    )
+    _strip_volatile_fields(snapshot)
     payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def matches_snapshot(frozen: dict, digest: str | None) -> bool:
+    """Recompute after JSONB storage. Do not trust a copied snapshot_digest."""
+    if not digest:
+        return False
+    try:
+        doc = ComparisonDocument.model_validate(frozen)
+    except ValidationError:
+        return False
+    for run in [doc.baseline, *doc.attempts]:
+        evidence = run.launch.origin.extensions.get("track_evaluation")
+        if isinstance(evidence, dict) and evidence.get("stale_benchmark"):
+            # Even a fresh diagnostic report over retired measurements is historical.
+            return False
+    return comparison_digest(doc) == digest

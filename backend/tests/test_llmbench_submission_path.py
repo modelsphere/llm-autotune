@@ -20,14 +20,15 @@ from app.db.models import (
     CampaignStatus,
     Candidate,
     CandidateStatus,
-    Machine,
-    MachineState,
+    Node,
+    NodeState,
     Run,
     RunStatus,
     User,
 )
 from app.evaluation.llmbench import LLMBenchClient, LLMBenchEvaluator
 from tests.fakes import NullDriver
+from tests.resources import resource_pool
 
 
 def _stack():
@@ -36,8 +37,16 @@ def _stack():
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         session.add(User(id=1, username="u", password_hash="x"))
-        session.add(Machine(id=1, name="gpu-a", host="198.51.100.10", gpu_count=8,
-                            gpu_type="H100", state=MachineState.AVAILABLE.value))
+        session.add(
+            Node(
+                pool=resource_pool(),
+                id=1,
+                name="gpu-a",
+                host="198.51.100.10",
+                gpu_count=8,
+                state=NodeState.AVAILABLE.value,
+            )
+        )
         session.add(Campaign(id=1, owner_id=1, name="c", engine="sglang", image="img",
                              model_path="/m", served_model_name="m",
                              search_space={"grid": {"tp": [2]}},
@@ -45,7 +54,7 @@ def _stack():
                              status=CampaignStatus.ACTIVE.value, run_baseline_canary=False))
         session.add(Candidate(id=1, campaign_id=1, config={"tp": 2}, config_hash="h",
                               status=CandidateStatus.VALID.value))
-        session.add(Run(id=7, campaign_id=1, candidate_id=1, machine_id=1,
+        session.add(Run(id=7, campaign_id=1, candidate_id=1, node_id=1,
                         status=RunStatus.BENCHING.value,
                         endpoint_url="http://198.51.100.10:28200"))
         session.commit()
@@ -54,17 +63,19 @@ def _stack():
     return supervisor, factory
 
 
-def test_a_submission_carries_the_benchmark_the_hardware_and_the_config():
+def test_a_submission_carries_the_benchmark_the_hardware_and_the_config(monkeypatch):
     sent: list[httpx.Request] = []
 
     def llmbench(request: httpx.Request) -> httpx.Response:
         sent.append(request)
+        if request.url.path == "/submissions/idempotency":
+            return httpx.Response(200, json={"supported": True})
         if request.url.path == "/submissions/preflight":
             return httpx.Response(200, json={"ok": True, "checks": []})
         return httpx.Response(202, json={"id": 41, "status": "queued"})
 
     supervisor, factory = _stack()
-    supervisor.settings.public_ui_url = "https://autotune.example/"
+    monkeypatch.setattr(supervisor.settings, "public_ui_url", "https://autotune.example/")
     evaluator = LLMBenchEvaluator(client=LLMBenchClient(
         base_url="http://llmbench.test", api_key="llmb_service",
         transport=httpx.MockTransport(llmbench)))
@@ -78,6 +89,19 @@ def test_a_submission_carries_the_benchmark_the_hardware_and_the_config():
     assert ref == "41"
     submit = sent[-1]
     assert submit.url.path == "/submissions/benchmarks/autotune-screen-v1/submit"
+    assert submit.method == "PUT"
+    with factory() as restored:
+        key = supervisor._bench_context(restored.get(Run, 7))["submission_key"]
+        assert key == submit.headers["Idempotency-Key"] == context["submission_key"]
+        assert len(key) == 64
+        from datetime import UTC, timedelta, timezone
+
+        same = restored.get(Run, 7)
+        original = same.created_at.replace(tzinfo=UTC)
+        same.created_at = original.astimezone(timezone(timedelta(hours=8)))
+        assert supervisor._bench_context(same)["submission_key"] == key
+        same.created_at += timedelta(seconds=1)
+        assert supervisor._bench_context(same)["submission_key"] != key
     assert submit.headers["authorization"] == "Bearer llmb_service"
     body = json.loads(submit.content)
     assert body["endpoint_url"] == "http://198.51.100.10:28200"

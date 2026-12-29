@@ -5,7 +5,7 @@
  *  datasets up, shows what each sample holds, and takes new ones. */
 import { Coin, DataAnalysis, Files, Loading, Lock, Plus, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, shallowReactive } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   api,
@@ -35,9 +35,10 @@ const list = ref<DatasetList | null>(null)
 const loadError = ref('')
 const dialogOpen = ref(false)
 const editing = ref<ReplayDataset | null>(null)
-/** Each dataset's recent collections, and the last build they were read at. */
-const builds = ref<Record<string, DatasetBuildState[] | null>>({})
-const buildsAt: Record<string, string> = {}
+const refreshing = ref(false)
+const pending = ref(new Set<number>())
+interface History { mark: string; rows?: DatasetBuildState[]; error?: string }
+const histories = shallowReactive(new Map<number, History>())
 
 const datasets = computed(() => list.value?.datasets ?? [])
 const collecting = computed(() => datasets.value.filter(inFlight))
@@ -47,6 +48,8 @@ const collecting = computed(() => datasets.value.filter(inFlight))
  *  LLMBench that does not share them still shows the rolling ones. */
 const frozen = ref<FrozenDataset[]>([])
 const frozenError = ref('')
+const frozenUrl = ref('')
+const llmbenchUrl = computed(() => list.value?.llmbench_url || frozenUrl.value)
 
 /** The explainer folds away once someone has read it; a browser without
  *  storage simply shows it every time. */
@@ -59,46 +62,62 @@ function togglePipeline() {
   try { localStorage.setItem(PIPELINE_KEY, pipelineHidden.value ? '1' : '0') } catch { /* not kept */ }
 }
 
+let generation = 0
 async function load() {
-  await Promise.all([loadList(), loadFrozen()])
-}
-async function loadList() {
+  const request = ++generation
+  refreshing.value = true
   try {
-    list.value = (await api.get('/datasets')).data
+    await Promise.all([loadList(request), loadFrozen(request)])
+  } finally {
+    if (request === generation) refreshing.value = false
+  }
+}
+async function loadList(request: number) {
+  try {
+    const { data } = await api.get<DatasetList>('/datasets')
+    if (request !== generation) return
+    list.value = data
     loadError.value = ''
-    void loadBuilds()
+    const present = new Set(data.datasets.map(d => d.id))
+    for (const id of histories.keys()) if (!present.has(id)) histories.delete(id)
+    for (const d of data.datasets) void loadBuilds(d)
   } catch (error) {
-    loadError.value = apiErrorText(error, t('datasets.unreachable'))
+    if (request === generation) loadError.value = apiErrorText(error, t('datasets.unreachable'))
   }
 }
 /** Recent collections for every card, re-read only when a dataset's last
  *  build has moved on since. */
-async function loadBuilds() {
-  await Promise.all(datasets.value.map(async (d) => {
-    const mark = `${d.last_build?.id ?? ''}:${d.last_build?.status ?? ''}`
-    if (buildsAt[d.name] === mark && builds.value[d.name]) return
-    try {
-      builds.value[d.name] = (await api.get(`/datasets/${d.name}/builds`)).data
-      buildsAt[d.name] = mark
-    } catch {
-      builds.value[d.name] = []
-    }
-  }))
-}
-async function loadFrozen() {
+async function loadBuilds(d: ReplayDataset) {
+  const mark = `${d.name}:${d.last_build?.id ?? ''}:${d.last_build?.status ?? ''}`
+  const last = histories.get(d.id)
+  if (last?.mark === mark && !last.error) return
+  const loading = { mark }
+  histories.set(d.id, loading)
   try {
-    frozen.value = (await api.get('/datasets/frozen')).data.frozen
+    const { data } = await api.get<DatasetBuildState[]>(`/datasets/${encodeURIComponent(d.name)}/builds`)
+    if (histories.get(d.id) === loading) histories.set(d.id, { mark, rows: data })
+  } catch (error) {
+    if (histories.get(d.id) === loading) {
+      histories.set(d.id, { mark, error: apiErrorText(error, t('datasets.historyFailed')) })
+    }
+  }
+}
+async function loadFrozen(request: number) {
+  try {
+    const { data } = await api.get('/datasets/frozen')
+    if (request !== generation) return
+    frozen.value = data.frozen
+    frozenUrl.value = data.llmbench_url
     frozenError.value = ''
   } catch (error) {
-    frozen.value = []
-    frozenError.value = apiErrorText(error, t('datasets.frozenReadFailed'))
+    if (request === generation) frozenError.value = apiErrorText(error, t('datasets.frozenReadFailed'))
   }
 }
 const first = useFirstLoad(load)
 
 function openOnLlmbench() {
-  if (list.value?.llmbench_url) {
-    window.open(`${list.value.llmbench_url}/admin/replay-datasets`, '_blank', 'noopener')
+  if (llmbenchUrl.value) {
+    window.open(`${llmbenchUrl.value}/admin/replay-datasets`, '_blank', 'noopener')
   }
 }
 
@@ -109,8 +128,9 @@ function size(bytes: number | null): string {
 }
 
 // Every few seconds while a sample is being collected, otherwise every minute.
-const fast = usePoll(() => (collecting.value.length ? load() : undefined), 5_000)
-const slow = usePoll(load, 60_000)
+const refresh = () => refreshing.value ? undefined : load()
+const fast = usePoll(() => collecting.value.length ? refresh() : undefined, 5_000)
+const slow = usePoll(refresh, 60_000)
 
 onMounted(async () => {
   await first.run()
@@ -137,7 +157,8 @@ const tiles = computed(() => {
     { icon: collecting.value.length ? Loading : Lock, spin: collecting.value.length > 0, label: collecting.value.length ? t('datasets.tiles.collecting') : t('datasets.tiles.held'),
       value: String(collecting.value.length || held), sub: collecting.value.length ? t('datasets.tiles.onTheirWay') : t('datasets.tiles.heldSub') },
     { icon: VideoPlay, label: t('datasets.tiles.replaying'), value: String(replaying.size),
-      sub: frozen.value.length === 1 ? t('datasets.tiles.frozenTooOne') : t('datasets.tiles.frozenToo', { n: frozen.value.length }) },
+      sub: frozenError.value ? t('datasets.frozenReadFailed')
+        : frozen.value.length === 1 ? t('datasets.tiles.frozenTooOne') : t('datasets.tiles.frozenToo', { n: frozen.value.length }) },
   ]
 })
 
@@ -149,6 +170,10 @@ function openNew() {
 function openEdit(d: ReplayDataset) {
   editing.value = d
   dialogOpen.value = true
+}
+
+function current(d: ReplayDataset) {
+  if (!loadError.value) return datasets.value.find(row => row.id === d.id && row.name === d.name)
 }
 
 async function collect(d: ReplayDataset) {
@@ -166,12 +191,24 @@ async function collect(d: ReplayDataset) {
     }
     force = true
   }
+  if (pending.value.has(d.id)) return
+  const latest = current(d)
+  if (!latest || !list.value?.collector || inFlight(latest) || (force && (
+    latest.current?.build_id !== d.current?.build_id ||
+    latest.held_by.some(c => !d.held_by.some(prior => prior.id === c.id))
+  ))) {
+    ElMessage.warning(t('datasets.changed'))
+    return
+  }
+  pending.value.add(d.id)
   try {
-    await api.post(`/datasets/${d.name}/collect`, null, { params: { force } })
+    await api.post(`/datasets/${encodeURIComponent(d.name)}/collect`, null, { params: { force } })
     ElMessage.success(t('datasets.collecting', { name: d.display_name || d.name }))
     await load()
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('datasets.collectFailed')))
+  } finally {
+    pending.value.delete(d.id)
   }
 }
 
@@ -185,12 +222,21 @@ async function remove(d: ReplayDataset) {
   } catch {
     return
   }
+  if (pending.value.has(d.id)) return
+  const latest = current(d)
+  if (!latest || !latest.can_edit) {
+    ElMessage.warning(t('datasets.changed'))
+    return
+  }
+  pending.value.add(d.id)
   try {
-    await api.delete(`/datasets/${d.name}`)
+    await api.delete(`/datasets/${encodeURIComponent(d.name)}`)
     ElMessage.success(t('datasets.deleted'))
     await load()
   } catch (error) {
     ElMessage.error(apiErrorText(error, t('datasets.deleteFailed')))
+  } finally {
+    pending.value.delete(d.id)
   }
 }
 </script>
@@ -207,11 +253,17 @@ async function remove(d: ReplayDataset) {
         </h1>
         <p class="lede">{{ t('datasets.lede') }}</p>
       </div>
-      <el-button type="primary" :icon="Plus" @click="openNew">{{ t('datasets.newDataset') }}</el-button>
+      <div class="controls">
+        <el-button type="primary" :icon="Plus" @click="openNew">{{ t('datasets.newDataset') }}</el-button>
+        <el-button :loading="refreshing" @click="refresh">{{ t('common.refresh') }}</el-button>
+      </div>
     </div>
 
     <el-alert v-if="loadError" type="error" :closable="false" show-icon class="banner"
-      :title="loadError" />
+      :title="loadError">
+      {{ list ? t('datasets.stale') : '' }}
+      <el-button link type="primary" :loading="refreshing" @click="refresh">{{ t('common.retry') }}</el-button>
+    </el-alert>
     <el-alert v-else-if="list && !list.collector" type="warning" :closable="false" show-icon
       class="banner" :title="t('datasets.noCollector')">
       <span v-html="t('datasets.noCollectorBody')" />
@@ -234,8 +286,9 @@ async function remove(d: ReplayDataset) {
       <DatasetPipeline :collapsed="pipelineHidden && datasets.length > 0" @toggle="togglePipeline" />
 
       <div v-if="datasets.length" class="cards">
-        <DatasetCard v-for="d in datasets" :key="d.name" :dataset="d" :builds="builds[d.name] ?? null"
-          :collector="!!list?.collector" :llmbench-url="list?.llmbench_url ?? ''"
+        <DatasetCard v-for="d in datasets" :key="d.id" :dataset="d" :builds="histories.get(d.id)?.rows ?? null"
+          :build-error="histories.get(d.id)?.error" :disabled="!!loadError || pending.has(d.id)"
+          :collector="!!list?.collector" :llmbench-url="llmbenchUrl" @retry="loadBuilds(d)"
           @collect="collect(d)" @edit="openEdit(d)" @remove="remove(d)" @llmbench="openOnLlmbench" />
       </div>
       <div v-else-if="!loadError" class="empty-card">
@@ -250,12 +303,15 @@ async function remove(d: ReplayDataset) {
       <h2 class="section-title"><el-icon class="section-icon"><Files /></el-icon> {{ t('datasets.frozenTitle') }}
         <InfoHint :width="400"><span v-html="t('datasets.frozenHint')" /></InfoHint>
       </h2>
-      <el-button v-if="list?.llmbench_url" link type="primary"
+      <el-button v-if="llmbenchUrl" link type="primary"
         @click="openOnLlmbench">{{ t('datasets.importOnLlmbench') }}</el-button>
     </div>
     <el-alert v-if="frozenError" type="warning" :closable="false" show-icon class="banner"
-      :title="frozenError" />
-    <div v-else-if="frozen.length" class="frozen-grid">
+      :title="frozenError">
+      {{ frozen.length ? t('datasets.stale') : '' }}
+      <el-button link type="primary" :loading="refreshing" @click="refresh">{{ t('common.retry') }}</el-button>
+    </el-alert>
+    <div v-if="frozen.length" class="frozen-grid">
       <article v-for="f in frozen" :key="f.name" class="frozen">
         <div class="frozen-top">
           <span class="mono frozen-name" :title="f.name">{{ f.name }}</span>
@@ -273,15 +329,18 @@ async function remove(d: ReplayDataset) {
         <div v-else class="tiny muted frozen-chips">{{ t('datasets.noCampaign') }}</div>
       </article>
     </div>
-    <div v-else-if="!first.loading" class="empty muted">
+    <div v-else-if="!first.loading && !frozenError" class="empty muted">
       {{ t('datasets.noFrozen') }}
     </div>
 
-    <DatasetDialog v-model="dialogOpen" :dataset="editing" @saved="load" />
+    <DatasetDialog v-model="dialogOpen" :dataset="editing"
+      :unavailable="!!editing && !current(editing)?.can_edit" @saved="load" />
   </div>
 </template>
 
 <style scoped>
+.controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.controls .el-button { margin-left: 0; }
 .header-row {
   display: flex;
   justify-content: space-between;

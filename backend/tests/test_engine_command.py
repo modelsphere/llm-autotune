@@ -246,3 +246,28 @@ def test_sglang_long_spellings_fold_into_the_shared_vocabulary():
     assert out["engine_args"]["tp"] == "4"
     assert out["engine_args"]["dp"] == "2"
     assert out["engine_args"]["enable_multimodal"] is False
+
+
+def test_launcher_wins_over_image_mount_environment_and_model_names():
+    from app.control.engine_command import engine_of_command, parse_launch_command
+
+    cmd = "docker run -e ENGINE=sglang registry/sglang:v1 /bin/vllm serve /sglang -tp 4"
+    parsed = parse_launch_command(cmd)
+    assert parsed["engine"] == "vllm" and parsed["engine_args"]["tp"] == "4"
+    assert engine_of_command("docker run vllm:v1 python -m sglang.launch_server") == "sglang"
+    assert (
+        engine_of_command(["python3", "-u", "-m", "vllm.entrypoints.openai.api_server"]) == "vllm"
+    )
+    assert engine_of_command("docker run sglang:v1 --model /vllm") == ""
+
+
+def test_shell_wrapped_compound_commands_still_detect_launcher_engine():
+    from app.control.engine_command import engine_of_command
+
+    assert engine_of_command([
+        "bash", "-lc", "export NCCL_DEBUG=INFO && cd /app; exec vllm serve /sglang -tp 4",
+    ]) == "vllm"
+    assert engine_of_command(
+        'docker run registry/vllm:dev sh -c "set -e && python3 -m sglang.launch_server"'
+    ) == "sglang"
+    assert engine_of_command('sh -c "echo sglang && sleep 10"') == ""
