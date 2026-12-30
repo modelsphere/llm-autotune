@@ -244,6 +244,12 @@ own benchmark keys. A retry never updates annotations on the original job.
 
 ## Verify a specific configuration
 
+Open **Results** to inspect the search results. The guide link appears for
+the owner or an administrator when a regular workspace is running, results
+are available and no final check is underway.
+
+![Two qualified search results and the link to the verification guide](images/workspace-final-guide.png)
+
 In an ordinary running workspace, the owner or an administrator can request
 verification through the API using their own credentials. The agent can use
 its workspace token. A `steer` message leaves the choice to the agent. If you
