@@ -1184,6 +1184,7 @@ export interface PoolPreflight {
       capacity_checked_at?: string | null
       refresh_required?: boolean
       gpu_free?: number | null
+      per_node_limit?: number
     }[]
   }[]
 }

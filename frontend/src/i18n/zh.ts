@@ -1042,6 +1042,7 @@ const zh: typeof en = {
       name: '资源池名称',
       description: '说明',
       ready: '就绪节点（快照）',
+      capacityPerNode: '申请 {n} 张 GPU，快照显示单节点最多 {limit} 张，合计最多 {free} 张',
       preflight: '预检',
       runPreflight: '执行预检',
       reading: '正在重新读取节点的 GPU 容量…',

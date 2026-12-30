@@ -215,6 +215,9 @@ async function preflight() {
           <template v-else-if="c.key === 'capacity' && c.status === 'pass'">
             {{ t('resources.pools.capacityFits', { n: cards }) }}
           </template>
+          <template v-else-if="c.key === 'capacity' && c.per_node_limit != null">
+            {{ t('resources.pools.capacityPerNode', { n: cards, limit: c.per_node_limit, free: c.gpu_free }) }}
+          </template>
           <template v-else-if="c.key === 'capacity' && c.status === 'fail' && c.gpu_free != null && c.gpu_free < cards">
             {{ t('resources.pools.capacityShort', { n: cards, free: c.gpu_free }) }}
           </template>
