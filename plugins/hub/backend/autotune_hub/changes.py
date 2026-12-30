@@ -115,10 +115,7 @@ async def _benchmark(session, track, body):
             track.status = BaselineTrackStatus.RETIRED.value
         return None
 
-    try:
-        prepared, receipt = await anyio.to_thread.run_sync(_preview_template, snapshot)
-    except BindingError as exc:
-        raise HTTPException(502, str(exc)) from exc
+    prepared, receipt = await anyio.to_thread.run_sync(_preview_template, snapshot)
     doc, rules, _ = prepared
     api._reset_binding(track)
     track.benchmark_id = None
