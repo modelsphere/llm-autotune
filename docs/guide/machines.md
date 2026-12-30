@@ -175,9 +175,23 @@ To end the lease:
 In both cases only the platform's own runs stop; nothing else on the machine
 is touched.
 
-Another system, such as a scheduler that leases idle GPUs at night, can lease
-machines through the [machine lease API](../api/machine-lease.md). **API** on
-this page opens the API reference.
+### Node lease API
+
+Administrators can grant and end leases with their [API key](account.md#api-keys).
+First call `GET /api/v1/nodes` and verify the node's cluster, pool and lease
+state. Use its ID for `{node_ref}`. A node name also works, with numeric IDs
+taking precedence.
+
+| Action | Request | Details |
+|---|---|---|
+| Inspect | `GET /api/v1/nodes/{node_ref}` | Check `lease_state`, `readiness` and `live_runs`. |
+| Lease or renew | `POST /api/v1/nodes/{node_ref}/lease` | Pass `due_at` as a future UTC timestamp. Omitting it preserves the existing deadline. |
+| Drain | `POST /api/v1/nodes/{node_ref}/lease/end` | Send `{"mode":"polite"}` to let active runs finish. |
+
+Return is asynchronous. After requesting a drain, poll the node detail until
+`readiness` is `returnable`. A node can still be leased while idle. A
+`409` on renewal can mean the previous lease is draining. Read the node
+again before retrying.
 
 ## Smoke test
 
@@ -273,4 +287,4 @@ and cards per node when setting up a [workspace](workspaces.md).
 
 ---
 
-← [First campaign](first-campaign.md) · [User guide](README.md) · Next: [Search spaces](search-spaces.md) →
+[User guide](README.md) · [Start a workspace](workspaces.md#start-a-workspace) →
