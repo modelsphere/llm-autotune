@@ -19,7 +19,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from autotune_hub import baselines, board
 from autotune_hub.api import tracks as api
-from autotune_hub.benchmark_binding import BindingError, prepare_gate
+from autotune_hub.benchmark_binding import BindingError, UnavailableMetric, prepare_gate
 from autotune_hub.models import (
     BaselineMeasurement,
     BaselineSubmission,
@@ -274,11 +274,14 @@ def _impact(session, original, candidate, change, remote, actor, *, lock):
             "template": candidate.template,
             "ranking_metric": candidate.ranking_metric,
         }
+    collection = candidate.metric_catalog if change.benchmark else None
+    if remote and "contract" in remote[1]:
+        collection = remote[1]["contract"]["preview_digest"]
     plan["preview_id"] = _digest([
         actor, plan, change.model_dump(exclude={
             "params": {"confirm"}, "gate": {"confirm"}, "benchmark": {"confirm"},
         }), snap,
-        candidate.metric_catalog if change.benchmark else None,
+        collection,
         (candidate.benchmark_managed, candidate.benchmark_locked) if change.benchmark else None,
         [(m.id, m.config_id, m.benchmark_config_hash, m.objective_value, m.source) for m in rows],
     ])
@@ -315,9 +318,26 @@ async def _prepare(session, slug, principal, raw, *, lock=False, legacy=False):
         )
         if track.measurement_only:
             api._validate_objective(track)
+            if remote and not change.benchmark:
+                # Parameter changes can remove a task on just one repeated instance.
+                # Check the effective inputs before import, including confirmed floors.
+                required = {
+                    "objective": track.ranking_metric,
+                    "rules": compile_limits(track.quality_floors, track.metric_rules),
+                }
+                receipt = await anyio.to_thread.run_sync(
+                    api.BenchmarkBinder().preview_measurement, track.benchmark_snapshot, required
+                )
+                remote[1]["contract"] = {**required, "preview_digest": receipt["preview_digest"]}
         preview, measured = await session.run_sync(
             _impact, original, track, change, remote, principal.actor, lock=lock
         )
+    except UnavailableMetric as exc:
+        raise HTTPException(
+            422, f"{exc}. Keep the required readings or replace the benchmark with new rules."
+        ) from exc
+    except BindingError as exc:
+        raise HTTPException(502, str(exc)) from exc
     except (TemplateError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     requires_confirmation = (
