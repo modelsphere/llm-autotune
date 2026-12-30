@@ -1330,11 +1330,8 @@ class Supervisor:
             return True
         return False
 
-    def _can_place(
-        self, session: Session, node: Node, cards: int, context: dict,
-        *, hosts: dict[int, list[str]] | None = None,
-    ) -> str:
-        """Recheck capacity and retain the physical hosts where weights fit."""
+    def _can_place(self, session: Session, node: Node, cards: int, context: dict) -> str:
+        """Check the lease and fresh capacity before testing local occupancy."""
         from app.control import pools as pool_book
 
         if not accepts_new_work(node) or node.needs_attention or lease_expired(node):
@@ -1349,9 +1346,9 @@ class Supervisor:
             session.info.pop(_ADMISSION_RESUME)
         if reason := session.info.get(_FAILED_CAPACITY, {}).get(node.id):
             return reason
-        info = self._machine_info(node)
         if node.driver == "k8s":
             try:
+                info = self._machine_info(node)
                 driver = self._driver_for(info)
                 deadline = session.info.setdefault(_ADMISSION_DEADLINE, self._capacity_deadline())
                 probe = self._read_capacity(node.id, driver, info, deadline)
@@ -1366,25 +1363,23 @@ class Supervisor:
             except Exception:
                 self._record_k8s_capacity(session, node, {"supported": False})
                 return pool_book.capacity_problem(node, cards)
-        else:
-            driver = self._driver_for(info)
-        reason = pool_book.capacity_problem(node, cards)
-        if reason:
-            return reason
-        path = context.get("model_path")
-        if path:
-            try:
-                presence = driver.model_presence(
-                    info, image=context.get("image") or "", model_path=path
-                )
-            except Exception as exc:
-                return f"weight check failed: {str(exc)[:160]}"
-            usable, problem = pool_book.weight_hosts(node, presence, cards)
-            if problem:
-                return problem
-            if hosts is not None and usable:
-                hosts[node.id] = usable
-        return ""
+        return pool_book.capacity_problem(node, cards)
+
+    def _allocation_weights(self, node: Node, row: Allocation) -> tuple[list[str], str]:
+        """Only probe a candidate that could receive the allocation this tick."""
+        from app.control import pools as pool_book
+
+        context = row.annotations or {}
+        if not row.cards or not context.get("model_path"):
+            return [], ""
+        try:
+            info = self._machine_info(node)
+            presence = self._driver_for(info).model_presence(
+                info, image=context.get("image") or "", model_path=context["model_path"]
+            )
+        except Exception as exc:
+            return [], f"weight check failed: {str(exc)[:160]}"
+        return pool_book.weight_hosts(node, presence, row.cards)
 
     def _grant_allocation(
         self,
@@ -1412,7 +1407,6 @@ class Supervisor:
             return False
         waiting: set[int] = set()
         reasons = {}
-        hosts: dict[int, list[str]] = {}
         eligible = []
         for node in candidates:
             if node.id in blocked or (
@@ -1421,14 +1415,20 @@ class Supervisor:
                 waiting.add(node.id)
                 reasons[node.name] = alloc_book.EARLIER if node.id in blocked else "busy"
                 continue
-            problem = self._can_place(session, node, row.cards, context, hosts=hosts)
+            problem = self._can_place(session, node, row.cards, context)
             if problem:
                 reasons[node.name] = problem
                 continue
-            if nodes_count > 1 and pool_book.node_blockers(session, node):
-                waiting.add(node.id)
-                reasons[node.name] = "unavailable for gang"
-                continue
+            if nodes_count > 1:
+                if pool_book.node_blockers(session, node):
+                    waiting.add(node.id)
+                    reasons[node.name] = "unavailable for gang"
+                    continue
+                # Dynamic SSH gangs need all eligible members before grouping.
+                _, problem = self._allocation_weights(node, row)
+                if problem:
+                    reasons[node.name] = problem
+                    continue
             eligible.append(node)
         for name, members in pool_book.placement_groups(
             eligible, nodes_count=nodes_count, gang_name=row.gang_name or "",
@@ -1437,6 +1437,7 @@ class Supervisor:
                 if self._gang_members(session, members, None, blocked, waiting) is None:
                     continue
                 grants = {n.name: list(range(row.cards)) for n in members}
+                hosts = []
             else:
                 node = members[0]
                 found = self._free_cards_for(
@@ -1449,11 +1450,17 @@ class Supervisor:
                     waiting.add(node.id)
                     reasons[node.name] = alloc_book.SHORTAGE
                     continue
+                # A Kubernetes weights check launches a synchronous probe Job.
+                # A waiting workspace must not launch one on every worker tick.
+                hosts, problem = self._allocation_weights(node, row)
+                if problem:
+                    reasons[node.name] = problem
+                    continue
                 grants = {node.name: found[0][:row.cards]}
             row.pool_id = members[0].pool_id
             row.gang_name = name
             row.annotations = {**context, "placement_blockers": reasons,
-                               "weight_hosts": hosts.get(members[0].id, []),
+                               "weight_hosts": hosts,
                                "assigned_node_ids": [n.id for n in members]}
             alloc_book.grant(session, row, grants)
             for n in members:
