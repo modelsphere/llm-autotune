@@ -16,6 +16,7 @@ from app.plugin_api import (
     Workspace,
     WorkspaceRefused,
     WorkspaceStatus,
+    agent_image_snapshot,
     arena_hosting_ready,
     arena_settings,
     benchmark_reference,
@@ -132,7 +133,7 @@ def _agent_spec_for_run(
         "contract": kind_row.contract,
         "hosting": kind_row.hosting,
         "capabilities": list(kind_row.capabilities or []),
-        "image": {"tag": kind_row.image, "digest": ""} if kind_row.image else None,
+        **agent_image_snapshot(kind_row),
     }
     spec["llm"] = {"metered": True}
     if endpoint_id is not None:
@@ -321,7 +322,7 @@ def _launch_smoke_check_workspace(session: Session, check: ArenaAgentCheck) -> W
         "contract": kind_row.contract,
         "hosting": kind_row.hosting,
         "capabilities": list(kind_row.capabilities or []),
-        "image": {"tag": kind_row.image, "digest": ""} if kind_row.image else None,
+        **agent_image_snapshot(kind_row),
     }
     budget = tournament.budget or {}
     if budget.get("llm_mode", "fixed") == "fixed" and budget.get("llm_endpoint_id"):
