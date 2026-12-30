@@ -538,11 +538,10 @@ def _report_path(name: str, gpu_type: str, html: str) -> str:
 
 
 async def _report_for(
-    session: AsyncSession, report_id: int, sources: list[VariantSource], name: str,
+    session: AsyncSession, report_id: int, sources: list[VariantSource],
     digest: str | None,
-) -> tuple[str, str, list[str]]:
-    """The saved report's self-contained HTML, and where it goes in the
-    catalog: refused unless it compares exactly the runs being exported."""
+) -> tuple[str, list[str]]:
+    """The saved HTML, refused unless it compares exactly the runs being exported."""
     report = await session.get(AgentReport, report_id)
     if report is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"no report {report_id}")
@@ -566,7 +565,7 @@ async def _report_for(
     if not errors and not _matches_snapshot(report, digest):
         errors.append(f"report {report_id} was generated from a different comparison snapshot")
     if errors:
-        return "", "", errors
+        return "", errors
     root = report.translation_of or report.id
     rows = (
         (
@@ -587,20 +586,19 @@ async def _report_for(
         html = report_export.render_html(first, public)
     except report_export.RendererMissing as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    card = next((s.config.gpu_type for s in sources if s.config.gpu_type), "")
-    return _report_path(name, card, html), html, errors
+    return html, errors
 
 
 async def _saved_report(
-    session: AsyncSession, sources: list[VariantSource], name: str, digest: str | None,
-) -> tuple[str, str, str]:
+    session: AsyncSession, sources: list[VariantSource], digest: str | None,
+) -> tuple[str, str]:
     """The report a tuning result ships with, when the caller named none: the
-    newest saved report comparing exactly these runs. Returns its path, HTML
+    newest saved report comparing exactly these runs. Returns its HTML
     and where it came from; empty when no saved report compares them."""
     base = next((s for s in sources if s.role == "baseline"), None)
     tuned = [s for s in sources if s.role == "optimized"]
     if base is None or not tuned:
-        return "", "", ""
+        return "", ""
     base_id = int(base.origin["run_id"])
     tuned_ids = [int(s.origin["run_id"]) for s in tuned]
     saved = (
@@ -620,9 +618,9 @@ async def _saved_report(
         None,
     )
     if match is not None:
-        path, html, _ = await _report_for(session, match.id, sources, name, digest)
-        return path, html, f"saved:{match.id}"
-    return "", "", ""
+        html, _ = await _report_for(session, match.id, sources, digest)
+        return html, f"saved:{match.id}"
+    return "", ""
 
 
 async def _export(
@@ -646,23 +644,28 @@ async def _export(
     resolved = await platform_settings.resolve(session)
     rewritten = rewrite_origin_urls(sources, resolved.catalog_url_rewrites)
 
+    report_html = report_source = ""
+    report_errors: list[str] = []
+    if with_report and body.report_id is not None:
+        report_html, report_errors = await _report_for(session, body.report_id, sources, digest)
+        report_source = f"saved:{body.report_id}"
+    elif with_report:
+        report_html, report_source = await _saved_report(session, sources, digest)
+
     name = body.name.strip() or slug(next((n for n in model_names if n), ""))
+    card = next((s.config.gpu_type for s in sources if s.config.gpu_type), "")
     existing, note = (
-        await lookup(index_url or resolved.catalog_index_url, name, body.hf.strip())
+        await lookup(index_url or resolved.catalog_index_url, name, body.hf.strip(),
+                     **({"report_html": report_html, "gpu_type": card} if report_html else {}))
         if body.use_catalog
         else (None, "")
     )
     name = existing.name if existing is not None else name
-    report_path = report_html = report_source = ""
-    report_errors: list[str] = []
-    if with_report and body.report_id is not None:
-        report_path, report_html, report_errors = await _report_for(
-            session, body.report_id, sources, name, digest,
-        )
-        report_source = f"saved:{body.report_id}"
-    elif with_report:
-        report_path, report_html, report_source = await _saved_report(
-            session, sources, name, digest,
+    report_path = ""
+    if report_html:
+        report_path = (
+            f"models/{name}/{existing.matching_report}" if existing and existing.matching_report
+            else _report_path(name, card, report_html)
         )
     opts = CatalogOptions(
         name=name,
