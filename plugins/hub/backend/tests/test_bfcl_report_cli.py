@@ -19,10 +19,13 @@ def cli(monkeypatch):
 
 
 @pytest.mark.parametrize("comparable", [True, False])
-def test_report_cli_preserves_bfcl_case_semantics(cli, tmp_path, monkeypatch, capsys, comparable):
+@pytest.mark.parametrize("concurrency", [6, None])
+def test_report_cli_preserves_bfcl_case_semantics(
+    cli, tmp_path, monkeypatch, capsys, comparable, concurrency,
+):
     scenario = {"key": "bfcl_v4", "kind": "bfcl", "label": "BFCL", "levels": [
         {"concurrency": 6, "metrics": {"total_tpm": 6000}}],
-        "best_level": {"case_concurrency": 6}, "metrics": {"total_tpm": 6000}}
+        "best_level": {"case_concurrency": concurrency}, "metrics": {"total_tpm": 6000}}
     doc = {"baseline": {"label": "baseline", "run_id": 1, "results": {"scenarios": [scenario],
                         "status": "measured", "modules": [{"key": "bfcl_v4", "passed": True}]}},
            "attempts": [], "comparable": comparable, "reasons": [],
@@ -34,7 +37,8 @@ def test_report_cli_preserves_bfcl_case_semantics(cli, tmp_path, monkeypatch, ca
     cli.cmd_compare(SimpleNamespace(out=str(tmp_path / "report"), baseline="1", attempts="",
                                     force=not comparable, series_metrics=None))
     output = capsys.readouterr().out
-    assert "6,000 TPM @ case concurrency 6" in output
+    assert "6,000 TPM" in output
+    assert (" @ case concurrency 6" in output) == bool(concurrency)
     assert ("best overall:" in output) == comparable
     brief = json.loads((tmp_path / "report/comparison.json").read_text())
     assert brief["baseline"]["results"]["scenarios"][0]["levels"]
