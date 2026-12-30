@@ -372,9 +372,10 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
                 code="benchmark_differs", run_id=rid, field="benchmark_slug",
                 baseline=base_bench.llmbench.slug, attempt=att_bench.llmbench.slug,
             ))
-        elif baseline.workspace_decision or att.workspace_decision or any(
-            m.module_name.split("#")[0] == "bfcl_v4" for m in base_bench.modules
-        ):
+        elif any(
+            b.job_launch is not None and b.run.job.workspace_id is not None
+            for b in (baseline, att)
+        ) or any(m.module_name.split("#")[0] == "bfcl_v4" for m in base_bench.modules):
             base_hash = base_bench.llmbench.config_hash_frozen
             att_hash = att_bench.llmbench.config_hash_frozen
             if (base_hash and att_hash and base_hash != att_hash

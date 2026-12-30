@@ -204,7 +204,9 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         overlay.launch = cfg.model_copy(update={"service_port": port})
         if measurement.gpu_count:
             overlay.cards = board.measurement_cards(measurement)
-        overlay.launch_command = measurement.launch_command or ""
+        # Hub copied this from Run, so it is not a separate public Job description.
+        if run.job_id is None:
+            overlay.launch_command = measurement.launch_command or ""
         overlay.env_snapshot = dict(measurement.env_snapshot or {})
         overlay.machine_name = measurement.machine_name or ""
         overlay.module_reports = [
