@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.datasets.pinning import dataset_of
+from app.datasets.profiles import same_dataset
 from app.evaluation.bfcl_comparison import bfcl_protocol_differences, bfcl_slo
+from app.evaluation.point_values import finite
 from app.evaluation.scenarios import is_bfcl, is_replay, is_scenario, is_sweep
 from app.evaluation.track_metrics import comparison
 
@@ -20,9 +23,23 @@ class MeasurementEvidence:
     batch: int = 0
     calibrated_hashes: tuple[str, ...] = ()
     measured: bool = True
+    dataset_sha256: str = ""
+    dataset_label: str = ""
+    metric: str = ""
+    direction: str = ""
+    unit: str = ""
 
     def instances(self) -> dict[str, dict]:
         return {r.get("module") or r.get("module_name") or "": r for r in self.reports}
+
+
+def frozen_dataset(raw: dict, metrics: dict, pin: dict) -> tuple[str, str]:
+    """Use evidence from this submission. A workspace label is not a dataset build."""
+    build, sha = dataset_of(metrics) or ("", "")
+    return (
+        str(raw.get("dataset_build_id") or build),
+        str(raw.get("dataset_sha256") or sha or pin.get("dataset_sha256") or ""),
+    )
 
 
 def _has_protocol(report: dict, dataset: str) -> bool:
@@ -62,6 +79,27 @@ def protocol_differences(base: MeasurementEvidence, other: MeasurementEvidence) 
             "code": "dataset_differs", "field": "dataset_build_id", "baseline": a, "attempt": b,
             "detail": "Dataset builds differ or one build is missing",
         })
+    sha, other_sha = base.dataset_sha256, other.dataset_sha256
+    if measured and (sha or other_sha) and not same_dataset(sha, other_sha):
+        reasons.append({"code": "dataset_differs", "field": "dataset_sha256",
+                        "detail": "Dataset content differs or a dataset digest is missing"})
+    if measured and not (a or b or sha or other_sha) and base.dataset_label != other.dataset_label:
+        reasons.append({"code": "dataset_differs", "field": "dataset",
+                        "detail": "Workspace datasets differ"})
+    # Only a frozen build or content digest can justify ignoring Replay's temporary path.
+    a, b = a or sha, b or other_sha
+    if base.metric and other.metric:
+        if (base.metric, base.direction) != (other.metric, other.direction):
+            reasons.append({
+                "code": "ranking_objective_differs", "field": "ranking_objective",
+                "baseline": {"target_metric": base.metric, "direction": base.direction},
+                "attempt": {"target_metric": other.metric, "direction": other.direction},
+                "detail": "Ranking metric or direction differs",
+            })
+        if measured and base.unit != other.unit:
+            reasons.append({"code": "ranking_unit_differs", "field": "ranking_unit",
+                            "baseline": base.unit, "attempt": other.unit,
+                            "detail": "Ranking units differ or one unit is missing"})
     same_track = base.track_id is not None and base.track_id == other.track_id
     if same_track and base.batch != other.batch:
         reasons.append({"code": "batch_differs", "field": "measurement_batch",
@@ -126,12 +164,17 @@ def protocol_differences(base: MeasurementEvidence, other: MeasurementEvidence) 
 
 def compare_measurements(
     base: MeasurementEvidence, other: MeasurementEvidence, *,
-    reference: float | None, value: float | None, direction: str,
+    reference: float | None, value: float | None, direction: str, include_reasons: bool = False,
 ) -> dict:
     """Pass qualified values only. A diagnostic comparison cannot produce a gain."""
     reasons = protocol_differences(base, other)
-    result = comparison(None if reasons else value, reference, direction)
     reason = reasons[0]["detail"] if reasons else ""
+    if not reason and any(item.direction and item.direction != direction for item in (base, other)):
+        reason = "Ranking direction differs"
+    result = comparison(None if reason else value, reference, direction)
     if not reason and result["gain"] is None:
-        reason = "Invalid reference value" if not reference else "No qualified measurement"
+        reason = ("Invalid reference value" if not finite(reference) or not reference
+                  else "No qualified measurement")
+    if include_reasons and reasons:
+        result["reasons"] = reasons
     return {**result, "reason": reason}

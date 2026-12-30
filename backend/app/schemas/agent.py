@@ -356,7 +356,17 @@ class ScenarioDeltas(BaseModel):
     metrics: dict[str, Delta] = Field(default_factory=dict)
 
 
+class RankingComparison(BaseModel):
+    """Objective gain is improvement-oriented. Delta.pct remains a signed raw change."""
+    direction: Literal["maximize", "minimize"]
+    unit: str | None = None
+    gain: float | None = None
+    ratio: float | None = None
+    reason: str = ""
+
+
 class Deltas(BaseModel):
+    comparison: RankingComparison | None = None
     headline: dict[str, Delta] = Field(default_factory=dict)
     scenarios: list[ScenarioDeltas] = Field(default_factory=list)
     quality: dict[str, Delta] = Field(default_factory=dict)

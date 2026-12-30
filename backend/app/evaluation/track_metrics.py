@@ -106,6 +106,13 @@ def comparison(value, reference, direction="maximize"):
     return {"gain": gain if finite(gain) else None, "ratio": ratio if finite(ratio) else None}
 
 
+def objective_unit(metric: str, unit=None, rules=None) -> str | None:
+    """Use the declared unit or the existing legacy TPM default in every comparison."""
+    return unit or (rules or {}).get(metric, {}).get("unit") or (
+        "token/min" if "_tpm" in metric else None
+    )
+
+
 def evaluate_track(
     metrics,
     reports,
@@ -344,9 +351,7 @@ def evaluate_track(
         "limits": limits,
         "version": 1,
         "direction": direction or rules.get(objective, {}).get("direction") or "maximize",
-        "unit": unit
-        or rules.get(objective, {}).get("unit")
-        or ("token/min" if "_tpm" in objective else None),
+        "unit": objective_unit(objective, unit, rules),
     }
 
 

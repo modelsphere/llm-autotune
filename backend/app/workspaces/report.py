@@ -26,8 +26,10 @@ def _pct(value: Any) -> str:
     return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "–"
 
 
-def _gain(value: float | None) -> str:
-    return "gain unavailable" if value is None else f"{_pct(value)} vs. the start"
+def _gain(row: dict) -> str:
+    if row.get("gain") is None:
+        return "gain unavailable" + (f" ({row['reason']})" if row.get("reason") else "")
+    return f"{_pct(row['gain'])} vs. the start"
 
 
 def _cv(value: Any, runs: int) -> str:
@@ -97,7 +99,7 @@ def markdown(session: Session, ws: Workspace) -> str:
         on = (" on the held-out validation dataset, measured beside the start; "
               f"{_pct(f.get('search_gain'))} on the search dataset"
               if "search_gain" in f else "")
-        lines.append(f"Final result: config {f['config']}, {_gain(f.get('gain'))}{on} "
+        lines.append(f"Final result: config {f['config']}, {_gain(f)}{on} "
                      f"({_runs(f['runs'])}, CV {_cv(f.get('cv'), f['runs'])}). "
                      f"Its final check {check.get('status', 'did not run')}."
                      + _final_measured(session, ws, check, objective.get("metric") or ""))
@@ -107,7 +109,7 @@ def markdown(session: Session, ws: Workspace) -> str:
         b = s["best"]
         lines.append(f"No final result. The best {'declared' if s['best_declared'] else 'measured'}"
                      f" was config {b['config']}, mean {_num(b.get('mean'))}, "
-                     f"{_gain(b.get('gain'))} ({_runs(b['runs'])}).")
+                     f"{_gain(b)} ({_runs(b['runs'])}).")
     elif not rows:
         lines.append("Nothing was measured.")
     elif any(r["dataset"] == main and r["feasible"] for r in rows):

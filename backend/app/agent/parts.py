@@ -34,6 +34,7 @@ from app.core.config import get_settings
 from app.db.models import RunStatus
 from app.evaluation.gate import Gate
 from app.evaluation.llmbench import _keyed_runs, module_reports
+from app.evaluation.measurement_comparison import frozen_dataset
 from app.evaluation.point_values import MACHINE_GPUS, SWEEP, legacy_auto, normalized_tps, ref_key
 from app.evaluation.scenarios import (
     is_bfcl,
@@ -42,7 +43,7 @@ from app.evaluation.scenarios import (
     scenario_label,
     scenarios_of,
 )
-from app.evaluation.track_metrics import evaluate_track
+from app.evaluation.track_metrics import evaluate_track, objective_unit
 from app.measures import Reader
 from app.objective import redlines, target_metric
 from app.schemas.agent import (
@@ -415,8 +416,9 @@ def benchmark_part(b: RunBundle) -> BenchmarkPart:
     web = _llmbench_web_base()
     llmbench_submission = b.run.llmbench_submission_id or str(told.get("submission_id") or "")
     platform = b.overlay.platform if b.overlay is not None else None
+    pin = (b.run.job.benchmark_pin or {}) if b.job_launch is not None else {}
+    build, _ = frozen_dataset(raw, (b.result.metrics if b.result else None) or {}, pin)
     if platform is None and b.job_launch is not None:
-        pin = b.run.job.benchmark_pin or {}
         if b.workspace_decision and not slug:
             slug = b.run.job.benchmark_slug
         objective = ranking_objective_of(b)
@@ -439,7 +441,7 @@ def benchmark_part(b: RunBundle) -> BenchmarkPart:
             config_hash_recorded=recorded,
             drifted=bool(frozen and recorded and frozen != recorded),
             dataset_build_id=str(told.get("dataset_build_id") or "")
-            or (b.campaign.dataset_build_id if b.campaign else "")
+            or build or (b.campaign.dataset_build_id if b.campaign else "")
             or "",
         ),
         modules=modules_of(b),
@@ -609,8 +611,7 @@ def ranking_objective_of(b: RunBundle) -> dict:
     if b.overlay is not None and b.overlay.ranking_metric:
         objective = b.overlay.platform.objective if b.overlay.platform is not None else {}
         track = b.overlay.origin.get("track_evaluation") or {}
-        if track.get("direction"):
-            objective = {**objective, "direction": track["direction"]}
+        objective = {**objective, **{k: track[k] for k in ("direction", "unit") if track.get(k)}}
         return {**objective, "target_metric": b.overlay.ranking_metric}
     if b.campaign is not None:
         return staging.objective(b.campaign, staging.stage_of(b.candidate))
@@ -618,7 +619,11 @@ def ranking_objective_of(b: RunBundle) -> dict:
         evaluation = (b.run.job.benchmark_pin or {}).get("evaluation") or {}
         objective = (b.workspace_decision or evaluation).get("objective") or {}
         if metric := objective.get("metric"):
-            return {"target_metric": ref_key(metric), "direction": objective.get("direction")}
+            key = ref_key(metric)
+            explicit = objective.get("unit") or (b.workspace_decision or {}).get("unit")
+            unit = objective_unit(key, explicit, evaluation.get("metric_rules"))
+            return {"target_metric": key, "direction": objective.get("direction"),
+                    **({"unit": unit} if unit else {})}
     return {}
 
 
