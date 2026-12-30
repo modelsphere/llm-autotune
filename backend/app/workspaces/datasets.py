@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from app.control.orchestrator.lifecycle import as_utc
 from app.core import platform_settings
 from app.datasets import editor
+from app.datasets.profiles import maintenance_client
 from app.db.models import (
     JOB_TERMINAL,
     DatasetRecord,
@@ -104,8 +105,10 @@ def create(session: Session, body: dict[str, Any], *, actor: str,
             )
     origin, settings = _one_origin(body)
     retention = body.get("retention_days")
-    if retention is not None and (not isinstance(retention, int) or retention < 1):
-        raise DatasetRefused("retention_days is a whole number of days, at least 1",
+    if retention is not None and (
+        type(retention) is not int or not 1 <= retention <= 2_147_483_647
+    ):
+        raise DatasetRefused("retention_days must be a whole number from 1 to 2147483647",
                              [{"path": "/retention_days", "message": "invalid"}])
     row = DatasetRecord(name=str(body.get("name") or "")[:128], actor=actor[:128],
                         submitted_by_id=submitted_by_id,
@@ -277,7 +280,7 @@ def _freeze(row: DatasetRecord) -> None:
 
     if not row.profile_id:
         return
-    client = _client()
+    client = maintenance_client()
     if not row.build_row_id:
         row.build_row_id = client.latest_build_row(row.profile_id) or None
         if not row.build_row_id:
@@ -377,11 +380,12 @@ def cleanup(session: Session) -> None:
         (DatasetRecord.cleanup_retry_at.is_(None)) | (DatasetRecord.cleanup_retry_at <= current),
     ).order_by(DatasetRecord.cleanup_retry_at.asc().nullsfirst(), DatasetRecord.id)
     for row in session.scalars(due):
-        if as_utc(row.frozen_at) + timedelta(days=row.retention_days) > current:
+        # Large, valid database integers can exceed both datetime and timedelta.
+        if (current - as_utc(row.frozen_at)).days < row.retention_days:
             continue
         try:
             with session.begin_nested():
-                delete_content(session, row, actor="retention")
+                delete_content(session, row, actor="retention", maintenance=True)
         except Exception as exc:
             # A SQL error within a savepoint expires the row. Reload it before
             # recording the failure in the surrounding transaction.
@@ -395,7 +399,8 @@ def cleanup(session: Session) -> None:
                            row.id, row.cleanup_status, row.cleanup_error)
 
 
-def delete_content(session: Session, row: DatasetRecord, *, actor: str) -> None:
+def delete_content(session: Session, row: DatasetRecord, *, actor: str,
+                   maintenance: bool = False) -> None:
     """The requests go; the row and every measurement on it stay."""
     from app.datasets.profiles import DatasetProfileError
 
@@ -407,7 +412,7 @@ def delete_content(session: Session, row: DatasetRecord, *, actor: str) -> None:
     if ref:
         raise DatasetRefused(f"dataset still required by {ref}", code="in_use", status=409)
     if row.frozen_name and "online" in row.origin:
-        client = _client()
+        client = maintenance_client() if maintenance else _client()
         try:
             if row.frozen_build_id:
                 client.release_frozen(

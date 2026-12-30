@@ -97,6 +97,11 @@ def same_dataset(pinned_sha: str, reported_sha: str) -> bool:
     return pinned_sha[:n] == reported_sha[:n]
 
 
+def maintenance_client() -> "DatasetProfileClient":
+    """The scheduler retries on later ticks. Never sleep through a tick to retry HTTP."""
+    return DatasetProfileClient(LLMBenchClient(max_attempts=1, timeout=5))
+
+
 class DatasetProfileClient:
     """Drives one externally-managed collection profile on LLMBench."""
 
@@ -222,7 +227,7 @@ class DatasetProfileClient:
 
     def delete(self, profile_id: int) -> None:
         response = self._request("DELETE", f"/replay-datasets/profiles/{profile_id}")
-        if response.status_code >= 400 and response.status_code != 404:
+        if response.status_code not in (204, 404):
             raise DatasetProfileError(
                 _refusal("delete the dataset", response), status=response.status_code,
             )
@@ -261,7 +266,7 @@ class DatasetProfileClient:
     def delete_frozen(self, name: str) -> None:
         """Delete a frozen dataset this platform froze. A missing one is gone."""
         response = self._request("DELETE", f"/replay-datasets/frozen/{name}")
-        if response.status_code not in (204, 404) and response.status_code >= 400:
+        if response.status_code not in (204, 404):
             raise DatasetProfileError(
                 _refusal("delete the frozen dataset", response), status=response.status_code,
             )
@@ -273,7 +278,9 @@ class DatasetProfileClient:
             "source_profile": profile, "source_build_id": build, "sha256": sha256,
             "benchmarks": benchmarks,
         })
-        if response.status_code >= 400:
+        # The matching release endpoint answers 204 even for an absent sample.
+        # A redirect or an HTML login page is not proof of deletion.
+        if response.status_code != 204:
             raise DatasetProfileError(
                 _refusal("release the frozen dataset", response), status=response.status_code,
             )
@@ -317,6 +324,8 @@ def _detail(response: httpx.Response) -> str:
 
 
 def _refusal(what: str, response: httpx.Response) -> str:
+    if response.status_code < 400:
+        return f"LLMBench did not confirm {what} (unexpected HTTP {response.status_code})"
     detail = _detail(response)
     if response.status_code == 403 and "created" not in detail:
         # An LLMBench from before service accounts could manage profiles.

@@ -74,6 +74,12 @@ same account and key if the connection drops. Only the winning request
 starts the build. A retry matching an older, unowned dataset and actor
 returns HTTP 409. Check the existing record before starting a new build.
 
+Only the submitting account or an administrator can delete dataset content
+through `DELETE /api/v1/datasets/{id}`. Setup records the workspace owner
+when it creates a dataset. An administrator handles older records without
+an account. Scheduled retention still runs automatically and leaves data
+in use by an active job or workspace in place.
+
 Apply the schema before starting the new API. Drain old writers before
 relying on per-account retries. Downgrading below 060 drops the owner
 column and constraint. Keep a backup if those mappings must be restored.

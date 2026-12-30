@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1 import ApiError, IdempotencyKey, PageCursor
 from app.api.v1.benchmarks import check_target_metrics, check_target_thresholds
-from app.core.auth import Principal, get_principal
+from app.core.auth import Principal, get_principal, owner_or_admin
 from app.db.base import get_async_session
 from app.db.models import DatasetRecord, Target, UserRole, Workspace
 from app.evaluation.benchmark_pin import reference
@@ -158,6 +158,8 @@ async def delete_dataset(dataset_id: str, db: AsyncSession = Depends(get_async_s
 
     def _delete(session: Session) -> dict[str, Any]:
         row = _dataset(session, dataset_id)
+        if not owner_or_admin(principal.user, row.submitted_by_id):
+            raise ApiError(403, "forbidden", "only the dataset submitter or an admin may delete it")
         try:
             dataset_book.delete_content(session, row, actor=principal.actor)
         except dataset_book.DatasetRefused as exc:
