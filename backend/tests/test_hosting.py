@@ -240,6 +240,22 @@ def _ordinary_workspace(session):
     return ws
 
 
+async def test_removed_host_cannot_launch_from_stale_settings(stack, monkeypatch):  # noqa: F811
+    _, _, factory, _ = stack
+    kube = FakeKube()
+    monkeypatch.setattr(hosting, "kube_for", lambda session, conf: kube)
+    with factory.begin() as session:
+        ws = _ordinary_workspace(session)
+        # The previous hosting target vanished between reading the setting
+        # and acquiring the cluster row for the first launch.
+        previous = hosting.settings(session)
+        session.delete(session.get(Cluster, 7))
+        session.flush()
+        monkeypatch.setattr(hosting, "settings", lambda _: previous)
+        hosting.reconcile(session)
+        assert not kube.objects and not ws.pod_applied
+
+
 @pytest.mark.parametrize("move", [{"namespace": "other"}, {"cluster": 8}])
 async def test_running_agent_keeps_its_original_host(stack, monkeypatch, move):  # noqa: F811
     from app.workspaces import core

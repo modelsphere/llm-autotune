@@ -583,6 +583,17 @@ def reconcile(session: Session) -> None:
     if not live:
         return
     conf = settings(session)
+    if conf and any(wanted(w) and w.status != St.STOPPING.value and not _state(w).get("applied")
+                    for w in live):
+        # The destination lives in JSON. Hold the equivalent of a foreign key
+        # lock through commit, even if a partial apply rolls back its savepoint.
+        # A concurrent cluster deletion must see the pending cleanup record.
+        target = cluster_id(conf.get("cluster"))
+        if target is None or session.scalar(
+            select(Cluster.id).where(Cluster.id == target)
+            .with_for_update(read=True, key_share=True)
+        ) is None:
+            conf = {}
     for ws in live:
         try:
             with session.begin_nested():
