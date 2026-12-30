@@ -1523,6 +1523,90 @@ def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
     eng.dispose()
 
 
+def test_arena_compares_frozen_protocol_against_the_scoring_revision(stack):
+    from autotune_hub.public import rank, rank_rules
+
+    from autotune_arena import scoring, sync
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
+
+    def reports(value, **params):
+        return [{
+            "module": "bfcl_v4", "module_name": "bfcl_v4",
+            "params": {"task_set": "tools", "cases_per_category": 50,
+                       "case_selection": "head", **params},
+            "measurement": {"version": 1, "points": [{
+                "id": "c2", "axes": {"case_concurrency": 2}, "phase": "measure",
+                "status": "completed", "readings": [
+                    {"id": "accuracy", "value": .9},
+                    {"id": "total_token_rate", "value": value},
+                ],
+            }]},
+        }]
+
+    with stack["factory"]() as s:
+        track = s.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        initial = s.get(BaselineMeasurement, track.reference["measurement_id"])
+        track.slo, track.quality_floors = {}, {}
+        track.benchmark_snapshot = {
+            "measurement_only": True, "modules": [{"module_name": "bfcl_v4", "params": {}}],
+        }
+        track.ranking_metric = "bfcl_v4/total_token_rate"
+        s.flush()
+
+        def measurement(value, **params):
+            m = BaselineMeasurement(
+                source={"measurement_batch": track.measurement_batch},
+                submission_id=initial.submission_id, track_id=track.id, served_model_name="qwen",
+                benchmark_slug=track.benchmark_slug, config_id=initial.config_id,
+                benchmark_config_hash=track.benchmark_config_hash,
+                target_metric=track.ranking_metric,
+                module_reports=reports(value, **params), passed=True, feasible=True,
+            )
+            s.add(m)
+            s.flush()
+            s.refresh(m)
+            return m
+
+        fixed = measurement(100, concurrency=2)
+        grid = measurement(100, concurrency_grid=[2, 4])
+        candidate = measurement(150, concurrency=2)
+        track.reference = {"measurement_id": fixed.id}
+        snap, rev, ref = sync.live_track_snapshot(s, track)
+        t = ArenaTournament(slug="protocol", name="Protocol", status="open")
+        s.add(t)
+        s.flush()
+        slot = ArenaTrackSlot(
+            tournament_id=t.id, track_id=track.id, track_slug=track.slug, pinned_snapshot=snap,
+            pinned_revision_id=rev, pinned_start_config_id=initial.config_id,
+            pinned_reference_measurement_id=fixed.id, pinned_reference_value=ref["objective_value"],
+        )
+        e = ArenaEnrollment(tournament_id=t.id, agent_kind="demo", agent_version="1")
+        s.add_all([slot, e])
+        s.flush()
+        run = sync.schedule_backfill_for_slot(s, t, slot)[0]
+        run.status, run.raw_objective = "completed", 150
+        run.evidence = {"reports": candidate.module_reports}
+        run.hub_handoff_status = "pending_approval"
+
+        # A late result still uses its slot's reference, not the Hub's live reference.
+        track.reference = {"measurement_id": grid.id}
+        s.flush()
+        run.feasible = sync.judge(run, slot, compare=sync.slot_comparison(s, slot))
+        assert run.feasible and run.judgement["comparison"]["gain"] == .5
+        s.flush()
+        hub = next(r for r in rank([grid, candidate], **rank_rules(track))
+                   if r["measurement_id"] == candidate.id)["comparison"]
+        assert hub["ratio"] is None and "concurrency grid" in hub["reason"]
+        assert sync.preview_sync(s, t, slot, track)["missing_evidence_ids"] == [run.id]
+        sync.apply_sync(s, t, slot, track)
+        assert not run.feasible and run.hub_handoff_status == "skipped"
+        assert run.judgement["status"] == "incomparable"
+        assert run.judgement["comparison"] == {k: hub[k] for k in ("gain", "ratio", "reason")}
+        assert run.judgement_history[-1]["judgement"]["comparison"]["gain"] == .5
+        assert run.raw_objective == 150 and run.pinned_revision_id == rev
+        assert scoring.rank_tournament(t, [slot], [e], [run])["rows"][0]["rank"] is None
+
+
 async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
     from autotune_arena import scoring, sync
     from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
