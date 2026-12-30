@@ -124,15 +124,24 @@ def main() -> None:
         supervisor = Supervisor(session_factory=sync_session_factory)
         ensurer = ScreenBenchmarkEnsurer()
         logger.info("worker starting; reconciling in-flight runs")
+        lock.check_held()
         supervisor.reconcile()
         logger.info("entering tick loop (every %ss)", settings.worker_tick_seconds)
         while True:
-            ensurer.poll()
+            if not ensurer.done:
+                lock.check_held()
+                ensurer.poll()
+            # A slow benchmark request can outlive the dedicated lock session.
+            # Never treat lost ownership as a retryable scheduling error.
+            lock.check_held()
             try:
                 supervisor.tick()
             except Exception:
                 logger.exception("tick failed; continuing")
             time.sleep(settings.worker_tick_seconds)
+    except WorkerLockError as exc:
+        logger.error("stopping worker: %s", exc)
+        sys.exit(1)
     finally:
         lock.release()
 

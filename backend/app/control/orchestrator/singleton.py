@@ -8,13 +8,14 @@ fresh one raced and killed a run with "container disappeared").
 A Postgres session-level advisory lock enforces one worker per database:
 - held on a dedicated connection for the process lifetime
 - released automatically when that connection drops (crash, kill -9, netsplit)
-  — no TTL, no heartbeat, no reaper needed
+- checked on that session before scheduling; a disconnected worker must exit
 """
 
 import logging
 import time
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 
@@ -70,6 +71,29 @@ class WorkerLock:
                 )
             logger.warning("worker lock held (predecessor still shutting down?); retrying...")
             time.sleep(poll_seconds)
+
+    def check_held(self) -> None:
+        """Fail closed on a lost session. Never reacquire or stack the advisory lock."""
+        if self._connection is None:
+            raise WorkerLockError("no worker lock connection")
+        # A bigint advisory key occupies classid:objid, with objsubid = 1.
+        # Checking the current backend catches both an unlock and a reconnect.
+        try:
+            held = self._connection.execute(
+                text("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid()
+                          AND mode = 'ExclusiveLock' AND objsubid = 1
+                          AND classid = CAST(:high AS oid) AND objid = CAST(:low AS oid)
+                    )
+                """),
+                {"high": (self.key >> 32) & 0xFFFFFFFF, "low": self.key & 0xFFFFFFFF},
+            ).scalar()
+        except SQLAlchemyError as exc:
+            raise WorkerLockError("cannot verify single-worker advisory lock") from exc
+        if not held:
+            raise WorkerLockError("lost single-worker advisory lock")
 
     def release(self) -> None:
         if self._connection is not None:
