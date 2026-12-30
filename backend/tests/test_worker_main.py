@@ -15,6 +15,9 @@ def test_worker_main_acquires_the_lock_only_once(monkeypatch):
         def acquire(self, *args, **kwargs):
             acquires.append(1)
 
+        def check_held(self):
+            pass
+
         def release(self):
             releases.append(1)
 
@@ -49,6 +52,49 @@ def test_worker_main_acquires_the_lock_only_once(monkeypatch):
 
     assert len(acquires) == 1, "the lock must be acquired exactly once"
     assert len(releases) == 1, "the lock must be released on exit"
+
+
+@pytest.mark.parametrize("loss", ["disconnect", "unlock"])
+def test_lost_worker_lock_exits_before_another_tick(monkeypatch, loss):
+    from unittest.mock import Mock
+
+    from sqlalchemy.exc import OperationalError
+
+    import app.worker as worker
+    from app.control.orchestrator import singleton
+
+    engine = Mock()
+    connection = engine.connect.return_value
+    owned = True
+
+    def execute(statement, params):
+        if "pg_try_advisory_lock" in str(statement):
+            return Mock(scalar=lambda: True)
+        if not owned and loss == "disconnect":
+            raise OperationalError("lock check", {}, RuntimeError("lost connection"))
+        return Mock(scalar=lambda: owned)
+
+    connection.execute.side_effect = execute
+    supervisor = Mock()
+
+    def disconnect(_):
+        nonlocal owned
+        if not owned:
+            pytest.fail("worker continued after losing the advisory lock")
+        owned = False
+
+    monkeypatch.setattr(singleton, "create_engine", lambda *a, **kw: engine)
+    monkeypatch.setattr(worker, "wait_for_schema", lambda url: None)
+    monkeypatch.setattr(worker, "ensure_screen_benchmark", lambda: None)
+    monkeypatch.setattr(worker, "Supervisor", lambda **kw: supervisor)
+    monkeypatch.setattr(worker.time, "sleep", disconnect)
+
+    with pytest.raises(SystemExit) as stopped:
+        worker.main()
+    assert stopped.value.code == 1
+    supervisor.tick.assert_called_once_with()
+    connection.close.assert_called_once_with()
+    engine.dispose.assert_called_once_with()
 
 
 # -- startup ordering ----------------------------------------------------------
