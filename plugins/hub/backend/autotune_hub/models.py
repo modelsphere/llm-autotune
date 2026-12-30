@@ -373,11 +373,9 @@ class BaselineTrack(HubBase):
 
     Card COUNT is deliberately not here: it is a launch parameter (tp×dp×pp)
     and throughput is already normalized to 8 cards, so one- and two-card
-    entries share a board. The gate can be changed (POST /tracks/{slug}/gate)
-    but never quietly: the benchmark is rewritten in place, its config hash
-    moves, and every row measured under the old gate keeps its page and stops
-    ranking. In place because the benchmark id is what an external contest
-    board binds to — a track that swapped ids would stop forwarding in silence.
+    entries share a board. Changing the SLO gate publishes a new benchmark
+    and starts another measurement batch. Older measurements stay visible
+    under their original rules and no longer rank on the current board.
     Same separability rule as the rest of the hub: no ForeignKeys out.
     """
 

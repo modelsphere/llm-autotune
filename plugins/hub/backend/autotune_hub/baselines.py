@@ -57,16 +57,7 @@ def quality_update(track, changes):
 
 
 def plan(track, m, *, metrics, floors, margin_points, actor):
-    if (
-        m.track_id != track.id
-        or board.stale_benchmark(
-            m,
-            track.benchmark_config_hash,
-            track.benchmark_config_hashes,
-            track.measurement_batch or 0,
-        )
-        or board.benchmark_slug_differs(m, track.benchmark_slug, track.benchmark_origins)
-    ):
+    if m.track_id != track.id or board.identity_failure(m, **board.identity_rules(track)):
         raise ValueError("reference is not comparable with this track")
     if not m.config_id or (m.source or {}).get("config_status") in ("conflict", "unverified"):
         raise ValueError("reference needs the verified config used by its measurement")
@@ -80,9 +71,8 @@ def plan(track, m, *, metrics, floors, margin_points, actor):
     # Freeze the calibration point without the selected minima. Other checks still apply.
     rules, existing, _ = quality_update(track, dict.fromkeys(requested))
     existing = {k: v for k, v in existing.items() if k not in requested}
-    calibration = board.decision(
-        m, track.ranking_metric, existing, rules, required_instances=track.required_instances
-    )
+    options = board.evaluation_options(track)
+    calibration = board.decision(m, track.ranking_metric, existing, rules, **options)
     if calibration["failures"] or (
         not track.measurement_only and not m.passed and not board.quality_only_failures(m)
     ):
@@ -108,7 +98,7 @@ def plan(track, m, *, metrics, floors, margin_points, actor):
             "floor": floor,
             "margin_points": None if key in floors else margin_points,
         }
-    final = board.decision(m, track.ranking_metric, {**existing, **changes}, rules)
+    final = board.decision(m, track.ranking_metric, {**existing, **changes}, rules, **options)
     if final["failures"] or final["value"] is None:
         raise ValueError("no eligible reference point")
     ref = {

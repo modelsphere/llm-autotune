@@ -37,16 +37,19 @@ const status = computed(() => {
     </div>
     <div v-if="versions" class="line versions">
       <el-tag v-if="versions.measurementOnly" size="small" effect="plain">{{ t('runs.measurementOnly') }}</el-tag>
-      <span v-if="versions.targetId || versions.targetRevision">
-        Target<template v-if="versions.targetId"> #{{ versions.targetId }}</template>
-        <template v-if="versions.targetRevision"> · {{ t('runs.targetRevision', { revision: versions.targetRevision }) }}</template>
-      </span>
       <span v-for="(level, module) in job.qualification?.reported_concurrency" :key="module">
         <code>{{ module }}</code> · {{ t('runs.reportedConcurrency', { level }) }}
       </span>
-      <span v-if="versions.trackRevision">{{ t('runs.trackRevision') }} · <code>{{ versions.trackRevision }}</code></span>
-      <span v-if="versions.pinned">{{ t('runs.pinnedBenchmark') }} · <code>{{ versions.pinned }}</code></span>
-      <span v-if="versions.measured">{{ t('runs.measuredBenchmark') }} · <code>{{ versions.measured }}</code></span>
+      <details v-if="versions.targetId || versions.targetRevision || versions.trackRevision || versions.pinned || versions.measured">
+        <summary>{{ t('runs.versionDetails') }}</summary>
+        <div v-if="versions.targetId || versions.targetRevision">
+          Target<template v-if="versions.targetId"> #{{ versions.targetId }}</template>
+          <template v-if="versions.targetRevision"> · {{ t('runs.targetRevision', { revision: versions.targetRevision }) }}</template>
+        </div>
+        <div v-if="versions.trackRevision">{{ t('runs.trackRevision') }} · <code>{{ versions.trackRevision }}</code></div>
+        <div v-if="versions.pinned">{{ t('runs.pinnedBenchmark') }} · <code>{{ versions.pinned }}</code></div>
+        <div v-if="versions.measured">{{ t('runs.measuredBenchmark') }} · <code>{{ versions.measured }}</code></div>
+      </details>
     </div>
     <div class="line tiny">
       <span v-if="job.pool">{{ t('workspaces.pool') }} · {{ job.pool }}</span>

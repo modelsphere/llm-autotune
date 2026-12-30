@@ -406,3 +406,53 @@ async def test_rollback_to_intermediate_metadata_keeps_evidence_and_validates_re
     assert row["rank"] is None and row["coverage"] == 1
     assert row["tracks"][TRACK]["run_id"] == retry_id
     assert row["tracks"][TRACK]["status"] == "failed"
+
+
+async def test_intermediate_track_address_preserves_history_and_publication_labels(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    old, previous, measured = await _finish_both_revisions(stack)
+    measured_rev = measured.pinned_revision_id
+    with stack["factory"].begin() as s:
+        track = s.get(BaselineTrack, old["track_id"])
+        number = track.publication_no
+        floors = track.quality_floors
+        track.slug = "second-address"
+    with stack["factory"].begin() as s:
+        track = s.get(BaselineTrack, old["track_id"])
+        track.slug = "latest-address"
+        track.quality_floors = {"gpqa": 0.8}
+    switch = await _switch(c, admin, SPRING + "/tracks/second-address/sync")
+    judged = switch["to_revision"]
+    assert switch["rejudge_ids"] == [measured.id]
+
+    for slug in (TRACK, "second-address", "latest-address"):
+        params = {"track": slug}
+        items = (await c.get(SPRING + "/runs", params=params, headers=alice)).json()["items"]
+        assert [r["id"] for r in items] == [measured.id, previous.id]
+        assert all(r["track_slug"] == "latest-address" for r in items)
+        result = await c.get(SPRING + "/convergence", params=params, headers=alice)
+        (point,) = result.json()["series"]["replay@1"]
+        assert point["run_id"] == measured.id and point["track_slug"] == "latest-address"
+    for tour, slug in ((SPRING, "unknown-address"), (AUTUMN, "second-address")):
+        params = {"track": slug}
+        assert not (await c.get(tour + "/runs", params=params, headers=alice)).json()["items"]
+        no_match = await c.get(tour + "/convergence", params=params, headers=alice)
+        assert not no_match.json()["series"]
+
+    # Re-publishing an earlier ruleset must not relabel its historical runs.
+    with stack["factory"].begin() as s:
+        track = s.get(BaselineTrack, old["track_id"])
+        track.quality_floors = floors
+        s.flush()
+        assert track.current_revision_id == measured_rev and track.publication_no == number + 2
+    (slot,) = (await c.get(SPRING, headers=alice)).json()["tracks"]
+    assert slot["revision_numbers"][measured_rev] == number
+    assert slot["revision_numbers"][judged] == number + 1
+    assert slot["revision_numbers"][old["pinned_revision_id"]] == old["revision_numbers"][
+        old["pinned_revision_id"]
+    ]
+    board = (await c.get(SPRING + "/leaderboard", headers=alice)).json()
+    (active,) = board["active_tracks"]
+    assert active["revision_numbers"] == {measured_rev: number, judged: number + 1}
+    cell = board["rows"][0]["tracks"]["latest-address"]
+    assert cell["pinned_revision_id"] == measured_rev and cell["scoring_revision_id"] == judged

@@ -36,9 +36,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from bfcl_comparison import add_protocol_reasons, apply_report_winner, bfcl_keys
-
-
 # -- http ------------------------------------------------------------------------
 
 
@@ -142,26 +139,18 @@ def cmd_compare(args: argparse.Namespace) -> None:
         force="true" if args.force else None,
         series_metrics=args.series_metrics or None,
     )
-    keys = bfcl_keys(doc)
-    finalized = (doc.get("extensions") or {}).get("autoreport") or {}
-    if keys and not finalized:
-        benchmarks = {doc["baseline"]["run_id"]: doc["benchmark"]}
-        for attempt in doc["attempts"]:
-            rid = attempt["run_id"]
-            benchmarks[rid] = _get(f"/api/agent/v1/runs/{rid}/benchmark")
-        add_protocol_reasons(doc, benchmarks, keys)
-        apply_report_winner(doc, keys)
-    if keys:
-        if not doc["comparable"]:
-            missing_module = any(r["code"] == "bfcl_module_differs" for r in doc["reasons"])
-            if not args.force or missing_module:
-                raise SystemExit("NOT COMPARABLE\n" + json.dumps(doc["reasons"], indent=2))
-    if (keys and not finalized) or args.series_metrics:
-        # A locally amended comparison or a custom series differs from the
-        # server snapshot that the report endpoint rebuilds.
+    has_bfcl = any(
+        s["kind"] == "bfcl" for r in (doc["baseline"], *doc["attempts"])
+        for s in r["results"]["scenarios"]
+    )
+    if not doc["comparable"]:
+        missing_module = any(r["code"] == "bfcl_module_differs" for r in doc["reasons"])
+        if not args.force or missing_module:
+            raise SystemExit("NOT COMPARABLE\n" + json.dumps(doc["reasons"], indent=2))
+    if args.series_metrics:
+        # Custom series differ from the snapshot rebuilt when saving the report.
         doc.pop("snapshot_digest", None)
     doc.pop("rendered", None)
-    doc.pop("_bfcl_benchmarks", None)
     print(f"baseline: {doc['baseline']['label']} (run {doc['baseline']['run_id']})")
     for a in doc["attempts"]:
         print(f"attempt {a['position']}: {a['label']} (run {a['run_id']}) "
@@ -223,7 +212,7 @@ def cmd_compare(args: argparse.Namespace) -> None:
         baseline=args.baseline, attempts=args.attempts,
         force="true" if args.force else None,
     )
-    if keys and not doc["comparable"]:
+    if has_bfcl and not doc["comparable"]:
         # Results blocks draw shared curves or baseline deltas from the server snapshot.
         blocks = [b for b in blocks if b["block"] == "command" or (
             b["block"] == "table" and b["type"] in ("setup", "scenarios", "diff")

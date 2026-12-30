@@ -636,7 +636,7 @@ def module_reports(submission: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _frozen_params(params: Any) -> dict[str, Any]:
-    """A run's locked params as LLMBench reported them, scalars only.
+    """Frozen scalar parameters and the supported lists of levels and metrics.
 
     LLMBench redacts credentials out of params_json before it reaches us, so
     what remains is the run's configuration and safe to freeze. Nulls are the
@@ -650,7 +650,7 @@ def _frozen_params(params: Any) -> dict[str, Any]:
         for key, value in params.items()
         if value is not None and isinstance(value, str | int | float | bool)
     }
-    for key in ("concurrency_grid", "required_metrics"):
+    for key in ("concurrency_grid", "concurrencies", "required_metrics"):
         value = params.get(key)
         if isinstance(value, list) and all(isinstance(v, str | int) for v in value):
             frozen[key] = list(value)

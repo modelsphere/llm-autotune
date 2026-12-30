@@ -529,7 +529,12 @@ async def test_a_quality_redline_that_flips_is_a_verdict_change_even_with_a_floo
     assert changes[("gsm8k", "redline")] == (True, False)
     assert changes[("gsm8k", "quality_floor")] == (True, False)
     # Faster, but it no longer passes: best overall stays with a passing run.
-    assert att["deltas"]["headline"]["ranking_value"]["improved"] is True
+    for key in ("deltas", "deltas_vs_previous"):
+        rank = att[key]["headline"]["ranking_value"]
+        assert rank["baseline"] < rank["attempt"]
+        assert rank["improved"] is None and rank["pct"] is None
+        points = att[key]["scenarios"][0]["levels"]
+        assert all(metric["pct"] is None for p in points for metric in p["metrics"].values())
     assert doc["best"]["overall"]["run_id"] == ids["A"]
 
 
@@ -569,6 +574,9 @@ async def test_runs_that_measured_different_things_are_refused_unless_forced(sta
 
 async def test_a_replay_is_a_scenario_with_metrics_instead_of_levels(stack):
     http, factory = stack
+    async with factory() as session:
+        (await session.get(Campaign, 1)).dataset_build_id = "20260830T145721Z"
+        await session.commit()
     base = await _seed_run(factory, sid=11, name="R base", engine_args={"tp": 2},
                                   base_tps=50.0, replay_concurrency=8)
     tuned = await _seed_run(factory, sid=12, name="R fp8",
@@ -1239,13 +1247,29 @@ async def test_bfcl_report_separates_accuracy_from_telemetry_and_compares_protoc
     "fixed", "minimize", "scan", "different_objective", "same_threshold",
     "max_total_seconds", "max_generation_tokens",
     "infeasible_attempt", "none_feasible", "different_protocol", "different_hash",
+    "stale", "missing_module", "different_gate", "track_direction", "track_eligibility",
 ])
-async def test_independent_bfcl_comparison_uses_configured_objective(stack, variant):
+async def test_independent_bfcl_comparison_uses_configured_objective(stack, variant, monkeypatch):
     http, factory = stack
     baseline = await _seed_run(factory, sid=1, name="base", engine_args={"tp": 4},
                                base_tps=50, baseline=True)
     attempt = await _seed_run(factory, sid=2, name="try", engine_args={"tp": 2}, base_tps=55)
     ranking_metric = "bfcl_v4/total_tpm_per_gpu"
+    if variant in {"stale", "track_direction", "track_eligibility"}:
+        from app.agent.overlay import RunOverlay
+
+        def track_overlay(session, run, campaign):
+            stale = variant == "stale" and run.id == attempt
+            eligible = variant != "track_eligibility" or run.id == baseline
+            return RunOverlay(ranking_metric=ranking_metric, origin={
+                "track_evaluation": {
+                    "stale_benchmark": stale,
+                    "direction": "minimize" if variant == "track_direction" else "maximize",
+                    "eligible": not stale and eligible,
+                },
+            })
+
+        monkeypatch.setattr("app.plugins.run_overlay", track_overlay)
     async with factory() as session:
         campaign = await session.get(Campaign, 1)
         campaign.objective = {
@@ -1277,6 +1301,12 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
             }]}
             result = (await session.execute(
                 select(Result).where(Result.run_id == rid))).scalar_one()
+            if variant == "missing_module" and rid == attempt:
+                raw["runs"] = []
+            if variant == "different_gate" and rid == attempt:
+                raw["runs"][0]["metric_configs_json"] = [
+                    {"key": "uptime", "role": "redline", "min_val": 0.99},
+                ]
             if variant == "different_hash":
                 raw["benchmark_config_hash"] = "hash1" if rid == baseline else "hash2"
             if variant == "none_feasible" or (rid == attempt and variant == "infeasible_attempt"):
@@ -1296,6 +1326,17 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
         })
         assert forced.status_code == 200, forced.text
         assert forced.json()["best"]["overall"] is None
+        row = forced.json()["attempts"][0]
+        for changes in (row["deltas"], row["deltas_vs_previous"]):
+            assert "ranking_value" not in changes["headline"]
+            speed = changes["scenarios"][0]["metrics"]["total_tpm"]
+            assert (speed["baseline"], speed["attempt"]) == (12000, 9000)
+            assert speed["improved"] is None and speed["pct"] is None
+    elif variant in ("stale", "missing_module", "different_gate"):
+        assert response.status_code == 422, response.text
+        code = {"stale": "bfcl_stale_benchmark", "missing_module": "bfcl_module_differs",
+                "different_gate": "bfcl_gate_differs"}[variant]
+        assert code in {r["code"] for r in response.json()["detail"]["reasons"]}
     elif variant in ("max_total_seconds", "max_generation_tokens"):
         assert response.status_code == 422, response.text
         reasons = response.json()["detail"]["reasons"]
@@ -1317,12 +1358,19 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
         if variant == "none_feasible":
             assert doc["best"]["overall"] is None
         else:
-            preferred = baseline if variant in ("minimize", "infeasible_attempt") else attempt
+            preferred = baseline if variant in (
+                "minimize", "infeasible_attempt", "track_direction", "track_eligibility",
+            ) else attempt
             assert doc["best"]["overall"]["run_id"] == preferred
             assert doc["best"]["overall"]["by"] == ranking_metric
             assert doc["best"]["overall"]["value"] == (3000 if preferred == baseline else 4500)
         ranking_delta = doc["attempts"][0]["deltas"]["headline"]["ranking_value"]
-        assert ranking_delta["improved"] is (variant != "minimize")
+        if variant in ("infeasible_attempt", "none_feasible", "track_eligibility"):
+            assert ranking_delta["improved"] is None and ranking_delta["pct"] is None
+        else:
+            assert ranking_delta["improved"] is (variant not in ("minimize", "track_direction"))
+        snapshots = doc["extensions"]["autoreport"]["bfcl_benchmarks"]
+        assert set(snapshots) == {str(baseline), str(attempt)}
 
 
 async def test_verify_report_resolves_an_absolute_bfcl_accuracy_floor(stack):

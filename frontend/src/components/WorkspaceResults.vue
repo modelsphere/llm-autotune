@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import WorkspaceRevision from './WorkspaceRevision.vue'
 import { ElMessageBox } from 'element-plus'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
@@ -144,8 +145,8 @@ watch(() => props.workspace, load, { immediate: true })
         <el-button v-if="final.final_check?.job" type="primary" link @click="emit('showJob', final.final_check.job)">
           Job #{{ final.final_check.job }}
         </el-button>
-        <span> · {{ t('workspaces.tuningRevision') }}
-          {{ workspace.target?.track_revision ?? workspace.target?.revision }}</span>
+        <WorkspaceRevision v-if="workspace.target" :target="workspace.target"
+          :entry-revision="sent?.outcome?.track_revision" />
       </div>
       <template v-if="target">
         <div v-if="sent?.outcome?.entry">
@@ -153,7 +154,6 @@ watch(() => props.workspace, load, { immediate: true })
             Hub Entry #{{ sent.outcome.entry }} ↗
           </a>
           <strong v-else>Hub Entry #{{ sent.outcome.entry }}</strong>
-          <p v-if="sent.outcome.track_revision">{{ t('workspaces.entryRevision') }} {{ sent.outcome.track_revision }}</p>
           <p>{{ t('workspaces.hubRecheck') }}</p>
         </div>
         <span v-else-if="sent && sent.status !== 'failed'">#{{ sent.id }} · {{ sent.status }}</span>

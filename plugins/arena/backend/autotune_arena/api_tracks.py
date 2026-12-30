@@ -25,6 +25,7 @@ from autotune_hub.public import (
     create_track_for_arena,
     find_track,
     plan_change,
+    revision_numbers,
     submit_baseline_init_entry,
 )
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -364,7 +365,12 @@ async def edit_hub_track_from_tournament(
     local = next((item for item in plan["tournaments"] if item["slot_id"] == slot_id), None)
     if not local:
         raise ApiError(409, "preview_stale", "Tournament binding changed. Preview again.")
-    if not dry_run:
+    if dry_run:
+        # Other tournaments can pin revisions that were never bound here.
+        track_id = local["track_id"]
+        numbers = await db.run_sync(lambda s: revision_numbers(s, {track_id}))
+        local = {**local, "revision_numbers": numbers.get(track_id, {})}
+    else:
         def _sync(session):
             slot = session.get(ArenaTrackSlot, slot_id)
             t = h.tournament_or_404(session, slug, write=True)

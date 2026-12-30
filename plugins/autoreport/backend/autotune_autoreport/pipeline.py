@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from autotune_autoreport import bfcl, checks, facts, llm, outline
+from autotune_autoreport import checks, facts, llm, outline
 from autotune_autoreport.platform import Platform, PlatformError
 from autotune_autoreport.schemas import validate_attempt_run_ids, validate_label_count
 from autotune_autoreport.shape import Shape, shape_of
@@ -65,48 +65,14 @@ Log = Callable[..., Awaitable[None]]
 # -- choosing the runs ---------------------------------------------------------------
 
 
-def _named_baseline(row: dict[str, Any]) -> bool:
-    name = str(row.get("name") or "")
-    return "baseline" in name.lower() or "基线" in name
-
-
 def pick_from_track(track: dict[str, Any]) -> tuple[int, list[int], str]:
-    """A track's baseline against its best measured entry that passed:
-    (baseline run, [attempt run], why).
-
-    The Hub names the pair itself (`baseline_run_id` / `optimized_run_id`),
-    by the rule its catalog export uses too, so the export finds this report.
-    A Hub that does not is read the old way: the confirmed baseline, else the
-    newest measured entry named as the baseline."""
-    if "baseline_run_id" in track:
-        why = track.get("pair_why") or ""
-        if not track.get("baseline_run_id"):
-            raise JobFailed(f"the track has no baseline to compare against ({why})")
-        if not track.get("optimized_run_id"):
-            raise JobFailed(f"the track has no entry to compare with its baseline ({why})")
-        return int(track["baseline_run_id"]), [int(track["optimized_run_id"])], why
-    measured = [r for r in track.get("runs", []) if r.get("status") == "measured"]
-    base = track.get("reference_run_id")
-    base_why = "the track's confirmed baseline"
-    if not base:
-        named = [r for r in measured if _named_baseline(r)]
-        if not named:
-            raise JobFailed("the track has no confirmed baseline and no measured entry "
-                            "named as the baseline")
-        base = max(named, key=lambda r: r["run_id"])["run_id"]
-        base_why = "the newest measured entry named as the baseline"
-    rows = [r for r in measured if r.get("passed") is not False
-            and r["run_id"] != base and not _named_baseline(r)]
-    scored = [r for r in rows if (r.get("headline") or {}).get("ranking_value") is not None]
-    if not scored:
-        raise JobFailed("the track has no measured entry besides its baseline")
-    metric = (scored[0].get("headline") or {}).get("ranking_metric") or ""
-    lower = any(metric.startswith(p) for p in ("ttft", "tpot", "itl", "e2e", "latency"))
-    best = sorted(scored, key=lambda r: r["headline"]["ranking_value"], reverse=not lower)[0]
-    return base, [best["run_id"]], (
-        f"baseline: {base_why} (run {base}); attempt: the best measured entry by "
-        f"{metric or 'its ranking metric'} (run {best['run_id']}, {best.get('name')!r})"
-    )
+    """Use Hub's exact pair so the report and the catalog refer to the same runs."""
+    why = track.get("pair_why") or ""
+    if not track.get("baseline_run_id"):
+        raise JobFailed(f"the track has no baseline to compare against ({why})")
+    if not track.get("optimized_run_id"):
+        raise JobFailed(f"the track has no entry to compare with its baseline ({why})")
+    return int(track["baseline_run_id"]), [int(track["optimized_run_id"])], why
 
 
 # -- one language -----------------------------------------------------------------------
@@ -123,8 +89,7 @@ def request_for(doc: dict[str, Any], shape: Shape, lang: str, labels: list[str]
     names = facts.config_names(doc, words, labels)
     f = facts.build(doc, shape, names, t["words"], lang, t["bfcl_labels"])
     if shape.bfcl_only and len(labels) < 2 and len(doc["attempts"]) == 1:
-        scenarios = [f["slots"][f"bfcl:{s.key}"] for s in shape.of("bfcl")]
-        if bfcl.recommended_attempt(doc, scenarios) is not None:
+        if outline.best_position(doc) is not None:
             names = facts.config_names(doc, t["words"], labels)
             f = facts.build(doc, shape, names, t["words"], lang, t["bfcl_labels"])
     o = outline.build(doc, shape, lang, t, names, f["slots"])

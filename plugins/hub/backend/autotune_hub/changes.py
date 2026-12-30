@@ -194,9 +194,9 @@ def _digest(value):
 
 def _impact(session, original, candidate, change, remote, actor, *, lock):
     previous = original.current_revision.document
-    prepare_batch(candidate, previous)
-    if remote and not remote[2]:
-        candidate.measurement_batch = original.measurement_batch + 1
+    remote_remeasurement = bool(remote and not remote[2])
+    prepare_batch(candidate, previous, force=remote_remeasurement)
+    if remote_remeasurement:
         candidate.benchmark_config_hashes = []
     fresh = candidate.measurement_batch != original.measurement_batch
     if fresh:
@@ -216,15 +216,8 @@ def _impact(session, original, candidate, change, remote, actor, *, lock):
             BaselineSubmission.status.in_(["queued", "running"]),
         ).order_by(BaselineSubmission.id)
     ))
-    affected = [
-        m for m in rows
-        if not board.stale_benchmark(
-            m, original.benchmark_config_hash, original.benchmark_config_hashes,
-            original.measurement_batch,
-        ) and not board.benchmark_slug_differs(
-            m, original.benchmark_slug, original.benchmark_origins,
-        )
-    ]
+    identity = board.identity_rules(original)
+    affected = [m for m in rows if not board.identity_failure(m, **identity)]
     rejudge = []
     missing = []
     if changed and not fresh and diff.impact != "metadata":

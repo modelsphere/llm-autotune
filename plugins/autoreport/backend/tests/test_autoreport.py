@@ -413,6 +413,10 @@ async def test_bfcl_report_saves_and_exports_the_hub_winner(stack, monkeypatch):
     monkeypatch.setattr("app.plugins.run_overlay", hub_overlay)
     finalized = (await http.get("/api/agent/v1/comparison", params=query)).json()
     assert finalized["best"]["overall"]["run_id"] == attempt
+    with monkeypatch.context() as standalone:
+        standalone.setattr("app.plugins.enabled", lambda: [])
+        bare = await http.get("/api/agent/v1/comparison", params=query)
+        assert bare.json() == finalized
     await _use_mock(http)
     job = await http.post("/api/autoreport/jobs", json={
         "baseline_run_id": baseline, "attempt_run_ids": [attempt],
@@ -553,24 +557,12 @@ async def test_the_endpoint_chosen_in_settings_is_where_the_model_is(stack):
 def test_a_track_compares_its_confirmed_baseline_with_its_best_passing_entry():
     from autotune_autoreport.pipeline import JobFailed, pick_from_track
 
-    def row(rid, value, status="measured", passed=True):
-        return {"run_id": rid, "status": status, "passed": passed, "name": f"r{rid}",
-                "headline": {"ranking_metric": "total_tpm_card_norm", "ranking_value": value}}
-
     track = {"reference_run_id": 1, "runs": [
-        row(1, 100), row(2, 180), row(3, 250, passed=False), row(4, 300, status="failed"),
-        row(5, 150)]}
-    base, attempts, why = pick_from_track(track)
-    assert (base, attempts) == (1, [2]) and "run 2" in why
-    named = {"reference_run_id": None, "runs": [
-        {**row(7, 90), "name": "Qwen baseline"}, row(8, 120),
-        {**row(9, 500), "name": "baseline 2"}]}
-    base, attempts, why = pick_from_track(named)
-    assert (base, attempts) == (9, [8]) and "named as the baseline" in why
-    with pytest.raises(JobFailed, match="no confirmed baseline"):
-        pick_from_track({**track, "reference_run_id": None})
-    with pytest.raises(JobFailed, match="besides its baseline"):
-        pick_from_track({"reference_run_id": 1, "runs": [row(1, 100)]})
+        {"run_id": 1, "name": "Baseline", "status": "measured"},
+        {"run_id": 2, "status": "measured", "headline": {"ranking_value": 120}},
+    ]}
+    with pytest.raises(JobFailed, match="no baseline"):
+        pick_from_track(track)
     # A Hub that names the pair is taken at its word: the catalog export looks
     # for a report on exactly those runs.
     hub = {**track, "baseline_run_id": 5, "optimized_run_id": 2, "pair_why": "by the board"}
@@ -1078,7 +1070,6 @@ def test_bfcl_scan_legend_leaves_room_for_long_chinese_labels():
 
 def test_bfcl_report_preserves_frozen_gate_and_reads_hub_columns():
     from autotune_autoreport import pipeline
-    from autotune_autoreport.bfcl_comparison import add_protocol_reasons
 
     key = "bfcl_v4#2"
     scenario = {
@@ -1102,10 +1093,9 @@ def test_bfcl_report_preserves_frozen_gate_and_reads_hub_columns():
     benchmark = {"modules": [{"key": key, "module_name": key, "is_scenario": True}],
                  "platform": {"slo": {"ttft_percentile": "p99", "ttft_ms": 1500,
                                       "min_request_output_tps": 30}}}
-    doc = {"baseline": base, "attempts": [attempt], "benchmark": benchmark, "comparable": True}
-    add_protocol_reasons(doc, {1: benchmark, 2: benchmark}, [key])
-    assert doc["comparable"] is False
-    assert doc["reasons"][0]["code"] == "bfcl_stale_benchmark"
+    doc = {"baseline": base, "attempts": [attempt], "benchmark": benchmark, "comparable": False,
+           "reasons": [{"code": "bfcl_stale_benchmark"}],
+           "extensions": {"autoreport": {"bfcl_benchmarks": {"1": benchmark, "2": benchmark}}}}
     shape = pipeline.shape_of(doc)
     assert shape.bfcl_only
     text, *_ = pipeline.request_for(doc, shape, "en", [])
@@ -1118,7 +1108,6 @@ def test_bfcl_report_preserves_frozen_gate_and_reads_hub_columns():
 
 def test_bfcl_diagnostic_protocol_displays_differing_coverage():
     from autotune_autoreport import pipeline
-    from autotune_autoreport.bfcl_comparison import add_protocol_reasons
 
     key = "bfcl_v4"
     scenario = {"key": key, "kind": "bfcl"}
@@ -1131,9 +1120,9 @@ def test_bfcl_diagnostic_protocol_displays_differing_coverage():
         for rid, limit in ((1, 0.9), (2, 0.99))
     }
     doc = {"baseline": base, "attempts": [attempt], "benchmark": benchmarks[1],
-           "comparable": True}
-    add_protocol_reasons(doc, benchmarks, [key])
-    assert doc["reasons"][0]["field"] == "min_ttft_coverage"
+           "comparable": False,
+           "reasons": [{"code": "module_params_differ", "field": "min_ttft_coverage"}],
+           "extensions": {"autoreport": {"bfcl_benchmarks": benchmarks}}}
     outline, *_ = pipeline.request_for(doc, pipeline.shape_of(doc), "en", [])
     label = pipeline.texts("en")["bfcl_labels"]["min_ttft_coverage"]
     skeleton = outline.skeleton()
@@ -1156,8 +1145,9 @@ def test_bfcl_quality_uses_scenario_names_and_rounds_like_prose():
                                      for key, score in zip(keys, scores, strict=True)}},
         }}
 
+    deltas = {"quality": {f"{key}.accuracy": {"improved": True} for key in keys}}
     doc = {"baseline": run(1, (0.75, 0.5)),
-           "attempts": [{**run(2, (0.78125, 0.875)), "position": 1}]}
+           "attempts": [{**run(2, (0.78125, 0.875)), "position": 1, "deltas": deltas}]}
     outline, report_facts, *_ = pipeline.request_for(doc, pipeline.shape_of(doc), "en", [])
     markdown = outline.assemble({}, dict(zip(keys, ("Parallel", "Multi-turn"), strict=True)))
     assert "| Parallel · Accuracy | 75.00% | 78.13% | +3.13 percentage points | +4.2% |" in markdown
@@ -1168,6 +1158,12 @@ def test_bfcl_quality_uses_scenario_names_and_rounds_like_prose():
     assert attempt["config"] == "Candidate"
     assert attempt["score"] == "78.13%"
     assert attempt["change"] == "+3.13 percentage points (+4.2%)"
+
+    # The same readings remain visible when Core withholds a gain.
+    deltas["quality"] = {f"{key}.accuracy": {"improved": None, "pct": None} for key in keys}
+    outline, report_facts, *_ = pipeline.request_for(doc, pipeline.shape_of(doc), "en", [])
+    assert "78.13% | — | —" in outline.skeleton()
+    assert "change" not in report_facts["slots"]["quality"]["scores"][0]["configs"][1]
 
 
 @pytest.mark.parametrize("baseline_score", [None, 0.75])
@@ -1252,41 +1248,16 @@ async def test_bfcl_report_disambiguates_repeated_model_scenario_names(monkeypat
         assert translated["scenario_labels"][key]["name"].endswith(f"（{index}）场景")
 
 
-@pytest.mark.parametrize("difference", ["slo", "added_gate", "removed_gate", "module", "uptime"])
-def test_bfcl_report_rejects_incompatible_measured_inputs_without_hub_metadata(difference):
-    from autotune_autoreport.bfcl_comparison import add_protocol_reasons
+@pytest.mark.parametrize("winner,expected", [(1, None), (2, 1), (None, None)])
+def test_recommendation_uses_core_winner_without_reranking(winner, expected):
+    from autotune_autoreport.outline import best_position
 
-    key = "bfcl_v4"
-    scenario = {"key": key, "kind": "bfcl"}
-    module = {"key": key, "module_name": key, "is_scenario": True}
-
-    def measured(run_id, metric):
-        return {"run_id": run_id, "results": {
-            "status": "measured", "scenarios": [scenario],
-            "verdicts": [{"role": "redline", "module": key, "metric": metric, "max": 500}],
-        }}
-
-    base = measured(1, "ttft_p50_ms")
-    attempt = measured(2, "ttft_p99_ms")
-    if difference == "added_gate":
-        base["results"]["verdicts"] = []
-    elif difference == "removed_gate":
-        attempt["results"]["verdicts"] = []
-    if difference == "uptime":
-        for run, limit in ((base, 0.99), (attempt, 0.995)):
-            run["results"]["verdicts"] = [
-                {"role": "redline", "module": key, "metric": "uptime", "min": limit},
-            ]
-    if difference == "module":
-        attempt["results"]["scenarios"] = []
-        attempt["results"]["verdicts"] = []
-    doc = {"baseline": base, "attempts": [attempt], "comparable": True}
-    parts = {1: {"modules": [module]}, 2: {"modules": [] if difference == "module" else [module]}}
-    add_protocol_reasons(doc, parts, [key])
-    assert doc["comparable"] is False
-    assert doc["reasons"][0]["code"] == (
-        "bfcl_module_differs" if difference == "module" else "bfcl_gate_differs"
-    )
+    doc = {
+        "comparable": True, "attempts": [{"run_id": 2, "position": 1}],
+        "best": {"overall": {"run_id": winner, "passed_only": True} if winner else None},
+    }
+    assert best_position(doc) == expected
+    assert best_position({**doc, "comparable": False}) is None
 
 
 def test_bfcl_normalization_uses_recorded_machine_size_and_preserves_frozen_values():

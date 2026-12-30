@@ -2258,7 +2258,10 @@ async def test_gated_bfcl_uptime_below_minimum_returns_422(stack, monkeypatch):
     assert good.status_code == 200, good.text
 
 
-async def test_bfcl_board_and_reference_calibration_roundtrip(stack):
+@pytest.mark.parametrize("sibling", [False, True])
+async def test_bfcl_board_and_reference_calibration_roundtrip(stack, monkeypatch, sibling):
+    from tests.test_track_binding import FakeLLMBench, _quality_bench, binder_over, marker_for
+
     http, factory, _ = stack
     track = (await http.post("/api/baseline-hub/tracks", json=_track(
         template="bfcl-v4-tool-use-v1"))).json()
@@ -2270,6 +2273,24 @@ async def test_bfcl_board_and_reference_calibration_roundtrip(stack):
     sample = measurement(passed=False)
     async with factory() as session:
         m = _measurement(entry.json()["id"], track["id"], "baseline", tpm=12000, gpqa=0.8)
+        if sibling:
+            # Exercise the real copy-and-seal path. The test Bench assigns abc12345
+            # to a new import, so give the original benchmark a distinct hash.
+            previous = await session.get(BaselineTrack, track["id"])
+            previous.benchmark_config_hash = m.benchmark_config_hash = "oldhash1"
+            await session.flush()
+            batch = previous.measurement_batch
+            m.source = {"measurement_batch": batch}
+            slug = previous.benchmark_slug
+            original = {
+                **_quality_bench(), "slug": slug, "config_hash": m.benchmark_config_hash,
+                "description": f"BFCL [{marker_for(track['id'])}]",
+                "export_modules": yaml.safe_load(FakeBinder.created[0][2])["modules"],
+            }
+            fake = FakeLLMBench(existing={slug: original})
+            binder = binder_over(fake)
+            monkeypatch.setattr(binder, "get", fake.benchmarks.get)
+            monkeypatch.setattr(tracks_api, "BenchmarkBinder", lambda: binder)
         m.metrics = sample.metrics
         m.module_reports = sample.module_reports
         m.passed = m.feasible = False
@@ -2295,6 +2316,15 @@ async def test_bfcl_board_and_reference_calibration_roundtrip(stack):
     assert row["scenarios"][0]["accuracy"] == 0.8
     assert row["scenarios"][0]["case_concurrency"] == 2
     assert row["quality"][0]["ok"]
+    async with factory() as session:
+        saved = await session.get(BaselineTrack, track["id"])
+        if sibling:
+            assert saved.benchmark_slug != slug and saved.measurement_batch == batch
+            assert saved.benchmark_origins["oldhash1"] == slug
+            assert "oldhash1" in saved.benchmark_config_hashes
+            assert "bfcl_accuracy_calibration" not in saved.reference
+        else:
+            assert saved.reference["bfcl_accuracy_calibration"]["previous_hashes"] == ["abc12345"]
 
 
 async def test_bfcl_reference_preview_reselects_with_all_requirements(stack):

@@ -14,13 +14,14 @@ import {
 } from '@/plugins/api'
 
 import { arenaApi, arenaErrorCode } from '../api'
+import { revisionLabel } from '../revisions'
 import EnrollmentsTab from '../components/EnrollmentsTab.vue'
 import LeaderboardTab from '../components/LeaderboardTab.vue'
 import TournamentSettingsTab from '../components/TournamentSettingsTab.vue'
 import TracksSyncTab from '../components/TracksSyncTab.vue'
 import type { ArenaPool, ArenaRun, ArenaTournament, HubTrackSummary, RegisteredAgent } from '../types'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -260,7 +261,11 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
       <el-alert v-else-if="editable && archiveBlocks.length" type="warning"
         :title="t('arena.tournament.archivePending')" @close="archiveBlocks = []">
         <div v-for="run in archiveBlocks" :key="run.id" class="pending-run">
-          {{ run.agent }} · {{ run.track_slug }} · {{ run.pinned_revision_id?.slice(0, 8) }}
+          {{ run.agent }} · {{ run.track_slug }} ·
+          <span :title="run.pinned_revision_id">
+            {{ revisionLabel(tournament.tracks?.find(s => s.id === run.track_slot_id),
+              run.pinned_revision_id, locale === 'zh') }}
+          </span>
           <RouterLink v-if="run.workspace_id" :to="`/workspaces/${run.workspace_id}`">
             {{ t('arena.runs.openWorkspace') }}
           </RouterLink>

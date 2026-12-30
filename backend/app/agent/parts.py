@@ -608,6 +608,9 @@ def _gate(b: RunBundle) -> Gate | None:
 def ranking_objective_of(b: RunBundle) -> dict:
     if b.overlay is not None and b.overlay.ranking_metric:
         objective = b.overlay.platform.objective if b.overlay.platform is not None else {}
+        track = b.overlay.origin.get("track_evaluation") or {}
+        if track.get("direction"):
+            objective = {**objective, "direction": track["direction"]}
         return {**objective, "target_metric": b.overlay.ranking_metric}
     if b.campaign is not None:
         return staging.objective(b.campaign, staging.stage_of(b.candidate))
