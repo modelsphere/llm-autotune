@@ -133,3 +133,33 @@ async def test_managed_edits_preserve_required_metrics_per_instance(
         track = await db.get(BaselineTrack, created["id"])
         assert track.current_revision_id == saved["current_revision_id"]
         assert track.measurement_batch == 1 and track.quality_floors == floors
+
+
+async def test_replacement_rejects_missing_rank_metric_before_import(
+    stack, monkeypatch,  # noqa: F811
+):
+    http, factory, _ = stack
+    fake = TaskBench(module_params=("task_set", "concurrency"))
+    binder = binder_over(fake)
+    monkeypatch.setattr(binder, "get", fake.benchmarks.get)
+    monkeypatch.setattr(tracks, "BenchmarkBinder", lambda: binder)
+    created = await _open_track(http, template=TOOL_USE, ranking_metric="bfcl_v4.total_tpm")
+    key = "bfcl_v4.accuracy_parallel"
+    doc = seed_template(TOOL_USE)
+    doc["ranking_metric"] = key
+    doc["modules"][0]["params"]["task_set"] = LONG_CONTEXT
+    monkeypatch.setattr(
+        tracks, "saved_templates", AsyncMock(return_value={TOOL_USE: yaml.safe_dump(doc)})
+    )
+    payload = {"benchmark": {"mode": "create", "template": TOOL_USE}}
+    preview = "/api/v1/hub/tracks/qwen-a100/changes/preview"
+    refused = await http.post(preview, json=payload)
+    assert refused.status_code == 422 and key in refused.text, refused.text
+
+    fake.preview_digest = ""  # Invalid upstream evidence is still a gateway error.
+    unavailable = await http.post(preview, json=payload)
+    assert unavailable.status_code == 502, unavailable.text
+    assert len(fake.benchmarks) == 1
+    async with factory() as db:
+        track = await db.get(BaselineTrack, created["id"])
+        assert track.current_revision_id == created["current_revision_id"]

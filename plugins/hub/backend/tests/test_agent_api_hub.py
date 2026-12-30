@@ -1258,3 +1258,18 @@ def test_a_flag_stored_as_text_is_not_a_change():
     diff = _dict_diff({"tp": 2, "mem_fraction_static": 0.9, "fp8": True, "x": "a"},
                       {"tp": "2", "mem_fraction_static": "0.90", "fp8": "true", "x": "b"})
     assert diff["changed"] == {"x": {"from": "a", "to": "b"}}
+
+
+async def test_job_overlay_does_not_publish_the_copied_launch_manifest(stack):
+    from autotune_hub.agent import run_overlay
+
+    _, factory = stack
+    rid = await _seed_submission(factory, sid=1, name="A", engine_args={}, base_tps=50)
+    async with factory() as session:
+        measured = await session.scalar(select(BaselineMeasurement).filter_by(run_id=rid))
+        measured.launch_command = "kubectl apply -f - < private-manifest"
+        await session.flush()
+        # Only the archived measurement still has the raw command.
+        run = Run(id=rid, job_id=7, launch_command="")
+        overlay = await session.run_sync(run_overlay, run, None)
+        assert overlay.launch is not None and not overlay.launch_command
