@@ -212,9 +212,9 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         if slug and slug == track.benchmark_slug:
             benchmark["config_hash_recorded"] = track.benchmark_config_hash or ""
             benchmark["benchmark_id"] = track.benchmark_id
-            compatible = board.bfcl_accuracy_calibration_hashes(track)
-            if len(compatible) > 1:
-                benchmark["compatible_bfcl_config_hashes"] = sorted(compatible)
+        compatible = board.bfcl_accuracy_calibration_hashes(track)
+        if len(compatible) > 1:
+            benchmark["compatible_bfcl_config_hashes"] = sorted(compatible)
         overlay.platform = track_platform(track)
         overlay.gate = Gate.from_dict(track.slo) if track.slo else None
         if not stale:
