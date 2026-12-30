@@ -1042,6 +1042,7 @@ export default {
       name: 'Pool name',
       description: 'Description',
       ready: 'Ready nodes (snapshot)',
+      capacityPerNode: 'Requested {n} GPUs. At most {limit} GPUs per node, {free} in total',
       preflight: 'Preflight',
       runPreflight: 'Run preflight',
       reading: 'Re-reading GPU capacity on this node…',

@@ -26,7 +26,12 @@ to accept new work. Administrators manage registration and leases.
    node. This clears the previous result. Choose **Run preflight** again to
    check the updated capacity and model path.
 
-![A pool preflight showing the capacity reading and the administrator action](images/pool-capacity-snapshot.png)
+A Kubernetes selector can cover several hosts. If a job needs eight GPUs
+on one host, two four-GPU hosts cannot run it, even when all eight GPUs
+are free. Preflight shows the per-node limit alongside the aggregate reading
+when the per-node limit blocks your request.
+
+![A request for eight GPUs with a four-GPU limit per node](images/pool-capacity-snapshot.png)
 
 ## Adding a GPU cluster
 
