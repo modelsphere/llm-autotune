@@ -246,11 +246,12 @@ def _objective(session: Session, job: Job, known: list | None) -> dict[str, Any]
     from app.workspaces import core, insights
 
     ws = session.get(Workspace, job.workspace_id)
-    metric = core.target_document(session, ws)["objective"]["metric"]
+    doc = core.target_document(session, ws)
+    metric = doc["objective"]["metric"]
     rows = insights.measurements(session, ws) if known is None and not job.final else known
     if job.final:
         result = core._measured(session, job)
-        value = core._reader(job, result).get(metric) if result is not None else None
+        value = core._judgement(doc, job, result)["value"] if result is not None else None
     else:
         value = next((m.value for m in rows or [] if m.job.id == job.id), None)
     return {"metric": metric, "value": value}

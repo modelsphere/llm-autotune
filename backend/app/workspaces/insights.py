@@ -46,6 +46,12 @@ from app.db.models import (
     Workspace,
     WorkspaceResult,
 )
+from app.evaluation.measurement_comparison import (
+    MeasurementEvidence,
+    compare_measurements,
+    protocol_differences,
+)
+from app.evaluation.track_metrics import comparison
 
 NOT_TUNING = "not tuning"
 UNCLASSIFIED = "unclassified"
@@ -182,6 +188,9 @@ class Measured:
     result: Result
     value: float | None  # the objective's value
     engine: int | None  # the launch it ran on (a job's own run, or its deployment)
+    evidence: MeasurementEvidence
+    qualified: bool
+    metrics: dict
 
 
 def measurements(session: Session, ws: Workspace) -> list[Measured]:
@@ -191,7 +200,8 @@ def measurements(session: Session, ws: Workspace) -> list[Measured]:
 
     if ws.target_id is None:  # A Setup draft has no objective or jobs yet.
         return []
-    metric = core.target_document(session, ws)["objective"]["metric"]
+    doc = core.target_document(session, ws)
+    metric = doc["objective"]["metric"]
     out = []
     for job in session.scalars(select(Job).where(
         Job.workspace_id == ws.id, Job.mode != JobMode.DEPLOY.value, Job.final.is_(False),
@@ -200,10 +210,13 @@ def measurements(session: Session, ws: Workspace) -> list[Measured]:
         result = core._measured(session, job)
         if result is None:
             continue
-        value = core._reader(job, result).get(metric)
-        engine = job.deployment_id or job.id
-        out.append(Measured(job, result,
-                            float(value) if isinstance(value, (int, float)) else None, engine))
+        reader = core._reader(job, result)
+        verdict = core._judgement(doc, job, result, reader=reader)
+        out.append(Measured(
+            job, result, verdict["value"], job.deployment_id or job.id,
+            core._evidence(job, result, reader, verdict, metric),
+            verdict["status"] == "qualified", verdict["metrics"],
+        ))
     return out
 
 
@@ -235,7 +248,7 @@ def reference(session: Session, ws: Workspace, job: Job,
         {**span, "covers": RANGE_COVERS} if span else
         {"note": "not reported by this benchmark (a replay reports it)"})
     same = [m for m in rows if m.job.config_id == job.config_id and m.value is not None
-            and m.result.benchmark_hash == mine.result.benchmark_hash]
+            and not protocol_differences(mine.evidence, m.evidence)]
     if len(same) >= 2:
         values = [m.value for m in same]
         mean = statistics.fmean(values)
@@ -541,7 +554,8 @@ def settled_note(runs: int, cv: float | None) -> str | None:
 
 
 def _delta(a: float, b: float) -> float | None:
-    return None if a == 0 else round((b - a) / abs(a) * 100, 2)
+    raw_change = comparison(b, a)["gain"]
+    return round(raw_change * 100, 2) if raw_change is not None else None
 
 
 def compare(session: Session, ws: Workspace, job_ids: list[int], filter_: str = "") -> dict:
@@ -556,24 +570,31 @@ def compare(session: Session, ws: Workspace, job_ids: list[int], filter_: str = 
         raise LookupError(f"no finished measurement in this workspace for job(s) "
                           f"{', '.join(map(str, missing))}")
     picked = [by[j] for j in job_ids]
-    tables = [{k: float(v) for k, v in (m.result.metrics or {}).items()
-               if isinstance(v, (int, float)) and not isinstance(v, bool)} for m in picked]
+    tables = [{k: float(v) for k, v in m.metrics.items()
+               if type(v) in (int, float) and math.isfinite(v)} for m in picked]
     keys = sorted(k for k in tables[0] if all(k in t for t in tables)
                   and (not filter_ or filter_ in k))
-    ref = picked[0].value
+    first = picked[0]
+    changes = [compare_measurements(
+        first.evidence, m.evidence, direction=first.evidence.direction,
+        reference=first.value if first.qualified else None,
+        value=m.value if m.qualified else None,
+    ) for m in picked]
     return {
         "reference": str(job_ids[0]),
         "jobs": [{
             "id": str(m.job.id), "config": str(m.job.config_id),
             "deployment": str(m.job.deployment_id) if m.job.deployment_id else None,
             "objective_value": m.value,
-            "objective_change_pct": _delta(ref, m.value) if ref is not None
-            and m.value is not None else None,
-            "feasible": bool(m.result.passed),
+            "objective_change_pct": _delta(first.value, m.value)
+            if change["gain"] is not None else None,
+            "comparison": {**change, "direction": m.evidence.direction, "unit": m.evidence.unit},
+            "feasible": m.qualified,
             "for_reference": reference(session, ws, m.job, rows),
-        } for m in picked],
+        } for m, change in zip(picked, changes, strict=True)],
         "metrics": [{"metric": k, "values": [t[k] for t in tables],
-                     "change_pct": [_delta(tables[0][k], t[k]) for t in tables[1:]]}
+                     "change_pct": [_delta(tables[0][k], t[k]) if c["gain"] is not None else None
+                                    for t, c in zip(tables[1:], changes[1:], strict=True)]}
                     for k in keys],
         "missing": len({k for t in tables for k in t if not filter_ or filter_ in k} - set(keys)),
     }

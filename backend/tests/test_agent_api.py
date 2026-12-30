@@ -1710,3 +1710,69 @@ async def test_workspace_reports_reject_distinct_evidence_behind_the_same_slug(s
     doc = diagnostic.json()
     assert [r["code"] for r in doc["reasons"]] == ["benchmark_differs"]
     assert doc["best"]["overall"] is None
+
+
+@pytest.mark.parametrize("change,code", [
+    ("unit", "ranking_unit_differs"),
+    ("dataset_build_id", "dataset_differs"),
+    ("dataset_sha256", "dataset_differs"),
+    ("dataset", "dataset_differs"),
+])
+async def test_workspace_job_comparison_uses_frozen_dataset_and_unit(stack, change, code):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as db:
+        for i in (1, 2):
+            job = await db.get(Job, i)
+            objective = {"metric": f"{SWEEP}.output_tps", "direction": "minimize", "unit": "tok/s"}
+            if change == "unit" and i == 2:
+                objective["unit"] = "tok/min"
+            pin = {**job.benchmark_pin, "evaluation": {"objective": objective}}
+            if change == "dataset_sha256":
+                pin["dataset_sha256"] = str(i) * 64
+            if change == "dataset_build_id":
+                result = await db.scalar(select(Result).where(Result.run_id == 100 + i))
+                result.raw = {**result.raw, "dataset_build_id": f"build-{i}"}
+            if change == "dataset":
+                job.dataset = pin["dataset"] = str(i)
+            job.benchmark_pin = pin
+        await db.commit()
+    path = "/api/agent/v1/comparison"
+    conflict = await http.get(path, params=pair)
+    assert conflict.status_code == 422
+    assert conflict.json()["detail"]["reasons"][0]["code"] == code
+    forced = (await http.get(path, params={**pair, "force": True})).json()
+    assert forced["best"]["overall"] is None
+    result = forced["attempts"][0]["deltas"]["comparison"]
+    assert result["reason"] and result["gain"] is result["ratio"] is None
+    if change == "dataset_build_id":
+        assert forced["benchmark"]["llmbench"]["dataset_build_id"] == "build-1"
+
+
+async def test_agent_directional_gain_preserves_signed_movement_and_zero_start_reason(stack):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as db:
+        for i in (1, 2):
+            job = await db.get(Job, i)
+            job.benchmark_pin = {**job.benchmark_pin, "evaluation": {"objective": {
+                "metric": f"{SWEEP}.output_tps", "direction": "minimize", "unit": "tok/s",
+            }}}
+        await db.commit()
+    path = "/api/agent/v1/comparison"
+    result = (await http.get(path, params=pair)).json()
+    changes = result["attempts"][0]["deltas"]
+    assert changes["headline"]["ranking_value"]["pct"] == 20
+    assert changes["comparison"] == {
+        "direction": "minimize", "unit": "tok/s", "gain": pytest.approx(-0.2),
+        "ratio": pytest.approx(1 / 1.2), "reason": "",
+    }
+    async with factory() as db:
+        old = await db.scalar(select(Result).where(Result.run_id == 101))
+        old.raw = {**old.raw, **_raw(0)}
+        old.metrics = _flatten_metrics(old.raw)
+        await db.commit()
+    result = (await http.get(path, params=pair)).json()
+    changes = result["attempts"][0]["deltas"]
+    assert result["comparable"] and changes["comparison"]["reason"] == "Invalid reference value"
+    assert changes["comparison"]["gain"] is changes["headline"]["ranking_value"]["pct"] is None

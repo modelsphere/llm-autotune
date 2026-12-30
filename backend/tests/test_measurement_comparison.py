@@ -70,3 +70,33 @@ def test_module_credentials_are_never_echoed_by_a_mismatch():
     a = evidence(opencompass={"judge_api_key": "secret1"})
     b = evidence(opencompass={"judge_api_key": "secret2"})
     assert "secret" not in str(protocol_differences(a, b))
+
+
+def test_measurements_require_matching_objective_unit_direction_and_dataset_pin():
+    a = replace(evidence(replay={"schedule": "timed", "dataset_path": "/pin/a"}),
+                metric="replay.e2e_p50_ms", direction="minimize", unit="ms",
+                dataset_sha256="a" * 64)
+    b = replace(a, reports=evidence(replay={"schedule": "timed", "dataset_path": "/pin/b"}).reports,
+                dataset_sha256="a" * 16)
+    ok = compare_measurements(a, b, reference=100, value=80, direction="minimize")
+    assert ok == {"gain": 0.2, "ratio": 1.25, "reason": ""}
+    assert compare(a, b)["gain"] is None  # Caller cannot silently invert the objective.
+    for changed, code in (
+        (dict(unit="s"), "ranking_unit_differs"),
+        (dict(unit=""), "ranking_unit_differs"),
+        (dict(direction="maximize"), "ranking_objective_differs"),
+        (dict(dataset_sha256="b" * 16), "dataset_differs"),
+        (dict(dataset_sha256=""), "dataset_differs"),
+    ):
+        other = replace(b, **changed)
+        assert protocol_differences(a, other)[0]["code"] == code
+        out = compare_measurements(a, other, reference=100, value=80, direction="minimize")
+        assert out["gain"] is out["ratio"] is None and out["reason"]
+
+
+@pytest.mark.parametrize("reference", [0, None, float("inf"), float("nan")])
+def test_invalid_reference_is_distinct_from_missing_candidate(reference):
+    a = evidence(perf_guidellm_sweep=SWEEP)
+    assert compare(a, a, reference)["reason"] == "Invalid reference value"
+    out = compare_measurements(a, a, reference=1, value=None, direction="maximize")
+    assert out["reason"] == "No qualified measurement"

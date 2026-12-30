@@ -28,8 +28,14 @@ from app.agent.parts import (
     run_label,
 )
 from app.evaluation.bfcl_comparison import bfcl_status
-from app.evaluation.measurement_comparison import MeasurementEvidence, protocol_differences
+from app.evaluation.measurement_comparison import (
+    MeasurementEvidence,
+    compare_measurements,
+    frozen_dataset,
+    protocol_differences,
+)
 from app.evaluation.scenarios import is_bfcl
+from app.evaluation.track_metrics import comparison, objective_unit
 from app.objective import direction, target_metric
 from app.schemas.agent import (
     BestOut,
@@ -41,6 +47,7 @@ from app.schemas.agent import (
     Delta,
     Deltas,
     NotComparableReason,
+    RankingComparison,
     ResultsPart,
     ScenarioDeltas,
     Series,
@@ -114,10 +121,10 @@ def delta(baseline: Any, attempt: Any, metric: str, *, better: str | None = None
     pct = None
     improved = None
     if b is not None and a is not None:
-        if b != 0:
-            # + 0.0 turns a rounded -0.0 into 0.0: Postgres JSONB has no
-            # negative zero, so a saved report would read back as 0.0.
-            pct = round((a - b) / abs(b) * 100.0, 2) + 0.0
+        # pct is raw movement for existing charts. Ranking gain accounts for direction.
+        change = comparison(a, b)["gain"]
+        if change is not None:
+            pct = round(change * 100.0, 2) + 0.0
         if a != b and not any(h in metric for h in _NEUTRAL_HINTS):
             improved = (a > b) if better == "higher" else (a < b)
     return Delta(baseline=b, attempt=a, pct=pct, better=better, improved=improved)
@@ -260,11 +267,25 @@ def _evidence(bundle: RunBundle) -> MeasurementEvidence:
     track = overlay.origin.get("track_evaluation", {}) if overlay else {}
     bench = benchmark_part(bundle).llmbench
     calibrated = overlay.benchmark.get("compatible_bfcl_config_hashes") if overlay else ()
+    job = bundle.run.job if bundle.job_launch is not None else None
+    pin = (job.benchmark_pin or {}) if job else {}
+    raw = (bundle.result.raw or {}) if bundle.result else {}
+    metrics = (bundle.result.metrics or {}) if bundle.result else {}
+    _, sha = frozen_dataset(raw, metrics, pin)
+    objective = ranking_objective_of(bundle)
+    metric = target_metric(objective) if objective else ""
     return MeasurementEvidence(
         reports=frozen_reports(bundle),
         slug=bench.slug,
-        config_hash=bench.config_hash_frozen,
+        config_hash=bench.config_hash_frozen or (
+            bundle.result.benchmark_hash or "" if bundle.result and job else ""
+        ),
         dataset_build_id=bench.dataset_build_id,
+        dataset_sha256=sha,
+        dataset_label=(job.dataset or "") if job else "",
+        metric=metric,
+        direction=direction(objective) if objective else "",
+        unit=objective_unit(metric, objective.get("unit")) or "",
         track_id=track.get("track_id") if not track.get("stale_benchmark") else None,
         batch=track.get("measurement_batch", 0),
         calibrated_hashes=tuple(calibrated or ()),
@@ -274,7 +295,6 @@ def _evidence(bundle: RunBundle) -> MeasurementEvidence:
 
 def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotComparableReason]:
     reasons: list[NotComparableReason] = []
-    unknown = set()
     for bundle in (baseline, *attempts):
         origin = bundle.overlay.origin if bundle.overlay else {}
         if (origin.get("track_evaluation") or {}).get("stale_benchmark"):
@@ -285,13 +305,10 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
             ))
         if (bundle.job_launch is not None and bundle.overlay is None
                 and bundle.run.job.workspace_id is not None and not ranking_objective_of(bundle)):
-            unknown.add(bundle.run.id)
             reasons.append(NotComparableReason(
                 code="ranking_objective_unknown", run_id=bundle.run.id, field="ranking_objective",
             ))
     base = _evidence(baseline)
-    base_objective = ranking_objective_of(baseline)
-    base_ranking = (target_metric(base_objective), direction(base_objective))
     base_status = results_status(baseline)
     if base_status not in ("measured", "failed"):
         reasons.append(NotComparableReason(
@@ -332,17 +349,6 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
         status = results_status(att)
         reasons.extend(NotComparableReason(run_id=rid, **item)
                        for item in protocol_differences(base, evidence))
-        if (any(is_bfcl(r) for r in base.reports)
-                or baseline.job_launch is not None or att.job_launch is not None
-                or base.track_id is not None or evidence.track_id is not None):
-            att_objective = ranking_objective_of(att)
-            att_ranking = (target_metric(att_objective), direction(att_objective))
-            if base_ranking != att_ranking and not unknown.intersection((rid, baseline.run.id)):
-                reasons.append(NotComparableReason(
-                    code="ranking_objective_differs", run_id=rid, field="ranking_objective",
-                    baseline={"target_metric": base_ranking[0], "direction": base_ranking[1]},
-                    attempt={"target_metric": att_ranking[0], "direction": att_ranking[1]},
-                ))
         if status not in ("measured", "failed"):
             reasons.append(NotComparableReason(
                 code="run_not_finished", run_id=rid, detail=f"attempt is {status}",
@@ -515,6 +521,9 @@ def _diagnostic(deltas: Deltas, *, comparable: bool) -> None:
     """Keep both readings for diagnosis without publishing a gain."""
     if not comparable:
         deltas.headline.pop("ranking_value", None)
+        if deltas.comparison:
+            deltas.comparison.gain = deltas.comparison.ratio = None
+            deltas.comparison.reason = deltas.comparison.reason or "Measurements not comparable"
     groups = [deltas.headline, deltas.quality]
     for scenario in deltas.scenarios:
         groups.extend((scenario.summary, scenario.metrics, scenario.best_level))
@@ -540,6 +549,7 @@ def build_comparison(
     rows: list[ComparisonAttempt] = []
     previous: ComparisonRun = base
     previous_objective = base_objective
+    base_evidence = previous_evidence = _evidence(baseline)
     require_feasible = any(b.workspace_decision for b in (baseline, *attempts))
     base_ok = previous_ok = _qualified(base, require_feasible=require_feasible)
     for position, bundle in enumerate(attempts, start=1):
@@ -550,13 +560,25 @@ def build_comparison(
             previous.results, run.results, objective=previous_objective,
         )
         qualified = _qualified(run, require_feasible=require_feasible)
-        for prior, prior_ok, changes in (
-            (base_objective, base_ok, against_base),
-            (previous_objective, previous_ok, against_previous),
+        current = _evidence(bundle)
+        for prior, prior_run, prior_ok, changes in (
+            (base_evidence, base, base_ok, against_base),
+            (previous_evidence, previous, previous_ok, against_previous),
         ):
-            comparable = not reasons and direction(prior) == direction(objective)
-            if not (comparable and prior_ok and qualified):
-                _diagnostic(changes, comparable=comparable)
+            better = prior.direction or direction(base_objective)
+            result = compare_measurements(
+                prior, current, direction=better,
+                reference=prior_run.results.headline.ranking_value if prior_ok else None,
+                value=run.results.headline.ranking_value if qualified else None,
+            )
+            changes.comparison = RankingComparison(
+                direction=better, unit=prior.unit or None, **result,
+            )
+            if reasons:
+                changes.comparison.reason = reasons[0].detail or reasons[0].code
+            if reasons or result["gain"] is None:
+                _diagnostic(changes, comparable=not reasons)
+        previous_evidence = current
         previous_ok = qualified
         rows.append(
             ComparisonAttempt(
