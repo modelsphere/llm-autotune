@@ -1046,6 +1046,7 @@ const zh: typeof en = {
       preflight: '预检',
       runPreflight: '执行预检',
       reading: '正在重新读取节点的 GPU 容量…',
+      capacityExpired: '没有近期的 GPU 快照，暂时无法确认空闲卡数。请等待后台更新，或请管理员重新读取 GPU 后再预检。',
       capacityFits: 'GPU 容量检查通过，满足本次申请的 {n} 张',
       capacityShort: 'GPU 容量不足，本次申请 {n} 张，快照显示空闲 {free} 张',
       rerun: '上次预检结果已清除。请重新执行预检，核对当前快照。',

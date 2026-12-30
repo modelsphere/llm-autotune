@@ -1182,6 +1182,7 @@ export interface PoolPreflight {
       status: string
       detail: string
       capacity_checked_at?: string | null
+      refresh_required?: boolean
       gpu_free?: number | null
     }[]
   }[]
