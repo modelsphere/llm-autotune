@@ -1515,7 +1515,7 @@ async def test_report_counts_grouped_workers_and_keeps_legacy_jobs_inspectable(s
     assert result.json()["best"]["overall"] is None
 
 
-async def _seed_workspace_pair(factory, *, split=False):
+async def _seed_workspace_pair(factory, *, split=False, standalone=False):
     from app.evaluation.benchmark_pin import workspace_pin
 
     benchmark = {"id": SLUG, "benchmark_hash": "abc12345", "benchmark_id": 31}
@@ -1528,25 +1528,30 @@ async def _seed_workspace_pair(factory, *, split=False):
     if split:
         doc["final_benchmark"] = {**benchmark, "id": "verify", "benchmark_id": 32}
         doc["quality"][0]["floor"] = 0.99
-    for sid, speed in ((1, 50), (2, 60)):
+    speeds = (50, 60, 45) if standalone else (50, 60)
+    track = None if standalone else "v1"
+    for sid, speed in enumerate(speeds, 1):
         await _seed_run(factory, sid=sid, name=str(sid), engine_args={}, base_tps=speed)
     async with factory() as s:
-        ws = Workspace(id=8, owner_id=1, target_id=7, target_revision=1, track_revision_id="v1")
+        ws = Workspace(id=8, owner_id=1, target_id=7, target_revision=1, track_revision_id=track)
+        if standalone:
+            ws.search = {"start": "1"}
         s.add_all([ws, Target(id=7, latest_revision=2),
                    TargetRevision(target_id=7, revision=1, document=doc),
                    TargetRevision(target_id=7, revision=2, document={
                        **doc, "objective": {**doc["objective"], "direction": "minimize"},
                    })])
-        for i, rid in enumerate((101, 102), 1):
+        for i in range(1, len(speeds) + 1):
+            rid = 100 + i
             run = await s.get(Run, rid)
             run.candidate_id = run.campaign_id = None
-            final = i == 2
+            final = not standalone and i == 2
             bench = doc["final_benchmark"] if split and final else benchmark
             run.benchmark_slug = bench["id"]
             run.job = Job(
                 id=i, workspace_id=8, final=final, status="done", benchmark_slug=bench["id"],
                 benchmark_hash=bench["benchmark_hash"],
-                benchmark_pin=workspace_pin(ws, {**doc, "track_revision": "v1"},
+                benchmark_pin=workspace_pin(ws, {**doc, "track_revision": track},
                                             bench, "validation", final=final),
                 config=ConfigRecord(id=i, config_hash=f"ws-{i}", recipe={
                     "engine": "vllm", "values": {
@@ -1776,3 +1781,66 @@ async def test_agent_directional_gain_preserves_signed_movement_and_zero_start_r
     changes = result["attempts"][0]["deltas"]
     assert result["comparable"] and changes["comparison"]["reason"] == "Invalid reference value"
     assert changes["comparison"]["gain"] is changes["headline"]["ranking_value"]["pct"] is None
+
+
+async def test_standalone_workspace_and_report_use_same_selected_instance_and_reference(stack):
+    http, factory = stack
+    await _seed_workspace_pair(factory, standalone=True)
+    key = f"{SWEEP}#2"
+    metric = f"{key}/output_tpm"
+    async with factory() as db:
+        rev = await db.scalar(select(TargetRevision).where(TargetRevision.revision == 1))
+        rev.document = {**rev.document, "objective": {"metric": metric, "direction": "maximize"}}
+        for rid, speed in ((101, 80), (102, 75), (103, 100)):
+            result = await db.scalar(select(Result).where(Result.run_id == rid))
+            second, quality = result.raw["runs"]
+            first = _raw(speed)["runs"][0]  # The first sweep would pick a different winner.
+            second.update(order_index=1, params_json={**SWEEP_PARAMS, "search_mode": "grid",
+                                                     "slo_max_ttft_ms": 500})
+            for c in (1, 2, 4, 8):
+                point = second["metrics_json"][f"c{c}"]
+                point["output_tps_mean"] = point["output_tps"]
+            quality["order_index"] = 2
+            result.raw = {**result.raw, "runs": [first, second, quality]}
+            result.metrics = _flatten_metrics(result.raw)
+        await db.commit()
+
+    report = await http.get("/api/agent/v1/comparison?baseline=101&attempts=102,103")
+    assert report.status_code == 200, report.text
+    doc = report.json()
+    assert doc["best"]["overall"]["run_id"] == 102
+    runs = [doc["baseline"], *doc["attempts"]]
+    path = "/api/v1/workspaces/8"
+    summaries = (await http.get(f"{path}/results")).json()["items"]
+    compared = (await http.get(f"{path}/compare?jobs=1,2,3")).json()["jobs"]
+    jobs = {j["id"]: j for j in (await http.get(f"{path}/jobs")).json()["items"]}
+    for i, (value, gain) in enumerate(((10800, 0), (12960, 0.2), (9720, -0.1))):
+        head = runs[i]["results"]["headline"]
+        assert head["ranking_metric"] == metric and head["ranking_value"] == value
+        row = next(r for r in summaries if r["config"]["id"] == str(i + 1))
+        assert row["decisions"][0]["selected"][key]["concurrency"] == 4
+        obj = row["objective"]
+        assert obj["mean"] == compared[i]["objective_value"] == value
+        assert jobs[str(i + 1)]["objective"] == {"metric": metric, "value": value}
+        assert obj["gain"] == compared[i]["comparison"]["gain"] == pytest.approx(gain)
+        if i:
+            assert runs[i]["deltas"]["comparison"] == compared[i]["comparison"]
+            assert obj["unit"] == compared[i]["comparison"]["unit"] == "token/min"
+    assert runs[2]["deltas_vs_previous"]["comparison"]["gain"] == pytest.approx(-0.25)
+
+
+async def test_forced_comparison_explains_each_pair_without_publishing_a_gain(stack):
+    http, factory = stack
+    for i, limit in enumerate((500, 700, 700, 500), 1):
+        await _seed_run(factory, sid=i, name=str(i), engine_args={}, base_tps=50 + i,
+                        params={"slo_max_ttft_ms": limit})
+    doc = (await http.get(
+        "/api/agent/v1/comparison?baseline=101&attempts=102,103,104&force=true"
+    )).json()
+    assert not doc["comparable"] and doc["best"]["overall"] is None
+    for attempt in doc["attempts"]:
+        for field in ("deltas", "deltas_vs_previous"):
+            comp = attempt[field]["comparison"]
+            assert comp["gain"] is comp["ratio"] is None and comp["reason"]
+            conflict = attempt["run_id"] != (104 if field == "deltas" else 103)
+            assert ("slo_max_ttft_ms" in comp["reason"]) is conflict

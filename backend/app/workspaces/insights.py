@@ -369,8 +369,9 @@ def save_directions(session: Session, image: str, answers: dict[str, str],
 def _gains(session: Session, ws: Workspace) -> dict[int, float | None]:
     from app.workspaces import core
 
+    main = core.search_datasets(ws)[0]
     return {int(r["config"]["id"]): (r.get("objective") or {}).get("gain")
-            for r in core.results(session, ws)}
+            for r in core.results(session, ws) if r["dataset"] == main}
 
 
 def directions(session: Session, ws: Workspace, image: str | None = None,

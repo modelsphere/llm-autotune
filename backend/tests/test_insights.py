@@ -12,7 +12,7 @@ import pytest
 
 from app.db.models import EngineVocabulary
 from app.evaluation.base import EvalOutcome, EvalStatus
-from app.workspaces import insights
+from app.workspaces import core, insights
 from tests.test_workspaces import METRIC, ByConfig, _ticks, _workspace, stack  # noqa: F401
 
 FIXTURES = Path(__file__).parent / "fixtures" / "directions"
@@ -63,7 +63,9 @@ class Noisy(ByConfig):
             raw={"status": "done", "benchmark_config_hash": "abcd1234"})
 
 
-async def test_a_workspace_reads_its_noise_directions_and_reference_figures(stack):  # noqa: F811
+async def test_a_workspace_reads_its_noise_directions_and_reference_figures(
+    stack, monkeypatch,  # noqa: F811
+):
     http, sup, factory, configs = stack
     sup.bench = Noisy()
     with factory() as s:
@@ -104,7 +106,12 @@ async def test_a_workspace_reads_its_noise_directions_and_reference_figures(stac
     best = next(r for r in results if r["config"]["id"] == configs[1])
     await http.post(f"/workspaces/{wid}/results/{best['id']}/declare", json={"as": "best"},
                     headers=agent)
-    found = (await http.get(f"/workspaces/{wid}/insights/directions", headers=agent)).json()
+    # A later result on another dataset for the same config must not overwrite
+    # the main search gain in the direction summary.
+    other = {**best, "dataset": "other", "objective": {"gain": 0.9}}
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "results", lambda *_: [*results, other])
+        found = (await http.get(f"/workspaces/{wid}/insights/directions", headers=agent)).json()
     assert found["image"] == "img:1"
     groups = {g["name"]: g for g in found["groups"]}
     memory = groups["memory and KV cache"]

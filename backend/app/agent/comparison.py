@@ -548,6 +548,7 @@ def build_comparison(
     base_objective = ranking_objective_of(baseline)
     rows: list[ComparisonAttempt] = []
     previous: ComparisonRun = base
+    previous_bundle = baseline
     previous_objective = base_objective
     base_evidence = previous_evidence = _evidence(baseline)
     require_feasible = any(b.workspace_decision for b in (baseline, *attempts))
@@ -575,7 +576,14 @@ def build_comparison(
                 direction=better, unit=prior.unit or None, **result,
             )
             if reasons:
-                changes.comparison.reason = reasons[0].detail or reasons[0].code
+                # The whole document is diagnostic, but a conflict in another
+                # attempt must not be attributed to this pair.
+                pair = (reasons if prior_run is base else comparability(previous_bundle, [bundle]))
+                issue = next((r for r in pair if r.run_id in (prior_run.run_id, run.run_id)), None)
+                if issue:
+                    changes.comparison.reason = issue.detail or issue.code
+                elif not changes.comparison.reason:
+                    changes.comparison.reason = "Another pair in this comparison is incompatible"
             if reasons or result["gain"] is None:
                 _diagnostic(changes, comparable=not reasons)
         previous_evidence = current
@@ -592,6 +600,7 @@ def build_comparison(
             )
         )
         previous = run
+        previous_bundle = bundle
         previous_objective = objective
     series = series_of(base, rows, series_metrics)
     ids = ",".join(str(a.run_id) for a in rows)
