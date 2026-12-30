@@ -337,18 +337,24 @@ class BenchmarkBinder:
             "POST", f"{ADMIN_BENCHMARKS}/metric-preview",
             json={"measurement_only": True, "modules": modules},
         )
-        if response.status_code != 200 or response.json().get("measurement_only") is not True:
+        try:
+            data = response.json() if response.status_code == 200 else {}
+        except ValueError as exc:
+            raise BindingRefused("LLMBench returned an invalid measurement preview") from exc
+        if not isinstance(data, dict) or data.get("measurement_only") is not True:
             raise BindingRefused("LLMBench did not confirm measurement-only support")
-        if contract:
+        if contract or "metric_catalog" in data:
             try:
-                preview = checked_preview(response.json(), modules)
+                preview = checked_preview(data, modules)
             except (KeyError, ValueError) as exc:
                 raise BindingRefused("No consistent measurement catalog in preview") from exc
-            _check_contract(preview, wanted, contract)
-        preview_digest = response.json().get("preview_digest")
+            if contract:
+                _check_contract(preview, wanted, contract)
+            return preview
+        preview_digest = data.get("preview_digest")
         if not preview_digest:
             raise BindingRefused("LLMBench did not provide a measurement preview digest")
-        return preview if contract else response.json()
+        return data
 
     def create(self, *, slug: str, yaml_text: str, track_id: int, contract=None) -> Binding:
         """Create the benchmark from the filled template and lock it.

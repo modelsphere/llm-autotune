@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session
 
 from app.control.orchestrator import allocations as alloc_book
@@ -56,8 +57,10 @@ from app.db.models import (
     WorkspaceResult,
     WorkspaceStatus,
 )
-from app.evaluation.benchmark_pin import workspace_pin, workspace_rules
+from app.evaluation.base import EvaluatorRejected
+from app.evaluation.benchmark_pin import verify_result, workspace_pin, workspace_rules
 from app.evaluation.llmbench import module_reports
+from app.evaluation.point_values import ref_key
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
 from app.objective import sort_key
@@ -1481,6 +1484,51 @@ def _judgement(doc, job, result):
         verdict.update(status="failed")
         verdict["failures"]["execution"] = "the benchmark's own verdict failed"
     return verdict
+
+
+def legacy_report_judgement(session: Session, run: Run, result: Result) -> dict | None:
+    """Recover a legacy job's rules from the exact revision recorded when it ran."""
+    job = run.job
+    pin, raw = job.benchmark_pin or {}, result.raw or {}
+    if "evaluation" in pin or pin.get("measurement_only") or raw.get("measurement_only"):
+        return None
+    if result.source != "llmbench" or raw.get("status") != "done":
+        return None
+    if any(not isinstance(pin.get(k), str) or not pin[k].strip()
+           for k in ("id", "benchmark_hash")):
+        return None
+    # target_document otherwise treats an absent/zero revision as "latest".
+    if any(type(pin.get(k)) is not int or pin[k] <= 0 for k in ("target_id", "target_revision")):
+        return None
+    ws = session.get(Workspace, job.workspace_id)
+    if not ws or ws.target_id != pin["target_id"] or ws.target_revision != pin["target_revision"]:
+        return None
+    if job.benchmark_slug != pin["id"] or result.config_id not in (None, job.config_id):
+        return None
+    if any(v and v != pin["id"] for v in (run.benchmark_slug, raw.get("benchmark_slug"))):
+        return None
+    if any(v and v != pin["benchmark_hash"] for v in (job.benchmark_hash, result.benchmark_hash)):
+        return None
+    try:
+        doc = target_document(session, ws)
+        label = job.dataset or VALIDATION
+        if job.final:
+            if label != VALIDATION:
+                return None
+            bench = doc.get("final_benchmark") or doc["benchmark"]
+        else:
+            _, bench = search_benchmark(session, ws, label)
+        if pin != workspace_pin(ws, doc, bench, label, final=job.final):
+            return None
+        verify_result(run, raw, pin)
+        objective = doc["objective"]
+        if (not ref_key(objective["metric"]).strip()
+                or objective.get("direction") not in ("maximize", "minimize")):
+            return None
+        return {**_judgement(doc, job, result), "objective": objective}
+    except (NoResultFound, EvaluatorRejected, ValueError, TypeError, AttributeError, KeyError):
+        # Incomplete archives stay readable. Never guess from a newer revision.
+        return None
 
 
 def final_measurement(session: Session, ws: Workspace) -> dict[str, Any] | None:

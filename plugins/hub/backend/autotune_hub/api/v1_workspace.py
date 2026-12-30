@@ -100,12 +100,17 @@ async def track_workspace(
                             + ", ".join(sorted(reference.files))
                             + "): the start config carries them as the config it is, and a "
                             "launch mounts them again")
+    # A UI can explain the existing placement check without parsing a warning.
+    # This is not a reservation. Non-open tracks skip the check.
+    recipe_destination = None
     if track.status != "open":
         warnings.append(f"the track is {track.status}: a result can still be measured, but "
                         "entering it may be refused")
-    elif not await _has_recipe_destination(
-        session, track, start.recipe if start else None, start.files if start else None,
-    ):
+    else:
+        recipe_destination = await _has_recipe_destination(
+            session, track, start.recipe if start else None, start.files if start else None,
+        )
+    if recipe_destination is False:
         scope = "the starting recipe" if start else "recipes"
         warnings.append(
             f"This track cannot currently receive {scope} from a workspace. "
@@ -114,6 +119,7 @@ async def track_workspace(
         )
     return {
         "workspace": body,
+        "recipe_destination_available": recipe_destination,
         "placement": {"pool_id": track.pool_id, "node_ids": list(track.pinned_node_ids or []),
                       "gpu_type": track.gpu_type},
         "warnings": warnings,

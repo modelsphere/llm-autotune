@@ -19,7 +19,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api import agent as agent_api
 from app.core.auth import create_token
 from app.db.base import Base, get_async_session
-from app.db.models import Campaign, Candidate, ConfigRecord, Job, Node, Result, Run, User
+from app.db.models import (
+    Campaign,
+    Candidate,
+    ConfigRecord,
+    Job,
+    Node,
+    Result,
+    Run,
+    Target,
+    TargetRevision,
+    User,
+    Workspace,
+)
 from app.evaluation.llmbench import _flatten_metrics, module_reports
 from app.main import app
 from tests.resources import resource_pool
@@ -1337,3 +1349,314 @@ async def test_verify_report_resolves_an_absolute_bfcl_accuracy_floor(stack):
     assert benchmark.json()["llmbench"]["slug"] == "bfcl-verify"
     assert benchmark.json()["platform"]["ranking_metric"] == "bfcl_v4.total_tpm"
     assert benchmark.json()["platform"]["max_run_minutes"] == 75
+
+async def test_job_report_uses_the_actual_recipe_and_pinned_objective(stack):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    async with factory() as s:
+        s.add(Workspace(id=8, owner_id=1))
+        for n, name in enumerate(("A", "B", "C"), start=1):
+            model = "other" if n == 3 else "glm-5.2"
+            run = await s.get(Run, ids[name])
+            run.candidate_id = run.campaign_id = None
+            run.launch_command = "env: [{name: PRIVATE, value: unrelated-value}]"
+            run.job = Job(
+                id=n, benchmark_slug=SLUG, model_path="/weights/model", final=n == 2,
+                workspace_id=8 if n == 2 else None,
+                benchmark_pin={
+                    "benchmark_id": 17, "benchmark_hash": "abcd1234", "target_revision": 2,
+                    "evaluation": {"objective": {
+                        "metric": f"{SWEEP}.output_tps", "direction": "maximize",
+                    }},
+                },
+                config=ConfigRecord(
+                    id=n, config_hash=f"cfg-{n}", gpu_type="H800", engine="vllm",
+                    recipe={
+                        "engine": "vllm",
+                        "values": {
+                            "model": {"name": model, "gpus": 2},
+                            "image": {"repository": "example/vllm", "tag": "v1"},
+                            "extraArgs": [
+                                "--tensor-parallel-size=2", f"--max-num-seqs={n}",
+                                "--api-key=unrelated-value", "--token=unrelated-value",
+                            ],
+                            "env": [{"name": "PRIVATE", "value": "unrelated-value"}],
+                        },
+                    },
+                ),
+            )
+        await s.commit()
+    path = "/api/agent/v1"
+    doc = (await http.get(f"{path}/runs/{ids['B']}")).json()
+    launch = doc["launch"]
+    assert launch["config"]["engine"] == "vllm"
+    assert launch["config"]["served_model_name"] == "glm-5.2"
+    assert launch["config"]["engine_args"]["max_num_seqs"] == 2
+    assert launch["config"]["service_port"] == 28200
+    assert launch["config"]["image"] == "example/vllm:v1"
+    assert "vllm serve /weights/model" in launch["rendered"]["serve_command"]
+    assert "unrelated-value" not in json.dumps(doc)
+    assert launch["cards"] == 2
+    assert not launch["rendered"]["docker_command"]
+    assert launch["origin"]["source"] == "workspace_job"
+    assert launch["origin"]["extensions"]["workspace_id"] == 8
+    assert launch["origin"]["extensions"]["job_id"] == 2
+    assert launch["origin"]["extensions"]["config_id"] == 2
+    assert launch["origin"]["extensions"]["final"] is True
+    assert doc["benchmark"]["llmbench"]["benchmark_id"] == 17
+    assert doc["benchmark"]["platform"]["ranking_metric"] == f"{SWEEP}.output_tps"
+    pair = {"baseline": ids["A"], "attempts": ids["B"]}
+    valid = await http.get(f"{path}/comparison", params=pair)
+    assert valid.status_code == 200
+    invalid = await http.get(f"{path}/comparison", params={**pair, "attempts": ids["C"]})
+    assert invalid.status_code == 422
+    assert [r["code"] for r in invalid.json()["detail"]["reasons"]] == ["model_differs"]
+
+    async with factory() as s:
+        job = await s.get(Job, 2)
+        job.benchmark_pin = {
+            "evaluation": {"objective": {
+                "metric": f"{SWEEP}.output_tps", "direction": "minimize",
+            }},
+        }
+        await s.commit()
+    conflict = await http.get(f"{path}/comparison", params=pair)
+    assert conflict.status_code == 422
+    assert conflict.json()["detail"]["reasons"][0]["code"] == "ranking_objective_differs"
+    diagnostic = (await http.get(f"{path}/comparison", params={**pair, "force": True})).json()
+    assert diagnostic["best"]["overall"] is None
+    assert "ranking_value" not in diagnostic["attempts"][0]["deltas"]["headline"]
+
+
+async def test_report_counts_grouped_workers_and_keeps_legacy_jobs_inspectable(stack):
+    http, factory = stack
+    ids = await _seed_five(factory)
+    async with factory() as session:
+        for i, name in enumerate(("A", "B", "C")):
+            run = await session.get(Run, ids[name])
+            run.candidate_id = run.campaign_id = None
+            values = {
+                "model": {"gpus": 2},
+                "lws": {"enabled": True, "size": 4},
+                "extraArgs": ["--tensor-parallel-size=2"],
+            }
+            run.job = Job(
+                benchmark_slug=SLUG,
+                model_path="/data/revisions/test-model" if i == 0 else "",
+                config=ConfigRecord(
+                    config_hash=f"legacy-{i}",
+                    recipe={"engine": "vllm", "values": values if i != 1 else None},
+                ),
+            )
+        await session.commit()
+
+    launch = (await http.get(f"/api/agent/v1/runs/{ids['A']}/launch")).json()
+    assert launch["origin"]["source"] == "job"
+    assert launch["config"]["served_model_name"] == "test-model"
+    assert launch["cards"] == 8
+    old = (await http.get(f"/api/agent/v1/runs/{ids['B']}")).json()
+    assert old["launch"]["config"]["engine"] == "unknown"
+    assert old["launch"]["rendered"]["engine_command"] == ""
+    result = await http.get("/api/agent/v1/comparison", params={
+        "baseline": ids["B"], "attempts": ids["C"], "force": True,
+    })
+    assert result.status_code == 200
+    assert "model_unknown" in {item["code"] for item in result.json()["reasons"]}
+    assert result.json()["best"]["overall"] is None
+
+
+async def _seed_workspace_pair(factory, *, split=False):
+    from app.evaluation.benchmark_pin import workspace_pin
+
+    benchmark = {"id": SLUG, "benchmark_hash": "abc12345", "benchmark_id": 31}
+    doc = {
+        "benchmark": benchmark,
+        "objective": {"metric": f"{SWEEP}.output_tps", "direction": "maximize"},
+        "quality": [{"task": "opencompass.gsm8k", "floor": 0.92}],
+        "model": {"served_name": "from-target"},
+    }
+    if split:
+        doc["final_benchmark"] = {**benchmark, "id": "verify", "benchmark_id": 32}
+        doc["quality"][0]["floor"] = 0.99
+    for sid, speed in ((1, 50), (2, 60)):
+        await _seed_run(factory, sid=sid, name=str(sid), engine_args={}, base_tps=speed)
+    async with factory() as s:
+        ws = Workspace(id=8, owner_id=1, target_id=7, target_revision=1, track_revision_id="v1")
+        s.add_all([ws, Target(id=7, latest_revision=2),
+                   TargetRevision(target_id=7, revision=1, document=doc),
+                   TargetRevision(target_id=7, revision=2, document={
+                       **doc, "objective": {**doc["objective"], "direction": "minimize"},
+                   })])
+        for i, rid in enumerate((101, 102), 1):
+            run = await s.get(Run, rid)
+            run.candidate_id = run.campaign_id = None
+            final = i == 2
+            bench = doc["final_benchmark"] if split and final else benchmark
+            run.benchmark_slug = bench["id"]
+            run.job = Job(
+                id=i, workspace_id=8, final=final, status="done", benchmark_slug=bench["id"],
+                benchmark_hash=bench["benchmark_hash"],
+                benchmark_pin=workspace_pin(ws, {**doc, "track_revision": "v1"},
+                                            bench, "validation", final=final),
+                config=ConfigRecord(id=i, config_hash=f"ws-{i}", recipe={
+                    "engine": "vllm", "values": {
+                        "model": {"gpus": 2}, "extraArgs": ["--tensor-parallel-size=2"],
+                    },
+                }),
+            )
+            result = await s.scalar(select(Result).where(Result.run_id == rid))
+            result.raw = {**result.raw, "benchmark_id": bench["benchmark_id"]}
+            result.config_id = i
+            result.benchmark_hash = bench["benchmark_hash"]
+        await s.commit()
+    return {"baseline": 101, "attempts": 102}
+
+
+async def test_workspace_report_uses_exact_revision_and_keeps_saved_copy(stack):
+    http, factory = stack
+    query = await _seed_workspace_pair(factory)
+    path = "/api/agent/v1"
+    response = await http.get(f"{path}/comparison", params=query)
+    assert response.status_code == 200, response.text
+    doc = response.json()
+    metric = f"{SWEEP}.output_tps"
+    assert doc["benchmark"]["platform"]["ranking_metric"] == metric
+    assert doc["best"]["overall"]["run_id"] == 102
+    assert doc["best"]["overall"]["passed_only"]
+    attempt = doc["attempts"][0]
+    assert attempt["results"]["headline"]["ranking_metric"] == metric
+    assert attempt["results"]["headline"]["ranking_value"] == doc["best"]["overall"]["value"]
+    assert attempt["deltas"]["headline"]["ranking_value"]["pct"] == pytest.approx(20)
+    saved = await http.post(f"{path}/reports", json={
+        "baseline_run_id": 101, "attempt_run_ids": [102], "title": "Validation",
+        "markdown": "Validation report", "comparison_digest": doc["snapshot_digest"],
+    })
+    assert saved.status_code == 201, saved.text
+    async with factory() as s:
+        old = await s.scalar(select(TargetRevision).where(TargetRevision.revision == 1))
+        await s.delete(old)
+        assert "evaluation" not in (await s.get(Job, 2)).benchmark_pin
+        await s.commit()
+    assert (await http.get(f"{path}/comparison", params=query)).status_code == 422
+    original = await http.get(f"{path}/reports/{saved.json()['id']}")
+    assert original.status_code == 200
+    assert original.json()["comparison"] == doc
+
+
+@pytest.mark.parametrize("change", [
+    "missing_revision", "latest", "track", "hash", "result_hash", "missing_hash", "id",
+    "config", "dataset", "slug", "incomplete", "measurement_only", "direction", "rules",
+    "missing_target", "wrong_revision", "digest", "failed_raw", "no_pin", "null_rules",
+])
+async def test_unproven_workspace_rankings_are_diagnostics_only(stack, change):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as s:
+        job = await s.get(Job, 2)
+        result = await s.scalar(select(Result).where(Result.run_id == 102))
+        rev = await s.scalar(select(TargetRevision).where(TargetRevision.revision == 1))
+        if change == "missing_revision":
+            await s.delete(rev)
+        elif change == "missing_target":
+            await s.delete(await s.get(Target, 7))
+        elif change == "wrong_revision":
+            job.benchmark_pin = {**job.benchmark_pin, "target_revision": 2}
+        elif change == "digest":
+            rev.document = {**rev.document, "benchmark": {
+                **rev.document["benchmark"], "benchmark_digest": "a",
+            }}
+            job.benchmark_pin = {**job.benchmark_pin, "benchmark_digest": "a"}
+            result.raw = {**result.raw, "benchmark_digest": "b"}
+        elif change == "failed_raw":
+            result.raw = {**result.raw, "status": "rejected"}
+        elif change == "no_pin":
+            job.benchmark_pin = None
+        elif change == "null_rules":
+            job.benchmark_pin = {**job.benchmark_pin, "evaluation": None}
+        elif change == "latest":
+            job.benchmark_pin = {**job.benchmark_pin, "target_revision": 0}
+        elif change == "track":
+            job.benchmark_pin = {**job.benchmark_pin, "track_revision": "v2"}
+        elif change == "hash":
+            job.benchmark_pin = {**job.benchmark_pin, "benchmark_hash": "other"}
+        elif change == "result_hash":
+            result.benchmark_hash = "other"
+        elif change == "missing_hash":
+            result.raw = {**result.raw, "benchmark_config_hash": ""}
+            result.benchmark_hash = ""
+        elif change == "id":
+            result.raw = {**result.raw, "benchmark_id": 99}
+        elif change == "config":
+            result.config_id = 1
+        elif change == "dataset":
+            job.dataset = "held-out"
+        elif change == "slug":
+            job.benchmark_slug = "other"
+        elif change == "incomplete":
+            job.benchmark_pin = {**job.benchmark_pin, "evaluation": {}}
+        elif change == "measurement_only":
+            job.benchmark_pin = {**job.benchmark_pin, "measurement_only": True}
+        elif change == "direction":
+            rev.document = {**rev.document, "objective": {"metric": f"{SWEEP}.output_tps"}}
+        elif change == "rules":
+            rev.document = {**rev.document, "quality": [{"task": "x", "floor": "bad"}]}
+        await s.commit()
+    path = "/api/agent/v1"
+    run = await http.get(f"{path}/runs/102")
+    assert run.status_code == 200
+    assert run.json()["results"]["headline"]["ranking_value"] is None
+    refused = await http.get(f"{path}/comparison", params=pair)
+    assert refused.status_code == 422
+    assert "ranking_objective_unknown" in {r["code"] for r in refused.json()["detail"]["reasons"]}
+    forced = await http.get(f"{path}/comparison", params={**pair, "force": True})
+    assert forced.status_code == 200
+    assert forced.json()["best"] == {"overall": None, "per_scenario": []}
+    assert "ranking_value" not in forced.json()["attempts"][0]["deltas"]["headline"]
+
+
+async def test_workspace_report_uses_final_only_quality_and_real_benchmark(stack):
+    http, factory = stack
+    await _seed_workspace_pair(factory, split=True)
+    for rid, expected in ((101, True), (102, False)):
+        response = await http.get(f"/api/agent/v1/runs/{rid}/results")
+        assert response.status_code == 200
+        assert response.json()["headline"]["ranking_metric"] == f"{SWEEP}.output_tps"
+        assert response.json()["feasible"] is expected
+
+
+async def test_workspace_report_has_no_winner_if_every_config_failed(stack):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as s:
+        rev = await s.scalar(select(TargetRevision).where(TargetRevision.revision == 1))
+        rev.document = {**rev.document, "quality": [{"task": "opencompass.gsm8k", "floor": 1.0}]}
+        await s.commit()
+    doc = (await http.get("/api/agent/v1/comparison", params=pair)).json()
+    assert doc["comparable"]
+    assert doc["baseline"]["results"]["feasible"] is False
+    assert doc["best"] == {"overall": None, "per_scenario": []}
+
+
+async def test_workspace_reports_reject_distinct_evidence_behind_the_same_slug(stack):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as s:
+        s.add(Workspace(id=9, owner_id=1, target_id=7, target_revision=2, track_revision_id="v2"))
+        first = await s.scalar(select(TargetRevision).where(TargetRevision.revision == 1))
+        second = await s.scalar(select(TargetRevision).where(TargetRevision.revision == 2))
+        second.document = {**first.document, "benchmark": {
+            **first.document["benchmark"], "benchmark_hash": "new-hash",
+        }}
+        job = await s.get(Job, 2)
+        job.workspace_id, job.benchmark_hash = 9, "new-hash"
+        job.benchmark_pin = {**job.benchmark_pin, "target_revision": 2,
+                             "track_revision": "v2", "benchmark_hash": job.benchmark_hash}
+        result = await s.scalar(select(Result).where(Result.run_id == 102))
+        result.benchmark_hash = job.benchmark_hash
+        result.raw = {**result.raw, "benchmark_config_hash": job.benchmark_hash}
+        await s.commit()
+    diagnostic = await http.get("/api/agent/v1/comparison", params={**pair, "force": True})
+    assert diagnostic.status_code == 200
+    doc = diagnostic.json()
+    assert [r["code"] for r in doc["reasons"]] == ["benchmark_differs"]
+    assert doc["best"]["overall"] is None
