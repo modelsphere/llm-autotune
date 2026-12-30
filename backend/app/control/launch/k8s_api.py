@@ -290,10 +290,7 @@ class KubectlApi(K8sApi):
                 raise HamiInventoryMissing(result.stderr.strip())
             error = K8sForbidden if "Error from server (Forbidden)" in result.stderr else K8sError
             raise error(f"kubectl get {resource} failed: {result.stderr.strip()[:500]}")
-        try:
-            return json.loads(result.stdout).get("items", [])
-        except (json.JSONDecodeError, AttributeError):
-            return []
+        return self._items(resource, result.stdout)
 
     def list_cluster_pods(self) -> list[dict]:
         result = self._run([
@@ -303,10 +300,18 @@ class KubectlApi(K8sApi):
         if result.returncode != 0:
             error = K8sForbidden if "Error from server (Forbidden)" in result.stderr else K8sError
             raise error(f"kubectl get pods -A failed: {result.stderr.strip()[:500]}")
+        return self._items("pods", result.stdout)
+
+    @staticmethod
+    def _items(resource: str, output: str) -> list[dict]:
+        # An incomplete list must never count as zero pods or zero quotas.
         try:
-            return json.loads(result.stdout).get("items", [])
-        except (json.JSONDecodeError, AttributeError):
-            return []
+            items = json.loads(output)["items"]
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise K8sError(f"kubectl get {resource} returned an invalid list") from exc
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise K8sError(f"kubectl get {resource} returned an invalid list")
+        return items
 
     def can_i(self, verb: str, resource: str, group: str = "") -> bool | None:
         target = f"{resource}.{group}" if group else resource

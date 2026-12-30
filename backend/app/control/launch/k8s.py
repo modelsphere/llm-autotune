@@ -1199,8 +1199,8 @@ class K8sDriver(DeploymentDriver):
     ) -> None:
         if not self.settings.k8s_check_pool_capacity or not requests:
             return
-        if not (selector or allowed_nodes or whole_pool):
-            return
+        # Namespace-only pools still need a fresh quota check before apply.
+        selected = bool(selector or allowed_nodes or whole_pool)
         per_pod = max(requests)
         total = sum(cards * count for cards, count in requests.items())
         labels = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
@@ -1211,7 +1211,7 @@ class K8sDriver(DeploymentDriver):
         waiting_for = WaitingFor.CARDS
         reading = "candidate nodes"
         try:
-            nodes = self.api.list("nodes", label_selector=labels)
+            nodes = self.api.list("nodes", label_selector=labels) if selected else []
             if allowed_nodes:
                 pool += f" (hosts: {', '.join(allowed_nodes)})"
                 nodes = [
@@ -1248,7 +1248,7 @@ class K8sDriver(DeploymentDriver):
                     reading = "pod occupancy"
                     try:
                         held, unbound = self._pod_gpu_holds(resource, ready, whole_pool=whole_pool)
-                    except K8sForbidden:
+                    except (K8sForbidden, NotImplementedError):
                         # Allocatable is only an upper bound. Still check fit and quota.
                         logger.warning(
                             "Run %s: pod listing forbidden for %s, scheduler will check occupancy",
@@ -1257,37 +1257,37 @@ class K8sDriver(DeploymentDriver):
                 free = [max(0, _node_gpu_count(n, resource) - held.get(_node_name(n), 0))
                         for n in ready]
         except Exception as exc:
-            if not whole_pool:
+            if not whole_pool and isinstance(exc, (K8sForbidden, NotImplementedError)):
                 # Read-only cluster visibility is optional for ordinary node pools.
                 logger.warning("Run %s: capacity unknown for %s; using Kubernetes placement: %s",
                                spec.run_id, pool, exc)
             else:
                 reason = f"{pool}: {reading} is unavailable ({exc})"
         else:
-            if not nodes:
+            if selected and not nodes:
                 reason = f"no nodes match {pool}"
                 waiting_for = WaitingFor.PLACEMENT
-            elif not ready:
+            elif selected and not ready:
                 reason = _cordon_reason(nodes, self.settings) or (
                     f"no Ready, schedulable nodes in {pool}"
                 )
             elif unbound:
                 reason = (f"{pool} has {unbound} GPU(s) requested by pods not yet assigned "
                           "to a node; capacity is unknown until Kubernetes schedules them")
-            elif sum(free) < total or not _gpu_pods_fit(free, requests):
+            elif ready and (sum(free) < total or not _gpu_pods_fit(free, requests)):
                 reason = (f"{pool} has at most {max(free)} free on one node "
                           f"and {sum(free)} free in total")
         # A namespace Role can read quota even without cluster-wide node or pod access.
         if reason is None:
-            quotas = self._card_quotas(resource, unscoped_only=True)
-            if quotas is None:
+            try:
+                quota = self._quota_budget(resource)
+            except K8sError:
                 reason = f"namespace {self.settings.k8s_namespace} GPU quota is unreadable"
             else:
-                remaining = min((hard - used for hard, used in quotas), default=total)
-                if remaining >= total:
+                if quota is None or quota[1] >= total:
                     return
                 reason = (f"namespace {self.settings.k8s_namespace} quota has "
-                          f"{remaining} free for {pool}")
+                          f"{quota[1]} free for {pool}")
         # Recovery after an apply succeeded but its database transaction did not:
         # the existing workload may itself be using the last available cards.
         if self.api.get(self._resource, spec.container_name) is None:
@@ -1862,49 +1862,37 @@ class K8sDriver(DeploymentDriver):
         share — a selector that spans two card types is a mistake worth a loud
         warning, not a silently-averaged number.
 
-        Also how many cards are free right now, for people to read: what other
-        pods hold is subtracted node by node, and nodes that take no new pods
-        (cordoned, not Ready) count as nothing free. This summary is for display.
-        Engine admission takes a fresh reading using the actual workload request.
-        `gpu_free` is None when other namespaces' pods cannot be read.
+        Each node's gpu_free subtracts unfinished pods across namespaces and
+        stays unknown without that read. The top-level gpu_free is a budget
+        for admission, capped by quota_free. A restricted account can use
+        quota alone as an upper bound. Kubernetes decides actual placement.
         """
         selector = machine.node_selector or self.settings.k8s_node_selector
         warnings: list[str] = []
         if not selector.strip():
-            # No nodes named: the namespace's quota is the whole of what this
-            # machine may use, when there is one.
-            if self._quota_limit() is not None:
-                return self._quota_capacity("no node selector set")
-            return {
-                "supported": True, "gpu_count": 0, "gpu_type": "", "node_count": 0,
-                "node_gpu_max": 0, "gpu_free": None, "gpu_types": [],
-                "nodes": [],
-                "warnings": ["no node selector set — cannot tell which nodes this "
-                             "machine is; pin a hostname or a GPU-type label"],
-            }
+            return self._quota_capacity("no node selector set")
         try:
             nodes = self.api.list("nodes", label_selector=selector.strip())
+        except (K8sForbidden, NotImplementedError):
+            return self._quota_capacity("node listing unavailable")
         except Exception as exc:
-            probe = self._quota_capacity(f"could not read nodes: {exc}")
-            if not probe.get("quota"):
-                probe["capacity_issue"] = (
-                    "tls" if "certificate_verify_failed" in str(exc).lower() else "unreachable"
-                )
-            return probe
+            # Transport failures cannot establish that this selector still matches.
+            issue = "tls" if "certificate_verify_failed" in str(exc).lower() else "unreachable"
+            return {"supported": True, "node_count": 0, "gpu_count": 0, "gpu_free": None,
+                    "gpu_type": "", "gpu_types": [], "nodes": [], "node_gpu_max": 0,
+                    "capacity_issue": issue, "warnings": ["could not read nodes"]}
 
         resource = self.settings.k8s_gpu_resource
         held: dict[str, int] | None = None
+        issue = None
         if nodes:
             try:
                 held, _unbound = self._pod_gpu_holds(resource)
-            except NotImplementedError:
-                held = None
+            except (K8sForbidden, NotImplementedError):
+                warnings.append("cannot read other namespaces' pods, so free cards are unknown")
             except Exception:
-                held = None
-                warnings.append(
-                    "cannot read other namespaces' pods, so free cards are unknown "
-                    "(the platform needs a cluster-wide read of pods)"
-                )
+                issue = "unreachable"
+                warnings.append("pod occupancy unavailable")
 
         detail: list[dict[str, Any]] = []
         total = 0
@@ -1948,7 +1936,6 @@ class K8sDriver(DeploymentDriver):
                 "schedulable": schedulable, "gpu_used": used, "gpu_free": free,
             })
 
-        issue = None
         if not nodes:
             issue = "no_match"
             warnings.append(f"selector {selector!r} matched no nodes")
@@ -1962,16 +1949,26 @@ class K8sDriver(DeploymentDriver):
                 issue = "no_resource"
                 warnings.append(f"no schedulable node reports {resource}")
         gpu_free = None if held is None else free_total
-        # The namespace's quota bounds what our pods may hold at once, however
-        # many cards the nodes have.
-        limit = self._quota_limit() if total else None
-        if limit is not None and limit[0] < total:
-            warnings.append(f"capped at the namespace's GPU quota ({limit[0]} of {total} cards)")
-            total = limit[0]
-            if not total:
-                issue = "quota"
-            spare = max(limit[0] - limit[1], 0)
-            gpu_free = spare if gpu_free is None else min(gpu_free, spare)
+        # Workloads outside the selector share the same namespace quota.
+        # Its remaining allowance matters even when its hard limit exceeds total.
+        try:
+            quota = self._quota_budget(self.card_request_resource()) if total else None
+        except K8sError:
+            issue = "unreachable"
+            quota = gpu_free = None
+            warnings.append("GPU quota is unreadable")
+        if quota is not None:
+            hard, spare = quota
+            if hard < total:
+                warnings.append(f"capped at the namespace's GPU quota ({hard} of {total} cards)")
+                total = hard
+                if not total:
+                    issue = "quota"
+            if gpu_free is None and not issue:
+                warnings.append("using quota headroom only, the scheduler checks occupancy")
+                gpu_free = total
+            if gpu_free is not None:
+                gpu_free = min(gpu_free, spare)
         if len(types) > 1:
             warnings.append(
                 f"selector spans multiple card types {sorted(types)} — results "
@@ -1988,36 +1985,55 @@ class K8sDriver(DeploymentDriver):
             "node_gpu_max": largest,
             "capacity_issue": issue,
             "gpu_free": gpu_free,
+            "quota_free": quota[1] if quota is not None else None,
             "nodes": detail,
             "warnings": warnings,
         }
 
     def _quota_limit(self) -> tuple[int, int] | None:
-        """(hard, used) of the namespace's tightest readable GPU quota."""
-        quotas = self._card_quotas(self.settings.k8s_gpu_resource)
-        return min(quotas or [], key=lambda limit: limit[0], default=None)
+        """Keep actual usage for registration, even after a quota reduction."""
+        try:
+            quotas = self._card_quotas(self.card_request_resource())
+        except K8sError:
+            return None
+        return min(quotas, key=lambda limit: limit[0], default=None)
 
-    def _card_quotas(
-        self, resource: str, *, unscoped_only: bool = False
-    ) -> list[tuple[int, int]] | None:
+    def _quota_budget(self, resource: str) -> tuple[int, int] | None:
+        """Namespace-wide (hard, remaining). None means no applicable quota."""
+        quotas = self._card_quotas(resource)
+        if not quotas:
+            return None
+        return min(hard for hard, _ in quotas), max(0, min(hard - used for hard, used in quotas))
+
+    def _card_quotas(self, resource: str) -> list[tuple[int, int]]:
+        """Read unscoped (hard, used) pairs shared by all workloads."""
         keys = (f"requests.{resource}", resource)
         try:
             quotas = self.api.list("resourcequotas")
-        except Exception:
-            return None
+        except Exception as exc:
+            raise K8sError("GPU quota is unreadable") from exc
         found = []
         for quota in quotas:
             spec = quota.get("spec") or {}
-            if unscoped_only and (spec.get("scopes") or spec.get("scopeSelector")):
+            if spec.get("scopes") or spec.get("scopeSelector"):
                 continue
             status = quota.get("status") or {}
-            limits = status.get("hard") or (quota.get("spec") or {}).get("hard") or {}
+            requested = spec.get("hard") or {}
+            limits = status.get("hard") or {}
             spent = status.get("used") or {}
             for key in keys:
-                if key in limits:
-                    value = _quantity_int(limits[key])
-                    found.append((value, _quantity_int(spent.get(key, 0))))
-                    break
+                if key not in limits and key not in requested:
+                    continue
+                # During a quota change use the tighter limit until the
+                # controller reconciles status. Missing usage is unknown.
+                try:
+                    current = int(limits[key])
+                    hard = min(current, int(requested.get(key, current)))
+                    used = int(spent[key])
+                except (KeyError, ValueError, TypeError) as exc:
+                    raise K8sError("GPU quota usage is not available yet") from exc
+                found.append((hard, used))
+                break
         return found
 
     def _quota_capacity(self, why: str) -> dict[str, Any]:
@@ -2029,15 +2045,19 @@ class K8sDriver(DeploymentDriver):
         unplaceable."""
         empty = {"supported": True, "gpu_count": 0, "gpu_type": "", "node_count": 0,
                  "node_gpu_max": 0, "gpu_free": None, "gpu_types": [], "nodes": []}
-        limit = self._quota_limit()
-        if limit is None:
-            return {**empty, "warnings": [why, "and the namespace has no readable GPU quota "
-                                          "to go by; set the machine's card count by hand"]}
-        hard, used = limit
+        try:
+            quota = self._quota_budget(self.card_request_resource())
+        except K8sError:
+            return {**empty, "capacity_issue": "unreachable",
+                    "warnings": [why, "GPU quota is unreadable"]}
+        if quota is None:
+            return {**empty, "warnings": [why, "the namespace has no GPU quota"]}
+        hard, spare = quota
         return {
             **empty,
             "gpu_count": hard,
-            "gpu_free": max(hard - used, 0),
+            "gpu_free": spare,
+            "quota_free": spare,
             "quota": True,
             "warnings": [why + f"; capacity is the namespace's GPU quota ({hard})"],
         }

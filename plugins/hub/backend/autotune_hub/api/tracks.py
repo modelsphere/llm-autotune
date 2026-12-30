@@ -164,24 +164,13 @@ def gate_of(track: BaselineTrack) -> Gate:
 
 
 def _rank_rules(track: BaselineTrack) -> dict[str, Any]:
-    """Everything `board.rank` needs to know about the track's rules, in one
-    place so the index and the detail page judge rows identically."""
+    reference = track.reference or {}
     return {
-        "ranking_metric": track.ranking_metric,
-        "ttft_percentile": gate_of(track).ttft_percentile,
-        "benchmark_slug": track.benchmark_slug,
-        "benchmark_config_hash": track.benchmark_config_hash,
-        "accepted_hashes": list(track.benchmark_config_hashes or []),
-        "measurement_batch": track.measurement_batch or 0,
-        "origins": track.benchmark_origins,
-        "quality_floors": dict(track.quality_floors or {}),
-        "reference_measurement_id": (track.reference or {}).get("measurement_id"),
+        **board.measurement_rules(track),
+        "calibrated_hashes": tuple(board.bfcl_accuracy_calibration_hashes(track)),
+        "reference_measurement_id": reference.get("measurement_id"),
+        "reference_config_id": reference.get("config_id"),
         "columns": list(track.board_columns or []),
-        "metric_rules": track.metric_rules,
-        "direction": track.evaluation_target()["objective"]["direction"],
-        "unit": track.evaluation_target()["objective"]["unit"],
-        "required_instances": track.required_instances,
-        "reference_config_id": track.reference.get("config_id"),
     }
 
 
@@ -1270,12 +1259,8 @@ async def confirm_reference(
             status.HTTP_404_NOT_FOUND,
             f"no measurement {body.measurement_id} on track {slug!r}",
         )
-    if board.stale_benchmark(
-        m,
-        track.benchmark_config_hash,
-        list(track.benchmark_config_hashes or []),
-        track.measurement_batch or 0,
-    ):
+    identity = board.identity_rules(track)
+    if board.identity_failure(m, **identity):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "that entry was measured under a version of the benchmark the track no "
@@ -1314,26 +1299,21 @@ async def confirm_reference(
             rows = await session.scalars(
                 select(BaselineMeasurement).where(BaselineMeasurement.track_id == track.id)
             )
+            current = board.measurement_rules(track)
+            proposed = {**current, "quality_floors": updated, "metric_rules": rules}
             for row in rows:
-                if board.stale_benchmark(
-                    row,
-                    track.benchmark_config_hash,
-                    track.benchmark_config_hashes,
-                    track.measurement_batch or 0,
-                ):
+                old = board.ranking_for(row, **current)
+                if old.failure:
                     continue
-                old = board.decision(
-                    row, track.ranking_metric, track.quality_floors, track.metric_rules
-                )
-                new = board.decision(row, track.ranking_metric, updated, rules)
-                if not old["failures"] and new["failures"]:
+                new = board.ranking_for(row, **proposed)
+                if new.failure:
                     plan.drops.append(
                         TrackReferenceDrop(
                             measurement_id=row.id,
                             submission_id=row.submission_id,
                             name=row.name,
                             version=row.version,
-                            reason=next(iter(new["failures"].values())),
+                            reason=new.reason,
                         )
                     )
         from autotune_hub.changes import reference_impact
@@ -1421,31 +1401,18 @@ async def confirm_reference(
             select(BaselineMeasurement).where(BaselineMeasurement.track_id == track.id)
         )
     ).scalars().all()
+    proposed = {**board.measurement_rules(track), "quality_floors": combined_floors}
     drops = []
     for row in others:
-        if board.stale_benchmark(
-            row,
-            track.benchmark_config_hash,
-            list(track.benchmark_config_hashes or []),
-            track.measurement_batch or 0,
-        ):
+        new = board.ranking_for(row, **proposed)
+        if new.stale or not new.failure:
             continue
-        judged = board.rejudge_bfcl(row, combined_floors)
-        missed = board.below_floor(judged, combined_floors)
-        reason = f"below the confirmed quality floor: {missed}" if missed else ""
-        if not reason:
-            for report in judged.module_reports or []:
-                key = str(report.get("module") or report.get("module_name"))
-                if (board.is_bfcl(report) and board.bfcl_levels(judged.metrics or {}, key)
-                        and report.get("passed") is False):
-                    reason = report.get("error") or "BFCL benchmark did not pass"
-                    break
-        if reason:
-            drops.append(TrackReferenceDrop(
-                measurement_id=row.id, submission_id=row.submission_id,
-                name=row.name, version=row.version,
-                reason=reason,
-            ))
+        if row.id == m.id:
+            raise HTTPException(422, f"no eligible reference point: {new.reason}")
+        drops.append(TrackReferenceDrop(
+            measurement_id=row.id, submission_id=row.submission_id,
+            name=row.name, version=row.version, reason=new.reason,
+        ))
 
     if body.dry_run:
         return TrackReferencePlan(measurement_id=m.id, floors=floors, drops=drops)
@@ -1454,7 +1421,8 @@ async def confirm_reference(
         key.partition(".")[0].split("#")[0] == "bfcl_v4" for key in wanted
     )
     prior_hash = track.benchmark_config_hash
-    compatible = board.bfcl_accuracy_calibration_hashes(track)
+    prior_slug = track.benchmark_slug
+    compatible = board.bfcl_accuracy_calibration_hashes(track, for_update=True)
     outcome = await anyio.to_thread.run_sync(
         _set_floors, {
             **_replacement(track), "floors": wanted,
@@ -1477,7 +1445,9 @@ async def confirm_reference(
         "confirmed_at": datetime.now(UTC).isoformat(),
     }
     current_hash = track.benchmark_config_hash
-    if prior_hash and current_hash and (accuracy_only or prior_hash == current_hash):
+    # The historical BFCL compatibility proof only represents a single slug.
+    if (prior_slug == track.benchmark_slug and prior_hash and current_hash
+            and (accuracy_only or prior_hash == current_hash)):
         previous_hashes = (compatible | {prior_hash}) - {current_hash}
         if previous_hashes:
             reference["bfcl_accuracy_calibration"] = {

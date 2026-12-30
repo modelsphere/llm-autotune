@@ -17,7 +17,7 @@ from typing import Any
 
 from app.plugin_api import MACHINE_GPUS, normalized_tps
 
-from autotune_autoreport.bfcl import accuracy_change, accuracy_score, quality_comparable
+from autotune_autoreport.bfcl import accuracy_change, accuracy_score, quality_change_available
 from autotune_autoreport.bfcl import report_facts as bfcl_facts
 from autotune_autoreport.shape import Scenario, Shape
 
@@ -459,8 +459,9 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
     for s in shape.scenarios:
         f = (bfcl_facts(doc, s.key, names, lang, bfcl_labels) if s.kind == "bfcl" else
              {"sweep": sweep_facts, "point": point_facts, "replay": replay_facts}[s.kind](s))
-        if diagnostic:
-            for row in f["configs"]:
+        for run, row in zip(attempts, f["configs"][1:], strict=True):
+            headline = (run.get("deltas") or {}).get("headline") or {}
+            if diagnostic or (headline.get("ranking_value") or {}).get("pct") is None:
                 row.pop("changes_vs_baseline", None)
                 row.pop("changes_vs_baseline_pct", None)
         per_scenario[s.key] = f
@@ -489,16 +490,15 @@ def build(doc: dict[str, Any], shape: Shape, names: dict[int, str],
             b = _num((base["results"].get("headline") or {}).get("quality", {}).get(key))
             module, _, metric = key.rpartition(".")
             scores = [{"config": name(base), "role": "baseline", "score": score(b)}]
-            configs = per_scenario[module]["configs"] if shape.bfcl_only else []
-            for index, a in enumerate(attempts, 1):
+            for a in attempts:
                 if a["results"].get("status") != "measured":
                     continue
                 v = _num((a["results"].get("headline") or {}).get("quality", {}).get(key))
                 entry = {"config": name(a), "role": "attempt", "score": score(v)}
                 scores.append(entry)
+                if not quality_change_available(a, key):
+                    continue
                 if shape.bfcl_only:
-                    if not quality_comparable(configs[0], configs[index]):
-                        continue
                     points, relative = accuracy_change(b, v, words["points"])
                     if points is not None:
                         entry["change"] = points + (

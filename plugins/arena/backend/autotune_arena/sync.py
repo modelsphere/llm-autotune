@@ -15,15 +15,18 @@ import json
 import math
 import os
 from copy import deepcopy
+from functools import cache
 from types import SimpleNamespace
 from typing import Any
 
 from app.plugin_api import (
     ApiError,
     ConfigRecord,
-    comparison,
+    MeasurementEvidence,
+    compare_measurements,
     evaluate_track,
     now,
+    pinning,
     record_event,
 )
 from autotune_hub.public import (
@@ -31,6 +34,7 @@ from autotune_hub.public import (
     classify_track_diff,
     publication,
     published_contract,
+    reference_evidence,
     revision_redlines,
     revision_reference,
     track_reference_summary,
@@ -160,7 +164,52 @@ def _remember_judgement(run):
     }]
 
 
-def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
+def slot_comparison(session: Session, slot: ArenaTrackSlot):
+    """Load evidence once per revision for a preview, rejudge or initial verdict."""
+    snap = slot.pinned_snapshot or {}
+    reference = slot.pinned_reference_value
+    base = None
+    if (
+        slot.pinned_reference_measurement_id
+        and slot.pinned_reference_measurement_id == snap.get("reference_measurement_id")
+        and reference == snap.get("reference_objective_value")
+    ):
+        base = reference_evidence(session, slot.track_id, slot.pinned_revision_id, snap)
+
+    @cache
+    def execution(revision):
+        if revision == slot.pinned_revision_id:
+            return snap
+        try:
+            return published_contract(session, slot.track_id, revision)
+        except ValueError:
+            return None
+
+    def compare(run, value, denominator):
+        # A rejudge changes the scoring rules, never the execution conditions.
+        source = execution(run.pinned_revision_id)
+        if base is None or source is None:
+            reason = "Reference evidence missing" if base is None else "Execution revision missing"
+            return {"gain": None, "ratio": None, "reason": reason}
+        dataset = pinning.dataset_of(run.metrics or {})
+        candidate = MeasurementEvidence(
+            reports=(run.evidence or {}).get("reports") or [],
+            slug=source.get("benchmark_slug") or "",
+            config_hash=run.pinned_benchmark_hash or "",
+            dataset_build_id=dataset[0] if dataset else "",
+            track_id=slot.track_id,
+            batch=source.get("measurement_batch", 0),
+            calibrated_hashes=base.calibrated_hashes,
+        )
+        return compare_measurements(
+            base, candidate, reference=denominator, value=value,
+            direction=scoring.slot_direction(slot),
+        )
+
+    return compare
+
+
+def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None, keep_reference=False) -> bool:
     """Re-select from original measurements, never from the previous judgement."""
     snap = slot.pinned_snapshot or {}
     ev = run.evidence or {}
@@ -190,10 +239,34 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
     if value is None and not result["failures"]:
         result["failures"][key] = "ranking metric missing"
         result["missing"].append(key)
+    reference = getattr(slot, "pinned_reference_value", None)
+    measurement = getattr(slot, "pinned_reference_measurement_id", None)
+    # Only first collection in v1 keeps a recorded denominator. A revision
+    # rejudge intentionally selects a new one, without rewriting execution evidence.
+    if keep_reference and run.reference_value is not None:
+        if run.reference_value != reference:
+            measurement = None  # The slot's ID cannot justify a different denominator.
+        reference = run.reference_value
+        if (
+            _revision(run) == run.pinned_revision_id
+            and ev.get("reference_value") == reference
+            and ev.get("reference_measurement_id") is not None
+        ):
+            measurement = ev["reference_measurement_id"]
+    pair = {"gain": None, "ratio": None}
+    if not result["failures"] and reference is not None:
+        pair = compare(run, value, reference) if compare else {
+            **pair, "reason": "Reference evidence missing",
+        }
+        if pair["reason"]:
+            result["status"] = "incomparable"
+            result["failures"]["comparison"] = pair["reason"]
+            value = None
     if getattr(run, "judgement", None) and run.scoring_revision_id != slot.pinned_revision_id:
         _remember_judgement(run)
     run.scoring_revision_id = slot.pinned_revision_id
     run.judged_objective = value
+    run.reference_value = reference
     run.judgement = {
         k: result[k]
         for k in (
@@ -208,14 +281,8 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
         )
     }
     run.judgement["points"] = result["selected"]
-    run.judgement["reference_measurement_id"] = getattr(
-        slot, "pinned_reference_measurement_id", None
-    )
-    run.judgement["comparison"] = comparison(
-        value if not result["failures"] else None,
-        getattr(slot, "pinned_reference_value", None),
-        snap.get("direction"),
-    )
+    run.judgement["reference_measurement_id"] = measurement
+    run.judgement["comparison"] = pair
     run.judgement["selected"] = {
         k: v for k, v in result["metrics"].items() if k.endswith(".reported_concurrency")
     }
@@ -431,16 +498,19 @@ def preview_sync(session, tournament, slot, track, proposed=None, *, revision_id
     existing = {r.enrollment_id for r in all_runs if _revision(r) == new_rev}
     completed = [r for r in current if r.status == "completed"]
     destination = SimpleNamespace(
-        pinned_snapshot=snap, pinned_revision_id=new_rev,
+        track_id=track.id, pinned_snapshot=snap, pinned_revision_id=new_rev,
+        pinned_reference_measurement_id=(ref or {}).get("measurement_id"),
         pinned_reference_value=(ref or {}).get("objective_value"),
     )
 
+    compare = slot_comparison(session, destination)
+
     def missing_evidence(run):
         probe = SimpleNamespace(
-            metrics=run.metrics, evidence=run.evidence,
+            metrics=run.metrics, evidence=run.evidence, pinned_revision_id=run.pinned_revision_id,
             pinned_benchmark_hash=run.pinned_benchmark_hash,
         )
-        judge(probe, destination)
+        judge(probe, destination, compare=compare)
         return bool(probe.judgement["missing"]) or probe.judgement["status"] == "incomparable"
 
     missing, rejudge, restore = [], [], []
@@ -543,21 +613,21 @@ def scoring_slot(slot, run):
         return slot
     for b in reversed(slot.binding_history or []):
         if b["revision_id"] == revision:
-            return SimpleNamespace(pinned_snapshot=b["snapshot"], pinned_revision_id=revision,
+            return SimpleNamespace(track_id=slot.track_id, pinned_snapshot=b["snapshot"],
+                                   pinned_revision_id=revision,
                                    pinned_reference_value=b["reference_value"],
                                    pinned_reference_measurement_id=b["reference_measurement_id"])
     return None
 
 
-def _rejudge(run, slot, tournament):
-    passed = judge(run, slot)
+def _rejudge(run, slot, tournament, compare):
+    passed = judge(run, slot, compare=compare)
     if not passed and run.hub_handoff_status == "pending_approval":
         run.hub_handoff_status = "skipped"
     elif (passed and not run.feasible and not run.hub_entry_id
           and (tournament.rules or {}).get("hub_handoff") in ("auto", "approve")):
         run.hub_handoff_status = "pending_approval"
     run.feasible = passed
-    run.reference_value = slot.pinned_reference_value
     sc = scoring.default_scoring(tournament.scoring)
     run.normalized_score = scoring.normalize_single(
         run.judged_objective, run.reference_value, direction=scoring.slot_direction(slot),
@@ -592,6 +662,7 @@ def apply_sync(session, tournament, slot, track, *, actor="system", revision_id=
     slot.synced_at = now()
     pin_target(session, slot)
     rejudged = 0
+    compare = slot_comparison(session, slot)
     for r in runs:
         if r.status == "scheduled" and not r.workspace_id:
             if r.id not in preview["reassign_ids"]:
@@ -603,7 +674,7 @@ def apply_sync(session, tournament, slot, track, *, actor="system", revision_id=
         elif preview["impact"] == "breaking" and r.id not in restore:
             continue
         if r.id in preview["rejudge_ids"]:
-            _rejudge(r, slot, tournament)
+            _rejudge(r, slot, tournament, compare)
             rejudged += 1
         else:
             if r.status in (ArenaRunStatus.FAILED.value, ArenaRunStatus.COMPLETED.value):

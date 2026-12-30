@@ -8,6 +8,7 @@ from app import quality
 from app.agent.comparison import best_of, deltas_between
 from app.agent.parts import best_level_of
 from app.evaluation.benchmark_spec import BenchmarkSpec, BFCLSpec, QualitySpec, document
+from app.evaluation.bfcl_comparison import bfcl_protocol_differences, bfcl_slo
 from app.evaluation.llmbench import _flatten_metrics
 from app.evaluation.scenarios import is_scenario, scenarios_of
 from app.measures import measures_of, problem_with, value
@@ -148,3 +149,89 @@ def test_reports_and_workload_show_case_semantics_and_generation_rates():
     workload = describe([{"module_name": "bfcl_v4", "params": params}])[0]
     assert workload["params"]["cases_per_category"] == 20
     assert "active cases" in workload["reads_as"]
+
+
+@pytest.mark.parametrize(("scan", "combined", "other_difference", "expected"), [
+    (True, False, {}, set()),
+    (False, False, {}, set()),
+    (True, True, {}, {"concurrency_grid", "max_total_seconds", "protocol_hash"}),
+    (True, False, {"case_selection": "tail"}, {"case_selection"}),
+    (True, False, {"max_total_seconds": 1500}, {"max_total_seconds"}),
+    (True, False, {"bfcl_revision": "new"}, {"bfcl_revision"}),
+    (False, False, {"protocol_hash": "new-handler"}, {"protocol_hash"}),
+])
+def test_bfcl_concurrency_comparison(scan, combined, other_difference, expected):
+    key = "bfcl_v4"
+    params = {
+        1: {"concurrency_grid": [1, 2]} if scan else {"concurrency": 2},
+        2: {"concurrency_grid": [4, 8, 16]} if scan else {"concurrency": 8},
+    }
+    if combined:
+        for rid in params:
+            params[rid]["protocol_hash"] = str(rid)
+    if "protocol_hash" in other_difference:
+        params[1]["protocol_hash"] = "old-handler"
+    params[2].update(other_difference)
+    reasons = bfcl_protocol_differences(
+        {key: params[1]}, {key: params[2]}, bfcl_only=not combined,
+    )
+    assert {reason["field"] for reason in reasons} == expected
+
+
+@pytest.mark.parametrize("difference", ["slo", "added_gate", "removed_gate", "module", "uptime"])
+def test_bfcl_rejects_incompatible_measured_inputs_without_hub_metadata(difference):
+    key = "bfcl_v4#2"
+    base = {"metric": "ttft_p50_ms", "max": 500}
+    attempt = {"metric": "ttft_p99_ms", "max": 500}
+    if difference == "added_gate":
+        base = {}
+    elif difference == "removed_gate":
+        attempt = {}
+    elif difference == "uptime":
+        base = {"metric": "uptime", "min": 0.99}
+        attempt = {"metric": "uptime", "min": 0.995}
+
+    def slo(bound):
+        return bfcl_slo([{"module": key, "bounds": [{"role": "redline", **bound}]}])
+
+    reasons = bfcl_protocol_differences(
+        {key: {}}, {} if difference == "module" else {key: {}},
+        baseline_slo=slo(base), attempt_slo=slo(attempt),
+    )
+    assert len(reasons) == 1
+    assert reasons[0]["code"] == (
+        "bfcl_module_differs" if difference == "module" else "bfcl_gate_differs"
+    )
+    assert reasons[0]["module"] == key
+
+
+def test_bfcl_thresholds_exclude_accuracy_and_ignore_missing_module_on_failed_attempt():
+    assert not bfcl_slo([{"module": "bfcl_v4", "bounds": [
+        {"role": "redline", "metric": "accuracy", "min": 0.8},
+        {"role": "display", "metric": "uptime", "min": 0.95},
+    ]}])
+    assert not bfcl_protocol_differences({"bfcl_v4": {}}, {}, measured=False)
+
+
+@pytest.mark.parametrize(("field", "different"), [
+    ("max_tokens", 8192), ("stream_idle_timeout_seconds", 90),
+    ("max_infra_failure_rate", 0.05), ("max_infra_failure_rate", None),
+    ("temperature", "model"), ("temperature", 0.0), ("top_p", 0.8),
+])
+def test_bfcl_compares_effective_request_and_sampling_protocol(field, different):
+    defaults = {
+        "temperature": 0.001, "max_tokens": 65536, "stream_idle_timeout_seconds": 600,
+        "top_p": None, "max_infra_failure_rate": 0.02, "allow_request_failures": True,
+    }
+    base = {"bfcl_v4": {"allow_request_failures": True}}
+    assert not bfcl_protocol_differences(base, {"bfcl_v4": defaults})
+    diff = bfcl_protocol_differences(base, {"bfcl_v4": {**defaults, field: different}})
+    assert [r["field"] for r in diff] == [field]
+
+
+def test_bfcl_idle_timeout_explicit_null_and_disabled_infrastructure_limit():
+    base = {"bfcl_v4": {"stream_idle_timeout_seconds": None, "max_infra_failure_rate": 0.01}}
+    same = {"bfcl_v4": {"stream_idle_timeout_seconds": 120, "max_infra_failure_rate": 0.25}}
+    assert not bfcl_protocol_differences(base, same)
+    diff = bfcl_protocol_differences(base, {"bfcl_v4": {}})
+    assert [(r["baseline"], r["attempt"]) for r in diff] == [(120, 600)]

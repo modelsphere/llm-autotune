@@ -115,6 +115,7 @@ async def test_the_board_ranks_as_the_hub_page_does(stack):  # noqa: F811
                 gpu_count=2, benchmark_slug="bh-qwen-a100", benchmark_config_hash="abc12345",
                 metrics={"perf_guidellm_sweep.total_tpm_card_norm": value},
                 passed=True, feasible=True, config_id=sub.config_id, job_id=7 if i else None,
+                source={"measurement_batch": 0} if i else {},
             ))
         await session.commit()
     page = (await http.get(f"/api/baseline-hub/tracks/{track['slug']}")).json()["board"]
@@ -123,6 +124,8 @@ async def test_the_board_ranks_as_the_hub_page_does(stack):  # noqa: F811
     assert [r["rank"] for r in v1["rows"]] == [r["rank"] for r in page]
     top = v1["rows"][0]
     assert top["entry"] == str(sub.id) and top["verdict"] == "pass"
+    assert top["measurement_batch"] == 0
+    assert v1["rows"][1]["measurement_batch"] is None  # No batch recorded for the old result.
     assert top["benchmark_hash"] == "abc12345" and top["job"] == "7"
     wrong = await http.get(f"{V1}/{track['slug']}/board", params={"method": "other"})
     assert wrong.status_code == 422

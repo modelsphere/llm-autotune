@@ -3,6 +3,7 @@
 import pytest
 
 from app.control.launch.base import LaunchDeferred, WaitingFor
+from app.control.launch.k8s_api import K8sForbidden
 from tests import test_k8s_driver as k8s
 from tests import test_llmservice_driver as llmsvc
 
@@ -115,6 +116,79 @@ def test_namespace_quota_read_failure_defers_submission():
     assert not api.applied
 
 
+def test_namespace_only_launch_rechecks_quota_without_reading_nodes_or_pods():
+    driver = k8s._driver(k8s._clone(k8s_node_selector=""))
+    key = f"requests.{GPU}"
+    status = {"hard": {key: "4"}, "used": {key: "1"}}
+    reads = []
+
+    def list_resources(resource, label_selector=""):
+        reads.append(resource)
+        return [{"status": status}]
+
+    driver.api.list = list_resources
+    with pytest.raises(LaunchDeferred, match="quota has 3 free"):
+        driver.launch_nodes(k8s._spec())
+    assert not driver.api.applied
+    status["used"][key] = "0"
+    driver.launch_nodes(k8s._spec())
+    assert driver.api.applied and reads == ["resourcequotas", "resourcequotas"]
+
+
+def test_transient_pod_read_error_defers_new_launch_until_recovery():
+    driver = k8s._driver(k8s._clone(k8s_node_selector=POOL))
+    driver.api.nodes = [node("a", 8)]
+
+    def timeout():
+        raise TimeoutError("unavailable")
+
+    driver.api.list_cluster_pods = timeout
+    with pytest.raises(LaunchDeferred, match="pod occupancy is unavailable"):
+        driver.launch_nodes(k8s._spec())
+    assert not driver.api.applied
+    driver.api.list_cluster_pods = lambda: []
+    driver.launch_nodes(k8s._spec())
+    assert driver.api.applied
+
+
+def test_new_gpu_quota_without_accounted_usage_is_not_an_empty_namespace():
+    driver = k8s._driver(k8s._clone(k8s_node_selector=""))
+    key = f"requests.{GPU}"
+    quota = {"spec": {"hard": {key: "4"}}}
+    driver.api.list = lambda kind: [quota]
+    spec = k8s._spec()
+    for status in ({}, {"hard": {key: "4"}}, {"hard": {key: "4"}, "used": {key: None}}):
+        quota["status"] = status
+        assert driver.probe_capacity(spec.machine)["gpu_free"] is None
+        with pytest.raises(LaunchDeferred, match="GPU quota is unreadable"):
+            driver.launch_nodes(spec)
+        assert not driver.api.applied
+    quota["status"]["used"] = {key: "0"}
+    assert driver.probe_capacity(spec.machine)["gpu_free"] == 4
+    driver.launch_nodes(spec)
+    assert driver.api.applied
+
+
+@pytest.mark.parametrize("requested,current", [("2", "8"), ("8", "2")])
+def test_quota_change_bounds_the_resource_actually_requested_by_llmservice(requested, current):
+    resource = "huawei.com/Ascend910B4-1"
+    driver, api = llmsvc._driver(k8s_gpu_request_resource=resource, k8s_node_selector=POOL)
+    api.nodes = [node("a", 8)]
+    api.nodes[0]["status"]["allocatable"][resource] = "8"
+    key = f"requests.{resource}"
+    quota = {"spec": {"hard": {key: requested}},
+             "status": {"hard": {key: current}, "used": {key: "1"}}}
+    original = api.list
+    api.list = lambda kind, **kw: [quota] if kind == "resourcequotas" else original(kind, **kw)
+    api.list_cluster_pods = lambda: []
+    spec = llmsvc._spec()
+    probe = driver.probe_capacity(spec.machine)
+    assert probe["gpu_count"] == 2 and probe["gpu_free"] == 1
+    with pytest.raises(LaunchDeferred, match="quota has 1 free"):
+        driver.launch_nodes(spec)
+    assert not api.applied
+
+
 @pytest.mark.parametrize("terms", [
     [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["selected"]}]}],
     [
@@ -182,7 +256,7 @@ def test_namespace_quota_still_gates_when_cluster_visibility_is_limited(missing)
 
     def list_resources(resource, label_selector=""):
         if resource == missing or (resource == "resourcequotas" and status is None):
-            raise RuntimeError("forbidden")
+            raise K8sForbidden("forbidden")
         if resource == "resourcequotas":
             return [{"status": status}]
         return original_list(resource, label_selector)

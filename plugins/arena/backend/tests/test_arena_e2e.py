@@ -312,6 +312,7 @@ async def stack(monkeypatch, tmp_path):
         transport=httpx.ASGITransport(app=test_app), base_url="http://test"
     ) as client:
         yield {
+            "app": test_app,
             "client": client,
             "factory": factory,
             "sup": sup,
@@ -799,6 +800,15 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
             assert record.final_result_id == run_data["final_result_id"]
 
     if dual:
+        # A stale denominator must not be approved even when the stored verdict passed.
+        with stack["factory"].begin() as s:
+            s.get(ArenaRun, run_id).reference_value = 1.0
+        refused = await c.post(attempts + "/approve-handoff", headers=admin)
+        assert refused.status_code == 409 and "reference" in refused.text
+        with stack["factory"].begin() as s:
+            assert s.get(ArenaRun, run_id).hub_handoff_status == "pending_approval"
+            s.get(ArenaRun, run_id).reference_value = run_data["reference_value"]
+
         # An incompatible destination must not consume the approval or enqueue
         # a recipe indefinitely. The same receipt works once routing is fixed.
         with stack["factory"].begin() as s:
@@ -1484,9 +1494,14 @@ async def _switch(c, admin, url, **options):
         **options, "dry_run": False, "preview_id": plan["preview_id"],
     })
     assert applied.status_code == 200, applied.text
-    assert applied.json()["scheduled_reruns"] == plan["scheduled_reruns"]
-    assert applied.json()["rejudged_runs"] == len(plan["rejudge_ids"])
-    return applied.json()
+    actual = applied.json()
+    for key in ("from_revision", "to_revision", "impact", "rejudge_ids", "retain_ids",
+                "restore_ids", "reassign_ids", "missing_evidence_ids", "remeasure_config_ids",
+                "retune_enrollment_ids", "scheduled_reruns"):
+        assert actual[key] == plan[key], key
+    assert actual["rejudged_runs"] == len(plan["rejudge_ids"])
+    assert actual["invalidated_runs"] == 0  # Breaking changes keep the previous board.
+    return actual
 
 
 def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
@@ -1523,7 +1538,96 @@ def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
     eng.dispose()
 
 
-async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
+def test_arena_compares_frozen_protocol_against_the_scoring_revision(stack):
+    from autotune_hub.public import rank, rank_rules
+
+    from autotune_arena import scoring, sync
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
+
+    def reports(value, **params):
+        return [{
+            "module": "bfcl_v4", "module_name": "bfcl_v4",
+            "params": {"task_set": "tools", "cases_per_category": 50,
+                       "case_selection": "head", **params},
+            "measurement": {"version": 1, "points": [{
+                "id": "c2", "axes": {"case_concurrency": 2}, "phase": "measure",
+                "status": "completed", "readings": [
+                    {"id": "accuracy", "value": .9},
+                    {"id": "total_token_rate", "value": value},
+                ],
+            }]},
+        }]
+
+    with stack["factory"]() as s:
+        track = s.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        initial = s.get(BaselineMeasurement, track.reference["measurement_id"])
+        track.slo, track.quality_floors = {}, {}
+        track.benchmark_snapshot = {
+            "measurement_only": True, "modules": [{"module_name": "bfcl_v4", "params": {}}],
+        }
+        track.ranking_metric = "bfcl_v4/total_token_rate"
+        s.flush()
+
+        def measurement(value, **params):
+            m = BaselineMeasurement(
+                source={"measurement_batch": track.measurement_batch},
+                submission_id=initial.submission_id, track_id=track.id, served_model_name="qwen",
+                benchmark_slug=track.benchmark_slug, config_id=initial.config_id,
+                benchmark_config_hash=track.benchmark_config_hash,
+                target_metric=track.ranking_metric,
+                module_reports=reports(value, **params), passed=True, feasible=True,
+            )
+            s.add(m)
+            s.flush()
+            s.refresh(m)
+            return m
+
+        fixed = measurement(100, concurrency=2)
+        grid = measurement(100, concurrency_grid=[2, 4])
+        candidate = measurement(150, concurrency=2)
+        track.reference = {"measurement_id": fixed.id}
+        snap, rev, ref = sync.live_track_snapshot(s, track)
+        t = ArenaTournament(slug="protocol", name="Protocol", status="open")
+        s.add(t)
+        s.flush()
+        slot = ArenaTrackSlot(
+            tournament_id=t.id, track_id=track.id, track_slug=track.slug, pinned_snapshot=snap,
+            pinned_revision_id=rev, pinned_start_config_id=initial.config_id,
+            pinned_reference_measurement_id=fixed.id, pinned_reference_value=ref["objective_value"],
+        )
+        e = ArenaEnrollment(tournament_id=t.id, agent_kind="demo", agent_version="1")
+        s.add_all([slot, e])
+        s.flush()
+        run = sync.schedule_backfill_for_slot(s, t, slot)[0]
+        run.status, run.raw_objective = "completed", 150
+        run.evidence = {"reports": candidate.module_reports}
+        run.hub_handoff_status = "pending_approval"
+
+        # A late result still uses its slot's reference, not the Hub's live reference.
+        track.reference = {"measurement_id": grid.id}
+        run.reference_value = 1  # Stale scheduling value must not override the scoring pin.
+        s.flush()
+        run.feasible = sync.judge(run, slot, compare=sync.slot_comparison(s, slot))
+        assert run.feasible and run.judgement["comparison"]["gain"] == .5
+        assert run.reference_value == slot.pinned_reference_value == 100
+        cell = scoring.rank_tournament(t, [slot], [e], [run])["rows"][0]["tracks"][track.slug]
+        assert cell["ratio"] == 1.5
+        s.flush()
+        hub = next(r for r in rank([grid, candidate], **rank_rules(track))
+                   if r["measurement_id"] == candidate.id)["comparison"]
+        assert hub["ratio"] is None and "concurrency grid" in hub["reason"]
+        assert sync.preview_sync(s, t, slot, track)["missing_evidence_ids"] == [run.id]
+        sync.apply_sync(s, t, slot, track)
+        assert not run.feasible and run.hub_handoff_status == "skipped"
+        assert run.judgement["status"] == "incomparable"
+        assert run.judgement["comparison"] == {k: hub[k] for k in ("gain", "ratio", "reason")}
+        assert run.judgement_history[-1]["judgement"]["comparison"]["gain"] == .5
+        assert run.raw_objective == 150 and run.pinned_revision_id == rev
+        assert scoring.rank_tournament(t, [slot], [e], [run])["rows"][0]["rank"] is None
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack, version):
     from autotune_arena import scoring, sync
     from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
 
@@ -1555,7 +1659,7 @@ async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
         s.flush()
         snap, rev, ref = sync.live_track_snapshot(s, track)
         assert ref["objective_value"] == 2000
-        t = ArenaTournament(slug="mixed", name="Mixed", status="open")
+        t = ArenaTournament(slug="mixed", name="Mixed", status="open", scoring_version=version)
         s.add(t)
         s.flush()
         slot = ArenaTrackSlot(
@@ -1580,6 +1684,7 @@ async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
             assert run.scoring_revision_id == slot.pinned_revision_id
             assert run.raw_objective == 4000 and run.metrics == points(1000, 4000)
             assert run.judged_objective == expected and run.reference_value == reference
+            assert run.judgement["reference_measurement_id"] == base.id
             assert slot.pinned_start_config_id == run.evidence["start_config_id"] == 777
             assert sync.schedule_backfill_for_slot(s, t, slot) == []
             assert sync.schedule_backfill_for_enrollment(s, t, e) == []
@@ -1720,6 +1825,7 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
         return added.json()
 
     v2 = await tournament("spring")
+    assert v2["measurement_batch"] == 0  # The initial contract omits the zero field.
     with stack["factory"]() as s:
         tr = find_track(s, "qwen-h100")
         _fresh_reference(s, tr, 112.0)
@@ -1742,6 +1848,11 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
     assert plan["from_revision"] == v2["pinned_revision_id"]
     assert plan["hub"]["from_revision"] == v3["pinned_revision_id"]
     assert len(plan["hub"]["tournaments"]) == 2 and plan["reference_required"]
+    for item in plan["hub"]["tournaments"]:
+        revision = item["from_revision"]
+        assert plan["revision_numbers"][revision] == min(
+            row["sequence"] for row in before["items"] if row["revision_id"] == revision
+        )
     assert (await c.get(hub + "/publications", headers=admin)).json() == before
 
     metadata = {"update":{"name": "New title", "slug":"new-qwen", "board_columns": []}}
@@ -1780,6 +1891,10 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
     switched = await _switch(c, admin, spring + "/tracks/new-qwen/sync")
     assert switched["to_revision"] == v4
     assert switched["from_revision"] == v2["pinned_revision_id"]
+    # Both tournaments reference one Track, but only spring followed the breaking change.
+    for tour, batch in ((spring, 1), (autumn, 0)):
+        (slot,) = (await c.get(tour, headers=admin)).json()["tracks"]
+        assert slot["measurement_batch"] == batch
     with stack["factory"]() as s:
         autumn_slot = s.get(ArenaTrackSlot, v3["id"])
         assert autumn_slot.pinned_revision_id == v3["pinned_revision_id"]
@@ -1819,6 +1934,30 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
     assert restored["from_revision"] == v4 and restored["to_revision"] == v2["pinned_revision_id"]
     assert restored["reference"]["objective_value"] == 100
     assert (await c.get(autumn, headers=admin)).json()["tracks"][0]["track_slug"] == "new-qwen"
+
+    # Refresh the stale path-only edit. Publishing it must not switch either pin.
+    edit = spring + slot_path + "/edit-track"
+    with stack["factory"]() as s:
+        batch = find_track(s, "new-qwen").measurement_batch
+    preview = (await c.post(edit, headers=admin, json=change)).json()
+    confirm = await c.post(edit + "?dry_run=false", headers=admin, json={
+        **change, "preview_id": preview["preview_id"],
+    })
+    assert confirm.status_code == 200, confirm.text
+    published = confirm.json()
+    assert published["published"] and not published["applied"]
+    assert published["impact"] == "breaking" and published["reference_required"]
+    assert "model_path" in published["hub"]["changed_fields"]
+    for key in ("to_revision", "changed_fields", "measurement_batch", "remeasure_config_ids"):
+        assert published["hub"][key] == preview["hub"][key], key
+    with stack["factory"]() as s:
+        tr = find_track(s, "new-qwen")
+        assert tr.model_path == "/models/alternate"
+        assert tr.current_revision_id == preview["to_revision"]
+        assert tr.measurement_batch == batch + 1 == preview["hub"]["measurement_batch"]
+        for pin in (v2, v3):
+            assert s.get(ArenaTrackSlot, pin["id"]).pinned_revision_id == pin["pinned_revision_id"]
+        assert s.get(Workspace, r.workspace_id).track_revision_id == v3["pinned_revision_id"]
 
 
 async def test_legacy_scoring_requires_preview_and_keeps_the_previous_board(stack):
@@ -2147,7 +2286,7 @@ async def test_usd_budget_requires_rates_for_tournaments_slots_and_byo_bindings(
             h.validate_llm_budget(s, tournament, enrollment=entry)
 
 
-async def _enroll_metered_agent(stack):
+async def _enroll_metered_agent(stack, *, usd_limit=5):
     c, admin, alice = stack["client"], stack["admin"], stack["alice"]
     base = "/api/v1/arena/tournaments"
     ep = await c.post("/api/llm-endpoints", headers=admin, json={
@@ -2164,7 +2303,7 @@ async def _enroll_metered_agent(stack):
     assert entry.is_success, entry.text
     created = await c.post(base, headers=admin, json={
         "slug": "bill", "name": "Billing", "pool": "arena-h100",
-        "budget": {"max_gpus": 2, "llm_cost_usd": 5},
+        "budget": {"max_gpus": 2, "llm_cost_usd": usd_limit},
     })
     assert created.is_success, created.text
     tour = base + "/bill"
@@ -2269,6 +2408,49 @@ async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
 
 
 @pytest.mark.asyncio
+async def test_single_stream_can_cross_the_limit_and_is_charged_once(stack, monkeypatch):
+    from app.api.v1 import llm_proxy
+
+    c, admin, sup = stack["client"], stack["admin"], stack["sup"]
+    await _enroll_metered_agent(stack, usd_limit=0.003)
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        wid = s.scalar(select(ArenaRun.workspace_id))
+    secret = stack["kube"].objects["secret", f"agent-ws{wid}"]["stringData"]
+    auth = {"Authorization": "Bearer " + secret["token"]}
+    calls = []
+
+    def stream(req):
+        calls.append(req.url.path)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+            b'data: {"usage":{"prompt_tokens":1000,"completion_tokens":200,'
+            b'"prompt_tokens_details":{"cached_tokens":300}}}\n\ndata: [DONE]\n\n'
+        ))
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: httpx.MockTransport(stream))
+    path = "/api/v1/llm-proxy/chat/completions"
+    body = {"model": "test-model", "messages": [], "stream": True}
+    assert (await c.post(path, headers=auth, json=body)).status_code == 200
+    assert (await c.post(path, headers=auth, json=body)).status_code == 401
+    assert len(calls) == 1
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        ws = s.get(Workspace, wid)
+        run = s.scalar(select(ArenaRun))
+        assert (ws.status, ws.stop_reason) == ("stopped", "budget")
+        assert ws.llm_cost_usd == run.usage["llm_cost_usd"] == 0.0039
+        assert run.usage["llm_input_tokens"] == 700
+        assert run.usage["llm_cached_input_tokens"] == 300
+    board = (await c.get("/api/v1/arena/tournaments/bill/leaderboard", headers=admin)).json()
+    row = board["rows"][0]
+    assert row["coverage"] == 1 and row["rank"] is None
+    assert row["usage"]["llm_tokens"] == 1200
+    assert row["usage"]["llm_cost_usd"] == 0.0039
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reply,expected_usd", [
     ("json", 0.0039), ("stream", 0.0039), ("missing", None), ("expired", None),
     ("rejected", 0.0), ("unreachable", 0.0),
@@ -2353,3 +2535,84 @@ async def test_final_inference_settlement_before_ranking(stack, monkeypatch, rep
     board = (await c.get("/api/v1/arena/tournaments/bill/leaderboard", headers=admin)).json()
     assert board["rows"][0]["rank"] == 1
     assert board["rows"][0]["usage"]["llm_cost_usd"] == expected_usd
+
+
+@pytest.mark.parametrize("version,recorded,dispatch,expected,source", [
+    (1, 75, 75, 75, "dispatch"),
+    (1, 75, None, 75, "unknown"),
+    (1, 75, 90, 75, "unknown"),
+    (1, 100, 100, 100, "dispatch"),  # Same value is not proof of the same measurement.
+    (1, None, 75, 100, "slot"),
+    (2, 75, 75, 100, "slot"),
+])
+def test_harvest_respects_legacy_denominator_until_rejudge(
+    stack, monkeypatch, version, recorded, dispatch, expected, source,
+):
+    from types import SimpleNamespace
+
+    from autotune_arena import controller, scoring, sync
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
+
+    with stack["factory"]() as s:
+        track = s.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        if dispatch is not None:
+            _fresh_reference(s, track, dispatch)
+            original_id = track.reference["measurement_id"]
+            _fresh_reference(s, track, 100)
+        else:
+            original_id = None
+        snap, rev, ref = sync.live_track_snapshot(s, track)
+        assert original_id != ref["measurement_id"]
+        t = ArenaTournament(slug="old", name="Old", status="open", scoring_version=version)
+        s.add(t)
+        s.flush()
+        slot = ArenaTrackSlot(
+            tournament_id=t.id, track_id=track.id, track_slug=track.slug, pinned_snapshot=snap,
+            pinned_revision_id=rev, pinned_start_config_id=ref["config_id"],
+            pinned_reference_measurement_id=ref["measurement_id"], pinned_reference_value=100,
+        )
+        e = ArenaEnrollment(tournament_id=t.id, agent_kind="demo", agent_version="1")
+        s.add_all([slot, e])
+        s.flush()
+        run = sync.schedule_backfill_for_slot(s, t, slot)[0]
+        run.reference_value = recorded
+        if original_id:
+            run.evidence = {"reference_value": dispatch, "reference_measurement_id": original_id}
+        run.status = "running"
+        metrics = {METRIC: 150, "gpqa.accuracy": .96, **_sweep_level(200)}
+        ws = SimpleNamespace(id=1, gpu_hours=0, llm_cost_usd=0, llm_input_tokens=0,
+                             llm_cached_input_tokens=0, llm_output_tokens=0)
+        monkeypatch.setattr(controller, "workspace_summary", lambda *a: {})
+        monkeypatch.setattr(controller, "workspace_final_measurement", lambda *a: {
+            "config_id": ref["config_id"], "value": 150, "metrics": metrics, "job_id": 3,
+            "result_id": 4, "benchmark_hash": track.benchmark_config_hash, "cards": 2,
+        })
+        controller._harvest_finished_run(s, t, slot, run, ws)
+        assert run.feasible
+        assert run.reference_value == expected
+        assert run.normalized_score == run.judgement["comparison"]["ratio"] == 150 / expected
+        board = scoring.rank_tournament(t, [slot], [e], [run])
+        assert board["rows"][0]["tracks"][track.slug]["ratio"] == 150 / expected
+        assert run.judgement["reference_measurement_id"] == {
+            "dispatch": original_id, "unknown": None, "slot": ref["measurement_id"],
+        }[source]
+
+        sync._rejudge(run, slot, t, sync.slot_comparison(s, slot))
+        assert run.reference_value == 100 and run.normalized_score == 1.5
+        assert run.judgement["reference_measurement_id"] == ref["measurement_id"]
+        assert run.evidence.get("reference_measurement_id") == original_id
+
+
+def test_unpublished_slot_does_not_invent_a_batch(stack):
+    from autotune_arena.api_helpers import slot_out
+    from autotune_arena.models import ArenaTrackSlot
+
+    with stack["factory"]() as session:
+        track = session.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        slot = ArenaTrackSlot(
+            track_id=track.id, track_slug=track.slug, pinned_revision_id="unpublished",
+        )
+        assert track.measurement_batch == 0
+        assert slot_out(session, slot)["measurement_batch"] is None
+        slot.pinned_snapshot = {"measurement_batch": 2}
+        assert slot_out(session, slot)["measurement_batch"] == 2

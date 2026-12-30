@@ -529,7 +529,12 @@ async def test_a_quality_redline_that_flips_is_a_verdict_change_even_with_a_floo
     assert changes[("gsm8k", "redline")] == (True, False)
     assert changes[("gsm8k", "quality_floor")] == (True, False)
     # Faster, but it no longer passes: best overall stays with a passing run.
-    assert att["deltas"]["headline"]["ranking_value"]["improved"] is True
+    for key in ("deltas", "deltas_vs_previous"):
+        rank = att[key]["headline"]["ranking_value"]
+        assert rank["baseline"] < rank["attempt"]
+        assert rank["improved"] is None and rank["pct"] is None
+        points = att[key]["scenarios"][0]["levels"]
+        assert all(metric["pct"] is None for p in points for metric in p["metrics"].values())
     assert doc["best"]["overall"]["run_id"] == ids["A"]
 
 
@@ -569,6 +574,9 @@ async def test_runs_that_measured_different_things_are_refused_unless_forced(sta
 
 async def test_a_replay_is_a_scenario_with_metrics_instead_of_levels(stack):
     http, factory = stack
+    async with factory() as session:
+        (await session.get(Campaign, 1)).dataset_build_id = "20260830T145721Z"
+        await session.commit()
     base = await _seed_run(factory, sid=11, name="R base", engine_args={"tp": 2},
                                   base_tps=50.0, replay_concurrency=8)
     tuned = await _seed_run(factory, sid=12, name="R fp8",
@@ -1239,13 +1247,29 @@ async def test_bfcl_report_separates_accuracy_from_telemetry_and_compares_protoc
     "fixed", "minimize", "scan", "different_objective", "same_threshold",
     "max_total_seconds", "max_generation_tokens",
     "infeasible_attempt", "none_feasible", "different_protocol", "different_hash",
+    "stale", "missing_module", "different_gate", "track_direction", "track_eligibility",
 ])
-async def test_independent_bfcl_comparison_uses_configured_objective(stack, variant):
+async def test_independent_bfcl_comparison_uses_configured_objective(stack, variant, monkeypatch):
     http, factory = stack
     baseline = await _seed_run(factory, sid=1, name="base", engine_args={"tp": 4},
                                base_tps=50, baseline=True)
     attempt = await _seed_run(factory, sid=2, name="try", engine_args={"tp": 2}, base_tps=55)
     ranking_metric = "bfcl_v4/total_tpm_per_gpu"
+    if variant in {"stale", "track_direction", "track_eligibility"}:
+        from app.agent.overlay import RunOverlay
+
+        def track_overlay(session, run, campaign):
+            stale = variant == "stale" and run.id == attempt
+            eligible = variant != "track_eligibility" or run.id == baseline
+            return RunOverlay(ranking_metric=ranking_metric, origin={
+                "track_evaluation": {
+                    "stale_benchmark": stale,
+                    "direction": "minimize" if variant == "track_direction" else "maximize",
+                    "eligible": not stale and eligible,
+                },
+            })
+
+        monkeypatch.setattr("app.plugins.run_overlay", track_overlay)
     async with factory() as session:
         campaign = await session.get(Campaign, 1)
         campaign.objective = {
@@ -1277,6 +1301,12 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
             }]}
             result = (await session.execute(
                 select(Result).where(Result.run_id == rid))).scalar_one()
+            if variant == "missing_module" and rid == attempt:
+                raw["runs"] = []
+            if variant == "different_gate" and rid == attempt:
+                raw["runs"][0]["metric_configs_json"] = [
+                    {"key": "uptime", "role": "redline", "min_val": 0.99},
+                ]
             if variant == "different_hash":
                 raw["benchmark_config_hash"] = "hash1" if rid == baseline else "hash2"
             if variant == "none_feasible" or (rid == attempt and variant == "infeasible_attempt"):
@@ -1296,6 +1326,17 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
         })
         assert forced.status_code == 200, forced.text
         assert forced.json()["best"]["overall"] is None
+        row = forced.json()["attempts"][0]
+        for changes in (row["deltas"], row["deltas_vs_previous"]):
+            assert "ranking_value" not in changes["headline"]
+            speed = changes["scenarios"][0]["metrics"]["total_tpm"]
+            assert (speed["baseline"], speed["attempt"]) == (12000, 9000)
+            assert speed["improved"] is None and speed["pct"] is None
+    elif variant in ("stale", "missing_module", "different_gate"):
+        assert response.status_code == 422, response.text
+        code = {"stale": "bfcl_stale_benchmark", "missing_module": "bfcl_module_differs",
+                "different_gate": "bfcl_gate_differs"}[variant]
+        assert code in {r["code"] for r in response.json()["detail"]["reasons"]}
     elif variant in ("max_total_seconds", "max_generation_tokens"):
         assert response.status_code == 422, response.text
         reasons = response.json()["detail"]["reasons"]
@@ -1317,12 +1358,19 @@ async def test_independent_bfcl_comparison_uses_configured_objective(stack, vari
         if variant == "none_feasible":
             assert doc["best"]["overall"] is None
         else:
-            preferred = baseline if variant in ("minimize", "infeasible_attempt") else attempt
+            preferred = baseline if variant in (
+                "minimize", "infeasible_attempt", "track_direction", "track_eligibility",
+            ) else attempt
             assert doc["best"]["overall"]["run_id"] == preferred
             assert doc["best"]["overall"]["by"] == ranking_metric
             assert doc["best"]["overall"]["value"] == (3000 if preferred == baseline else 4500)
         ranking_delta = doc["attempts"][0]["deltas"]["headline"]["ranking_value"]
-        assert ranking_delta["improved"] is (variant != "minimize")
+        if variant in ("infeasible_attempt", "none_feasible", "track_eligibility"):
+            assert ranking_delta["improved"] is None and ranking_delta["pct"] is None
+        else:
+            assert ranking_delta["improved"] is (variant not in ("minimize", "track_direction"))
+        snapshots = doc["extensions"]["autoreport"]["bfcl_benchmarks"]
+        assert set(snapshots) == {str(baseline), str(attempt)}
 
 
 async def test_verify_report_resolves_an_absolute_bfcl_accuracy_floor(stack):
@@ -1467,7 +1515,7 @@ async def test_report_counts_grouped_workers_and_keeps_legacy_jobs_inspectable(s
     assert result.json()["best"]["overall"] is None
 
 
-async def _seed_workspace_pair(factory, *, split=False):
+async def _seed_workspace_pair(factory, *, split=False, standalone=False):
     from app.evaluation.benchmark_pin import workspace_pin
 
     benchmark = {"id": SLUG, "benchmark_hash": "abc12345", "benchmark_id": 31}
@@ -1480,25 +1528,30 @@ async def _seed_workspace_pair(factory, *, split=False):
     if split:
         doc["final_benchmark"] = {**benchmark, "id": "verify", "benchmark_id": 32}
         doc["quality"][0]["floor"] = 0.99
-    for sid, speed in ((1, 50), (2, 60)):
+    speeds = (50, 60, 45) if standalone else (50, 60)
+    track = None if standalone else "v1"
+    for sid, speed in enumerate(speeds, 1):
         await _seed_run(factory, sid=sid, name=str(sid), engine_args={}, base_tps=speed)
     async with factory() as s:
-        ws = Workspace(id=8, owner_id=1, target_id=7, target_revision=1, track_revision_id="v1")
+        ws = Workspace(id=8, owner_id=1, target_id=7, target_revision=1, track_revision_id=track)
+        if standalone:
+            ws.search = {"start": "1"}
         s.add_all([ws, Target(id=7, latest_revision=2),
                    TargetRevision(target_id=7, revision=1, document=doc),
                    TargetRevision(target_id=7, revision=2, document={
                        **doc, "objective": {**doc["objective"], "direction": "minimize"},
                    })])
-        for i, rid in enumerate((101, 102), 1):
+        for i in range(1, len(speeds) + 1):
+            rid = 100 + i
             run = await s.get(Run, rid)
             run.candidate_id = run.campaign_id = None
-            final = i == 2
+            final = not standalone and i == 2
             bench = doc["final_benchmark"] if split and final else benchmark
             run.benchmark_slug = bench["id"]
             run.job = Job(
                 id=i, workspace_id=8, final=final, status="done", benchmark_slug=bench["id"],
                 benchmark_hash=bench["benchmark_hash"],
-                benchmark_pin=workspace_pin(ws, {**doc, "track_revision": "v1"},
+                benchmark_pin=workspace_pin(ws, {**doc, "track_revision": track},
                                             bench, "validation", final=final),
                 config=ConfigRecord(id=i, config_hash=f"ws-{i}", recipe={
                     "engine": "vllm", "values": {
@@ -1686,3 +1739,132 @@ def test_job_report_can_use_a_separate_plugin_launch_description():
     assert not launch_part(bundle).rendered.docker_command
     extra.launch_command = ""
     assert not launch_part(bundle).rendered.docker_command
+
+
+@pytest.mark.parametrize("change,code", [
+    ("unit", "ranking_unit_differs"),
+    ("dataset_build_id", "dataset_differs"),
+    ("dataset_sha256", "dataset_differs"),
+    ("dataset", "dataset_differs"),
+])
+async def test_workspace_job_comparison_uses_frozen_dataset_and_unit(stack, change, code):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as db:
+        for i in (1, 2):
+            job = await db.get(Job, i)
+            objective = {"metric": f"{SWEEP}.output_tps", "direction": "minimize", "unit": "tok/s"}
+            if change == "unit" and i == 2:
+                objective["unit"] = "tok/min"
+            pin = {**job.benchmark_pin, "evaluation": {"objective": objective}}
+            if change == "dataset_sha256":
+                pin["dataset_sha256"] = str(i) * 64
+            if change == "dataset_build_id":
+                result = await db.scalar(select(Result).where(Result.run_id == 100 + i))
+                result.raw = {**result.raw, "dataset_build_id": f"build-{i}"}
+            if change == "dataset":
+                job.dataset = pin["dataset"] = str(i)
+            job.benchmark_pin = pin
+        await db.commit()
+    path = "/api/agent/v1/comparison"
+    conflict = await http.get(path, params=pair)
+    assert conflict.status_code == 422
+    assert conflict.json()["detail"]["reasons"][0]["code"] == code
+    forced = (await http.get(path, params={**pair, "force": True})).json()
+    assert forced["best"]["overall"] is None
+    result = forced["attempts"][0]["deltas"]["comparison"]
+    assert result["reason"] and result["gain"] is result["ratio"] is None
+    if change == "dataset_build_id":
+        assert forced["benchmark"]["llmbench"]["dataset_build_id"] == "build-1"
+
+
+async def test_agent_directional_gain_preserves_signed_movement_and_zero_start_reason(stack):
+    http, factory = stack
+    pair = await _seed_workspace_pair(factory)
+    async with factory() as db:
+        for i in (1, 2):
+            job = await db.get(Job, i)
+            job.benchmark_pin = {**job.benchmark_pin, "evaluation": {"objective": {
+                "metric": f"{SWEEP}.output_tps", "direction": "minimize", "unit": "tok/s",
+            }}}
+        await db.commit()
+    path = "/api/agent/v1/comparison"
+    result = (await http.get(path, params=pair)).json()
+    changes = result["attempts"][0]["deltas"]
+    assert changes["headline"]["ranking_value"]["pct"] == 20
+    assert changes["comparison"] == {
+        "direction": "minimize", "unit": "tok/s", "gain": pytest.approx(-0.2),
+        "ratio": pytest.approx(1 / 1.2), "reason": "",
+    }
+    async with factory() as db:
+        old = await db.scalar(select(Result).where(Result.run_id == 101))
+        old.raw = {**old.raw, **_raw(0)}
+        old.metrics = _flatten_metrics(old.raw)
+        await db.commit()
+    result = (await http.get(path, params=pair)).json()
+    changes = result["attempts"][0]["deltas"]
+    assert result["comparable"] and changes["comparison"]["reason"] == "Invalid reference value"
+    assert changes["comparison"]["gain"] is changes["headline"]["ranking_value"]["pct"] is None
+
+
+async def test_standalone_workspace_and_report_use_same_selected_instance_and_reference(stack):
+    http, factory = stack
+    await _seed_workspace_pair(factory, standalone=True)
+    key = f"{SWEEP}#2"
+    metric = f"{key}/output_tpm"
+    async with factory() as db:
+        rev = await db.scalar(select(TargetRevision).where(TargetRevision.revision == 1))
+        rev.document = {**rev.document, "objective": {"metric": metric, "direction": "maximize"}}
+        for rid, speed in ((101, 80), (102, 75), (103, 100)):
+            result = await db.scalar(select(Result).where(Result.run_id == rid))
+            second, quality = result.raw["runs"]
+            first = _raw(speed)["runs"][0]  # The first sweep would pick a different winner.
+            second.update(order_index=1, params_json={**SWEEP_PARAMS, "search_mode": "grid",
+                                                     "slo_max_ttft_ms": 500})
+            for c in (1, 2, 4, 8):
+                point = second["metrics_json"][f"c{c}"]
+                point["output_tps_mean"] = point["output_tps"]
+            quality["order_index"] = 2
+            result.raw = {**result.raw, "runs": [first, second, quality]}
+            result.metrics = _flatten_metrics(result.raw)
+        await db.commit()
+
+    report = await http.get("/api/agent/v1/comparison?baseline=101&attempts=102,103")
+    assert report.status_code == 200, report.text
+    doc = report.json()
+    assert doc["best"]["overall"]["run_id"] == 102
+    runs = [doc["baseline"], *doc["attempts"]]
+    path = "/api/v1/workspaces/8"
+    summaries = (await http.get(f"{path}/results")).json()["items"]
+    compared = (await http.get(f"{path}/compare?jobs=1,2,3")).json()["jobs"]
+    jobs = {j["id"]: j for j in (await http.get(f"{path}/jobs")).json()["items"]}
+    for i, (value, gain) in enumerate(((10800, 0), (12960, 0.2), (9720, -0.1))):
+        head = runs[i]["results"]["headline"]
+        assert head["ranking_metric"] == metric and head["ranking_value"] == value
+        row = next(r for r in summaries if r["config"]["id"] == str(i + 1))
+        assert row["decisions"][0]["selected"][key]["concurrency"] == 4
+        obj = row["objective"]
+        assert obj["mean"] == compared[i]["objective_value"] == value
+        assert jobs[str(i + 1)]["objective"] == {"metric": metric, "value": value}
+        assert obj["gain"] == compared[i]["comparison"]["gain"] == pytest.approx(gain)
+        if i:
+            assert runs[i]["deltas"]["comparison"] == compared[i]["comparison"]
+            assert obj["unit"] == compared[i]["comparison"]["unit"] == "token/min"
+    assert runs[2]["deltas_vs_previous"]["comparison"]["gain"] == pytest.approx(-0.25)
+
+
+async def test_forced_comparison_explains_each_pair_without_publishing_a_gain(stack):
+    http, factory = stack
+    for i, limit in enumerate((500, 700, 700, 500), 1):
+        await _seed_run(factory, sid=i, name=str(i), engine_args={}, base_tps=50 + i,
+                        params={"slo_max_ttft_ms": limit})
+    doc = (await http.get(
+        "/api/agent/v1/comparison?baseline=101&attempts=102,103,104&force=true"
+    )).json()
+    assert not doc["comparable"] and doc["best"]["overall"] is None
+    for attempt in doc["attempts"]:
+        for field in ("deltas", "deltas_vs_previous"):
+            comp = attempt[field]["comparison"]
+            assert comp["gain"] is comp["ratio"] is None and comp["reason"]
+            conflict = attempt["run_id"] != (104 if field == "deltas" else 103)
+            assert ("slo_max_ttft_ms" in comp["reason"]) is conflict

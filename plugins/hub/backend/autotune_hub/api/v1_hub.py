@@ -604,6 +604,7 @@ async def get_board(
                 "agent": f"{agent['kind']}@{agent['version']}" if agent else None,
                 "measurement": str(m.id),
                 "measurement_revision": (m.source or {}).get("track_revision"),
+                "measurement_batch": (m.source or {}).get("measurement_batch"),
                 "scoring_revision": None if row["stale_benchmark"] else track.current_revision_id,
                 "workspace": (m.source or {}).get("workspace"),
                 "job": str(m.job_id) if m.job_id else None,

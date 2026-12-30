@@ -26,7 +26,7 @@ from app.plugin_api import (
     stop_workspace,
     workspace_final_measurement,
 )
-from autotune_hub.public import handoff_to_track
+from autotune_hub.public import find_track, handoff_to_track, revision_numbers
 from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -858,6 +858,16 @@ async def act_enrollment(
 # -- Runs & Hub Handoff ----------------------------------------------------------------
 
 
+def _matching_slots(session: Session, slots: dict[int, ArenaTrackSlot], slug: str) -> list[int]:
+    # A slot keeps the slug at adoption. Only Hub knows every intermediate address.
+    track = find_track(session, slug)
+    if track is not None:
+        return [sid for sid, slot in slots.items() if slot.track_id == track.id]
+    return [
+        sid for sid, slot in slots.items() if slot.track_id is None and slot.track_slug == slug
+    ]
+
+
 @router.get("/tournaments/{slug}/runs", summary="List Arena runs in a Tournament")
 @contestant_access
 async def list_runs(
@@ -888,12 +898,7 @@ async def list_runs(
         if enrollment_id:
             q = q.where(ArenaRun.enrollment_id == enrollment_id)
         if track:
-            slot_ids = [
-                sid
-                for sid, s in slots.items()
-                if track in (s.track_slug, sync.slot_name(session, s))
-            ]
-            q = q.where(ArenaRun.track_slot_id.in_(slot_ids or [-1]))
+            q = q.where(ArenaRun.track_slot_id.in_(_matching_slots(session, slots, track)))
         items = []
         for r in session.scalars(q).all():
             s = slots.get(r.track_slot_id)
@@ -1051,6 +1056,8 @@ async def approve_hub_handoff(
         cfg = session.get(ConfigRecord, r.final_config_id)
         if not slot or not cfg:
             raise ApiError(404, "not_found", "track slot or config missing")
+        if t.scoring_version != 1 and scoring.reference_conflict(r, slot):
+            raise ApiError(409, "state_conflict", "the scoring reference differs from this slot")
         ws = session.get(Workspace, r.workspace_id) if r.workspace_id else None
         measured = workspace_final_measurement(session, ws) if ws is not None else None
         if (
@@ -1255,10 +1262,26 @@ async def get_leaderboard(
                 else scoring.validate_scoring(t.scoring)
             )
             proposal = {**base, **override}
-        return _standings(
+        board = _standings(
             session, t, include_provisional=include_provisional,
             include_archived=include_archived, override=proposal,
         )
+        # Attach presentation metadata to the response only, never to a scoring snapshot.
+        tracks = board["active_tracks"]
+        numbers = revision_numbers(session, {tr["track_id"] for tr in tracks if tr["track_id"]})
+        for tr in tracks:
+            versions = numbers.get(tr["track_id"], {})
+            visible = {tr["pinned_revision_id"]}
+            for row in board["rows"]:
+                cell = row["tracks"][tr["slug"]]
+                visible.update((cell.get("pinned_revision_id"), cell.get("scoring_revision_id")))
+                visible.update(
+                    item.get("revision_id") for item in cell.get("judgement_history", [])
+                )
+            tr["revision_numbers"] = {
+                rev: versions[rev] for rev in visible if rev and rev in versions
+            }
+        return board
 
     return await db.run_sync(_rank)
 
@@ -1328,12 +1351,7 @@ async def get_convergence(
             .order_by(ArenaRun.finished_at, ArenaRun.id)
         )
         if track:
-            sids = [
-                sid
-                for sid, s in slots.items()
-                if track in (s.track_slug, sync.slot_name(session, s))
-            ]
-            q = q.where(ArenaRun.track_slot_id.in_(sids or [-1]))
+            q = q.where(ArenaRun.track_slot_id.in_(_matching_slots(session, slots, track)))
         series: dict[str, list[dict[str, Any]]] = {}
         for r in session.scalars(q).all():
             e = enrs.get(r.enrollment_id)
@@ -1342,6 +1360,7 @@ async def get_convergence(
                 not e or not s or s.status != TrackSlotStatus.ACTIVE.value
                 or not r.final_job_id or not r.final_result_id
                 or not scoring.matches_revision(r, s, legacy=t.scoring_version == 1)
+                or (t.scoring_version != 1 and scoring.reference_conflict(r, s))
             ):
                 continue
             key = f"{e.agent_kind}@{e.agent_version}"

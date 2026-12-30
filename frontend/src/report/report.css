@@ -89,6 +89,7 @@
 .ar tbody tr:last-child td { border-bottom: 0; }
 .ar tbody tr:hover td { background: #fafbfc; }
 .ar .ar-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ar .ar-ranking td:last-child { white-space: normal; }
 .ar .ar-sub { font-size: 12px; color: var(--ar-muted); margin-top: 2px; }
 .ar .ar-muted { color: var(--ar-muted); }
 .ar .ar-pct { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-left: 2px; }

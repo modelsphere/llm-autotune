@@ -10,6 +10,7 @@ import {
 import type { ArenaPool, ArenaPoolPreflight } from '../types'
 
 import { arenaApi } from '../api'
+import { previousBindings, revisionLabel } from '../revisions'
 import { TrackPreview } from '../trackPreview'
 import type { ArenaTournament, ArenaTrackSlot, HubTrackSummary, SyncPreview } from '../types'
 
@@ -126,8 +127,15 @@ const sync = reactive(new TrackPreview<SyncPreview>())
 const syncPreview = computed(() => sync.data)
 
 const selectedRevision = ref('')
-const versions = computed(() => [...new Set((syncSlot.value?.binding_history ?? [])
-  .map(row => row.revision_id).filter(key => key && key !== syncSlot.value?.live_revision_id))])
+const versions = computed(() => previousBindings(syncSlot.value))
+
+function bindingLabel(item: ArenaTrackSlot['binding_history'][number]) {
+  const label = revisionLabel(syncSlot.value, item.revision_id, zh.value)
+  const archived = Date.parse(item.archived_at)
+  return Number.isFinite(archived)
+    ? label + (zh.value ? ' · 停用时间 ' : ' · Unpinned ') + new Date(archived).toLocaleString(zh.value ? 'zh-CN' : 'en')
+    : label
+}
 
 function openSync(slot: ArenaTrackSlot, revision = '') {
   selectedRevision.value = revision
@@ -366,8 +374,22 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           <el-tag v-else-if="row.live_revision_id !== row.pinned_revision_id" type="info">
             {{ t('arena.tracks.updateAvailable') }}
           </el-tag>
-          <div class="mono small">{{ row.pinned_revision_id || '—' }}</div>
-          <div v-if="row.target_id" class="muted small">Target #{{ row.target_id }} · r{{ row.target_revision }}</div>
+          <details class="small">
+            <summary>
+              {{ revisionLabel(row, row.pinned_revision_id, zh) }}
+              <template v-if="row.live_revision_id && row.live_revision_id !== row.pinned_revision_id">
+                · Hub {{ revisionLabel(row, row.live_revision_id, zh) }}
+              </template>
+            </summary>
+            <div>{{ zh ? '本场' : 'Tournament' }} · <code>{{ row.pinned_revision_id || '—' }}</code></div>
+            <div v-if="row.live_revision_id && row.live_revision_id !== row.pinned_revision_id">
+              Hub · <code>{{ row.live_revision_id }}</code>
+            </div>
+            <div v-if="row.target_id">Target #{{ row.target_id }} · r{{ row.target_revision }}</div>
+            <div v-if="row.measurement_batch != null">
+              {{ zh ? '测量批次' : 'Measurement batch' }} {{ row.measurement_batch }}
+            </div>
+          </details>
         </template>
       </el-table-column>
 
@@ -447,8 +469,10 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
     >
       <el-select v-if="syncSlot && versions.length" v-model="selectedRevision" class="mb"
         :disabled="sync.pending || publishing" @change="(id: string) => syncSlot && openSync(syncSlot, id)">
-        <el-option value="" :label="(zh ? '当前发布版本' : 'Current publication') + ' · ' + syncSlot.live_revision_id" />
-        <el-option v-for="rev in versions" :key="rev" :value="rev" :label="(zh ? '历史版本' : 'Previous') + ' · ' + rev" />
+        <el-option value="" :label="(zh ? '当前发布版本' : 'Current publication') + ' · ' +
+          revisionLabel(syncSlot, syncSlot.live_revision_id, zh)" />
+        <el-option v-for="item in versions" :key="item.revision_id" :value="item.revision_id"
+          :label="bindingLabel(item)" />
       </el-select>
       <el-skeleton v-if="sync.pending" :rows="4" animated />
       <el-alert v-else-if="sync.error" type="error" :closable="false" :title="sync.error">
@@ -462,9 +486,16 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
             {{ impactLabel(syncPreview.impact) }}
           </el-tag>
           <span v-if="syncPreview.in_sync" class="muted small">{{ t('arena.tracks.inSync') }}</span>
-          <span v-else class="mono small">
-            {{ syncPreview.from_revision }} → {{ syncPreview.to_revision }}
-          </span>
+          <details class="small">
+            <summary>
+              {{ revisionLabel(syncSlot, syncPreview.from_revision, zh) }}
+              <template v-if="!syncPreview.in_sync">
+                → {{ revisionLabel(syncSlot, syncPreview.to_revision, zh) }}
+              </template>
+            </summary>
+            <code>{{ syncPreview.from_revision || '—' }}</code>
+            <template v-if="!syncPreview.in_sync"> → <code>{{ syncPreview.to_revision || '—' }}</code></template>
+          </details>
         </div>
         <p v-if="syncPreview.reference?.measurement_id" class="small">
           {{ zh ? '切换后参考测量' : 'Destination reference' }} #{{ syncPreview.reference.measurement_id }}
@@ -528,8 +559,11 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
     >
       <el-alert v-if="editSlot" :closable="false" type="info" class="mb">
         {{ zh ? '正在编辑 Hub 当前版本' : 'Editing the current Hub revision' }}
-        {{ editSlot.live_revision_id }} · {{ zh ? '本场锁定' : 'Tournament pin' }}
-        {{ editSlot.pinned_revision_id }}
+        {{ revisionLabel(editSlot, editSlot.live_revision_id, zh) }}
+        <template v-if="editSlot.live_revision_id !== editSlot.pinned_revision_id">
+          · {{ zh ? '本场锁定' : 'Tournament pin' }}
+          {{ revisionLabel(editSlot, editSlot.pinned_revision_id, zh) }}
+        </template>
       </el-alert>
       <el-form label-position="top" :disabled="publishing" @submit.prevent="runEditPreview">
         <el-form-item :label="t('arena.tournament.name')">
@@ -564,12 +598,20 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
         class="mb"
         :title="(zh ? '本场' : 'This tournament') + ' · ' + impactLabel(editPreview.impact)"
       >
-        <p>Hub {{ editPreview.hub?.from_revision }} · {{ editPreview.hub && impactLabel(editPreview.hub.impact) }}</p>
+        <p v-if="editPreview.hub" :title="editPreview.hub.from_revision">
+          Hub {{ revisionLabel(editPreview, editPreview.hub.from_revision, zh) }} ·
+          {{ impactLabel(editPreview.hub.impact) }}
+        </p>
         <div v-for="item in editPreview.hub?.tournaments" :key="item.tournament">
-          {{ item.tournament }} · {{ item.from_revision }} · {{ impactLabel(item.impact) }}
+          {{ item.tournament }} ·
+          <span :title="item.from_revision">{{ revisionLabel(editPreview, item.from_revision, zh) }}</span> ·
+          {{ impactLabel(item.impact) }}
         </div>
         <p>{{ editPreview.changed_fields.map(fieldLabel).join(' · ') }}</p>
         <p>{{ zh ? '影响任务' : 'Affected runs' }} {{ editPreview.affected_runs }} ·
+          {{ zh ? '重判' : 'Rejudge' }} {{ editPreview.rejudge_ids.length }} ·
+          {{ zh ? '证据不足' : 'Missing evidence' }} {{ editPreview.missing_evidence_ids.length }} ·
+          {{ zh ? '可复测配置' : 'Configs for remeasurement' }} {{ editPreview.remeasure_config_ids.length }} ·
           {{ zh ? '重新调优' : 'Retune' }} {{ editPreview.scheduled_reruns }}</p>
         <span v-if="editPreview.impact === 'breaking'">{{ zh ? '发布后需单独确认本场切换。' : 'Confirm the switch separately after publication.' }}</span>
       </el-alert>
@@ -641,7 +683,10 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 8px 16px;
 }
+details { overflow-wrap: anywhere; }
+summary { cursor: pointer; }
 .sync-summary {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 12px;

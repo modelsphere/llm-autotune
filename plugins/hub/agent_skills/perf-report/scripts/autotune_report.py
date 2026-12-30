@@ -36,9 +36,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from bfcl_comparison import add_protocol_reasons, apply_report_winner, bfcl_keys
-
-
 # -- http ------------------------------------------------------------------------
 
 
@@ -60,7 +57,8 @@ def _request(method: str, path: str, *, params: dict[str, Any] | None = None,
              body: dict[str, Any] | None = None) -> Any:
     url = _base() + path
     if params:
-        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+        query = {k: v for k, v in params.items() if v not in (None, "")}
+        url += "?" + urllib.parse.urlencode(query)
     data = json.dumps(body).encode() if body is not None else None
     headers = _headers()
     if data is not None:
@@ -75,7 +73,8 @@ def _request(method: str, path: str, *, params: dict[str, Any] | None = None,
             detail = json.loads(payload).get("detail", payload)
         except json.JSONDecodeError:
             detail = payload
-        raise SystemExit(f"{method} {path} -> {exc.code}\n{json.dumps(detail, indent=2, ensure_ascii=False)}")
+        message = json.dumps(detail, indent=2, ensure_ascii=False)
+        raise SystemExit(f"{method} {path} -> {exc.code}\n{message}") from exc
     return json.loads(raw) if raw else None
 
 
@@ -142,26 +141,18 @@ def cmd_compare(args: argparse.Namespace) -> None:
         force="true" if args.force else None,
         series_metrics=args.series_metrics or None,
     )
-    keys = bfcl_keys(doc)
-    finalized = (doc.get("extensions") or {}).get("autoreport") or {}
-    if keys and not finalized:
-        benchmarks = {doc["baseline"]["run_id"]: doc["benchmark"]}
-        for attempt in doc["attempts"]:
-            rid = attempt["run_id"]
-            benchmarks[rid] = _get(f"/api/agent/v1/runs/{rid}/benchmark")
-        add_protocol_reasons(doc, benchmarks, keys)
-        apply_report_winner(doc, keys)
-    if keys:
-        if not doc["comparable"]:
-            missing_module = any(r["code"] == "bfcl_module_differs" for r in doc["reasons"])
-            if not args.force or missing_module:
-                raise SystemExit("NOT COMPARABLE\n" + json.dumps(doc["reasons"], indent=2))
-    if (keys and not finalized) or args.series_metrics:
-        # A locally amended comparison or a custom series differs from the
-        # server snapshot that the report endpoint rebuilds.
+    has_bfcl = any(
+        s["kind"] == "bfcl" for r in (doc["baseline"], *doc["attempts"])
+        for s in r["results"]["scenarios"]
+    )
+    if not doc["comparable"]:
+        missing_module = any(r["code"] == "bfcl_module_differs" for r in doc["reasons"])
+        if not args.force or missing_module:
+            raise SystemExit("NOT COMPARABLE\n" + json.dumps(doc["reasons"], indent=2))
+    if args.series_metrics:
+        # Custom series differ from the snapshot rebuilt when saving the report.
         doc.pop("snapshot_digest", None)
     doc.pop("rendered", None)
-    doc.pop("_bfcl_benchmarks", None)
     print(f"baseline: {doc['baseline']['label']} (run {doc['baseline']['run_id']})")
     for a in doc["attempts"]:
         print(f"attempt {a['position']}: {a['label']} (run {a['run_id']}) "
@@ -171,23 +162,22 @@ def cmd_compare(args: argparse.Namespace) -> None:
     print("\noperating points (performance: normalized tok/s; BFCL: total TPM):")
     runs = [doc["baseline"], *doc["attempts"]]
     for s0 in doc["baseline"]["results"]["scenarios"]:
+        bfcl = s0["kind"] == "bfcl"
+        section = "metrics" if bfcl else "best_level"
+        metric = "total_tpm" if bfcl else "total_tps_per_machine"
         parts = []
         for r in runs:
-            s = next((x for x in r["results"]["scenarios"] if x["key"] == s0["key"]), None)
-            best = (s or {}).get("best_level") or {}
-            bfcl = s0["kind"] == "bfcl"
-            if bfcl:
-                v = ((s or {}).get("metrics") or {}).get("total_tpm")
-                concurrency = best.get("case_concurrency")
-                text = (f"{v:,.0f} TPM @ case concurrency {concurrency:g}"
-                        if v is not None and concurrency is not None else "—")
-            else:
-                v = best.get("total_tps_per_machine")
-                text = f"{v:,.0f} tok/s @ c{best.get('concurrency'):g}" if v is not None else "—"
-            if doc["comparable"] and r is not doc["baseline"]:
+            s = next((x for x in r["results"]["scenarios"] if x["key"] == s0["key"]), {})
+            best = s.get("best_level") or {}
+            v = (s.get(section) or {}).get(metric)
+            c = best.get("case_concurrency" if bfcl else "concurrency")
+            text = "—"
+            if v is not None:
+                text = f"{v:,.0f} {'TPM' if bfcl else 'tok/s'}"
+                if c is not None:
+                    text += f" @ case concurrency {c:g}" if bfcl else f" @ c{c:g}"
+            if doc["comparable"] and v is not None and r is not doc["baseline"]:
                 d = next((x for x in r["deltas"]["scenarios"] if x["key"] == s0["key"]), {})
-                metric = "total_tpm" if bfcl else "total_tps_per_machine"
-                section = "metrics" if bfcl else "best_level"
                 pct = ((d.get(section) or {}).get(metric) or {}).get("pct")
                 text += f" ({pct:+.2f}%)" if pct is not None else ""
             parts.append(text)
@@ -223,7 +213,7 @@ def cmd_compare(args: argparse.Namespace) -> None:
         baseline=args.baseline, attempts=args.attempts,
         force="true" if args.force else None,
     )
-    if keys and not doc["comparable"]:
+    if has_bfcl and not doc["comparable"]:
         # Results blocks draw shared curves or baseline deltas from the server snapshot.
         blocks = [b for b in blocks if b["block"] == "command" or (
             b["block"] == "table" and b["type"] in ("setup", "scenarios", "diff")
@@ -232,8 +222,8 @@ def cmd_compare(args: argparse.Namespace) -> None:
              "Paste a block where it belongs in the report. The platform draws it from the",
              "frozen comparison, in the report's language. Do not change the lines inside.\n"]
     for b in blocks:
-        lines += [f"## {b['block']}: {b['type']}"
-                  + (f" ({', '.join(f'{k}={v}' for k, v in b['params'].items())})" if b["params"] else ""),
+        params = ", ".join(f"{k}={v}" for k, v in b["params"].items())
+        lines += [f"## {b['block']}: {b['type']}" + (f" ({params})" if params else ""),
                   "", b["description"], "", b["markdown"], ""]
     (out / "blocks.md").write_text("\n".join(lines), encoding="utf-8")
     print(f"wrote {out / 'blocks.md'} ({len(blocks)} blocks)")
@@ -284,7 +274,9 @@ def cmd_save(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tracks").set_defaults(fn=cmd_tracks)
     t = sub.add_parser("track")
@@ -295,7 +287,7 @@ def main() -> None:
     c.add_argument("--baseline", required=True, help="run id or s<submission id>")
     c.add_argument("--attempts", required=True, help="comma-separated, in ablation order")
     c.add_argument("--out", default="work")
-    c.add_argument("--force", action="store_true", help="accept a not-comparable set (say so in the report)")
+    c.add_argument("--force", action="store_true", help="show incompatible runs for diagnosis")
     c.add_argument("--series-metrics", default="", help="override the per-level series")
     c.set_defaults(fn=cmd_compare)
     for name, fn in (("check", cmd_check), ("save", cmd_save)):
@@ -303,7 +295,7 @@ def main() -> None:
         if name == "save":
             x.add_argument("--title", required=True)
             x.add_argument("--translation-of", default="", help="id of the report this translates")
-            x.add_argument("--generator", nargs="*", help="k=v provenance, e.g. model=claude-opus-5")
+            x.add_argument("--generator", nargs="*", help="k=v provenance, e.g. model=example")
         x.add_argument("--markdown", required=True)
         x.add_argument("--comparison", required=True)
         x.add_argument("--lang", default="en", choices=("en", "zh"))

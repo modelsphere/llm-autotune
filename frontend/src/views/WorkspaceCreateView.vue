@@ -7,6 +7,7 @@ import { nodeCapacityHint } from '../utils/capacityHints'
 import AgentParamFields from '../components/AgentParamFields.vue'
 import { useAuthStore } from '../stores/auth'
 import WorkspaceIdPicker from '../components/WorkspaceIdPicker.vue'
+import WorkspaceRevision from '../components/WorkspaceRevision.vue'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import {
@@ -356,14 +357,12 @@ onMounted(loadOptions)
                     <el-button @click="loadTrackDraft">{{ t('workspaces.loadTrack') }}</el-button>
                   </template>
                 </el-input>
-                <span v-if="draftBase?.target?.track_revision" class="hint">
-                  {{ t('workspaces.tuningRevision') }} {{ draftBase.target.track_revision }}
-                </span>
+                <WorkspaceRevision v-if="draftBase?.target?.track_revision" :target="draftBase.target" />
               </el-form-item>
               <el-form-item v-if="!trackSlug.trim()" :label="t('workspaces.targetId')" class="grow">
                 <el-input v-model="targetId" placeholder="1" />
                 <span v-if="choice" class="hint">
-                  {{ choice.model }} · {{ choice.cardType }} · {{ t('workspaces.tuningRevision') }} {{ choice.revision }}
+                  {{ choice.model }} · {{ choice.cardType }} · Target {{ t('runs.targetRevision', { revision: choice.revision }) }}
                 </span>
               </el-form-item>
             </div>

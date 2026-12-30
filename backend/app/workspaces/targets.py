@@ -62,8 +62,13 @@ def _objective(raw: Any) -> dict[str, str]:
         raise TargetRefused(
             "invalid objective metric", [{"path": "/objective/metric", "message": str(exc)}]
         ) from exc
+    unit = raw.get("unit")
+    if unit is not None and not isinstance(unit, str):
+        raise TargetRefused("invalid objective unit",
+                            [{"path": "/objective/unit", "message": "expected a unit name"}])
     return {"metric": metric,
-            "direction": direction({"target_metric": metric, "direction": raw.get("direction")})}
+            "direction": direction({"target_metric": metric, "direction": raw.get("direction")}),
+            **({"unit": unit.strip()} if unit and unit.strip() else {})}
 
 
 def _redlines(raw: Any) -> list[dict[str, Any]]:

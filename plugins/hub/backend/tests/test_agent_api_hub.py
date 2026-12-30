@@ -237,6 +237,7 @@ async def _seed_submission(
                 engine_args=engine_args, extra_env=extra_env or {}, gpu_type="H100",
                 gpu_count=2, machine_count=machines, machine_name="gpu-5", benchmark_slug=SLUG,
                 benchmark_config_hash="abc12345", target_metric=f"{SWEEP}.output_tpm_card_norm",
+                dataset_build_id="20260830T145721Z" if replay_concurrency is not None else "",
                 metrics=metrics, score=1.4,
                     objective_value=metrics[f"{SWEEP}.output_tpm_card_norm"],
                 feasible=True, passed=raw["passed"], module_reports=module_reports(raw),
@@ -568,8 +569,10 @@ async def test_a_quality_redline_that_flips_is_a_verdict_change_even_with_a_floo
         c["attempt_ok"]) for c in att["verdict_changes"]}
     assert changes[("gsm8k", "redline")] == (True, False)
     assert changes[("gsm8k", "quality_floor")] == (True, False)
-    # Faster, but it no longer passes: best overall stays with a passing run.
-    assert att["deltas"]["headline"]["ranking_value"]["improved"] is True
+    # Keep both readings, without claiming a ranking gain for a disqualified run.
+    delta = att["deltas"]["headline"]["ranking_value"]
+    assert delta["attempt"] > delta["baseline"]
+    assert delta["pct"] is None and delta["improved"] is None
     assert doc["best"]["overall"]["run_id"] == ids["A"]
 
 
@@ -740,12 +743,15 @@ async def test_historical_report_keeps_provenance_but_cannot_publish_after_revis
     assert (await http.get(detail)).json()["comparison"] == saved["comparison"]
     assert len((await http.get(url)).json()) == 1
     if change == "batch":
-        diagnostic = await http.post(url, json={
+        body = {
             "baseline_run_id": ids["A"], "attempt_run_ids": [ids["C"]],
             "title": "Archived batch", "markdown": "Diagnostic report",
-        })
+        }
+        assert (await http.post(url, json=body)).status_code == 422
+        diagnostic = await http.post(url, json={**body, "comparable": False})
         assert diagnostic.is_success, diagnostic.text
         archived = diagnostic.json()
+        assert not archived["comparable"]
         evidence = archived["comparison"]["baseline"]["launch"]["origin"]["extensions"]
         assert evidence["track_evaluation"]["scoring_revision"] is None
         check = await http.get(f"{url}/{archived['id']}/compatibility")
@@ -1027,6 +1033,177 @@ async def test_a_scenario_the_raw_payload_lacks_is_rebuilt_from_the_harvested_me
 
 
 
+@pytest.mark.parametrize("batch, measured, wrong_slug", [
+    (0, 0, False), (1, 1, False), (1, 0, False), (0, 1, False), (1, 1, True),
+])
+async def test_bfcl_board_and_agent_share_measurement_identity(stack, batch, measured, wrong_slug):
+    http, factory = stack
+    for sid in (1, 2):
+        await _seed_submission(
+            factory, sid=sid, name=f"BFCL {sid}", engine_args={"tp": 2}, base_tps=50.0,
+        )
+    async with factory() as session:
+        track = await session.get(BaselineTrack, 1)
+        track.benchmark_managed = True
+        track.ranking_metric = "bfcl_v4.total_tpm"
+        track.quality_floors = {}
+        track.measurement_batch = batch
+        for sid, tpm in ((1, 10000), (2, 12000)):
+            row = await session.get(BaselineMeasurement, sid)
+            row.source = {"measurement_batch": measured} if measured else {}
+            if wrong_slug:
+                row.benchmark_slug = "unrelated"
+            row.target_metric = track.ranking_metric
+            row.metrics = {"bfcl_v4.total_tpm": tpm, "bfcl_v4.accuracy": 0.85}
+            row.module_reports = [{
+                "module": "bfcl_v4", "module_name": "bfcl_v4", "status": "done",
+                "passed": True, "params": {"task_set": "bfcl-v4-tool-use-v1"},
+            }]
+        await session.commit()
+
+    eligible = batch == measured and not wrong_slug
+    rows = (await http.get("/api/v1/hub/tracks/glm-h100/board")).json()["rows"]
+    assert {r["run"]: r["rank"] for r in rows} == (
+        {"101": 2, "102": 1} if eligible else {"101": None, "102": None}
+    )
+    for row in rows:
+        launch = (await http.get(f"/api/agent/v1/runs/{row['run']}/launch")).json()
+        evidence = launch["origin"]["extensions"]
+        evaluation, ranking = evidence["track_evaluation"], evidence["bfcl_report_ranking"]
+        assert (evaluation["current_batch"], evaluation["measurement_batch"]) == (batch, measured)
+        assert evaluation["scoring_revision"] == row["scoring_revision"]
+        assert evaluation["eligible"] == ranking["eligible"] == eligible
+        assert evaluation["reason"] == ranking["reason"] == (row["unranked_reason"] or "")
+        assert evaluation["stale_benchmark"] == ranking["stale_benchmark"] == row["stale_benchmark"]
+        assert row["stale_benchmark"] != eligible
+        assert row["judgement"]["status"] == ("qualified" if eligible else "incomparable")
+        assert evaluation["unit"] == row["judgement"]["unit"] == "token/min"
+        assert evaluation["direction"] == row["judgement"]["direction"] == "maximize"
+        if batch != measured:
+            assert f"batch {measured}" in evaluation["reason"]
+            assert f"current batch {batch}" in evaluation["reason"]
+    if wrong_slug:
+        response = await http.post("/api/baseline-hub/tracks/glm-h100/reference", json={
+            "measurement_id": 1, "dry_run": True, "floors": {"bfcl_v4.accuracy": 0.7},
+        })
+        assert response.status_code == 409, response.text
+
+
+@pytest.mark.parametrize("variant", ["fixed", "grid", "incomplete"])
+async def test_bfcl_sibling_comparison_matches_board_and_saved_report(stack, variant):
+    http, factory = stack
+    base, attempt = [
+        await _seed_submission(
+            factory, sid=sid, name=f"BFCL {sid}", engine_args={"tp": 2}, base_tps=50.0,
+        )
+        for sid in (1, 2)
+    ]
+    async with factory() as session:
+        track = await session.get(BaselineTrack, 1)
+        track.ranking_metric = "bfcl_v4.total_tpm"
+        track.quality_floors = {}
+        track.benchmark_origins = {"oldhash1": "earlier-bfcl"}
+        track.benchmark_config_hashes = ["oldhash1"]
+        track.measurement_batch = 1
+        for sid, tpm in ((1, 10000), (2, 12000)):
+            row = await session.get(BaselineMeasurement, sid)
+            row.source = {"measurement_batch": 1}
+            row.target_metric = track.ranking_metric
+            row.metrics = {"bfcl_v4.total_tpm": tpm, "bfcl_v4.accuracy": 0.85}
+            params = {
+                "task_set": "bfcl-v4-tool-use-v1", "case_selection": "head",
+                "cases_per_category": 20, "concurrency": sid * 2,
+            }
+            if sid == 1:
+                row.benchmark_slug, row.benchmark_config_hash = "earlier-bfcl", "oldhash1"
+            elif variant == "incomplete":
+                params.pop("case_selection")
+            elif variant == "grid":
+                params["concurrency_grid"] = [2, 4]
+                row.metrics.update({
+                    "bfcl_v4.reported_concurrency": 4, "bfcl_v4.c4.valid": 1,
+                    "bfcl_v4.c4.total_tpm": tpm, "bfcl_v4.c4.accuracy": 0.85,
+                })
+            row.module_reports = [{
+                "module": "bfcl_v4", "module_name": "bfcl_v4", "status": "done",
+                "passed": True, "params": params,
+            }]
+        await session.commit()
+
+    rows = (await http.get("/api/v1/hub/tracks/glm-h100/board")).json()["rows"]
+    candidate = next(row for row in rows if row["run"] == str(attempt))
+    assert candidate["rank"] == 1 and not candidate["stale_benchmark"]
+    comparison = candidate["comparison"]
+    response = await http.get("/api/agent/v1/comparison", params={
+        "baseline": base, "attempts": str(attempt),
+    })
+    body = {
+        "baseline_run_id": base, "attempt_run_ids": [attempt],
+        "title": "Sibling BFCL", "markdown": "Sibling comparison",
+    }
+    if variant == "fixed":
+        assert comparison["gain"] == pytest.approx(0.2)
+        assert response.status_code == 200, response.text
+        doc = response.json()
+        assert doc["best"]["overall"]["run_id"] == attempt
+        assert doc["attempts"][0]["deltas"]["headline"]["ranking_value"]["pct"] == 20.0
+        saved = await http.post("/api/agent/v1/reports", json=body)
+        assert saved.status_code == 201 and saved.json()["comparison"] == doc
+    else:
+        assert comparison["gain"] is None and comparison["ratio"] is None
+        assert response.status_code == 422, response.text
+        reasons = response.json()["detail"]["reasons"]
+        assert any(item["detail"] == comparison["reason"] for item in reasons)
+        assert (await http.post("/api/agent/v1/reports", json=body)).status_code == 422
+
+
+async def test_agent_and_board_require_every_managed_instance(stack):
+    http, factory = stack
+    run_id = await _seed_submission(
+        factory, sid=1, name="Incomplete scan", engine_args={"tp": 2}, base_tps=50.0,
+    )
+    async with factory() as session:
+        track = await session.get(BaselineTrack, 1)
+        track.benchmark_snapshot = {
+            "measurement_only": True,
+            "modules": [{"module_name": "bfcl_v4", "order_index": i} for i in (1, 2)],
+        }
+        track.quality_floors = {}
+        track.ranking_metric = "bfcl_v4.accuracy"
+        track.metric_rules = {"bfcl_v4.accuracy": {"direction": "minimize", "unit": "ratio"}}
+        m = await session.get(BaselineMeasurement, 1)
+        m.module_reports = [{
+            "module": "bfcl_v4", "module_name": "bfcl_v4", "status": "done",
+            "measurement": {"version": 1, "points": [{
+                "id": 1, "phase": "measure", "status": "completed",
+                "axes": {"case_concurrency": 2}, "readings": [{"id": "accuracy", "value": 0.9}],
+            }]},
+        }]
+        await session.commit()
+
+    board = (await http.get("/api/v1/hub/tracks/glm-h100/board")).json()["rows"][0]
+    launch = (await http.get(f"/api/agent/v1/runs/{run_id}/launch")).json()
+    evaluation = launch["origin"]["extensions"]["track_evaluation"]
+    assert board["rank"] is None and not evaluation["eligible"]
+    assert board["judgement"]["missing"] == ["bfcl_v4#2.measurement"]
+    assert board["judgement"]["direction"] == evaluation["direction"] == "minimize"
+    assert board["judgement"]["unit"] == evaluation["unit"] == "ratio"
+    assert board["unranked_reason"] == evaluation["reason"] == "missing structured measurement"
+    assert not evaluation["stale_benchmark"]
+
+    # A successful older workload with just one instance is diagnostic only.
+    async with factory() as session:
+        track = await session.get(BaselineTrack, 1)
+        track.measurement_batch = 1
+        await session.commit()
+    archived = (await http.get(f"/api/agent/v1/runs/{run_id}")).json()
+    evidence = archived["launch"]["origin"]["extensions"]["track_evaluation"]
+    assert evidence["stale_benchmark"] and not evidence["eligible"]
+    assert archived["results"]["passed"] is True
+    old = (await http.get("/api/v1/hub/tracks/glm-h100/board")).json()["rows"][0]
+    assert old["rank"] is None and old["judgement"]["status"] == "incomparable"
+
+
 async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measurements(
     stack, monkeypatch,
 ):
@@ -1098,7 +1275,10 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
             select(BaselineMeasurement).where(BaselineMeasurement.run_id == run_id)
         )).scalar_one()
         track = await session.get(BaselineTrack, measurement.track_id)
+        # Simulate a new run after the SLO change, including its new batch.
+        measurement.benchmark_slug = track.benchmark_slug
         measurement.benchmark_config_hash = track.benchmark_config_hash
+        measurement.source = {"measurement_batch": track.measurement_batch}
         measurement.passed = False
         measurement.module_reports = [{
             **measurement.module_reports[0], "passed": False,
@@ -1113,7 +1293,9 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
     }
 
 
-@pytest.mark.parametrize("variant", ["calibrated", "protocol_changed", "unproven_lineage"])
+@pytest.mark.parametrize("variant", [
+    "calibrated", "copied", "unproven_copy", "protocol_changed", "unproven_lineage",
+])
 async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
     stack, monkeypatch, variant,
 ):
@@ -1165,6 +1347,18 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
             BaselineMeasurement.run_id == attempt
         ))).scalar_one()
         row.benchmark_config_hash = "unproven" if variant == "unproven_lineage" else "calibrated"
+        if variant in ("copied", "unproven_copy"):
+            track = await session.get(BaselineTrack, 1)
+            track.benchmark_origins = {"abc12345": SLUG, "calibrated": SLUG}
+            track.benchmark_config_hashes = ["abc12345", "calibrated"]
+            track.benchmark_slug = "new-benchmark"
+            track.benchmark_config_hash = "current"
+            if variant == "unproven_copy":
+                ref = dict(track.reference)
+                ref["bfcl_accuracy_calibration"] = {
+                    **ref["bfcl_accuracy_calibration"], "benchmark_slug": "unrelated",
+                }
+                track.reference = ref
         if variant == "protocol_changed":
             row.module_reports = [{
                 **row.module_reports[0],
@@ -1175,7 +1369,7 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
     response = await http.get("/api/agent/v1/comparison", params={
         "baseline": baseline, "attempts": str(attempt),
     })
-    if variant == "calibrated":
+    if variant in ("calibrated", "copied"):
         assert response.status_code == 200, response.text
         doc = response.json()
         assert doc["best"]["overall"]["run_id"] == attempt

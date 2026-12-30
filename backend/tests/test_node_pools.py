@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import select
 
 from app.control.launch.base import DeploymentState, MachineInfo
+from app.control.launch.k8s_api import K8sForbidden
 from app.db.models import (
     Cluster,
     Event,
@@ -67,7 +68,7 @@ class _ClusterApi(FakeK8sApi):
 
     def list_cluster_pods(self):
         if self.cluster_pods is None:
-            raise RuntimeError("forbidden")
+            raise K8sForbidden("forbidden")
         return list(self.cluster_pods)
 
 
@@ -93,6 +94,22 @@ def test_the_probe_counts_free_cards_on_nodes_that_take_pods():
     )
     assert probe["gpu_free"] is None
     assert any("free cards are unknown" in w for w in probe["warnings"])
+
+
+def test_terminating_pod_still_holds_its_peak_init_and_sidecar_request():
+    api = _ClusterApi(_clone())
+    api.nodes = [_node("gpu-a", 8)]
+    pod = _pod("gpu-a", 1)
+    pod["metadata"] = {"deletionTimestamp": "2026-12-30T00:00:00Z"}
+    pod["spec"]["initContainers"] = [
+        {"restartPolicy": "Always", "resources": {"requests": {"nvidia.com/gpu": 2}}},
+        {"resources": {"requests": {"nvidia.com/gpu": 4}}},
+    ]
+    api.cluster_pods = [pod]
+    probe = _driver(api.settings, api).probe_capacity(
+        MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+    )
+    assert probe["nodes"][0]["gpu_used"] == 6 and probe["gpu_free"] == 2
 
 
 def test_a_node_cordoned_for_us_counts_when_our_pods_tolerate_the_cordon():
@@ -264,7 +281,7 @@ class _NoNodesApi(FakeK8sApi):
 
     def list(self, resource, label_selector=""):
         if resource == "nodes":
-            raise RuntimeError("nodes is forbidden")
+            raise K8sForbidden("nodes is forbidden")
         if resource == "resourcequotas":
             return list(self.quotas)
         return super().list(resource, label_selector)
@@ -316,10 +333,53 @@ def test_the_namespace_quota_caps_a_pool_bigger_than_it():
     assert any("quota (12 of 16" in w for w in probe["warnings"])
 
 
+@pytest.mark.parametrize("hard,used", [(8, 8), (12, 11), (2, 3)])
+def test_quota_usage_on_other_nodes_limits_the_selected_pool(hard, used):
+    settings = _clone(k8s_api_mode="kubectl")
+    api = _QuotaApi(settings)
+    api.nodes = [_node("gpu-a", 8)]
+    api.list_cluster_pods = lambda: [_pod("gpu-b", used)]
+    key = "requests.nvidia.com/gpu"
+    api.quotas = [{"status": {"hard": {key: hard}, "used": {key: used}}}]
+    driver = _driver(settings, api)
+    probe = driver.probe_capacity(
+        MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+    )
+    assert probe["gpu_free"] == max(0, hard - used)
+    assert probe["gpu_count"] == min(8, hard) and probe["nodes"][0]["gpu_free"] == 8
+    assert driver._quota_limit() == (hard, used)
+
+
+def test_denied_pod_read_reports_quota_headroom_separately_and_recovers():
+    settings = _clone(k8s_api_mode="kubectl")
+    api = _QuotaApi(settings)
+    api.nodes = [_node("gpu-a", 8)]
+    key = "requests.nvidia.com/gpu"
+    api.quotas = [
+        {"spec": {"scopes": ["Terminating"]}, "status": {"hard": {key: "0"}}},
+        {"status": {"hard": {key: "2"}, "used": {key: "1"}}},
+    ]
+    driver = _driver(settings, api)
+    info = MachineInfo(name="pool", host="", driver="k8s", node_selector=POOL)
+
+    def forbidden():
+        raise K8sForbidden("forbidden")
+
+    api.list_cluster_pods = forbidden
+    probe = driver.probe_capacity(info)
+    assert probe["gpu_count"] == 2 and probe["gpu_free"] == 1
+    assert probe["nodes"][0]["gpu_free"] is None and probe["quota_free"] == 1
+    assert any("quota" in w and "scheduler" in w for w in probe["warnings"])
+    api.list_cluster_pods = lambda: [_pod("gpu-a", 8)]
+    probe = driver.probe_capacity(info)
+    assert probe["gpu_free"] == 0 and probe["quota_free"] == 1
+
+
 def test_a_machine_with_no_selector_is_the_namespace_quota():
     settings = _clone(k8s_api_mode="kubectl", k8s_node_selector="")
     api = _QuotaApi(settings)
-    api.quotas = [{"status": {"hard": {"requests.nvidia.com/gpu": "16"}}}]
+    api.quotas = [{"status": {"hard": {"requests.nvidia.com/gpu": "16"},
+                              "used": {"requests.nvidia.com/gpu": "0"}}}]
     probe = _driver(settings, api).probe_capacity(
         MachineInfo(name="ns", host="", driver="k8s", node_selector="")
     )

@@ -94,7 +94,7 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
     if measurement is None and sub is None and track is None:
         return None
     overlay = RunOverlay()
-    floors = dict(track.quality_floors or {}) if track else {}
+    stale = False
     if sub is not None:
         overlay.source = "baseline_hub"
         overlay.origin.update(
@@ -113,46 +113,20 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         if not sub.engine_args:
             overlay.cards = board.measurement_cards(sub)
     if measurement is not None:
-        bfcl_keys = {
-            r.get("module") or r.get("module_name") for r in measurement.module_reports or []
-            if isinstance(r, dict) and board.is_bfcl(r)
-        }
-        stale = bool(
-            track
-            and (
-                board.benchmark_slug_differs(
-                    measurement,
-                    track.benchmark_slug,
-                    track.benchmark_origins,
-                )
-                or board.stale_benchmark(
-                    measurement,
-                    track.benchmark_config_hash,
-                    track.benchmark_config_hashes,
-                    track.measurement_batch or 0,
-                )
-            )
+        has_bfcl = any(
+            board.is_bfcl(r) for r in measurement.module_reports or [] if isinstance(r, dict)
         )
-        if stale:
-            # Results and board cells must use the stale scan's frozen bounds.
-            floors = {k: v for k, v in floors.items() if k.partition(".")[0] not in bfcl_keys}
-        else:
-            rules = track.metric_rules if track else {}
-            metric = (track.ranking_metric if track else None) or measurement.target_metric or ""
-            overlay.evaluation = board.decision(measurement, metric, floors, rules)
-        if overlay.evaluation and (
-            bfcl_keys or any(r.get("measurement") for r in measurement.module_reports or [])
-        ):
-            measurement = board.rejudge_bfcl(
-                measurement, floors, rules, verdict=overlay.evaluation,
-            )
         if track:
+            ranking = board.ranking_for(measurement, **board.measurement_rules(track))
+            measurement = ranking.measurement
+            stale = ranking.stale
+            overlay.evaluation = ranking.verdict
             source = measurement.source or {}
             workspace = source.get("workspace") or {}
             if not isinstance(workspace, dict):
                 workspace = {}
             reference = track.reference or {}
-            evaluation = overlay.evaluation or {}
+            evaluation = ranking.verdict
             # Keep evidence identities separate from mutable labels and operator notes.
             overlay.origin["track_evaluation"] = {
                 "track_id": track.id,
@@ -164,41 +138,42 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
                 "config_id": measurement.config_id,
                 "scoring_revision": None if stale else track.current_revision_id,
                 "stale_benchmark": stale,
+                "measurement_batch": source.get("measurement_batch", 0),
+                "current_batch": track.measurement_batch or 0,
+                "eligible": ranking.failure is None,
+                "reason": ranking.reason,
+                "direction": evaluation["direction"],
+                "unit": evaluation["unit"],
                 "evaluation_version": evaluation.get("version"),
                 "reference_measurement_id": reference.get("measurement_id"),
                 "reference_config_id": reference.get("config_id"),
                 "points": {k: p["point_id"] for k, p in evaluation.get("selected", {}).items()},
             }
-        if track and bfcl_keys:
-            metric = track.ranking_metric or ""
-            _, value, failure = board.ranking_for(
-                measurement, ranking_metric=metric,
-                ttft_percentile=Gate.from_dict(track.slo or {}).ttft_percentile,
-                benchmark_slug=track.benchmark_slug,
-                benchmark_config_hash=track.benchmark_config_hash,
-                accepted_hashes=track.benchmark_config_hashes,
-                origins=track.benchmark_origins,
-                quality_floors=floors, metric_rules=None if stale else track.metric_rules,
-                verdict=overlay.evaluation,
+            if has_bfcl:
+                metric = track.ranking_metric or ""
+                if metric:
+                    overlay.ranking_value = ranking.value
+                overlay.origin["bfcl_report_ranking"] = {
+                    "metric": metric, "value": ranking.value, "eligible": ranking.failure is None,
+                    "order": board.sort_key(ranking.value, {
+                        "target_metric": metric, "direction": evaluation["direction"],
+                    })[1],
+                    "reason": ranking.reason,
+                    "reason_details": ranking.failure.details if ranking.failure else None,
+                    "stale_benchmark": stale,
+                    "gpu_count": measurement.gpu_count, "machine_count": measurement.machine_count,
+                    "columns": board.quality_of(
+                        measurement.metrics or {}, measurement.module_reports or [],
+                        track.board_columns, None if stale else track.quality_floors,
+                        None if stale else track.metric_rules, evaluation["checked"],
+                    ) if track.board_columns else [],
+                }
+        else:
+            overlay.evaluation = board.decision(
+                measurement, measurement.target_metric or "", {}, {},
             )
-            reason = failure.message if failure else ""
-            if metric:
-                overlay.ranking_value = value
-            overlay.origin["bfcl_report_ranking"] = {
-                "metric": metric, "value": value, "eligible": failure is None,
-                "order": board.sort_key(value, {
-                    "target_metric": metric,
-                    "direction": track.metric_rules.get(metric, {}).get("direction"),
-                })[1],
-                "reason": "Benchmark version differs" if stale else reason,
-                "reason_details": failure.details if failure else None,
-                "stale_benchmark": stale,
-                "gpu_count": measurement.gpu_count, "machine_count": measurement.machine_count,
-                "columns": board.quality_of(
-                    measurement.metrics or {}, measurement.module_reports or [],
-                    track.board_columns, floors,
-                ) if track.board_columns else [],
-            }
+            if has_bfcl or any(r.get("measurement") for r in measurement.module_reports or []):
+                measurement = board.rejudge_bfcl(measurement, verdict=overlay.evaluation)
         cfg = launch_config_of(measurement)
         port = int((sub.service_port if sub else 0) or run.service_port or 0)
         overlay.launch = cfg.model_copy(update={"service_port": port})
@@ -239,13 +214,14 @@ def run_overlay(session: Session, run: Run, campaign: Campaign | None) -> RunOve
         if slug and slug == track.benchmark_slug:
             benchmark["config_hash_recorded"] = track.benchmark_config_hash or ""
             benchmark["benchmark_id"] = track.benchmark_id
-            compatible = board.bfcl_accuracy_calibration_hashes(track)
-            if len(compatible) > 1:
-                benchmark["compatible_bfcl_config_hashes"] = sorted(compatible)
+        compatible = board.bfcl_accuracy_calibration_hashes(track)
+        if len(compatible) > 1:
+            benchmark["compatible_bfcl_config_hashes"] = sorted(compatible)
         overlay.platform = track_platform(track)
         overlay.gate = Gate.from_dict(track.slo) if track.slo else None
-        overlay.quality_floors = floors
-        overlay.metric_rules = track.metric_rules if not (measurement and stale) else {}
+        if not stale:
+            overlay.quality_floors = dict(track.quality_floors or {})
+            overlay.metric_rules = track.metric_rules
         if track.ranking_metric:
             overlay.ranking_metric = track.ranking_metric
         overlay.group = track_group(track)

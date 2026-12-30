@@ -116,3 +116,10 @@ def test_the_benchmark_catalog_lists_instance_keys_so_objectives_on_them_validat
         "sweep-test": ["perf_guidellm_sweep", "perf_guidellm_sweep#2"],
         "replay": ["replay"],
     }
+
+
+def test_frozen_sweep_keeps_the_concurrency_list_for_comparison():
+    report, = module_reports({"runs": [{
+        "module_name": "perf_guidellm_sweep", "params_json": {"concurrencies": [2, 4]},
+    }]})
+    assert report["params"]["concurrencies"] == [2, 4]

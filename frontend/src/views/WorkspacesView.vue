@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client'
+import WorkspaceRevision from '../components/WorkspaceRevision.vue'
 import { useI18n } from '../i18n'
 import { workspacePlacement, type WorkspaceAllocation } from '../utils/workspace'
 import { absoluteTime, exactTime } from '../utils/time'
@@ -42,7 +43,7 @@ async function load(more = false) {
 
 function trackLabel(w: WorkspaceItem): string {
   const tr = w.target?.track
-  if (typeof tr === 'string') return [tr, w.target?.track_revision].filter(Boolean).join(' · ')
+  if (typeof tr === 'string') return tr
   if (tr && typeof tr === 'object' && tr.slug) return tr.slug
   return w.target?.name || (w.target?.id ? 'Target #' + w.target.id : '—')
 }
@@ -116,7 +117,10 @@ onMounted(load)
         </template>
       </el-table-column>
       <el-table-column :label="t('workspaces.target')" min-width="180">
-        <template #default="{ row }">{{ trackLabel(row) }}</template>
+        <template #default="{ row }">
+          {{ trackLabel(row) }}
+          <WorkspaceRevision v-if="row.target?.track || row.target?.track_revision" :target="row.target" />
+        </template>
       </el-table-column>
       <el-table-column :label="t('workspaces.created')" width="180">
         <template #default="{ row }">

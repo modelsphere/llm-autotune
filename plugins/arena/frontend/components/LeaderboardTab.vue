@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { apiErrorText, InfoHint, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi, arenaErrorCode } from '../api'
+import { resultLabel, revisionLabel } from '../revisions'
 import { configurationMatch, formatScore, showWorkspaceLink, tieCosts } from '../standings'
 import type {
   ArenaRun,
@@ -365,8 +366,12 @@ defineExpose({ reload: load, cancelRun })
                   <template #reference>
                     <button type="button" class="result" :class="cellClass(row.tracks[tr.slug])"
                       :aria-label="[row.agent, tr.slug, fmtCell(row.tracks[tr.slug], row.status),
-                        configLabel(row.tracks[tr.slug])].filter(Boolean).join(' · ')">
+                        configLabel(row.tracks[tr.slug]), resultLabel(tr, row.tracks[tr.slug], locale === 'zh')
+                      ].filter(Boolean).join(' · ')">
                       {{ fmtCell(row.tracks[tr.slug], row.status) }}
+                      <span class="config-label version">
+                        {{ resultLabel(tr, row.tracks[tr.slug], locale === 'zh') }}
+                      </span>
                       <span v-if="configurationMatch(row.tracks[tr.slug])" class="config-label">
                         {{ configLabel(row.tracks[tr.slug]) }}
                       </span>
@@ -400,17 +405,24 @@ defineExpose({ reload: load, cancelRun })
                         {{ row.tracks[tr.slug].reference_value ?? '—' }} {{ units.get(tr.slug) }}
                       </span>
                     </div>
-                    <div class="small">
-                      {{ locale === 'zh' ? '调优' : 'Tuned' }} {{ row.tracks[tr.slug].pinned_revision_id?.slice(0, 8) || '—' }} ·
-                      {{ locale === 'zh' ? '计分' : 'Scored' }} {{ row.tracks[tr.slug].scoring_revision_id?.slice(0, 8) || '—' }}
-                    </div>
+                    <details class="small">
+                      <summary>{{ resultLabel(tr, row.tracks[tr.slug], locale === 'zh') }}</summary>
+                      <div>{{ locale === 'zh' ? '调优' : 'Tuning' }} ·
+                        <code>{{ row.tracks[tr.slug].pinned_revision_id || '—' }}</code>
+                      </div>
+                      <div v-if="row.tracks[tr.slug].scoring_revision_id &&
+                        row.tracks[tr.slug].scoring_revision_id !== row.tracks[tr.slug].pinned_revision_id">
+                        {{ locale === 'zh' ? '计分' : 'Scoring' }} ·
+                        <code>{{ row.tracks[tr.slug].scoring_revision_id }}</code>
+                      </div>
+                    </details>
                     <div v-if="row.tracks[tr.slug].floor_applied" class="small">
                       {{ locale === 'zh' ? '保底分' : 'Score floor' }} · 1×
                     </div>
                     <details v-if="row.tracks[tr.slug].judgement_history?.length" class="small">
                       <summary>{{ locale === 'zh' ? '历史判定' : 'Earlier judgements' }}</summary>
                       <div v-for="(item, i) in row.tracks[tr.slug].judgement_history" :key="i">
-                        {{ item.revision_id?.slice(0, 8) }} · {{ item.objective ?? '—' }} · {{ item.score ?? '—' }}
+                        <span :title="item.revision_id">{{ revisionLabel(tr, item.revision_id, locale === 'zh') }}</span> · {{ item.objective ?? '—' }} · {{ item.score ?? '—' }}
                       </div>
                     </details>
                     <div v-if="row.tracks[tr.slug].gpu_hours != null" class="small muted mono">
@@ -613,6 +625,7 @@ defineExpose({ reload: load, cancelRun })
   font-weight: 400;
   line-height: 1.3;
 }
+.version { white-space: normal; max-width: 160px; }
 .result.best { font-weight: 700; }
 .result.state { color: var(--autotune-muted); }
 .result.failed { color: var(--el-color-danger-dark-2); }

@@ -107,7 +107,7 @@ def test_track_revision_diff_classifier_all_three_classes():
     ]
     snap_meta = track_snapshot(base_track, reference_objective_value=1000.0)
     diff_meta = classify_track_diff(snap1, snap_meta)
-    assert diff_meta.impact == "metadata"
+    assert diff_meta.impact == "metadata" and not diff_meta.fresh_measurement
 
     # 2. Compatible hash + quality floor change -> "rejudge"
     base_track.benchmark_config_hashes = ["hash_v1"]
@@ -115,21 +115,34 @@ def test_track_revision_diff_classifier_all_three_classes():
     base_track.quality_floors = {"gpqa.accuracy": 0.62}
     snap_rejudge = track_snapshot(base_track, reference_objective_value=1000.0)
     diff_rejudge = classify_track_diff(snap1, snap_rejudge)
-    assert diff_rejudge.impact == "rejudge"
+    assert diff_rejudge.impact == "rejudge" and not diff_rejudge.fresh_measurement
     assert track_revision_id(snap_rejudge) != rev1
 
     # 3. SLO gate change -> "breaking"
     base_track.slo = {"ttft_ms": 300, "ttft_percentile": "p50", "min_request_output_tps": 20}
     snap_break = track_snapshot(base_track, reference_objective_value=1000.0)
     diff_break = classify_track_diff(snap1, snap_break)
-    assert diff_break.impact == "breaking"
+    assert diff_break.impact == "breaking" and diff_break.fresh_measurement
 
     # 4. Removing an image used by runs -> "breaking"
     snap_drop_img = {**snap1, "images": ["sglang:v2"]}
     diff_img = classify_track_diff(snap1, snap_drop_img, used_images=["sglang:v1"])
-    assert diff_img.impact == "breaking"
+    assert diff_img.impact == "breaking" and not diff_img.fresh_measurement
     diff_img_unused = classify_track_diff(snap1, snap_drop_img, used_images=["sglang:v2"])
     assert diff_img_unused.impact == "metadata"
+
+    metric = {**snap1, "ranking_metric": "perf_guidellm_sweep.output_tpm_card_norm"}
+    diff_metric = classify_track_diff(snap1, metric)
+    assert diff_metric.impact == "breaking" and not diff_metric.fresh_measurement
+    assert classify_track_diff(snap1, {**metric, "model_path": "v2"}).fresh_measurement
+
+    # A recorded origin cannot make a discarded hash eligible again.
+    sibling = {**snap_rejudge, "benchmark_slug": "sibling", "evaluation": {
+        "benchmark_origins": {"hash_v1": snap1["benchmark_slug"]},
+    }}
+    assert not classify_track_diff(snap1, sibling).fresh_measurement
+    sibling["accepted_benchmark_hashes"] = []
+    assert classify_track_diff(snap1, sibling).fresh_measurement
 
 
 def test_frozen_workload_wins_over_comparable_flag():

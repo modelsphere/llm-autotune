@@ -32,7 +32,7 @@ def _queued(*, second=False):
     return sup, factory, row.id
 
 
-def test_unreachable_selector_does_not_repeat_node_and_quota_reads_for_admission():
+def test_unreachable_selector_does_not_use_quota_or_repeat_node_reads_for_admission():
     sup, factory, aid = _queued(second=True)
     reads = []
 
@@ -52,12 +52,47 @@ def test_unreachable_selector_does_not_repeat_node_and_quota_reads_for_admission
 
     sup.driver.probe_capacity = probe
     sup.tick()
-    assert reads.count("nodes") == reads.count("resourcequotas") == 1, reads
+    assert reads.count("nodes") == 1 and "resourcequotas" not in reads, reads
     assert reads.count("online") == 2  # inventory and admission, same cluster as the failure
     with factory() as session:
         node = session.get(Node, 1)
         assert node.capacity_issue == "unreachable" and node.gpu_free is None
         assert session.get(Allocation, aid).held_cards == {"online": [0, 1, 2, 3]}
+
+
+@pytest.mark.parametrize("failed_read", ["nodes", "pods", "resourcequotas"])
+def test_quota_cannot_hide_a_failed_read_or_grant_stale_cards(failed_read):
+    from tests.test_pool_capacity_gate import node
+
+    sup, factory, aid = _queued()
+    key = "requests.nvidia.com/gpu"
+    healthy = False
+
+    class Cluster:
+        def list(self, resource, label_selector=""):
+            if not healthy and resource == failed_read:
+                raise TimeoutError("slow cluster")
+            if resource == "resourcequotas":
+                return [{"status": {"hard": {key: "4"}, "used": {key: "0"}}}]
+            return [node("offline", 8)]
+
+        def list_cluster_pods(self):
+            if not healthy and failed_read == "pods":
+                raise TimeoutError("slow cluster")
+            return []
+
+    sup.driver.probe_capacity = _driver(_clone(), Cluster()).probe_capacity
+    sup.tick()
+    with factory() as session:
+        machine = session.get(Node, 1)
+        assert machine.gpu_free is None and machine.capacity_issue == "unreachable"
+        if failed_read != "nodes":
+            assert machine.node_gpu_total == 8
+        assert session.get(Allocation, aid).status == "waiting"
+    healthy = True
+    sup.tick()
+    with factory() as session:
+        assert session.get(Allocation, aid).status == "held"
 
 
 @pytest.mark.parametrize("failure", ["timeout", "tls", "unknown_pods"])
@@ -202,3 +237,80 @@ def test_admission_skips_slow_prefix_and_never_reuses_free_cards_on_deferred_nod
             assert session.get(Allocation, aid).held_cards == {"online": [0, 1, 2, 3]}
     finally:
         release.set()
+
+
+def test_exclusive_holder_defers_queued_weight_probes_until_release():
+    sup, factory, owner = _queued()
+    probes = []
+    present = False
+
+    def model_presence(info, *, image, model_path):
+        probes.append((info.name, image, model_path))
+        return [{"present": present}]
+
+    sup.driver.model_presence = model_presence
+    with factory.begin() as session:
+        row = session.get(Allocation, owner)
+        row.cards = 1
+        waiter = allocations.request_allocation(
+            session, node_ids=[1], cards=1, minutes=30,
+            annotations={"model_path": "/weights", "image": "engine"},
+        )
+    for _ in range(3):
+        sup.tick()
+    with factory.begin() as session:
+        held = session.get(Allocation, owner)
+        queued = session.get(Allocation, waiter.id)
+        assert held.held_cards == {"node-1": [0]} and queued.status == "waiting"
+        assert probes == []
+        assert queued.annotations["placement_blockers"] == {"node-1": allocations.EXCLUSIVE}
+        allocations.release_allocation(session, held)
+
+    sup.tick()
+    assert probes == [("node-1", "engine", "/weights")]
+    with factory() as session:
+        queued = session.get(Allocation, waiter.id)
+        assert queued.status == "waiting" and not queued.held_cards
+        assert "not found" in queued.annotations["placement_blockers"]["node-1"]
+    present = True
+    sup.tick()
+    assert len(probes) == 2
+    with factory() as session:
+        assert session.get(Allocation, waiter.id).held_cards == {"node-1": [0]}
+
+
+def test_weight_probe_stops_after_first_usable_node():
+    sup, factory, aid = _queued(second=True)
+    probes = []
+
+    def model_presence(info, **kwargs):
+        probes.append(info.name)
+        return [{"present": True}]
+
+    sup.driver.model_presence = model_presence
+    with factory.begin() as session:
+        session.get(Allocation, aid).annotations = {"model_path": "/weights"}
+    sup.tick()
+    with factory() as session:
+        assert session.get(Allocation, aid).held_cards == {"node-1": [0, 1, 2, 3]}
+    assert probes == ["node-1"]
+
+
+def test_dynamic_gang_can_replace_a_member_missing_weights():
+    sup, factory = _stack()
+    with factory.begin() as session:
+        pool = session.get(Node, 1).pool
+        for i in (2, 3):
+            session.add(Node(
+                pool=pool, name=f"node-{i}", host=f"10.0.0.{i}", gpu_count=8,
+                state=NodeState.AVAILABLE.value,
+            ))
+        session.flush()
+        row = allocations.request_allocation(
+            session, pool_id=pool.id, nodes_count=2, cards=1, minutes=30,
+            annotations={"model_path": "/weights"},
+        )
+    sup.driver.model_presence = lambda info, **kw: [{"present": info.name != "node-1"}]
+    sup.tick()
+    with factory() as session:
+        assert session.get(Allocation, row.id).held_cards == {"node-2": [0], "node-3": [0]}

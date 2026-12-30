@@ -60,6 +60,12 @@ from app.db.models import (
 from app.evaluation.base import EvaluatorRejected
 from app.evaluation.benchmark_pin import verify_result, workspace_pin, workspace_rules
 from app.evaluation.llmbench import module_reports
+from app.evaluation.measurement_comparison import (
+    MeasurementEvidence,
+    compare_measurements,
+    frozen_dataset,
+    protocol_differences,
+)
 from app.evaluation.point_values import ref_key
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
@@ -1514,8 +1520,9 @@ def _reader(job: Job, result: Result) -> Reader:
     return Reader(result.metrics or {}, reports, cards, raw.get("benchmark_config_hash") or "")
 
 
-def _judgement(doc, job, result):
-    reader = _reader(job, result)
+def _judgement(doc, job, result, *, reader=None):
+    if reader is None:
+        reader = _reader(job, result)
     doc = workspace_rules(doc, final=job.final)
     verdict = target_verdict(doc, reader)
     raw = result.raw or {}
@@ -1642,8 +1649,26 @@ def _margin(line: dict[str, Any], value: float | None) -> float | None:
     return (limit - value) / abs(limit)
 
 
+def _evidence(job: Job, result: Result, reader: Reader, verdict: dict,
+              metric: str) -> MeasurementEvidence:
+    raw = result.raw or {}
+    build, sha = frozen_dataset(raw, result.metrics or {}, job.benchmark_pin or {})
+    return MeasurementEvidence(
+        reports=reader._reports or [],
+        slug=raw.get("benchmark_slug") or job.benchmark_slug,
+        config_hash=raw.get("benchmark_config_hash") or result.benchmark_hash or "",
+        dataset_build_id=build,
+        dataset_sha256=sha,
+        dataset_label=job.dataset or "",
+        metric=metric,
+        unit=verdict["unit"] or "",
+        direction=verdict["direction"],
+    )
+
+
 def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
-               start_mean: float | None = None) -> dict[str, Any]:
+               start_mean: float | None = None, *,
+               evidence: dict[str, MeasurementEvidence] | None = None) -> dict[str, Any]:
     doc = target_document(session, ws)
     objective = doc["objective"]
     metric, better = objective["metric"], objective["direction"]
@@ -1654,8 +1679,18 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
     series: dict[str, list[float]] = {name: [] for name in names}
     decisions = []
     hashes = {r.benchmark_hash for _, r in measured if r.benchmark_hash}
+    mismatch = ""
     for job, result in measured:
-        verdict = _judgement(doc, job, result)
+        reader = _reader(job, result)
+        verdict = _judgement(doc, job, result, reader=reader)
+        if evidence is not None:
+            # A mean cannot represent trials measured under different protocols.
+            sample = _evidence(job, result, reader, verdict, metric)
+            first = evidence.setdefault(str(row.id), sample)
+            if first is not sample and not mismatch:
+                issues = protocol_differences(first, sample)
+                if issues:
+                    mismatch = issues[0]["detail"]
         decisions.append(
             {
                 "result_id": result.id,
@@ -1671,6 +1706,7 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
                         "failures",
                         "value",
                         "unit",
+                        "direction",
                         "version",
                     )
                 },
@@ -1682,12 +1718,17 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
                 series[name].append(float(value))
     stats = (
         {name: s for name, values in series.items() if (s := _stat(values))}
-        if len(hashes) <= 1
+        if len(hashes) <= 1 and not mismatch
         else {}
+    )
+    feasible = bool(measured) and not mismatch and len(hashes) <= 1 and all(
+        d["status"] == "qualified" for d in decisions
     )
     obj = dict(stats.get(metric) or {})
     if obj:
-        obj["gain"] = comparison(obj["mean"], start_mean, better)["gain"]
+        obj.update(direction=better, unit=decisions[0]["unit"], gain=None)
+        if feasible and start_mean is not None:
+            obj["gain"] = comparison(obj["mean"], start_mean, better)["gain"]
     margins = [
         {"metric": line["metric"], "margin": m}
         for line in doc.get("redlines") or []
@@ -1704,6 +1745,9 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
             final_check.update(start_job=str(row.final_check_start_job_id),
                                value=on.get("value"), start_value=on.get("start_value"),
                                gain=on.get("gain"))
+            for key in ("reason", "direction", "unit", "ratio"):
+                if key in on:
+                    final_check[key] = on[key]
         elif row.declared == "final" and row.final_check_status == "passed":
             measurement = final_measurement(session, ws)
             if measurement and measurement["job_id"] == row.final_check_job_id:
@@ -1728,9 +1772,8 @@ def result_out(session: Session, ws: Workspace, row: WorkspaceResult,
         "objective": obj or None,
         "metrics": stats,
         "redline_margins": margins,
-        "feasible": bool(measured)
-        and len(hashes) <= 1
-        and all(d["status"] == "qualified" for d in decisions),
+        "feasible": feasible,
+        **({"comparison_error": mismatch} if mismatch else {}),
         "decisions": decisions,
         "start_config_id": ws.search.get("start"),
         "start_mean": start_mean,
@@ -1747,22 +1790,29 @@ def results(session: Session, ws: Workspace) -> list[dict[str, Any]]:
     _ensure_results(session, ws)
     rows = list(session.scalars(select(WorkspaceResult).where(
         WorkspaceResult.workspace_id == ws.id).order_by(WorkspaceResult.id)))
-    summaries = [result_out(session, ws, r) for r in rows]
-    starts = {
-        (r["dataset"], r["benchmark_hash"]): r
-        for r in summaries
-        if r["config"]["id"] == ws.search.get("start") and r["feasible"]
-    }
+    evidence: dict[str, MeasurementEvidence] = {}
+    summaries = [result_out(session, ws, r, evidence=evidence) for r in rows]
+    starts = {r["dataset"]: r for r in summaries if r["config"]["id"] == ws.search.get("start")}
     for row in summaries:
-        start = starts.get((row["dataset"], row["benchmark_hash"]))
-        if row["objective"] and start and start["objective"]:
+        obj = row["objective"]
+        if not obj:
+            continue
+        start = starts.get(row["dataset"])
+        if not start or not start["runs"]:
+            obj.update(reason="Reference measurement missing", ratio=None)
+            continue
+        if start.get("comparison_error"):
+            obj.update(reason=start["comparison_error"], ratio=None)
+            continue
+        if start["feasible"] and start["objective"]:
             row["start_mean"] = start["objective"]["mean"]
             row["start_result_ids"] = [d["result_id"] for d in start["decisions"]]
-            row["objective"]["gain"] = comparison(
-                row["objective"]["mean"],
-                row["start_mean"],
-                target_document(session, ws)["objective"]["direction"],
-            )["gain"]
+        result = compare_measurements(
+            evidence[start["id"]], evidence[row["id"]], direction=obj["direction"],
+            value=obj["mean"] if row["feasible"] else None, reference=row["start_mean"],
+            include_reasons=True,
+        )
+        obj.update(result)
     return summaries
 
 
@@ -1871,21 +1921,28 @@ def _validation_gain(session: Session, ws: Workspace, job: Job, start_job: Job) 
         r = _measured(session, j) if j.status == JobStatus.DONE.value else None
         if r is None:
             return None, None, None, {}
-        decision = _judgement(doc, j, r)
+        reader = _reader(j, r)
+        decision = _judgement(doc, j, r, reader=reader)
         return (
             decision["value"] if not decision["failures"] else None,
             r.id,
-            r.benchmark_hash,
+            _evidence(j, r, reader, decision, doc["objective"]["metric"]),
             decision["selected"],
         )
 
-    v, rid, h, point = value(job)
-    s, sid, sh, start_point = value(start_job)
-    gain = comparison(v, s, doc["objective"]["direction"])["gain"] if h == sh else None
+    v, rid, candidate, point = value(job)
+    s, sid, start, start_point = value(start_job)
+    result = compare_measurements(
+        start, candidate, value=v, reference=s, direction=doc["objective"]["direction"],
+    ) if start and candidate else {"gain": None, "reason": "Validation result missing"}
     return {
         "value": v,
         "start_value": s,
-        "gain": gain,
+        "gain": result["gain"],
+        "ratio": result.get("ratio"),
+        "direction": doc["objective"]["direction"],
+        "unit": start.unit if start else None,
+        **({"reason": result["reason"]} if result["reason"] else {}),
         "result_id": rid,
         "selected": point,
         "start_result_id": sid,
@@ -2072,12 +2129,17 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
         out = {"result": r["id"], "config": r["config"]["id"], "gain": obj.get("gain"),
                "runs": r["runs"], "cv": obj.get("cv"), "mean": obj.get("mean"),
                "dataset": r["dataset"]}
+        if obj.get("reason"):
+            out["reason"] = obj["reason"]
         check = r.get("final_check") or {}
         if check.get("start_job") and check.get("status") in ("passed", "failed"):
             # Searched elsewhere: the gain the run reports is the final
             # check's, on the validation dataset, against the start measured
             # beside it.
             out.update(gain=check.get("gain"), search_gain=obj.get("gain"))
+            out.pop("reason", None)
+            if check.get("reason"):
+                out["reason"] = check["reason"]
         return out
 
     final = next((r for r in every if r["declared"] == "final"), None)
@@ -2086,7 +2148,8 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
     if leader is None:
         # Gain is undefined for a zero, unqualified or unmeasured start. Rank
         # qualified means in the target direction within a single benchmark.
-        feasible = [r for r in rows.values() if r["feasible"] and r.get("objective")]
+        feasible = [r for r in rows.values() if r["feasible"] and r.get("objective")
+                    and not r["objective"].get("reasons")]
         if start and start["runs"]:
             feasible = [r for r in feasible if r["benchmark_hash"] == start["benchmark_hash"]]
         if len({r["benchmark_hash"] for r in feasible}) == 1:

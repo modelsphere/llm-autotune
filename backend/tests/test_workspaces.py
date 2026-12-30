@@ -202,6 +202,7 @@ async def test_summary_can_rank_qualified_means_without_gain(
     rows = (await http.get(f"{path}/results")).json()["items"]
     assert [r["objective"]["mean"] for r in rows] == list(values)
     assert all(r["objective"]["gain"] is None for r in rows)
+    assert all(r["objective"]["reason"] == "Invalid reference value" for r in rows)
     summary = (await http.get(f"{path}/summary")).json()
     assert summary["best"]["config"] == configs[winner]
     assert summary["best"]["gain"] is None
@@ -777,3 +778,53 @@ async def test_workspace_uses_the_selected_active_agent_and_parameter_values(sta
     missing = await http.post("/workspaces", json=body)
     assert missing.status_code == 422
     assert missing.json()["error"]["problems"][0]["path"] == "/agent/version"
+
+
+@pytest.mark.parametrize("case", ["different_build", "failed_candidate", "same_build"])
+async def test_workspace_comparison_uses_frozen_dataset_and_qualification(stack, monkeypatch, case):
+    http, sup, _, configs = stack
+    ws = await _workspace(http, configs, objective={
+        "metric": METRIC, "direction": "maximize", "unit": "token/min",
+    })
+    path = f"/workspaces/{ws['id']}"
+    await http.post(f"{path}/confirm")
+    _ticks(sup, 1)
+    poll = sup.bench.poll
+
+    def measured(ref):
+        out = poll(ref)
+        out.raw["dataset_build_id"] = "b" if case == "different_build" and ref == "b1" else "a"
+        if ref == "b1" and case == "failed_candidate":
+            out.metrics["perf_guidellm_sweep.ttft_p99_ms"] = 800.0
+        return out
+
+    monkeypatch.setattr(sup.bench, "poll", measured)
+    for config in configs[:2]:
+        assert (await http.post(f"{path}/jobs", json={"config": config})).status_code == 202
+    _ticks(sup, 12)
+    rows = (await http.get(f"{path}/results")).json()["items"]
+    start, candidate = rows
+    obj = candidate["objective"]
+    assert obj["direction"] == "maximize" and obj["unit"] == "token/min"
+    assert start["objective"]["gain"] == 0
+    jobs = ",".join(r["jobs"][0] for r in rows)
+    side = (await http.get(f"{path}/compare", params={"jobs": jobs})).json()
+    other = side["jobs"][1]
+    assert other["feasible"] == candidate["feasible"]
+    assert other["comparison"] == {
+        k: obj[k] for k in ("gain", "ratio", "reason", "direction", "unit")
+    }
+    if case == "same_build":
+        assert obj["gain"] == pytest.approx(0.2) and obj["ratio"] == pytest.approx(1.2)
+        assert not obj["reason"]
+    else:
+        assert obj["gain"] is obj["ratio"] is None
+        assert other["objective_change_pct"] is None
+        assert all(r["change_pct"] == [None] for r in side["metrics"])
+        if case == "failed_candidate":
+            assert not candidate["feasible"] and obj["reason"] == "No qualified measurement"
+        else:
+            assert candidate["feasible"] and "Dataset builds differ" in obj["reason"]
+            assert obj["reasons"][0]["code"] == "dataset_differs"
+            summary = (await http.get(f"{path}/summary")).json()
+            assert summary["best"]["config"] == configs[0]

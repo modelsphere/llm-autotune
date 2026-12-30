@@ -30,9 +30,13 @@ from autotune_hub.models import (
     HubBase,
 )
 from autotune_hub.publications import (
+    RevisionLabel,
     find_track,
     publication,
     published_contract,
+    reference_evidence,
+    revision_labels,
+    revision_numbers,
     revision_redlines,
     revision_reference,
 )
@@ -207,6 +211,7 @@ __all__ = [
     "BaselineTrack",
     "BaselineTrackStatus",
     "HubBase",
+    "RevisionLabel",
     "TrackDiff",
     "TrackScenario",
     "classify_track_diff",
@@ -217,6 +222,9 @@ __all__ = [
     "find_track",
     "publication",
     "published_contract",
+    "reference_evidence",
+    "revision_labels",
+    "revision_numbers",
     "revision_redlines",
     "revision_reference",
     "handoff_to_track",

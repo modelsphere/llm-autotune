@@ -134,10 +134,12 @@ from app.evaluation.benchmark_spec import BenchmarkSpec, ensure_spec, metric_pro
 from app.evaluation.benchmark_spec import document as benchmark_document
 from app.evaluation.benchmarks import GROUP_TAG as BENCHMARK_GROUP_TAG
 from app.evaluation.benchmarks import BenchmarkRefused, ensure_benchmark, ensure_document
+from app.evaluation.bfcl_comparison import bfcl_protocol, bfcl_status
 from app.evaluation.bfcl_sweep import BFCLSweepPlan, bfcl_levels, select_bfcl_level
 from app.evaluation.gate import Gate
 from app.evaluation.history_v1 import backfill as backfill_history_v1
 from app.evaluation.llmbench import LLMBenchClient, instance_keys, module_reports
+from app.evaluation.measurement_comparison import MeasurementEvidence, compare_measurements
 from app.evaluation.point_values import MACHINE_GPUS, normalized_tpm, normalized_tps
 from app.evaluation.track_metrics import comparison, evaluate_track
 from app.evaluation.track_rules import (
@@ -459,6 +461,10 @@ __all__ = [
     "normalized_tps",
     "MACHINE_GPUS",
     "backfill_history_v1",
+    "bfcl_protocol",
+    "bfcl_status",
+    "MeasurementEvidence",
+    "compare_measurements",
     "comparison",
     "compile_limits",
     "compile_measurement",

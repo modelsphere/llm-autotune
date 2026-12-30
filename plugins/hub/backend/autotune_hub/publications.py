@@ -1,13 +1,14 @@
 """Publish one Track contract and its actual Core target in a single transaction."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.plugin_api import Target, TargetRevision, WorkspaceRefused, bind_track_target, direction
-from sqlalchemy import insert, inspect, select, update
+from sqlalchemy import func, insert, inspect, select, update
 from sqlalchemy.orm import attributes
 
 from autotune_hub.models import (
+    BaselineMeasurement,
     BaselineTrack,
     BaselineTrackStatus,
     TrackAddress,
@@ -70,6 +71,35 @@ def publication(session, track_id: int, revision_id: str):
     ).order_by(TrackPublication.sequence.desc()).limit(1))
 
 
+class RevisionLabel(NamedTuple):
+    number: int
+    measurement_batch: int
+
+
+def revision_labels(session, track_ids: set[int]) -> dict[int, dict[str, RevisionLabel]]:
+    """Get each revision's first publication number and recorded batch in one read."""
+    if not track_ids:
+        return {}
+    p = TrackPublication
+    rows = session.execute(
+        select(p.track_id, p.revision_id, func.min(p.sequence), p.measurement_batch)
+        .where(p.track_id.in_(track_ids))
+        .group_by(p.track_id, p.revision_id, p.measurement_batch)
+    )
+    result: dict[int, dict[str, RevisionLabel]] = {}
+    for track_id, revision, sequence, batch in rows:
+        result.setdefault(track_id, {})[revision] = RevisionLabel(sequence, batch)
+    return result
+
+
+def revision_numbers(session, track_ids: set[int]) -> dict[int, dict[str, int]]:
+    """Label a revision by its first publication within this Track, even after a rollback."""
+    return {
+        track_id: {rev: label.number for rev, label in labels.items()}
+        for track_id, labels in revision_labels(session, track_ids).items()
+    }
+
+
 def published_contract(session, track_id: int, revision_id: str):
     pin = publication(session, track_id, revision_id)
     row = session.get(TrackRevision, revision_id) if pin else None
@@ -78,10 +108,8 @@ def published_contract(session, track_id: int, revision_id: str):
     return row.document
 
 
-def revision_reference(session, track_id: int, revision_id: str) -> dict | None:
-    """Recheck immutable evidence against its published rules when switching back."""
-    snap = published_contract(session, track_id, revision_id)
-    candidate = BaselineTrack(
+def _revision_track(track_id: int, revision_id: str, snap: dict) -> BaselineTrack:
+    return BaselineTrack(
         id=track_id, current_revision_id=revision_id,
         benchmark_slug=snap.get("benchmark_slug") or "",
         benchmark_config_hash=snap["benchmark_config_hash"],
@@ -89,7 +117,24 @@ def revision_reference(session, track_id: int, revision_id: str) -> dict | None:
         measurement_batch=snap.get("measurement_batch", 0),
         evaluation_spec=snap["evaluation"],
     )
-    ref = track_reference_summary(session, candidate)
+
+
+def reference_evidence(session, track_id: int, revision_id: str, snap: dict):
+    """Project the pinned reference for Core, using only this revision's calibration proof."""
+    from autotune_hub import board
+
+    mid = snap.get("reference_measurement_id")
+    m = session.get(BaselineMeasurement, mid) if mid else None
+    if not m or m.track_id != track_id or m.config_id != snap.get("reference_config_id"):
+        return None
+    track = _revision_track(track_id, revision_id, snap)
+    return board.measurement_evidence(m, tuple(board.bfcl_accuracy_calibration_hashes(track)))
+
+
+def revision_reference(session, track_id: int, revision_id: str) -> dict | None:
+    """Recheck immutable evidence against its published rules when switching back."""
+    snap = published_contract(session, track_id, revision_id)
+    ref = track_reference_summary(session, _revision_track(track_id, revision_id, snap))
     if ref and ref.get("config_id") and ref["config_id"] == snap.get("reference_config_id") and (
         ref["objective_value"] == snap.get("reference_objective_value")
     ):
@@ -111,37 +156,14 @@ def contract(session, track: BaselineTrack) -> dict:
 
 
 def needs_fresh_evidence(previous: dict, proposed: dict) -> bool:
-    diff = classify_track_diff(previous, proposed)
-    fields = diff.changed_fields
-    if "benchmark_slug" in fields:
-        origins = (proposed.get("evaluation") or {}).get("benchmark_origins") or {}
-        old_hash = previous.get("benchmark_config_hash")
-        if origins.get(old_hash) != previous.get("benchmark_slug"):
-            return True
-    return bool(
-        set(fields)
-        & {
-            "model_path",
-            "model_name",
-            "served_model_name",
-            "precision",
-            "gpu_type",
-            "slo",
-            "benchmark",
-            "benchmark_id",
-            "benchmark_digest",
-        }
-    ) or (
-        "benchmark_config_hash" in fields
-        and previous.get("benchmark_config_hash")
-        not in proposed.get("accepted_benchmark_hashes", [])
-    )
+    return classify_track_diff(previous, proposed).fresh_measurement
 
 
-def prepare_batch(track, previous):
-    """Increment once even if both the model and the measurement rules changed."""
-    if previous.get("benchmark_config_hash") and needs_fresh_evidence(
-        previous, track_snapshot(track)
+def prepare_batch(track, previous, *, force=False):
+    """Derive one batch number even for multiple edits or an unsealed preview."""
+    if force or (
+        previous.get("benchmark_config_hash")
+        and needs_fresh_evidence(previous, track_snapshot(track))
     ):
         track.measurement_batch = int(previous.get("measurement_batch") or 0) + 1
 

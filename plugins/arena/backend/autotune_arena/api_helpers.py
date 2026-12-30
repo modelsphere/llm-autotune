@@ -26,7 +26,7 @@ from app.plugin_api import (
     placement_shape,
     resolve_placement,
 )
-from autotune_hub.public import BaselineTrack
+from autotune_hub.public import BaselineTrack, RevisionLabel, revision_labels
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -381,7 +381,8 @@ def tournament_out(
         "updated_at": iso(t.updated_at),
     }
     if include_slots:
-        out["tracks"] = [slot_out(session, s) for s in slots]
+        labels = revision_labels(session, {s.track_id for s in slots if s.track_id})
+        out["tracks"] = [slot_out(session, s, labels.get(s.track_id, {})) for s in slots]
         default = agent_hosting_settings(session).get("llm_endpoint")
         out["hosting_endpoint"] = _endpoint_label(session, int(default) if default else None)
         out["fixed_endpoint"] = _endpoint_label(session, out["budget"]["llm_endpoint_id"])
@@ -403,10 +404,20 @@ def _pinned_metric_displays(snapshot):
         return {}
 
 
-def slot_out(session: Session, s: ArenaTrackSlot) -> dict[str, Any]:
+def slot_out(
+    session: Session, s: ArenaTrackSlot, labels: dict[str, RevisionLabel] | None = None,
+) -> dict[str, Any]:
     track = sync.slot_track(session, s)
     live_revision = sync.live_track_snapshot(session, track)[1] if track else None
     pool_name, pinned_node_names = _placement_names(session, s.pool_id, s.pinned_node_ids)
+    if labels is None:
+        labels = revision_labels(session, {s.track_id}).get(s.track_id, {}) if s.track_id else {}
+    # The canonical snapshot omits zero. Only a matching publication can fill the gap.
+    batch = (s.pinned_snapshot or {}).get("measurement_batch")
+    if batch is None and s.pinned_revision_id in labels:
+        batch = labels[s.pinned_revision_id].measurement_batch
+    revisions = {s.pinned_revision_id, live_revision}
+    revisions.update(item.get("revision_id") for item in s.binding_history or [])
     return {
         "id": s.id,
         "tournament_id": s.tournament_id,
@@ -425,6 +436,8 @@ def slot_out(session: Session, s: ArenaTrackSlot) -> dict[str, Any]:
         "status": s.status,
         "pinned_revision_id": s.pinned_revision_id,
         "live_revision_id": live_revision,
+        "revision_numbers": {rev: labels[rev].number for rev in revisions if rev and rev in labels},
+        "measurement_batch": batch,
         "live_write_sequence": track.write_sequence if track else None,
         "live_slo": track.slo if track else None,
         "target_id": s.target_id,

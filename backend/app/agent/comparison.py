@@ -20,11 +20,22 @@ from app.agent.loader import RunBundle
 from app.agent.parts import (
     benchmark_part,
     environment_part,
+    frozen_reports,
     launch_part,
     ranking_objective_of,
     results_part,
+    results_status,
     run_label,
 )
+from app.evaluation.bfcl_comparison import bfcl_status
+from app.evaluation.measurement_comparison import (
+    MeasurementEvidence,
+    compare_measurements,
+    frozen_dataset,
+    protocol_differences,
+)
+from app.evaluation.scenarios import is_bfcl
+from app.evaluation.track_metrics import comparison, objective_unit
 from app.objective import direction, target_metric
 from app.schemas.agent import (
     BestOut,
@@ -36,33 +47,12 @@ from app.schemas.agent import (
     Delta,
     Deltas,
     NotComparableReason,
+    RankingComparison,
     ResultsPart,
     ScenarioDeltas,
     Series,
     SeriesLine,
     VerdictChange,
-)
-
-# Module params that define what a scenario measured. Two runs whose scenario
-# modules differ in any of these measured different things.
-SCENARIO_PARAMS = (
-    "input_tokens",
-    "output_tokens",
-    "concurrencies",
-    "requests_per_concurrency",
-    "slo_max_ttft_ms",
-    "slo_ttft_percentile",
-    "slo_min_request_output_tps",
-    "dataset_path",
-    # a traffic replay: what it replays, how much of it, how hard
-    "dataset_source",
-    "dataset_profile",
-    "max_samples",
-    "concurrency", "concurrency_grid", "max_total_seconds",
-    "max_generation_tokens",
-    "task_set", "cases_per_category", "request_timeout_seconds", "request_retries",
-    "max_seconds", "probe_endpoint", "required_metrics", "min_ttft_coverage",
-    "min_usage_coverage", "min_cache_usage_coverage",
 )
 
 # Per-concurrency metrics charted by default. Overridable per request; only
@@ -131,10 +121,10 @@ def delta(baseline: Any, attempt: Any, metric: str, *, better: str | None = None
     pct = None
     improved = None
     if b is not None and a is not None:
-        if b != 0:
-            # + 0.0 turns a rounded -0.0 into 0.0: Postgres JSONB has no
-            # negative zero, so a saved report would read back as 0.0.
-            pct = round((a - b) / abs(b) * 100.0, 2) + 0.0
+        # pct is raw movement for existing charts. Ranking gain accounts for direction.
+        change = comparison(a, b)["gain"]
+        if change is not None:
+            pct = round(change * 100.0, 2) + 0.0
         if a != b and not any(h in metric for h in _NEUTRAL_HINTS):
             improved = (a > b) if better == "higher" else (a < b)
     return Delta(baseline=b, attempt=a, pct=pct, better=better, improved=improved)
@@ -272,65 +262,54 @@ def verdict_changes(base: ResultsPart, att: ResultsPart) -> list[VerdictChange]:
 # -- comparability -------------------------------------------------------------
 
 
-# A replay's frozen `dataset_path` is the per-submission pin LLMBench copied
-# the build to (`pins/s1286-r2701__<build>__<ts>.jsonl.gz`): two runs of the
-# same build never share it. What they replayed is compared by build id
-# (`dataset_differs`) instead.
-_REPLAY_UNCOMPARED = frozenset({"dataset_path"})
-_BFCL_PROTOCOL_DEFAULTS = {"case_selection": "head", "allow_request_failures": False}
-_BFCL_PROTOCOL_FIELDS = (
-    *_BFCL_PROTOCOL_DEFAULTS, "bfcl_revision", "protocol_hash",
-    "max_total_seconds", "max_generation_tokens",
-)
-
-
-def _scenario_params(bundle_benchmark) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for m in bundle_benchmark.modules:
-        if not m.is_scenario:
-            continue
-        skip = _REPLAY_UNCOMPARED if m.module_name.startswith("replay") else frozenset()
-        out[m.key] = {
-            p: m.params.get(p) for p in SCENARIO_PARAMS if p in m.params and p not in skip
-        }
-        if m.module_name.split("#")[0] == "bfcl_v4":
-            out[m.key].update({
-                field: m.params.get(field, _BFCL_PROTOCOL_DEFAULTS.get(field))
-                for field in _BFCL_PROTOCOL_FIELDS
-            })
-    return out
-
-
-def _bfcl_accuracy_calibration_matches(
-    baseline: RunBundle, attempt: RunBundle, base_hash: str, att_hash: str,
-) -> bool:
-    b_overlay, a_overlay = baseline.overlay, attempt.overlay
-    if b_overlay is None or a_overlay is None or b_overlay.group is None or a_overlay.group is None:
-        return False
-    if (b_overlay.group.kind, b_overlay.group.slug) != (a_overlay.group.kind, a_overlay.group.slug):
-        return False
-    hashes = {base_hash, att_hash}
-    return all(
-        hashes.issubset(overlay.benchmark.get("compatible_bfcl_config_hashes") or [])
-        for overlay in (b_overlay, a_overlay)
+def _evidence(bundle: RunBundle) -> MeasurementEvidence:
+    overlay = bundle.overlay
+    track = overlay.origin.get("track_evaluation", {}) if overlay else {}
+    bench = benchmark_part(bundle).llmbench
+    calibrated = overlay.benchmark.get("compatible_bfcl_config_hashes") if overlay else ()
+    job = bundle.run.job if bundle.job_launch is not None else None
+    pin = (job.benchmark_pin or {}) if job else {}
+    raw = (bundle.result.raw or {}) if bundle.result else {}
+    metrics = (bundle.result.metrics or {}) if bundle.result else {}
+    _, sha = frozen_dataset(raw, metrics, pin)
+    objective = ranking_objective_of(bundle)
+    metric = target_metric(objective) if objective else ""
+    return MeasurementEvidence(
+        reports=frozen_reports(bundle),
+        slug=bench.slug,
+        config_hash=bench.config_hash_frozen or (
+            bundle.result.benchmark_hash or "" if bundle.result and job else ""
+        ),
+        dataset_build_id=bench.dataset_build_id,
+        dataset_sha256=sha,
+        dataset_label=(job.dataset or "") if job else "",
+        metric=metric,
+        direction=direction(objective) if objective else "",
+        unit=objective_unit(metric, objective.get("unit")) or "",
+        track_id=track.get("track_id") if not track.get("stale_benchmark") else None,
+        batch=track.get("measurement_batch", 0),
+        calibrated_hashes=tuple(calibrated or ()),
+        measured=results_status(bundle) == "measured",
     )
 
 
 def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotComparableReason]:
     reasons: list[NotComparableReason] = []
-    unknown = set()
     for bundle in (baseline, *attempts):
+        origin = bundle.overlay.origin if bundle.overlay else {}
+        if (origin.get("track_evaluation") or {}).get("stale_benchmark"):
+            bfcl = any(is_bfcl(r) for r in frozen_reports(bundle))
+            reasons.append(NotComparableReason(
+                code="bfcl_stale_benchmark" if bfcl else "stale_benchmark", run_id=bundle.run.id,
+                detail="A configuration was measured under an earlier benchmark version",
+            ))
         if (bundle.job_launch is not None and bundle.overlay is None
                 and bundle.run.job.workspace_id is not None and not ranking_objective_of(bundle)):
-            unknown.add(bundle.run.id)
             reasons.append(NotComparableReason(
                 code="ranking_objective_unknown", run_id=bundle.run.id, field="ranking_objective",
             ))
-    base_bench = benchmark_part(baseline)
-    base_params = _scenario_params(base_bench)
-    base_objective = ranking_objective_of(baseline)
-    base_ranking = (target_metric(base_objective), direction(base_objective))
-    base_status = results_part(baseline).status
+    base = _evidence(baseline)
+    base_status = results_status(baseline)
     if base_status not in ("measured", "failed"):
         reasons.append(NotComparableReason(
             code="run_not_finished", run_id=baseline.run.id, detail=f"baseline is {base_status}",
@@ -340,8 +319,8 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
         b_group = baseline.overlay.group if baseline.overlay is not None else None
         a_group = att.overlay.group if att.overlay is not None else None
         if b_group is not None and a_group is not None:
-            # Runs a plugin keeps in groups compare by the group's rules: two
-            # runs of one group are comparable whatever else differs.
+            # A group supplies model and placement identity. The measurement
+            # protocol must still match.
             if (b_group.kind, b_group.slug) != (a_group.kind, a_group.slug):
                 reasons.append(NotComparableReason(
                     code="group_differs", run_id=rid, field=b_group.kind,
@@ -366,73 +345,10 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
                     code="gpu_type_differs", run_id=rid, field="gpu_type",
                     baseline=b_cfg.gpu_type, attempt=a_cfg.gpu_type,
                 ))
-        att_bench = benchmark_part(att)
-        if base_bench.llmbench.slug != att_bench.llmbench.slug:
-            reasons.append(NotComparableReason(
-                code="benchmark_differs", run_id=rid, field="benchmark_slug",
-                baseline=base_bench.llmbench.slug, attempt=att_bench.llmbench.slug,
-            ))
-        elif any(
-            b.job_launch is not None and b.run.job.workspace_id is not None
-            for b in (baseline, att)
-        ) or any(m.module_name.split("#")[0] == "bfcl_v4" for m in base_bench.modules):
-            base_hash = base_bench.llmbench.config_hash_frozen
-            att_hash = att_bench.llmbench.config_hash_frozen
-            if (base_hash and att_hash and base_hash != att_hash
-                    and not _bfcl_accuracy_calibration_matches(baseline, att, base_hash, att_hash)):
-                reasons.append(NotComparableReason(
-                    code="benchmark_differs", run_id=rid, field="config_hash_frozen",
-                    baseline=base_hash, attempt=att_hash,
-                ))
-        b_ds, a_ds = base_bench.llmbench.dataset_build_id, att_bench.llmbench.dataset_build_id
-        if b_ds and a_ds and b_ds != a_ds:
-            reasons.append(NotComparableReason(
-                code="dataset_differs", run_id=rid, field="dataset_build_id",
-                baseline=b_ds, attempt=a_ds,
-            ))
-        att_params = _scenario_params(att_bench)
-        bfcl_only = all(
-            m.module_name.split("#")[0] == "bfcl_v4"
-            for bench in (base_bench, att_bench) for m in bench.modules if m.is_scenario
-        )
-        if (bfcl_only and base_params and att_params) or (
-            baseline.job_launch is not None or att.job_launch is not None
-        ):
-            att_objective = ranking_objective_of(att)
-            att_ranking = (target_metric(att_objective), direction(att_objective))
-            if base_ranking != att_ranking and not unknown.intersection((rid, baseline.run.id)):
-                reasons.append(NotComparableReason(
-                    code="ranking_objective_differs", run_id=rid, field="ranking_objective",
-                    baseline={"target_metric": base_ranking[0], "direction": base_ranking[1]},
-                    attempt={"target_metric": att_ranking[0], "direction": att_ranking[1]},
-                ))
-        # Only modules both runs actually ran can disagree; a failed attempt
-        # that never reached the benchmark has no frozen params to compare.
-        for key in sorted(set(base_params) & set(att_params)):
-            base_grid = base_params[key].get("concurrency_grid")
-            att_grid = att_params[key].get("concurrency_grid")
-            is_bfcl = key.split("#")[0] == "bfcl_v4"
-            if is_bfcl and bool(base_grid) != bool(att_grid):
-                reasons.append(NotComparableReason(
-                    code="module_params_differ", run_id=rid, module=key, field="concurrency_grid",
-                    baseline=base_grid, attempt=att_grid,
-                ))
-            for field in sorted(base_params[key].keys() | att_params[key].keys()):
-                if bfcl_only and field in ("concurrency", "concurrency_grid"):
-                    continue
-                bv, av = base_params[key].get(field), att_params[key].get(field)
-                known = (is_bfcl and field in _BFCL_PROTOCOL_FIELDS) or (
-                    bv is not None and av is not None
-                )
-                # JSON stores the same numeric threshold as e.g. 0 or 0.0.
-                if type(bv) in (int, float) and type(av) in (int, float) and bv == av:
-                    continue
-                if known and str(bv) != str(av):
-                    reasons.append(NotComparableReason(
-                        code="module_params_differ", run_id=rid, module=key, field=field,
-                        baseline=bv, attempt=av,
-                    ))
-        status = results_part(att).status
+        evidence = _evidence(att)
+        status = results_status(att)
+        reasons.extend(NotComparableReason(run_id=rid, **item)
+                       for item in protocol_differences(base, evidence))
         if status not in ("measured", "failed"):
             reasons.append(NotComparableReason(
                 code="run_not_finished", run_id=rid, detail=f"attempt is {status}",
@@ -443,32 +359,76 @@ def comparability(baseline: RunBundle, attempts: list[RunBundle]) -> list[NotCom
 # -- best + series -----------------------------------------------------------------
 
 
+def _bfcl_passed(results: ResultsPart) -> bool:
+    """Native Campaigns can mark partial or cancelled BFCL scans as passed."""
+    modules = {m.key: m for m in results.modules}
+    for scenario in results.scenarios:
+        if scenario.kind != "bfcl":
+            continue
+        module = modules.get(scenario.key)
+        summary = scenario.summary
+        scan = bool(scenario.levels or summary.get("concurrency_grid")
+                    or summary.get("sweep_points_planned") is not None)
+        # Confirmed floors follow native thresholds and replace them by metric.
+        verdicts = {
+            v.metric: v.ok for v in results.verdicts
+            if v.module == scenario.key and v.role in {"redline", "quality_floor"}
+        }
+        if bfcl_status(
+            measured=results.status == "measured",
+            passed=(module.passed and not module.error) if module else results.passed,
+            scan=scan,
+            cancelled=summary.get("sweep_canceled") in (1, "1", "true", True),
+            selected=scenario.best_level.get("case_concurrency") is not None,
+            verdicts=verdicts,
+        ) != "passed":
+            return False
+    return True
+
+
+def _qualified(run: ComparisonRun, *, require_feasible: bool) -> bool:
+    if run.results.status != "measured":
+        return False
+    origin = run.launch.origin.extensions if getattr(run, "launch", None) else {}
+    track = origin.get("track_evaluation") or {}
+    ranking = origin.get("bfcl_report_ranking") or {}
+    if track.get("stale_benchmark") or ranking.get("stale_benchmark"):
+        return False
+    eligible = track.get("eligible", ranking.get("eligible"))
+    if eligible is not None:
+        return eligible is True
+    if not run.results.passed or run.results.feasible is False:
+        return False
+    if require_feasible and run.results.feasible is not True:
+        return False
+    return _bfcl_passed(run.results)
+
+
 def best_of(
     baseline: ComparisonRun, attempts: list[ComparisonAttempt], *, objective: dict,
     require_qualified: bool = False,
 ) -> BestOut:
-    runs: list[ComparisonRun] = [baseline, *attempts]
-    if require_qualified:
-        runs = [r for r in runs if r.results.passed and r.results.feasible]
+    runs = [r for r in (baseline, *attempts) if _qualified(r, require_feasible=require_qualified)]
     ranking_metric = baseline.results.headline.ranking_metric or next(
         (a.results.headline.ranking_metric for a in attempts if a.results.headline.ranking_metric),
         "",
     )
     minimize = direction({**objective, "target_metric": ranking_metric}) == "minimize"
-    # Passed configs first: a faster service that failed a redline is not a win.
-    candidates = [
-        (r, r.results.headline.ranking_value) for r in runs
-        if r.results.status == "measured" and r.results.headline.ranking_value is not None
-    ]
-    passed = [(r, v) for r, v in candidates if r.results.passed and r.results.feasible is not False]
-    has_bfcl = any(s.kind == "bfcl" for r in runs for s in r.results.scenarios)
-    pool = passed if has_bfcl else passed or candidates
+    ranked = []
+    for run in runs:
+        origin = run.launch.origin.extensions if getattr(run, "launch", None) else {}
+        ranking = origin.get("bfcl_report_ranking") or {}
+        value = ranking.get("value", run.results.headline.ranking_value)
+        if value is None:
+            continue
+        order = ranking.get("order", value if minimize else -value)
+        ranked.append((order, run, ranking.get("metric", ranking_metric), value))
     overall = None
-    if pool:
-        pick = (min if minimize else max)(pool, key=lambda rv: rv[1])
+    if ranked:
+        _, winner, metric, value = min(ranked, key=lambda item: item[0])
         overall = {
-            "run_id": pick[0].run_id, "label": pick[0].label,
-            "by": ranking_metric, "value": pick[1], "passed_only": bool(passed),
+            "run_id": winner.run_id, "label": winner.label,
+            "by": metric, "value": value, "passed_only": True,
         }
     per_scenario = []
     keys: list[str] = []
@@ -557,6 +517,26 @@ def comparison_run(b: RunBundle) -> ComparisonRun:
     )
 
 
+def _diagnostic(deltas: Deltas, *, comparable: bool) -> None:
+    """Keep both readings for diagnosis without publishing a gain."""
+    if not comparable:
+        deltas.headline.pop("ranking_value", None)
+        if deltas.comparison:
+            deltas.comparison.gain = deltas.comparison.ratio = None
+            deltas.comparison.reason = deltas.comparison.reason or "Measurements not comparable"
+    groups = [deltas.headline, deltas.quality]
+    for scenario in deltas.scenarios:
+        groups.extend((scenario.summary, scenario.metrics, scenario.best_level))
+        groups.extend(level["metrics"] for level in scenario.levels)
+    for group in groups:
+        for change in group.values():
+            # Levels are untyped dictionaries after an extension hook round trip.
+            if isinstance(change, dict):
+                change.update(pct=None, improved=None)
+            else:
+                change.pct = change.improved = None
+
+
 def build_comparison(
     baseline: RunBundle,
     attempts: list[RunBundle],
@@ -568,7 +548,11 @@ def build_comparison(
     base_objective = ranking_objective_of(baseline)
     rows: list[ComparisonAttempt] = []
     previous: ComparisonRun = base
+    previous_bundle = baseline
     previous_objective = base_objective
+    base_evidence = previous_evidence = _evidence(baseline)
+    require_feasible = any(b.workspace_decision for b in (baseline, *attempts))
+    base_ok = previous_ok = _qualified(base, require_feasible=require_feasible)
     for position, bundle in enumerate(attempts, start=1):
         run = comparison_run(bundle)
         objective = ranking_objective_of(bundle)
@@ -576,13 +560,34 @@ def build_comparison(
         against_previous = deltas_between(
             previous.results, run.results, objective=previous_objective,
         )
-        # Forced comparisons are diagnostics. Opposite objectives cannot
-        # support a claim of improvement, even for identically named metrics.
-        for prior, changes in (
-            (base_objective, against_base), (previous_objective, against_previous),
+        qualified = _qualified(run, require_feasible=require_feasible)
+        current = _evidence(bundle)
+        for prior, prior_run, prior_ok, changes in (
+            (base_evidence, base, base_ok, against_base),
+            (previous_evidence, previous, previous_ok, against_previous),
         ):
-            if direction(prior) != direction(objective):
-                changes.headline.pop("ranking_value", None)
+            better = prior.direction or direction(base_objective)
+            result = compare_measurements(
+                prior, current, direction=better,
+                reference=prior_run.results.headline.ranking_value if prior_ok else None,
+                value=run.results.headline.ranking_value if qualified else None,
+            )
+            changes.comparison = RankingComparison(
+                direction=better, unit=prior.unit or None, **result,
+            )
+            if reasons:
+                # The whole document is diagnostic, but a conflict in another
+                # attempt must not be attributed to this pair.
+                pair = (reasons if prior_run is base else comparability(previous_bundle, [bundle]))
+                issue = next((r for r in pair if r.run_id in (prior_run.run_id, run.run_id)), None)
+                if issue:
+                    changes.comparison.reason = issue.detail or issue.code
+                elif not changes.comparison.reason:
+                    changes.comparison.reason = "Another pair in this comparison is incompatible"
+            if reasons or result["gain"] is None:
+                _diagnostic(changes, comparable=not reasons)
+        previous_evidence = current
+        previous_ok = qualified
         rows.append(
             ComparisonAttempt(
                 **run.model_dump(),
@@ -595,19 +600,13 @@ def build_comparison(
             )
         )
         previous = run
+        previous_bundle = bundle
         previous_objective = objective
     series = series_of(base, rows, series_metrics)
     ids = ",".join(str(a.run_id) for a in rows)
-    best = best_of(
-        base, rows, objective=base_objective,
-        require_qualified=any(b.workspace_decision for b in (baseline, *attempts)),
+    best = BestOut() if reasons else best_of(
+        base, rows, objective=base_objective, require_qualified=require_feasible,
     )
-    if any(
-        reason.code in {"ranking_objective_unknown", "ranking_objective_differs", "model_unknown"}
-        or (reason.field == "concurrency_grid" and bool(reason.baseline) != bool(reason.attempt))
-        for reason in reasons
-    ):
-        best.overall = None
     return ComparisonDocument(
         comparable=not reasons,
         reasons=reasons,
@@ -642,17 +641,30 @@ def finalized_comparison(
     )
     hooks = [plugin.finalize_comparison for plugin in plugins.enabled()
              if plugin.finalize_comparison is not None]
-    if hooks:
+    bfcl = any(
+        s.kind == "bfcl" for r in (doc.baseline, *doc.attempts) for s in r.results.scenarios
+    )
+    if bfcl or hooks:
         benchmarks = {baseline.run.id: doc.benchmark.model_dump(mode="json")}
         benchmarks.update({
             bundle.run.id: benchmark_part(bundle).model_dump(mode="json") for bundle in attempts
         })
+        if bfcl:
+            # Preserve the historical snapshot format, including the protocol
+            # of each attempt, whether or not the report writer is installed.
+            doc.extensions["autoreport"] = {
+                "bfcl_benchmarks": {str(rid): bench for rid, bench in benchmarks.items()},
+            }
+    if hooks:
         payload = doc.model_dump(mode="json")
         for hook in hooks:
             hook(payload, benchmarks)
         doc = ComparisonDocument.model_validate(payload)
-    if not doc.comparable:
-        doc.best = BestOut()
+        if not doc.comparable:
+            doc.best = BestOut()
+            for attempt in doc.attempts:
+                _diagnostic(attempt.deltas, comparable=False)
+                _diagnostic(attempt.deltas_vs_previous, comparable=False)
     return doc
 
 
@@ -751,6 +763,13 @@ def _strip_volatile_fields(snapshot: dict[str, Any]) -> None:
                 if isinstance(orig_ext, dict):
                     for key in ("submission_name", "notes", "submitted_by", "page_path"):
                         orig_ext.pop(key, None)
+                    evidence = orig_ext.get("track_evaluation")
+                    if isinstance(evidence, dict):
+                        # Derived inputs for eligibility. Revisions, selected points,
+                        # stale status, results and the winner remain hashed.
+                        for key in ("measurement_batch", "current_batch", "eligible",
+                                    "reason", "direction", "unit"):
+                            evidence.pop(key, None)
                     bfcl_rank = orig_ext.get("bfcl_report_ranking")
                     if isinstance(bfcl_rank, dict):
                         bfcl_rank.pop("columns", None)

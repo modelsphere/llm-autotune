@@ -14,8 +14,6 @@ from urllib.parse import urlencode
 
 import httpx
 
-from autotune_autoreport.bfcl_comparison import bfcl_keys
-
 AGENT = "/api/agent/v1"
 
 
@@ -80,14 +78,20 @@ class Platform:
             params["force"] = "true"
         path = f"{AGENT}/comparison?{urlencode(params)}"
         doc = await self._call("GET", path)
-        keys = bfcl_keys(doc)
-        if not doc.get("snapshot_digest") or (
-            keys and not (doc.get("extensions") or {}).get("autoreport")
-        ):
+        if not doc.get("snapshot_digest"):
             raise PlatformError(409, path, "The platform build lacks report comparison snapshots")
+        runs = (doc["baseline"], *doc["attempts"])
+        has_bfcl = any(s["kind"] == "bfcl" for r in runs for s in r["results"]["scenarios"])
+        if has_bfcl:
+            extension = (doc.get("extensions") or {}).get("autoreport") or {}
+            benchmarks = extension.get("bfcl_benchmarks") or {}
+            if not isinstance(benchmarks, dict) or not all(
+                isinstance(benchmarks.get(str(r["run_id"])), dict) for r in runs
+            ):
+                raise PlatformError(409, path, "Missing per-run BFCL benchmark snapshots")
         reasons = doc.get("reasons", [])
         different_modules = any(r["code"] == "bfcl_module_differs" for r in reasons)
-        if not doc["comparable"] and (not force or not keys or different_modules):
+        if not doc["comparable"] and (not force or not has_bfcl or different_modules):
             raise PlatformError(422, path, {"error": "not_comparable", "reasons": reasons})
         return doc
 

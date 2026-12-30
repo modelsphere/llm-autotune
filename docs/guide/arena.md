@@ -79,6 +79,10 @@ Under the current rules, execution failures count toward completed coverage.
 An entry needs the required coverage and at least one qualifying track to
 rank. The default floor gives failures and below-reference results 1×.
 Organizers can select zero for failures where the formula supports it.
+With this option, qualifying results below the reference keep their measured
+ratio. The default formula rounds each track ratio to six decimal places
+before taking the weighted geometric mean. Efficiency uses the same rounded
+ratios. A zero on any positive-weight track makes the geometric mean zero.
 
 For equal scores, read the displayed resource costs from left to right. The
 smaller value wins at the first difference. Equal scores with equal configured
@@ -125,7 +129,12 @@ The **Arena Run #** identifies one agent's evaluation on this track. Within
 the workspace each measurement attempt has its own **Run #** and logs.
 **Tuned** identifies the track revision used during tuning. **Scored**
 identifies the revision used for the current judgement. Check earlier
-judgements when a rule changed. For a failure, inspect the reason and, where
+judgements when a rule changed. Rejudging uses the reference pinned to the
+scoring revision. If the recorded scoring reference value or measurement ID
+conflicts with that pin, the track does not qualify under the current rules
+and Arena blocks approval for Hub handoff.
+
+For a failure, inspect the reason and, where
 available, open the [workspace](workspaces.md#check-progress) for the logs.
 Administrators and regular users viewing their own entries can open the
 workspace. Contestant accounts use the details shown on the leaderboard.
@@ -133,6 +142,19 @@ workspace. Contestant accounts use the details shown on the leaderboard.
 If the tournament requires approval, an organizer can choose **Approve
 handoff**. Look for the **Hub Entry #** on the cell. If the connection drops,
 refresh the leaderboard and check for the receipt before trying again.
+
+Hub measures the approved configuration again. When you compare that
+measurement to the track reference, use **Gain vs baseline** in the report
+summary to read the change in the ranking metric. A positive gain means
+improvement in the direction shown. The value can differ from the original
+Arena result. Hover over a rounded value for the recorded number.
+
+**Normalized total throughput** shows capacity scaled to eight GPUs. It
+includes input and output tokens, so its percentage change can differ from a
+track ranked by output tokens per second. Older snapshots without a recorded
+ranking comparison keep their original summary.
+
+![Example report with output rate gain and normalized total throughput](images/arena-ranking-gain.png)
 
 ## Organize a first tournament
 

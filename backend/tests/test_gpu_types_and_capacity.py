@@ -86,6 +86,7 @@ def _probe(nodes: list[dict], selector: str) -> dict:
     settings = _clone()
     api = FakeK8sApi(settings)
     api.nodes = nodes
+    api.list_cluster_pods = lambda: []  # A readable cluster with no GPU requests.
     driver = _driver(settings, api)
     return driver.probe_capacity(
         MachineInfo(name="pool", host="", gpu_count=0, driver="k8s", node_selector=selector)
@@ -98,7 +99,7 @@ def test_probe_reads_count_and_type_of_a_single_pinned_node():
         "kubernetes.io/hostname=gpu-h100-1",
     )
     assert result["supported"] is True
-    assert result["gpu_count"] == 8
+    assert result["gpu_count"] == result["gpu_free"] == 8
     assert result["gpu_type"] == "H100"
     assert result["node_count"] == 1
     assert result["warnings"] == []
