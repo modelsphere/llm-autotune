@@ -100,3 +100,54 @@ def test_invalid_reference_is_distinct_from_missing_candidate(reference):
     assert compare(a, a, reference)["reason"] == "Invalid reference value"
     out = compare_measurements(a, a, reference=1, value=None, direction="maximize")
     assert out["reason"] == "No qualified measurement"
+
+
+@pytest.mark.parametrize(("left", "right"), [(0, 0), (1, 1), (1, 0), (0, 1)])
+def test_batch_compatibility_is_symmetric(left, right):
+    row = evidence(perf_guidellm_sweep=SWEEP)
+    result = compare(replace(row, batch=left), replace(row, batch=right))
+    if left == right:
+        assert result["gain"] == 0.5
+    else:
+        assert result["gain"] is result["ratio"] is None
+        assert "different Track batches" in result["reason"]
+
+
+def test_repeated_replay_cannot_borrow_the_first_instances_dataset():
+    from app.evaluation.llmbench import module_reports
+
+    def pair(path, build="", sha=""):
+        reports = module_reports({"runs": [
+            {"module_name": "replay", "metrics_json": {"dataset_id": "one"}},
+            {"module_name": "replay", "params_json": {"dataset_path": path, "schedule": "timed"},
+             "metrics_json": {"dataset_id": build, "dataset_sha256": sha}},
+        ]})
+        return MeasurementEvidence(reports, dataset_build_id="one")
+
+    base = pair("a", "two", "a" * 64)
+    assert compare(base, pair("b", "two", "a" * 16))["gain"] == 0.5
+    for changed in (pair("a", "three", "a" * 64), pair("a", "two", "b" * 64), pair("a")):
+        issue = protocol_differences(base, changed)[0]
+        assert (issue["module"], issue["code"]) == ("replay#2", "dataset_differs")
+        assert compare(base, changed)["gain"] is None
+    assert compare(pair("a"), pair("b"))["gain"] is None
+
+
+@pytest.mark.parametrize(("module", "key", "value"), [
+    ("opencompass", "datasets", ["gsm8k"]),
+    ("opencompass", "selected_benchmarks", ["gsm8k"]),
+    ("bfcl_v4", "stream_idle_timeout_seconds", None),
+    ("bfcl_v4", "max_infra_failure_rate", None),
+])
+def test_raw_mixed_protocol_fields_reach_the_comparison(module, key, value):
+    from app.evaluation.llmbench import module_reports
+
+    def mixed(extra):
+        reports = module_reports({"runs": [
+            {"module_name": "perf_guidellm_sweep", "params_json": SWEEP},
+            {"module_name": module, "params_json": {"allow_request_failures": True, **extra}},
+        ]})
+        return MeasurementEvidence(reports)
+
+    issue, = protocol_differences(mixed({}), mixed({key: value}))
+    assert (issue["module"], issue["field"]) == (module, key)

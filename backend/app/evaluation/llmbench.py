@@ -46,6 +46,7 @@ from app.evaluation.base import (
     EvaluatorRejected,
     SubmissionUnconfirmed,
 )
+from app.evaluation.scenarios import is_replay
 
 logger = logging.getLogger(__name__)
 
@@ -632,16 +633,20 @@ def module_reports(submission: dict[str, Any]) -> list[dict[str, Any]]:
                 "bounds": bounds,
             }
         )
+        # The submission-level dataset pin describes only the first Replay.
+        # Keep each other instance's own build and digest in its frozen report.
+        if key != "replay" and is_replay(reports[-1]):
+            for field in ("dataset_id", "dataset_sha256"):
+                if isinstance(metrics.get(field), str) and metrics[field]:
+                    reports[-1][field] = metrics[field]
     return reports
 
 
 def _frozen_params(params: Any) -> dict[str, Any]:
-    """Frozen scalar parameters and the supported lists of levels and metrics.
+    """Preserve scalar parameters and the lists that define the workload.
 
-    LLMBench redacts credentials out of params_json before it reaches us, so
-    what remains is the run's configuration and safe to freeze. Nulls are the
-    unset defaults and say nothing; nested values (none today) are dropped
-    rather than frozen unread.
+    LLMBench redacts credentials from params_json. Most nulls mean unset,
+    but BFCL distinguishes two explicit nulls from the schema defaults.
     """
     if not isinstance(params, dict):
         return {}
@@ -650,7 +655,11 @@ def _frozen_params(params: Any) -> dict[str, Any]:
         for key, value in params.items()
         if value is not None and isinstance(value, str | int | float | bool)
     }
-    for key in ("concurrency_grid", "concurrencies", "required_metrics"):
+    for key in ("stream_idle_timeout_seconds", "max_infra_failure_rate"):
+        if key in params and params[key] is None:
+            frozen[key] = None
+    for key in ("concurrency_grid", "concurrencies", "required_metrics",
+                "datasets", "selected_benchmarks"):
         value = params.get(key)
         if isinstance(value, list) and all(isinstance(v, str | int) for v in value):
             frozen[key] = list(value)

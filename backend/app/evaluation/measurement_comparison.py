@@ -42,6 +42,12 @@ def frozen_dataset(raw: dict, metrics: dict, pin: dict) -> tuple[str, str]:
     )
 
 
+def _replay_dataset(report: dict, primary: str) -> str:
+    if (report.get("module") or report.get("module_name")) == "replay":
+        return primary
+    return report.get("dataset_id") or report.get("dataset_sha256") or ""
+
+
 def _has_protocol(report: dict, dataset: str) -> bool:
     """Cross-definition comparisons require positive evidence, not inferred defaults."""
     params = report.get("params") or {}
@@ -52,7 +58,7 @@ def _has_protocol(report: dict, dataset: str) -> bool:
             and (params.get("concurrency_grid") or params.get("concurrency"))
         )
     if is_replay(report):
-        return bool(dataset and params.get("schedule"))
+        return bool(_replay_dataset(report, dataset) and params.get("schedule"))
     if is_sweep(report):
         return bool(params.get("input_tokens") and params.get("output_tokens")
                     and (params.get("concurrencies") or params.get("search_mode")
@@ -63,9 +69,24 @@ def _has_protocol(report: dict, dataset: str) -> bool:
 def _params(report: dict, dataset: str) -> dict:
     result = dict(report.get("params") or {})
     # The pin is copied per submission, even for the exact same dataset.
-    if is_replay(report) and dataset:
+    if is_replay(report) and _replay_dataset(report, dataset):
         result.pop("dataset_path", None)
     return result
+
+
+def _dataset_differences(
+    a: str, b: str, sha: str, other_sha: str, measured: bool,
+) -> list[dict]:
+    reasons = []
+    if a != b and (measured or (a and b)):
+        reasons.append({
+            "code": "dataset_differs", "field": "dataset_build_id", "baseline": a, "attempt": b,
+            "detail": "Dataset builds differ or one build is missing",
+        })
+    if measured and (sha or other_sha) and not same_dataset(sha, other_sha):
+        reasons.append({"code": "dataset_differs", "field": "dataset_sha256",
+                        "detail": "Dataset content differs or a dataset digest is missing"})
+    return reasons
 
 
 def protocol_differences(base: MeasurementEvidence, other: MeasurementEvidence) -> list[dict]:
@@ -73,16 +94,8 @@ def protocol_differences(base: MeasurementEvidence, other: MeasurementEvidence) 
     left, right = base.instances(), other.instances()
     measured = base.measured and other.measured
     a, b = base.dataset_build_id, other.dataset_build_id
-    reasons = []
-    if a != b and (measured or (a and b)):
-        reasons.append({
-            "code": "dataset_differs", "field": "dataset_build_id", "baseline": a, "attempt": b,
-            "detail": "Dataset builds differ or one build is missing",
-        })
     sha, other_sha = base.dataset_sha256, other.dataset_sha256
-    if measured and (sha or other_sha) and not same_dataset(sha, other_sha):
-        reasons.append({"code": "dataset_differs", "field": "dataset_sha256",
-                        "detail": "Dataset content differs or a dataset digest is missing"})
+    reasons = _dataset_differences(a, b, sha, other_sha, measured)
     if measured and not (a or b or sha or other_sha) and base.dataset_label != other.dataset_label:
         reasons.append({"code": "dataset_differs", "field": "dataset",
                         "detail": "Workspace datasets differ"})
@@ -148,6 +161,12 @@ def protocol_differences(base: MeasurementEvidence, other: MeasurementEvidence) 
                 reasons.append({"code": "module_differs", "module": key,
                                 "detail": "The same module instance was not measured"})
             continue
+        if key != "replay" and is_replay(first):
+            issues = _dataset_differences(
+                first.get("dataset_id", ""), second.get("dataset_id", ""),
+                first.get("dataset_sha256", ""), second.get("dataset_sha256", ""), measured,
+            )
+            reasons.extend({**issue, "module": key} for issue in issues)
         p, q = _params(first, a), _params(second, b)
         for field in sorted(p.keys() | q.keys()):
             x, y = p.get(field), q.get(field)
