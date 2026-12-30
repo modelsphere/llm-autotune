@@ -46,6 +46,7 @@ from app.db.models import (
     Run,
     RunNode,
     User,
+    Workspace,
 )
 from app.hardware import normalize_gpu_type, record_capacity
 from app.schemas.clusters import (
@@ -314,6 +315,20 @@ async def delete_cluster(
             status.HTTP_409_CONFLICT,
             f"cannot remove {row.name} while it is used for agent hosting. "
             "Select another cluster in Agent hosting settings first.",
+        )
+    # Switching the site default does not move existing pods or paused Secrets.
+    pending = await session.scalars(
+        select(Workspace.hosting).where(Workspace.pod_applied.is_(True))
+    )
+    if any(
+        hosting.cluster_id((state.get(key) or {}).get("cluster")) == row.id
+        for state in pending if state
+        for key in ("location", "retained_secret")
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"cannot remove {row.name} while workspaces still have agent resources on it. "
+            "Stop those workspaces and wait for agent cleanup.",
         )
     p_counts, _ = await _counts(session)
     in_use = p_counts.get(row.id, 0)
