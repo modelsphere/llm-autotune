@@ -1149,6 +1149,7 @@ def _regate(snapshot: dict[str, Any]) -> dict[str, Any]:
             gate=Gate.from_dict(snapshot["slo"]),
             track_id=snapshot["id"],
             **({"rules":snapshot["rules"]} if snapshot.get("rules") else {}),
+            **({"contract": snapshot["contract"]} if snapshot.get("contract") else {}),
             expected_config_hash=snapshot["expected_config_hash"],
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
@@ -1524,6 +1525,7 @@ def _set_params(snapshot: dict[str, Any]) -> dict[str, Any]:
             params=snapshot["params"],
             track_id=snapshot["id"],
             expected_config_hash=snapshot["expected_config_hash"],
+            **({"contract": snapshot["contract"]} if snapshot.get("contract") else {}),
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
                 "binding": binder.written_binding}
