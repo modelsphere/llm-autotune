@@ -6,19 +6,41 @@ import math
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 
-from autotune_autoreport.bfcl_comparison import (
-    TTFT,
-    effective_verdicts,
-    flag,
-    hub_ranking,
-    hub_winner,
-    protocol_of,
-    scenario_assessment,
-)
+from app.plugin_api import bfcl_protocol, bfcl_status
 
+TTFT = {
+    f"{key}_{stat}_ms": f"{phase} TTFT {stat}"
+    for key, phase in (("ttft", "Answer"), ("first_token", "Generation"))
+    for stat in ("mean", "p50", "p90", "p99")
+}
 SCAN_FIELDS = {"sweep_complete", "sweep_canceled", "sweep_timed_out", "sweep_stop_reason"}
 COVERAGE = ("ttft_coverage", "input_usage_coverage", "output_usage_coverage",
             "cache_usage_coverage")
+
+
+def effective_verdicts(results: dict, key: str, *, historical: bool) -> dict[str, dict]:
+    # The platform appends confirmed floors after frozen benchmark redlines.
+    roles = ("redline",) if historical else ("redline", "quality_floor")
+    return {v["metric"]: v for v in results.get("verdicts", [])
+            if v["module"] == key and v["role"] in roles}
+
+
+def hub_ranking(run: dict) -> dict:
+    origin = (run.get("launch") or {}).get("origin") or {}
+    return (origin.get("extensions") or {}).get("bfcl_report_ranking") or {}
+
+
+def flag(value: Any) -> bool | None:
+    if value in (True, 1, "1", "true"):
+        return True
+    if value in (False, 0, "0", "false"):
+        return False
+    return None
+
+
+def protocol_of(benchmark: dict, key: str) -> dict:
+    module = next((m for m in benchmark.get("modules", []) if m["key"] == key), None)
+    return bfcl_protocol(module.get("params") or {}) if module else {}
 
 
 def _show_in_table(metric: str) -> bool:
@@ -120,7 +142,16 @@ def _scenario_facts(run: dict, key: str, name: str, labels: dict) -> tuple[dict,
     cards = _count(ranking.get("gpu_count", (run.get("launch") or {}).get("cards")))
     machines = _count(ranking.get("machine_count", 1))
     verdicts = effective_verdicts(results, key, historical=bool(ranking.get("stale_benchmark")))
-    status, scan, canceled, best = scenario_assessment(run, sc, module, verdicts)
+    canceled = flag(summary.get("sweep_canceled"))
+    scan = bool(levels or summary.get("concurrency_grid") or canceled
+                or summary.get("sweep_points_planned") is not None)
+    best = (sc.get("best_level") or {}).get("case_concurrency")
+    status = bfcl_status(
+        measured=results.get("status") == "measured", scan=scan, cancelled=bool(canceled),
+        selected=best is not None,
+        passed=True if ranking.get("eligible") is True else module.get("passed"),
+        verdicts={k: v.get("ok") for k, v in verdicts.items()},
+    )
     ttft_keys = [name for name in verdicts if name in TTFT] or ["ttft_p90_ms"]
     if scan and "ttft_p50_ms" not in ttft_keys:
         ttft_keys.append("ttft_p50_ms")
@@ -201,33 +232,12 @@ def report_facts(doc: dict, key: str, names: dict[int, str], lang: str, labels: 
 
     autoreport = (doc.get("extensions") or {}).get("autoreport") or {}
     benchmarks = {int(rid): part for rid, part in autoreport.get("bfcl_benchmarks", {}).items()}
-    benchmarks = benchmarks or doc.get("_bfcl_benchmarks") or {
+    benchmarks = benchmarks or {
         runs[0]["run_id"]: doc.get("benchmark", {}),
     }
     protocols = [(names[run["run_id"]], protocol_of(benchmarks.get(run["run_id"], {}), key))
                  for run in runs]
     return {"scenario": key, "protocols": protocols, "configs": [row for row, _ in pairs]}
-
-
-def recommended_attempt(doc: dict, scenarios: list[dict]) -> int | None:
-    """Use the platform's comparison winner once BFCL eligibility is established."""
-    if not doc.get("comparable", True):
-        return None
-    runs = [doc["baseline"], *doc["attempts"]]
-    if any(hub_ranking(run) for run in runs):
-        winner = hub_winner(doc)
-        return winner.get("position") if winner and winner is not doc["baseline"] else None
-
-    overall = (doc.get("best") or {}).get("overall") or {}
-    if not overall.get("passed_only"):
-        return None
-    for index, attempt in enumerate(doc["attempts"], start=1):
-        feasible = attempt["results"].get("feasible")
-        if attempt["run_id"] != overall.get("run_id") or feasible is False:
-            continue
-        if all(scenario["configs"][index]["status"] == "passed" for scenario in scenarios):
-            return attempt["position"]
-    return None
 
 
 def markdown_cell(value: Any) -> str:
@@ -494,17 +504,15 @@ def thresholds_note(scenario: dict, labels: dict) -> str:
     return "\n\n".join(lines)
 
 
-def quality_comparable(baseline: dict, attempt: dict) -> bool:
-    """Compare completed fixed runs or scans with a qualified operating point."""
-    return all(row["status"] != "unfinished" and (
-        not row["scan_mode"] or row["status"] == "passed"
-    ) for row in (baseline, attempt))
+def quality_change_available(attempt: dict, key: str) -> bool:
+    """Round the raw scores only for a comparison Core has actually made."""
+    delta = (attempt.get("deltas") or {}).get("quality", {}).get(key) or {}
+    return delta.get("pct") is not None or delta.get("improved") is not None
 
 
 def quality_table(doc: dict, keys: list[str], names: dict[int, str], labels: dict,
-                  points_unit: str, scenarios: list[dict]) -> str:
+                  points_unit: str) -> str:
     runs = [doc["baseline"], *doc["attempts"]]
-    configs_by_scenario = {s["scenario"]: s["configs"] for s in scenarios}
     headers = [labels["metric"], *(names[run["run_id"]] for run in runs)]
     single_attempt = len(runs) == 2
     if single_attempt:
@@ -515,11 +523,10 @@ def quality_table(doc: dict, keys: list[str], names: dict[int, str], labels: dic
         values = [_number(((r["results"].get("headline") or {}).get("quality") or {}).get(key))
                   for r in runs]
         cells = [accuracy_score(value) for value in values]
-        configs = configs_by_scenario[scenario]
         changes = [
             accuracy_change(values[0], value, points_unit)
-            if quality_comparable(configs[0], config) else (None, None)
-            for config, value in zip(configs[1:], values[1:], strict=True)
+            if quality_change_available(run, key) else (None, None)
+            for run, value in zip(runs[1:], values[1:], strict=True)
         ]
         if single_attempt:
             cells.extend(changes[0])

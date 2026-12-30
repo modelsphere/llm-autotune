@@ -14,8 +14,6 @@ from urllib.parse import urlencode
 
 import httpx
 
-from autotune_autoreport.bfcl_comparison import bfcl_keys
-
 AGENT = "/api/agent/v1"
 
 
@@ -80,14 +78,13 @@ class Platform:
             params["force"] = "true"
         path = f"{AGENT}/comparison?{urlencode(params)}"
         doc = await self._call("GET", path)
-        keys = bfcl_keys(doc)
-        if not doc.get("snapshot_digest") or (
-            keys and not (doc.get("extensions") or {}).get("autoreport")
-        ):
-            raise PlatformError(409, path, "The platform build lacks report comparison snapshots")
+        has_bfcl = any(
+            s["kind"] == "bfcl" for r in (doc["baseline"], *doc["attempts"])
+            for s in r["results"]["scenarios"]
+        )
         reasons = doc.get("reasons", [])
         different_modules = any(r["code"] == "bfcl_module_differs" for r in reasons)
-        if not doc["comparable"] and (not force or not keys or different_modules):
+        if not doc["comparable"] and (not force or not has_bfcl or different_modules):
             raise PlatformError(422, path, {"error": "not_comparable", "reasons": reasons})
         return doc
 

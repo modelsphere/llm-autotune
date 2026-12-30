@@ -118,6 +118,7 @@ For prose only — never tabulate these; the blocks do that.
 | BFCL (`scenarios[].kind == "bfcl"`) | Scenario `metrics`, `summary` and `best_level` for accuracy, measured TPM, passed cases/hour and selected case concurrency. Read actual limits from `results.verdicts` and board ranking from `launch.origin.extensions.bfcl_report_ranking` when supplied. |
 | quality scores | `*.results.headline.quality`, changes in `attempts[].deltas.quality` |
 | the SLO | `benchmark.platform.slo` |
+| qualified winner | Use `best.overall` when `comparable` and `best.overall.passed_only` are both true. If the baseline wins or there is no qualified winner, omit any recommendation to deploy an attempt. |
 | a failed attempt | `attempts[].results.status == "failed"`, `results.failure` |
 
 ## Rules

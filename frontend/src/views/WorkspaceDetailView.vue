@@ -8,6 +8,7 @@ import WorkspaceConfigDrawer from '../components/WorkspaceConfigDrawer.vue'
 import WorkspaceExternalToken from '../components/WorkspaceExternalToken.vue'
 import { useAuthStore } from '../stores/auth'
 import { api } from '../api/client'
+import WorkspaceRevision from '../components/WorkspaceRevision.vue'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
 import {
@@ -481,7 +482,6 @@ onBeforeUnmount(() => currentRead?.abort())
         </el-tag>
         <span v-if="workspace?.target?.objective" class="muted">
           {{ workspace.target.track || 'Target #' + workspace.target.id }}
-          · {{ t('workspaces.tuningRevision') }} {{ workspace.target.track_revision ?? workspace.target.revision }}
           · {{ workspace.target.objective.name || workspace.target.objective.metric }}
           {{ workspace.target.objective.unit }}
           <code v-if="workspace.target.objective.ref">{{ workspace.target.objective.metric }}</code>
@@ -490,6 +490,7 @@ onBeforeUnmount(() => currentRead?.abort())
             <el-button v-else type="primary" link @click="configId = startId">Config #{{ startId }}</el-button>
           </template>
         </span>
+        <WorkspaceRevision v-if="workspace?.target" :target="workspace.target" />
         <el-tag v-if="workspace?.agent?.kind" size="small" type="info">
           {{ [workspace.agent.kind, workspace.agent.version].filter(Boolean).join('@') }} · {{ workspace.agent.hosting }}
         </el-tag>

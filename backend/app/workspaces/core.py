@@ -60,6 +60,7 @@ from app.db.models import (
 from app.evaluation.base import EvaluatorRejected
 from app.evaluation.benchmark_pin import verify_result, workspace_pin, workspace_rules
 from app.evaluation.llmbench import module_reports
+from app.evaluation.measurement_comparison import MeasurementEvidence, compare_measurements
 from app.evaluation.point_values import ref_key
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
@@ -1514,8 +1515,9 @@ def _reader(job: Job, result: Result) -> Reader:
     return Reader(result.metrics or {}, reports, cards, raw.get("benchmark_config_hash") or "")
 
 
-def _judgement(doc, job, result):
-    reader = _reader(job, result)
+def _judgement(doc, job, result, *, reader=None):
+    if reader is None:
+        reader = _reader(job, result)
     doc = workspace_rules(doc, final=job.final)
     verdict = target_verdict(doc, reader)
     raw = result.raw or {}
@@ -1871,21 +1873,30 @@ def _validation_gain(session: Session, ws: Workspace, job: Job, start_job: Job) 
         r = _measured(session, j) if j.status == JobStatus.DONE.value else None
         if r is None:
             return None, None, None, {}
-        decision = _judgement(doc, j, r)
+        reader = _reader(j, r)
+        decision = _judgement(doc, j, r, reader=reader)
         return (
             decision["value"] if not decision["failures"] else None,
             r.id,
-            r.benchmark_hash,
+            MeasurementEvidence(
+                reports=reader._reports or [],
+                slug=(r.raw or {}).get("benchmark_slug") or j.benchmark_slug,
+                config_hash=r.benchmark_hash or (r.raw or {}).get("benchmark_config_hash", ""),
+                dataset_build_id=(r.raw or {}).get("dataset_build_id") or j.dataset or "",
+            ),
             decision["selected"],
         )
 
-    v, rid, h, point = value(job)
-    s, sid, sh, start_point = value(start_job)
-    gain = comparison(v, s, doc["objective"]["direction"])["gain"] if h == sh else None
+    v, rid, candidate, point = value(job)
+    s, sid, start, start_point = value(start_job)
+    result = compare_measurements(
+        start, candidate, value=v, reference=s, direction=doc["objective"]["direction"],
+    ) if start and candidate else {"gain": None, "reason": "Validation result missing"}
     return {
         "value": v,
         "start_value": s,
-        "gain": gain,
+        "gain": result["gain"],
+        **({"reason": result["reason"]} if result["reason"] else {}),
         "result_id": rid,
         "selected": point,
         "start_result_id": sid,

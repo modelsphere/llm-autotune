@@ -71,6 +71,8 @@ export interface ArenaPoolPreflight {
 }
 
 export interface ArenaTrackSlot {
+  revision_numbers?: Record<string, number>
+  measurement_batch?: number | null
   track_id: number | null
   binding_version: number
   binding_history: { revision_id: string; reference_value: number; archived_at: string }[]
@@ -258,6 +260,7 @@ export interface LeaderboardResponse {
   tournament: string
   scoring: TournamentScoring
   active_tracks: {
+    revision_numbers?: Record<string, number>
     slug: string
     weight: number
     pinned_revision_id: string
@@ -303,6 +306,7 @@ export interface ScoringPreview {
 }
 
 export interface SyncPreview {
+  revision_numbers?: Record<string, number>
   applied?: boolean
   start_config_id?: number | null
   reference?: { measurement_id: number; objective_value: number } | null

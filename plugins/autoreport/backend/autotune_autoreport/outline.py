@@ -112,18 +112,12 @@ def _block(kind: str, **params: Any) -> Item:
     return Item("block", f"```{kind}\n{body}\n```")
 
 
-def best_position(doc: dict[str, Any]) -> int:
-    """The attempt the conclusion leads with: the platform's best overall,
-    else the first that finished, else the first."""
-    attempts = doc.get("attempts", [])
-    overall = (doc.get("best") or {}).get("overall") or {}
-    for a in attempts:
-        if overall.get("run_id") == a["run_id"]:
-            return a["position"]
-    for a in attempts:
-        if a["results"].get("status") == "measured":
-            return a["position"]
-    return attempts[0]["position"] if attempts else 1
+def best_position(doc: dict[str, Any]) -> int | None:
+    """Recommend an attempt only when Core selected it as the qualified winner."""
+    winner = (doc.get("best") or {}).get("overall") or {}
+    if not doc.get("comparable") or not winner.get("passed_only"):
+        return None
+    return next((a["position"] for a in doc["attempts"] if a["run_id"] == winner["run_id"]), None)
 
 
 def build(doc: dict[str, Any], shape: Shape, lang: str, text: dict[str, Any],
@@ -162,8 +156,7 @@ def build(doc: dict[str, Any], shape: Shape, lang: str, text: dict[str, Any],
         o.items.append(Item("slot", slot=slot_id, guidance=guidance))
 
     attempts = doc.get("attempts", [])
-    best = (bfcl.recommended_attempt(doc, bfcl_scenarios) if bfcl_scenarios
-            else best_position(doc))
+    best = best_position(doc)
     sweeps, points, replays = shape.of("sweep"), shape.of("point"), shape.of("replay")
 
     heading(2, h["conclusion"])
@@ -311,7 +304,7 @@ def build(doc: dict[str, Any], shape: Shape, lang: str, text: dict[str, Any],
             caption = f"{table_word} {table}"
             o.figures["quality table"] = caption
             rows = bfcl.quality_table(doc, shape.quality, names, bfcl_labels,
-                                      text["words"]["points"], bfcl_scenarios)
+                                      text["words"]["points"])
             title = f"**{caption} {bfcl_labels['quality_caption']}**"
             o.items.append(Item("table", f"{title}\n\n{rows}"))
         else:

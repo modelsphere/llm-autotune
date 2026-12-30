@@ -1742,6 +1742,11 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
     assert plan["from_revision"] == v2["pinned_revision_id"]
     assert plan["hub"]["from_revision"] == v3["pinned_revision_id"]
     assert len(plan["hub"]["tournaments"]) == 2 and plan["reference_required"]
+    for item in plan["hub"]["tournaments"]:
+        revision = item["from_revision"]
+        assert plan["revision_numbers"][revision] == min(
+            row["sequence"] for row in before["items"] if row["revision_id"] == revision
+        )
     assert (await c.get(hub + "/publications", headers=admin)).json() == before
 
     metadata = {"update":{"name": "New title", "slug":"new-qwen", "board_columns": []}}

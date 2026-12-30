@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.plugin_api import Target, TargetRevision, WorkspaceRefused, bind_track_target, direction
-from sqlalchemy import insert, inspect, select, update
+from sqlalchemy import func, insert, inspect, select, update
 from sqlalchemy.orm import attributes
 
 from autotune_hub.models import (
@@ -70,6 +70,22 @@ def publication(session, track_id: int, revision_id: str):
     ).order_by(TrackPublication.sequence.desc()).limit(1))
 
 
+def revision_numbers(session, track_ids: set[int]) -> dict[int, dict[str, int]]:
+    """Label a revision by its first publication within this Track, even after a rollback."""
+    if not track_ids:
+        return {}
+    p = TrackPublication
+    rows = session.execute(
+        select(p.track_id, p.revision_id, func.min(p.sequence))
+        .where(p.track_id.in_(track_ids))
+        .group_by(p.track_id, p.revision_id)
+    )
+    result: dict[int, dict[str, int]] = {}
+    for track_id, revision, sequence in rows:
+        result.setdefault(track_id, {})[revision] = sequence
+    return result
+
+
 def published_contract(session, track_id: int, revision_id: str):
     pin = publication(session, track_id, revision_id)
     row = session.get(TrackRevision, revision_id) if pin else None
@@ -111,37 +127,14 @@ def contract(session, track: BaselineTrack) -> dict:
 
 
 def needs_fresh_evidence(previous: dict, proposed: dict) -> bool:
-    diff = classify_track_diff(previous, proposed)
-    fields = diff.changed_fields
-    if "benchmark_slug" in fields:
-        origins = (proposed.get("evaluation") or {}).get("benchmark_origins") or {}
-        old_hash = previous.get("benchmark_config_hash")
-        if origins.get(old_hash) != previous.get("benchmark_slug"):
-            return True
-    return bool(
-        set(fields)
-        & {
-            "model_path",
-            "model_name",
-            "served_model_name",
-            "precision",
-            "gpu_type",
-            "slo",
-            "benchmark",
-            "benchmark_id",
-            "benchmark_digest",
-        }
-    ) or (
-        "benchmark_config_hash" in fields
-        and previous.get("benchmark_config_hash")
-        not in proposed.get("accepted_benchmark_hashes", [])
-    )
+    return classify_track_diff(previous, proposed).fresh_measurement
 
 
-def prepare_batch(track, previous):
-    """Increment once even if both the model and the measurement rules changed."""
-    if previous.get("benchmark_config_hash") and needs_fresh_evidence(
-        previous, track_snapshot(track)
+def prepare_batch(track, previous, *, force=False):
+    """Derive one batch number even for multiple edits or an unsealed preview."""
+    if force or (
+        previous.get("benchmark_config_hash")
+        and needs_fresh_evidence(previous, track_snapshot(track))
     ):
         track.measurement_batch = int(previous.get("measurement_batch") or 0) + 1
 

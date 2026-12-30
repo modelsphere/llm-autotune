@@ -10,7 +10,6 @@ from typing import Any
 
 from app.plugin_api import (
     Node,
-    evaluate_track,
     resolve_placement_nodes,
 )
 from sqlalchemy.orm import Session
@@ -26,13 +25,15 @@ class TrackDiff:
     - `rejudge`: existing measurements remain valid and can be re-evaluated without GPU reruns
       (e.g. quality floor / redline adjustments where old benchmark hash stays in accepted lineage,
       or reference baseline updates).
-    - `breaking`: benchmark workload, SLO gate, ranking metric, model/card/precision, or a used
-      image changed incompatibly — existing Arena runs on this Track must be invalidated & rerun.
+    - `breaking`: Arena must explicitly adopt a new contract. Only measurement changes
+      start another batch. Changing the objective or removing a used image may affect
+      tuning decisions without changing the existing evidence.
     """
 
     impact: str  # "metadata" | "rejudge" | "breaking"
     changed_fields: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    fresh_measurement: bool = False
 
 
 def _image_tags(images: list[Any] | None) -> list[str]:
@@ -61,7 +62,7 @@ def track_nodes(
 
 def track_reference_summary(session: Session, track: BaselineTrack) -> dict[str, Any] | None:
     """Summary of the Track's confirmed reference baseline, or None if unconfirmed."""
-    from autotune_hub.board import benchmark_slug_differs
+    from autotune_hub import board
 
     ref = dict(track.reference or {})
     mid = ref.get("measurement_id")
@@ -72,7 +73,6 @@ def track_reference_summary(session: Session, track: BaselineTrack) -> dict[str,
     if (
         m is None
         or m.track_id != track.id
-        or benchmark_slug_differs(m, track.benchmark_slug, track.benchmark_origins)
         or (ref.get("submission_id") and int(ref["submission_id"]) != m.submission_id)
     ):
         return None
@@ -81,35 +81,14 @@ def track_reference_summary(session: Session, track: BaselineTrack) -> dict[str,
         not bench_hash or not any(r.get("measurement") for r in m.module_reports or [])
     ):
         return None
-    if (
-        bench_hash
-        and track.benchmark_config_hash
-        and bench_hash not in {track.benchmark_config_hash, *(track.benchmark_config_hashes or [])}
-    ):
-        return None
-    if (m.source or {}).get("measurement_batch", 0) != (track.measurement_batch or 0):
-        return None
     config_id = m.config_id
     if (m.source or {}).get("config_status") in ("conflict", "unverified"):
         return None
     if ref.get("config_id") and ref["config_id"] != config_id:
         return None
-    result = evaluate_track(
-        m.metrics or {},
-        m.module_reports or [],
-        (m.gpu_count or 0) * (m.machine_count or 1),
-        metric,
-        track.quality_floors or {},
-        track.metric_rules,
-        direction=track.evaluation_target()["objective"]["direction"],
-        required_instances=track.required_instances,
-    )
-    if not m.passed and not track.measurement_only:
-        from autotune_hub.board import passes_confirmed_floors
-
-        if not passes_confirmed_floors(m,track.quality_floors):
-            return None
-    if result["failures"] or result["value"] is None:
+    ranking = board.ranking_for(m, **board.measurement_rules(track))
+    result = ranking.verdict
+    if ranking.failure or result["value"] is None:
         return None
     obj_val = result["value"]
     return {
@@ -223,11 +202,14 @@ def classify_track_diff(
     breaking: list[str] = []
     rejudge: list[str] = []
     changed: list[str] = []
+    fresh_measurement = False
 
     def _note(field_name: str, severity: str, reason: str) -> None:
+        nonlocal fresh_measurement
         if field_name not in changed:
             changed.append(field_name)
-        if severity == "breaking":
+        if severity in ("breaking", "remeasure"):
+            fresh_measurement |= severity == "remeasure"
             breaking.append(reason)
         elif severity == "rejudge":
             rejudge.append(reason)
@@ -242,25 +224,25 @@ def classify_track_diff(
         if old_snapshot.get(key) != new_snapshot.get(key):
             _note(
                 key,
-                "breaking",
+                "breaking" if key == "ranking_metric" else "remeasure",
                 f"{label} changed ({old_snapshot.get(key)!r} -> {new_snapshot.get(key)!r})",
             )
 
     if old_snapshot.get("model_path") != new_snapshot.get("model_path"):
-        _note("model_path", "breaking", "model path changed")
+        _note("model_path", "remeasure", "model path changed")
 
     if old_snapshot.get("measurement_batch", 0) != new_snapshot.get("measurement_batch", 0):
         _note("measurement_batch", "breaking", "different measurement batch")
 
     # 2. SLO gate
     if (old_snapshot.get("slo") or {}) != (new_snapshot.get("slo") or {}):
-        _note("slo", "breaking", "SLO gate thresholds changed")
+        _note("slo", "remeasure", "SLO gate thresholds changed")
 
     # A lineage claim alone cannot make different workloads comparable.
     old_doc = (old_snapshot.get("evaluation") or {}).get("benchmark")
     new_doc = (new_snapshot.get("evaluation") or {}).get("benchmark")
     if old_doc and new_doc and _workload_changed(old_doc, new_doc):
-        _note("benchmark", "breaking", "benchmark modules or workload parameters changed")
+        _note("benchmark", "remeasure", "benchmark modules or workload parameters changed")
 
     # 3. Benchmark config hash vs accepted lineage
     old_hash = str(old_snapshot.get("benchmark_config_hash") or "")
@@ -274,7 +256,7 @@ def classify_track_diff(
             == old_snapshot.get("benchmark_slug")
         ))
         _note(
-            "benchmark_slug", "rejudge" if compatible else "breaking", "Benchmark binding changed"
+            "benchmark_slug", "rejudge" if compatible else "remeasure", "Benchmark binding changed"
         )
     elif old_hash and old_hash == new_hash:
         # A short hash can be reused. A different object or seal under
@@ -283,7 +265,7 @@ def classify_track_diff(
             old = old_snapshot if key == "benchmark_id" else old_snapshot.get("evaluation") or {}
             new = new_snapshot if key == "benchmark_id" else new_snapshot.get("evaluation") or {}
             if (old.get(key) or None) != (new.get(key) or None):
-                _note(key, "breaking", "Benchmark identity or sealed definition changed")
+                _note(key, "remeasure", "Benchmark identity or sealed definition changed")
     if old_hash != new_hash:
         if old_hash and new_hash and old_hash in new_accepted:
             _note(
@@ -294,7 +276,7 @@ def classify_track_diff(
         else:
             _note(
                 "benchmark_config_hash",
-                "breaking",
+                "remeasure",
                 f"benchmark hash changed incompatibly ({old_hash} -> {new_hash})",
             )
 
@@ -352,10 +334,13 @@ def classify_track_diff(
             changed.append("allow_custom_image")
 
     if old_snapshot.get("served_model_name") != new_snapshot.get("served_model_name"):
-        _note("served_model_name", "breaking", "served model changed")
+        _note("served_model_name", "remeasure", "served model changed")
 
     if breaking:
-        return TrackDiff(impact="breaking", changed_fields=changed, reasons=breaking + rejudge)
+        return TrackDiff(
+            impact="breaking", changed_fields=changed, reasons=breaking + rejudge,
+            fresh_measurement=fresh_measurement,
+        )
     if rejudge:
         return TrackDiff(impact="rejudge", changed_fields=changed, reasons=rejudge)
     return TrackDiff(

@@ -7,8 +7,7 @@ import math
 import re
 from xml.etree import ElementTree as ET
 
-from autotune_autoreport.bfcl import accuracy_score
-from autotune_autoreport.bfcl_comparison import flag
+from autotune_autoreport.bfcl import accuracy_score, flag
 
 _COLORS = ("#8c9bb0", "#ee7b30", "#2f9e77", "#7a5cc2", "#d1495b", "#3a7bd5")
 _WIDTH = 900

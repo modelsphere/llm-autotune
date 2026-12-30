@@ -108,7 +108,7 @@ function apply() {
       <p v-else-if="!loading && !options.length">{{ t('workspaces.noTargets') }}</p>
       <template v-else-if="target">
         <p class="target">
-          {{ t('workspaces.tuningRevision') }} {{ target.revision }} · {{ target.card_type }}
+          Target {{ t('runs.targetRevision', { revision: target.revision }) }} · {{ target.card_type }}
           · Benchmark {{ target.benchmark.id }}
         </p>
         <p v-if="target.track_id && target.track">
