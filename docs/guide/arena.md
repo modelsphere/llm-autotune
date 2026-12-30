@@ -143,6 +143,19 @@ If the tournament requires approval, an organizer can choose **Approve
 handoff**. Look for the **Hub Entry #** on the cell. If the connection drops,
 refresh the leaderboard and check for the receipt before trying again.
 
+Hub measures the approved configuration again. When you compare that
+measurement to the track reference, use **Gain vs baseline** in the report
+summary to read the change in the ranking metric. A positive gain means
+improvement in the direction shown. The value can differ from the original
+Arena result. Hover over a rounded value for the recorded number.
+
+**Normalized total throughput** shows capacity scaled to eight GPUs. It
+includes input and output tokens, so its percentage change can differ from a
+track ranked by output tokens per second. Older snapshots without a recorded
+ranking comparison keep their original summary.
+
+![Example report with output rate gain and normalized total throughput](images/arena-ranking-gain.png)
+
 ## Organize a first tournament
 
 1. Have the platform administrator set up [isolated Arena hosting and verify

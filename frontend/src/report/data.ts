@@ -35,7 +35,11 @@ export interface Run {
   }
   results: {
     status: string
-    headline: { quality: Record<string, number> }
+    headline: {
+      quality: Record<string, number>
+      ranking_metric?: string
+      ranking_value?: number | null
+    }
     scenarios: Scenario[]
     verdicts: { module: string; metric: string; role: string }[]
   }
@@ -58,9 +62,20 @@ export interface Attempt extends Run {
     extra_env: { added?: Record<string, unknown>; removed?: Record<string, unknown>
       changed?: Record<string, { from: unknown; to: unknown }> }
   }
-  deltas: { scenarios: ScenarioDeltas[]; quality: Record<string, Delta> }
+  deltas: {
+    scenarios: ScenarioDeltas[]
+    quality: Record<string, Delta>
+    comparison?: {
+      direction: 'maximize' | 'minimize'
+      unit?: string | null
+      gain: number | null
+      reason?: string
+    } | null
+  }
 }
 export interface Comparison {
+  comparable?: boolean
+  catalog?: Record<string, { unit?: string }>
   /** The group the compared runs belong to (a plugin's), when there is one. */
   group?: { model_name: string; precision: string; gpu_type: string } | null
   benchmark: {
@@ -179,7 +194,7 @@ export function cardsOf(run: Run): number {
   return Math.max(1, Number(run.launch.cards) || 1)
 }
 
-/** Every throughput a report shows is for one machine of this many GPUs —
+/** Throughput charts use a machine of this many GPUs —
  *  LLMBench's card-norm basis — so configs on different GPU counts compare:
  *  a 2-GPU config counts as four copies filling the machine. */
 export const MACHINE_GPUS = 8

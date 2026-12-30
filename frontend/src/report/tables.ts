@@ -79,6 +79,44 @@ export function timedTable(doc: Comparison, lang: Lang, labels: Map<number, stri
     tr(lang, 'sendLag'), tr(lang, 'pacing')], rows, 2) + note(tr(lang, 'timedNote')) : ''
 }
 
+// Match the Hub leaderboard while preserving the exact frozen value on hover.
+function rankingValue(value: number | null | undefined, metric?: string): string {
+  if (value == null || !Number.isFinite(value)) return '—'
+  const text = metric?.endsWith('tpm_card_norm')
+    ? Math.round(value).toLocaleString('en-US')
+    : Number(value.toPrecision(5)).toLocaleString('en-US', { maximumSignificantDigits: 5 })
+  return `<span title="${value}">${text}</span>`
+}
+
+// Core supplies the ranked value and directional gain. The capacity chart
+// has its own measurement, normalization and raw percentage change.
+function rankingTable(doc: Comparison, lang: Lang, labels: Map<number, string>): string {
+  const metric = doc.baseline.results.headline?.ranking_metric
+  const comparison = doc.attempts[0]?.deltas?.comparison
+  // Archived comparisons may contain only raw percentages.
+  if (!metric || !comparison) return ''
+  const unit = comparison.unit || doc.catalog?.[metric.slice(metric.lastIndexOf('.') + 1)]?.unit
+  const rows = runsOf(doc).map((run, i) => {
+    const { ranking_metric: name, ranking_value: value } = run.results.headline
+    const change = i ? doc.attempts[i - 1]?.deltas.comparison : undefined
+    const gain = change?.gain
+    const label = esc(labels.get(run.run_id) ?? run.label)
+    const show = doc.comparable && name === metric
+    const direction = show ? tr(lang, comparison.direction) : '—'
+    let result = '—'
+    if (show && typeof gain === 'number' && Number.isFinite(gain)) {
+      const cls = gain > 0 ? 'good' : gain < 0 ? 'bad' : 'flat'
+      result = `<span class="ar-pct ar-${cls}">${pctText(gain * 100)}</span>`
+    } else if (change?.reason) {
+      result = `<span class="ar-muted">${esc(change.reason)}</span>`
+    }
+    return [label, esc(name || '—'), esc(direction), rankingValue(value, name), result]
+  })
+  const value = tr(lang, 'value') + (doc.comparable && unit ? ` (${unit})` : '')
+  return table([tr(lang, 'config'), tr(lang, 'rankingMetric'), tr(lang, 'direction'), value,
+    tr(lang, 'rankingGain')], rows, 3, 'ar-ranking')
+}
+
 export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, string>,
   names: ScenarioLabels = {}): string {
   const runs = runsOf(doc)
@@ -114,7 +152,7 @@ export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, st
   ], rows, 2) + note(tr(lang, 'capacityNote'))
   const bfcl = doc.baseline.results.scenarios.some((s) => s.kind === 'bfcl')
     ? bfclTable(doc, lang, labels) : ''
-  return (rows.length ? normal : '') + timedTable(doc, lang, labels) + bfcl
+  return rankingTable(doc, lang, labels) + (rows.length ? normal : '') + timedTable(doc, lang, labels) + bfcl
 }
 
 /** A quality score read as a percentage when it is a 0–1 accuracy, which is
