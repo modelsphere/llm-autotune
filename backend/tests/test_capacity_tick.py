@@ -32,7 +32,7 @@ def _queued(*, second=False):
     return sup, factory, row.id
 
 
-def test_unreachable_selector_does_not_repeat_node_and_quota_reads_for_admission():
+def test_unreachable_selector_does_not_use_quota_or_repeat_node_reads_for_admission():
     sup, factory, aid = _queued(second=True)
     reads = []
 
@@ -52,12 +52,47 @@ def test_unreachable_selector_does_not_repeat_node_and_quota_reads_for_admission
 
     sup.driver.probe_capacity = probe
     sup.tick()
-    assert reads.count("nodes") == reads.count("resourcequotas") == 1, reads
+    assert reads.count("nodes") == 1 and "resourcequotas" not in reads, reads
     assert reads.count("online") == 2  # inventory and admission, same cluster as the failure
     with factory() as session:
         node = session.get(Node, 1)
         assert node.capacity_issue == "unreachable" and node.gpu_free is None
         assert session.get(Allocation, aid).held_cards == {"online": [0, 1, 2, 3]}
+
+
+@pytest.mark.parametrize("failed_read", ["nodes", "pods", "resourcequotas"])
+def test_quota_cannot_hide_a_failed_read_or_grant_stale_cards(failed_read):
+    from tests.test_pool_capacity_gate import node
+
+    sup, factory, aid = _queued()
+    key = "requests.nvidia.com/gpu"
+    healthy = False
+
+    class Cluster:
+        def list(self, resource, label_selector=""):
+            if not healthy and resource == failed_read:
+                raise TimeoutError("slow cluster")
+            if resource == "resourcequotas":
+                return [{"status": {"hard": {key: "4"}, "used": {key: "0"}}}]
+            return [node("offline", 8)]
+
+        def list_cluster_pods(self):
+            if not healthy and failed_read == "pods":
+                raise TimeoutError("slow cluster")
+            return []
+
+    sup.driver.probe_capacity = _driver(_clone(), Cluster()).probe_capacity
+    sup.tick()
+    with factory() as session:
+        machine = session.get(Node, 1)
+        assert machine.gpu_free is None and machine.capacity_issue == "unreachable"
+        if failed_read != "nodes":
+            assert machine.node_gpu_total == 8
+        assert session.get(Allocation, aid).status == "waiting"
+    healthy = True
+    sup.tick()
+    with factory() as session:
+        assert session.get(Allocation, aid).status == "held"
 
 
 @pytest.mark.parametrize("failure", ["timeout", "tls", "unknown_pods"])

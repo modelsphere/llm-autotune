@@ -245,12 +245,14 @@ def test_endpoint_uses_node_host_when_nodes_are_unreadable():
     settings = _clone(k8s_workload_kind="deployment", k8s_node_host="198.51.100.84")
     api = FakeK8sApi(settings)
 
-    def _forbidden(*_args, **_kwargs):
+    def _forbidden(resource, *_args, **_kwargs):
+        if resource == "resourcequotas":
+            return []
         raise RuntimeError("Forbidden")
 
-    api.list = _forbidden  # every list fails, exactly as it does on B300
+    api.list = _forbidden  # Only the namespace's quota can be read.
     driver = _driver(settings, api)
-    driver.launch(_spec())  # apply does not list, so the run still deploys
+    driver.launch(_spec())
     svc = api.objects[("service", "autotune-run-7")]
     svc["spec"]["ports"][0]["nodePort"] = 31234
     assert driver._deployment_endpoint(_spec()) == "http://198.51.100.84:31234"

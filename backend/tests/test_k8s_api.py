@@ -32,6 +32,19 @@ def test_get_k8s_api_routes_by_mode():
     assert isinstance(get_k8s_api(_s(k8s_api_mode="client")), ClientApi)
 
 
+@pytest.mark.parametrize("output", ["{", "{}", '{"items": null}'])
+def test_kubectl_incomplete_list_is_not_empty_inventory_or_unlimited_quota(output, monkeypatch):
+    cli = KubectlApi(_s())
+    result = CompletedProcess([], 0, output, "")
+    monkeypatch.setattr(cli, "_run", lambda args: result)
+    with pytest.raises(K8sError):
+        cli.list("resourcequotas")
+    with pytest.raises(K8sError):
+        cli.list_cluster_pods()
+    result.stdout = '{"items": []}'
+    assert cli.list("resourcequotas") == cli.list_cluster_pods() == []
+
+
 def test_client_api_construction_and_resolution_need_no_cluster():
     # Config is loaded lazily, so this must not touch a kubeconfig or apiserver.
     api = ClientApi(_s(
