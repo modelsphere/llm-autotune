@@ -14,6 +14,7 @@ import {
   type PlatformCheck,
   type PlatformSettings,
 } from '../api/client'
+import AgentDefaultSettings from '../components/AgentDefaultSettings.vue'
 import InfoHint from '../components/InfoHint.vue'
 import SettingsRow from '../components/SettingsRow.vue'
 import { useI18n } from '../i18n'
@@ -399,6 +400,7 @@ function usageLabel(usage: string): string {
         <el-tab-pane :label="t('settings.tabs.arena')" name="arena" />
       </el-tabs>
 
+      <AgentDefaultSettings v-if="activeTab === 'agent_hosting'" class="block" />
       <el-card v-if="activeTab === 'integrations'" shadow="never" class="block">
         <div class="head">
           <h3>{{ t('settings.platforms') }}<InfoHint>{{ t('settings.platformsAbout') }}</InfoHint></h3>

@@ -1,7 +1,7 @@
 /** Typed API wrapper for Arena (/api/v1/arena/*), Agents (/api/v1/agents),
  *  Pools (/api/v1/pools), and Hub Tracks (/api/v1/hub/tracks).
  *  Imports ONLY from `@/plugins/api`. */
-import { api, type LlmEndpoint } from '@/plugins/api'
+import { api, downloadText, toYaml, type LlmEndpoint } from '@/plugins/api'
 import type { ArenaPool, ArenaPoolPreflight } from './types'
 
 import type {
@@ -36,17 +36,23 @@ export const arenaApi = {
     }>('/v1/agents/import', file, { headers: { 'Content-Type': 'application/yaml' } })
     return data.agent
   },
-  async exportAgent(name: string, version: string, enrollment?: { slug: string; id: number }) {
+  async exportAgent(
+    name: string, version: string, enrollment?: { slug: string; id: number },
+    format: 'yaml' | 'json' = 'yaml',
+  ) {
     const url = enrollment
       ? `${BASE}/tournaments/${encodeURIComponent(enrollment.slug)}/enrollments/${enrollment.id}/export`
       : `/v1/agents/${encodeURIComponent(name)}/${encodeURIComponent(version)}/export`
     const { data } = await api.get(url)
-    const blob = new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' })
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
-    link.download = `${name}-${version}${enrollment ? '-instance' : ''}.json`
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    // Import limits apply to the encoded file, including whitespace.
+    let text = format === 'yaml' ? toYaml(data) : JSON.stringify(data, null, 2) + '\n'
+    if (new Blob([text]).size > 65536) {
+      format = 'json'
+      text = JSON.stringify(data)
+      if (new Blob([text]).size > 65536) return
+    }
+    downloadText(`${name}-${version}${enrollment ? '-instance' : ''}.${format}`, text)
+    return format
   },
   // -- Tournaments -----------------------------------------------------------
   async listTournaments(status?: string): Promise<ArenaTournament[]> {
