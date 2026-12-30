@@ -471,7 +471,7 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
         "kind": row.kind, "version": row.version, "params": values,
         "contract": row.contract, "hosting": row.hosting,
         "capabilities": list(row.capabilities or []),
-        "image": {"tag": row.image, "digest": ""} if row.image else None,
+        **hosting.agent_image_snapshot(row),
     }
     if isinstance(raw.get("llm"), dict):
         out["llm"] = dict(raw["llm"])
@@ -1676,7 +1676,7 @@ async def restart_agent(workspace_id: int, db: AsyncSession = Depends(get_async_
     _owner_only(principal)
 
     def _restart(session: Session) -> None:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
             hosting.restart(session, ws)
         except hosting.HostingRefused as exc:

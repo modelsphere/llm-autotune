@@ -479,6 +479,16 @@ function impactTag(impact: string): 'success' | 'warning' | 'danger' {
           {{ zh ? '证据不足' : 'Missing evidence' }} {{ syncPreview.missing_evidence_ids.length }} ·
           {{ zh ? '保留原成绩和任务' : 'Keep previous results and runs' }} {{ syncPreview.retain_ids.length }} ·
           {{ zh ? '调整未启动预约' : 'Reassign reservations' }} {{ syncPreview.reassign_ids.length }}
+          <details v-if="syncPreview.restore_ids?.length">
+            <summary>
+              {{ zh ? '恢复目标版本的历史记录' : 'Restore attempts from the selected revision' }}
+              ({{ syncPreview.restore_ids.length }})
+            </summary>
+            <p>Run #{{ syncPreview.restore_ids.join(', #') }}</p>
+            <p>{{ zh
+              ? '已完成的记录已计入上方重判数，失败的尝试保留失败状态。每条赛道按最后一次有效尝试计分。'
+              : 'Completed runs are included in the rejudge count. Failed attempts stay failed. The last valid attempt counts for each track.' }}</p>
+          </details>
           <p v-if="syncPreview.remeasure_config_ids.length">
             {{ zh ? '可另行复测的 Config' : 'Configs available for separate remeasurement' }}
             {{ syncPreview.remeasure_config_ids.join(', ') }}

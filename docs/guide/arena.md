@@ -7,13 +7,15 @@
 1. Open **Arena → Agent Registry**. Register a hosted agent version. Pin each
    container image by digest, including helper containers.
 2. Run the smoke check using a tournament with an available pool. This CPU
-   check exercises the agent workflow. It consumes no GPU allocation and
-   contributes no leaderboard score.
+   check exercises the agent workflow using the template defaults. Give
+   each required parameter a valid default before registering the version.
+   The check consumes no GPU allocation and contributes no leaderboard score.
 3. Open the tournament while registration is **Open**. In **Enrolled Agents**
    choose **Enroll agent**, select the verified version and review the
-   parameters. Check whether the new entry replaces an earlier version.
-   Replacement stops its pending and active runs and moves the old entry to
-   history.
+   parameters. Different versions stay active side by side by default.
+   Each counts toward your tournament quota. Select **Replace** only to
+   retire the named entry. Replacement cancels its queued runs, requests
+   a stop for active workspaces and moves the old entry to history.
 4. Follow the agent in **Leaderboard**. Each track gets its own managed
    workspace. The schedule determines when a queued evaluation can start.
 
@@ -21,8 +23,33 @@ Withdrawing stops pending and active runs. Existing results remain eligible
 for ranking. **Restore** can queue the remaining tracks when the tournament
 allows it.
 
+API clients calling `POST /api/v1/arena/tournaments/{slug}/enrollments`
+now keep existing versions active when `supersede_previous` is omitted.
+To replace the most recent active entry of the same kind, send
+`"supersede_previous": true` with its enrollment ID in `supersedes_id`.
+If the target changes or disappears, the server returns HTTP 409.
+Refresh the entries and review the new target before trying again.
+
 If a new version is missing, choose **Refresh** in **Enrolled Agents**. This
 updates the version list and checks whether registration is still open.
+
+## Enter with an existing instance
+
+In **Enroll agent** select **Import YAML / JSON**. Importing registers the
+version or reuses an identical one. An identical version can be reused even
+when the registration quota is full. Check the container names and image
+digests. If the CPU check is pending, wait for it to pass.
+
+The form starts with the instance values. You can edit individual fields or
+use **JSON**. Switching versions or choosing **Reset to template defaults**
+discards the draft values. Import the file again to restore them. The shared
+template keeps its own defaults.
+
+An imported draft leaves an earlier entry active unless you select **Replace**.
+Choose **Enroll agent** to submit the draft. You can expand **Enrollment
+parameters** in your entry to check the saved values.
+
+![Review both image digests, the check status and instance values](images/arena-enrollment.png)
 
 ## Export an entry
 
@@ -55,12 +82,41 @@ Organizers can select zero for failures where the formula supports it.
 
 For equal scores, read the displayed resource costs from left to right. The
 smaller value wins at the first difference. Equal scores with equal configured
-costs share a rank. A recorded zero dollar amount can also mean the endpoint
-has no configured rates. Sorting by efficiency preserves official ranks.
+costs share a rank. If a tied entry has an unknown USD cost, Arena skips the
+USD comparison for that group and continues with the next configured rule.
+A missing dollar amount also leaves the total and gain per dollar unknown.
+Older records may show zero for an endpoint with missing rates. Historical
+scores keep their original interpretation. Sorting by efficiency preserves
+official ranks.
 
 For tournaments using legacy scoring, organizers can review the suggested
 rules in **Settings**. Compare the rank and score changes before confirming
 the upgrade. **Archived standings** keeps the previous leaderboard.
+
+## Set a dollar limit
+
+Use an endpoint with both input and output prices in USD. Set zero explicitly
+for free tokens. Cached input uses the input price when a cache rate is
+absent. For unpriced endpoints or other currencies, choose **Clear USD limit**
+and set a token limit. For per-entry endpoints, check the binding for each
+agent. One request can exceed a limit before the next request is blocked.
+
+When Arena creates the workspace, it pins the selected endpoint, model and
+USD rates, including the hosting default if used. Credentials still come
+from the endpoint at request time. Editing rates applies to future workspaces.
+Keep the original endpoint and model available until existing workspaces
+finish. If pricing disappears before dispatch, an entry with a dollar limit
+stays queued until an administrator restores pricing or changes the limit.
+
+A workspace can stop while its final LLM request is still in flight. Its
+GPU allocation is released as usual. Arena waits for usage before ranking
+the run, up to six minutes from the start of the request. Missing usage or
+an expired request leaves the dollar cost unknown. A late response cannot
+change that result.
+
+Before upgrading an active tournament, check its dollar limits, track
+overrides and per-entry endpoints. Existing workspaces keep their original
+metering policy. Historical records keep their recorded costs.
 
 ## Review a result
 
@@ -116,6 +172,15 @@ Breaking changes require separate confirmation in each tournament. If a
 reference is missing, confirm it in Hub first. Already running workspaces
 keep their tuning revision and can continue consuming resources. Pause and
 wait for them to finish before applying a switch if capacity is limited.
+
+When switching back, expand **Restore attempts from the selected revision**.
+These runs already belong to the selected revision through their original
+binding or judgement history. The completed runs count toward the rejudge
+total. Failed attempts stay failed, including a failed retry after a success.
+Review any missing evidence and the number of active agents to rerun.
+Withdrawing an entry keeps its verifiable results and prevents new launches.
+
+![Reviewing the runs restored by a tournament rollback](images/arena-restore.png)
 
 ### Finish a tournament
 

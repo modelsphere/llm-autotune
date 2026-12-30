@@ -443,6 +443,17 @@ async function save() {
       </SettingsRow>
     </section>
 
+    <section>
+      <h3>{{ t('arena.settings.budgetTitle') }}</h3>
+      <SettingsRow :label="t('arena.tournament.gpuHours')" :hint="t('arena.settings.gpuHoursHint')">
+        <el-input-number v-if="isAdmin" v-model="form.gpu_hours" :min="0.01" :max="2000" :step="1"
+          :placeholder="t('arena.tournament.llmUnlimited')" />
+        <span v-else>{{ form.gpu_hours || t('arena.settings.noBudget') }}</span>
+      </SettingsRow>
+      <LlmBudgetFields v-model:tokens="form.llm_tokens" v-model:cost="form.llm_cost_usd"
+        :endpoint="effectiveEndpoint" :per-entry="form.llm_mode === 'byo'" :readonly="!isAdmin" />
+    </section>
+
     <details class="advanced">
       <summary>
         {{ t('arena.settings.advanced') }}<InfoHint @click.prevent>{{ t('arena.settings.advancedHint') }}</InfoHint>
@@ -473,17 +484,6 @@ async function save() {
           <span v-if="isAdmin" class="muted">%</span>
           <span v-else>{{ coveragePct }}%</span>
         </SettingsRow>
-      </section>
-
-      <section>
-        <h3>{{ t('arena.settings.budgetTitle') }}</h3>
-        <SettingsRow :label="t('arena.tournament.gpuHours')" :hint="t('arena.settings.gpuHoursHint')">
-          <el-input-number v-if="isAdmin" v-model="form.gpu_hours" :min="0.01" :max="2000" :step="1"
-            :placeholder="t('arena.tournament.llmUnlimited')" />
-          <span v-else>{{ form.gpu_hours || t('arena.settings.noBudget') }}</span>
-        </SettingsRow>
-        <LlmBudgetFields v-model:tokens="form.llm_tokens" v-model:cost="form.llm_cost_usd"
-          :endpoint="effectiveEndpoint" :readonly="!isAdmin" />
       </section>
 
       <section>

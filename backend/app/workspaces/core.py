@@ -61,6 +61,7 @@ from app.evaluation.llmbench import module_reports
 from app.evaluation.track_metrics import comparison, only_metric_rejection, target_verdict
 from app.measures import Reader
 from app.objective import sort_key
+from app.workspaces import metering
 from app.workspaces import targets as target_book
 
 logger = logging.getLogger(__name__)
@@ -541,6 +542,7 @@ def create(
 ) -> Workspace:
     """A workspace ready to run, or a draft Setup builds (app/workspaces/setup.py).
     `agent` is the resolved agent kind."""
+    from app.core.auth import managed_evaluation
     from app.workspaces import setup
 
     target_in = body.get("target")
@@ -625,6 +627,16 @@ def create(
         created_at=now(),
         updated_at=now(),
     )
+    if managed_evaluation(ws):
+        llm = metering.managed_llm_snapshot(session, (agent.get("llm") or {}).get("endpoint"))
+        if llm["endpoint"] is not None and llm["model"] is None:
+            raise WorkspaceRefused("managed endpoint is unavailable", code="llm_unavailable")
+        if (ws.grant.get("llm") or {}).get("cost_usd") is not None and llm["rates_usd"] is None:
+            raise WorkspaceRefused(
+                "a USD limit requires USD input and output rates", code="llm_unavailable"
+            )
+        ws.agent = {**agent, "llm": llm}
+        ws.annotations = metering.public_annotations(ws)
     session.add(ws)
     session.flush()
     _event(session, ws, "created", actor=actor)
@@ -1055,6 +1067,8 @@ def _advance_one(session: Session, ws: Workspace) -> None:
             deadline is not None and moment >= deadline
         ):
             request_stop(session, ws, by="platform", reason="deadline")
+        elif metering.usage_lost(ws):
+            request_stop(session, ws, by="platform", reason="missing_llm_usage")
         elif llm_budget_error(ws):
             request_stop(session, ws, by="platform", reason="budget")
         else:
@@ -1075,6 +1089,13 @@ def _advance_one(session: Session, ws: Workspace) -> None:
         _finish(session, ws)
 
 
+def outcome(ws: Workspace) -> str | None:
+    # The database stores 16 characters, but clients use the full stop reason.
+    if ws.outcome == "missing_usage":
+        return "missing_llm_usage"
+    return ws.outcome or None
+
+
 def _finish(session: Session, ws: Workspace) -> None:
     allocation = session.get(Allocation, ws.allocation_id) if ws.allocation_id else None
     if allocation is not None:
@@ -1085,6 +1106,8 @@ def _finish(session: Session, ws: Workspace) -> None:
     reason = ws.stop_reason or "stopped"
     if final is not None and reason in ("agent", "user", "stopped"):
         ws.outcome = "completed"
+    elif reason == "missing_llm_usage":
+        ws.outcome = "missing_usage"
     else:
         ws.outcome = {"agent": "stopped", "user": "stopped", "platform": "stopped"}.get(
             reason, reason)
@@ -1093,7 +1116,7 @@ def _finish(session: Session, ws: Workspace) -> None:
     ws.updated_at = now()
     _update_gpu_hours(session, ws)
     _revoke_tokens(session, ws)
-    _event(session, ws, "stopped", outcome=ws.outcome)
+    _event(session, ws, "stopped", outcome=outcome(ws))
 
 
 # -- jobs on its allocation -----------------------------------------------------------
@@ -1811,14 +1834,14 @@ def report_usage(
     output_tokens: int,
     *,
     cached_input_tokens: int = 0,
-    cost_usd: float = 0.0,
+    cost_usd: float | None = 0.0,
 ) -> int | None:
     ws.llm_input_tokens = int(ws.llm_input_tokens or 0) + max(0, int(input_tokens))
     ws.llm_cached_input_tokens = int(ws.llm_cached_input_tokens or 0) + max(
         0, int(cached_input_tokens)
     )
     ws.llm_output_tokens = int(ws.llm_output_tokens or 0) + max(0, int(output_tokens))
-    if cost_usd > 0:
+    if cost_usd is not None and cost_usd > 0:
         ws.llm_cost_usd = round(float(ws.llm_cost_usd or 0.0) + float(cost_usd), 8)
     llm_grant = (ws.grant or {}).get("llm") or {}
     cost_cap = llm_grant.get("cost_usd")
@@ -1865,7 +1888,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         "engine_api": 1,
         "labels": list(ws.labels or []),
         "status": ws.status,
-        "outcome": ws.outcome or None,
+        "outcome": outcome(ws),
         "target": None
         if target is None
         else {
@@ -1895,7 +1918,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
                 "llm_input_tokens": int(ws.llm_input_tokens or 0),
                 "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
                 "llm_output_tokens": int(ws.llm_output_tokens or 0),
-                "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+                "llm_cost_usd": metering.cost_usd(ws),
                 "gpu_hours": round(float(ws.gpu_hours or 0.0), 4),
             },
         },
@@ -1930,7 +1953,7 @@ def out(session: Session, ws: Workspace) -> dict[str, Any]:
         ),
         "created_at": ws.created_at.isoformat() if ws.created_at else None,
         "updated_at": ws.updated_at.isoformat() if ws.updated_at else None,
-        "annotations": dict(ws.annotations or {}),
+        "annotations": metering.public_annotations(ws),
     }
 
 
@@ -1994,7 +2017,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
     hours = run_hours(ws)
     return {
         "status": ws.status,
-        "outcome": ws.outcome or None,
+        "outcome": outcome(ws),
         "final": {**brief(final), "final_check": final["final_check"]} if final else None,
         "best": brief(leader),
         "best_declared": declared_best is not None,
@@ -2011,7 +2034,7 @@ def summary(session: Session, ws: Workspace) -> dict[str, Any]:
             "llm_input_tokens": int(ws.llm_input_tokens or 0),
             "llm_cached_input_tokens": int(ws.llm_cached_input_tokens or 0),
             "llm_output_tokens": int(ws.llm_output_tokens or 0),
-            "llm_cost_usd": round(float(ws.llm_cost_usd or 0.0), 6),
+            "llm_cost_usd": metering.cost_usd(ws),
         },
         "report": f"/api/v1/workspaces/{ws.id}/report",
     }

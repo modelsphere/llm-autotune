@@ -17,6 +17,10 @@ export { copyText } from '../utils/clipboard'
 export { failureLabel, isLive, runLabel, runStatus, type StatusLook } from '../utils/status'
 export { absoluteTime, clockTime, duration, exactTime, relativeTime } from '../utils/time'
 export { countOptions, useQueryFilters } from '../utils/queryFilters'
+export {
+  agentKey, agentParams, invalidParam, type AgentKind, type AgentPreset, type Scalar,
+} from '../utils/workspace'
+export { default as AgentParamFields } from '../components/AgentParamFields.vue'
 export { fromYaml, toYaml, YamlError } from '../utils/yaml'
 export { renderReport, type ReportInput } from '../report/render'
 

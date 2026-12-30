@@ -186,7 +186,8 @@ from app.staging import SCREEN, VERIFY
 from app.workspaces import core as _ws_core
 from app.workspaces import targets as _ws_targets
 from app.workspaces.agent_manifest import export_agent, registered_params
-from app.workspaces.hosting import arena_hosting_ready
+from app.workspaces.hosting import agent_image_snapshot, arena_hosting_ready
+from app.workspaces.metering import managed_llm_snapshot, settle_managed_usage
 from app.workspaces.targets import TARGET_DOCUMENT_KEYS
 
 # Thin service wrappers for plugins (Arena, Hub) so they never touch private modules.
@@ -196,6 +197,7 @@ confirm_workspace = _ws_core.confirm
 stop_workspace = _ws_core.request_stop
 issue_workspace_token = _ws_core.issue_token
 workspace_out = _ws_core.out
+workspace_outcome = _ws_core.outcome
 workspace_summary = _ws_core.summary
 workspace_results = _ws_core.results
 workspace_final_measurement = _ws_core.final_measurement
@@ -295,6 +297,9 @@ __all__ = [
     "Principal",
     "UserOut",
     "agent_hosting_settings",
+    "agent_image_snapshot",
+    "settle_managed_usage",
+    "managed_llm_snapshot",
     "arena_hosting_ready",
     "export_agent",
     "registered_params",
@@ -393,6 +398,7 @@ __all__ = [
     "bind_track_target",
     "track_impacts",
     "workspace_out",
+    "workspace_outcome",
     "workspace_final_measurement",
     "workspace_results",
     "workspace_summary",

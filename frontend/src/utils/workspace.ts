@@ -91,16 +91,21 @@ export function paramDefaults(agent?: AgentKind): Record<string, Scalar> {
 }
 
 export function invalidParam(agent: AgentKind, params: Record<string, Scalar>): string | undefined {
-  return Object.entries(agent.params_schema?.properties ?? {}).find(([key, spec]) => {
-    const value = params[key] ?? spec.default
-    if (value === undefined) return agent.params_schema?.required?.includes(key)
+  const properties = agent.params_schema?.properties ?? {}
+  const undeclared = Object.keys(params).find(key => !Object.prototype.hasOwnProperty.call(properties, key))
+  if (undeclared !== undefined) return undeclared
+  return Object.entries(properties).find(([key, spec]) => {
+    const value = Object.prototype.hasOwnProperty.call(params, key) ? params[key] : spec.default
+    if (value === undefined) return agent.params_schema?.required?.includes(key) && spec.default === undefined
+    if (!['boolean', 'number', 'string'].includes(typeof value)) return true
     if (spec.enum && !spec.enum.includes(value)) return true
     if (spec.type === 'integer' && !Number.isSafeInteger(value)) return true
     if (spec.type && spec.type !== 'integer' && typeof value !== spec.type) return true
     if (typeof value === 'number') {
       return !Number.isFinite(value) || value < (spec.minimum ?? -Infinity) || value > (spec.maximum ?? Infinity)
     }
-    return typeof value === 'string' && [...value].length > (spec.maxLength ?? Infinity)
+    return typeof value === 'string' && (value.includes('\0') || value.includes('$(') ||
+      [...value].length > Math.min(spec.maxLength ?? Infinity, 1024))
   })?.[0]
 }
 
@@ -311,7 +316,7 @@ export function handoffKey(workspace: string, result: string, target: TrackTarge
 
 interface WorkspaceGrant {
   llm?: { tokens?: number; cost_usd?: number }
-  used?: { llm_tokens?: number; llm_cost_usd?: number }
+  used?: { llm_tokens?: number; llm_cost_usd?: number | null }
 }
 
 export interface WorkspaceAllocation {
@@ -350,7 +355,7 @@ const usd = new Intl.NumberFormat('en-US', {
 })
 const count = new Intl.NumberFormat('en-US')
 
-function usageText(used: number | undefined, limit: number | undefined, format: Intl.NumberFormat) {
+function usageText(used: number | null | undefined, limit: number | undefined, format: Intl.NumberFormat) {
   const measured = used == null ? '—' : format.format(used)
   if (limit != null) return measured + ' / ' + format.format(limit)
   return used != null && used > 0 ? measured : ''

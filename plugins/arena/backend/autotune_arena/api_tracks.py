@@ -190,6 +190,8 @@ async def add_track_to_tournament(
             synced_at=None if need_init else now(),
         )
         h.run_placement(session, t, slot, track, require_pool=False)
+        if slot.budget_override.get("llm_cost_usd") is not None:
+            h.validate_llm_budget(session, t, slot=slot)
         session.add(slot)
         session.flush()
         if not need_init:
@@ -252,7 +254,11 @@ async def update_track_slot(
                 raise ApiError(422, "invalid", "status must be active|paused|retired")
             slot.status = st
         if "budget_override" in body:
+            previous = (slot.budget_override or {}).get("llm_cost_usd")
             slot.budget_override = h.slot_budget_override(body["budget_override"])
+            cap = slot.budget_override.get("llm_cost_usd")
+            if cap is not None and cap != previous:
+                h.validate_llm_budget(session, t, slot=slot)
         if any(k in body for k in ("pool_id", "pool", "pinned_node_ids", "nodes")):
             pool_ref = (
                 body.get("pool_id")
