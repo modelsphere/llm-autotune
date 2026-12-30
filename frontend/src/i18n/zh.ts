@@ -165,13 +165,12 @@ const zh: typeof en = {
     copied: '已复制',
     saved: '我已保存',
     tryTitle: '检查 key',
-    tryAbout: '每次调用都在 X-API-Key 请求头里带上 key。下面这个调用只查询 key 属于谁，'
-      + '在哪里运行都不会改动任何东西：',
+    tryAbout: '请求时把 key 放在 X-API-Key 请求头中。以下命令可以查询 key 所属的账号。',
     tryPlaceholder: '粘贴一个 key，在这里试一下',
     tryButton: '试一下',
     tryOk: '可用：这个 key 以 {user}（{role}）的身份操作',
     tryBad: '被拒绝：{why}',
-    leaseExample: '之后，例如租用一台机器：',
+    poolExample: '用这个只读请求查看资源池列表。',
   },
 
   common: {
