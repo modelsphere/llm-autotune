@@ -312,6 +312,7 @@ async def stack(monkeypatch, tmp_path):
         transport=httpx.ASGITransport(app=test_app), base_url="http://test"
     ) as client:
         yield {
+            "app": test_app,
             "client": client,
             "factory": factory,
             "sup": sup,
@@ -1493,9 +1494,14 @@ async def _switch(c, admin, url, **options):
         **options, "dry_run": False, "preview_id": plan["preview_id"],
     })
     assert applied.status_code == 200, applied.text
-    assert applied.json()["scheduled_reruns"] == plan["scheduled_reruns"]
-    assert applied.json()["rejudged_runs"] == len(plan["rejudge_ids"])
-    return applied.json()
+    actual = applied.json()
+    for key in ("from_revision", "to_revision", "impact", "rejudge_ids", "retain_ids",
+                "restore_ids", "reassign_ids", "missing_evidence_ids", "remeasure_config_ids",
+                "retune_enrollment_ids", "scheduled_reruns"):
+        assert actual[key] == plan[key], key
+    assert actual["rejudged_runs"] == len(plan["rejudge_ids"])
+    assert actual["invalidated_runs"] == 0  # Breaking changes keep the previous board.
+    return actual
 
 
 def test_combined_plugins_load_and_arena_migration_roundtrip(tmp_path):
@@ -1921,6 +1927,30 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
     assert restored["from_revision"] == v4 and restored["to_revision"] == v2["pinned_revision_id"]
     assert restored["reference"]["objective_value"] == 100
     assert (await c.get(autumn, headers=admin)).json()["tracks"][0]["track_slug"] == "new-qwen"
+
+    # Refresh the stale path-only edit. Publishing it must not switch either pin.
+    edit = spring + slot_path + "/edit-track"
+    with stack["factory"]() as s:
+        batch = find_track(s, "new-qwen").measurement_batch
+    preview = (await c.post(edit, headers=admin, json=change)).json()
+    confirm = await c.post(edit + "?dry_run=false", headers=admin, json={
+        **change, "preview_id": preview["preview_id"],
+    })
+    assert confirm.status_code == 200, confirm.text
+    published = confirm.json()
+    assert published["published"] and not published["applied"]
+    assert published["impact"] == "breaking" and published["reference_required"]
+    assert "model_path" in published["hub"]["changed_fields"]
+    for key in ("to_revision", "changed_fields", "measurement_batch", "remeasure_config_ids"):
+        assert published["hub"][key] == preview["hub"][key], key
+    with stack["factory"]() as s:
+        tr = find_track(s, "new-qwen")
+        assert tr.model_path == "/models/alternate"
+        assert tr.current_revision_id == preview["to_revision"]
+        assert tr.measurement_batch == batch + 1 == preview["hub"]["measurement_batch"]
+        for pin in (v2, v3):
+            assert s.get(ArenaTrackSlot, pin["id"]).pinned_revision_id == pin["pinned_revision_id"]
+        assert s.get(Workspace, r.workspace_id).track_revision_id == v3["pinned_revision_id"]
 
 
 async def test_legacy_scoring_requires_preview_and_keeps_the_previous_board(stack):
