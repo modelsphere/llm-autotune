@@ -63,6 +63,14 @@ including zero and false.
 See the [manifest and API guide](../../agents/README.zh.md) for validation,
 offline image transfer, overrides and archiving.
 
+For new hosted workspaces, including Arena checks and runs, inspect
+`GET /api/v1/workspaces/{id}`. The `agent.images` object maps container names to
+the image references declared at creation. The `agent.digest_map` object includes
+only explicit pins in `sha256:<64 hex digits>` form. The legacy `agent.image`
+field describes the first container. Older workspaces may lack both maps.
+Use the registered kind and version to inspect their pod definition. To verify
+what actually ran for a mutable tag, consult the cluster's runtime records.
+
 ## Start a workspace
 
 1. Open **Workspaces → New workspace**. Enter a published Baseline Hub track
