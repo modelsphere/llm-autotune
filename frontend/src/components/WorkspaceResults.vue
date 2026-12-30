@@ -3,9 +3,10 @@ import { computed, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { api } from '../api/client'
 import { useI18n } from '../i18n'
+import { useAuthStore } from '../stores/auth'
 import { apiErrorText } from '../utils/apiError'
 import {
-  checkProgress, findHandoff, handoffKey, isFinal,
+  checkProgress, findHandoff, handoffKey, isFinal, showFinalChoiceGuide,
   type Handoff, type Problem, type TrackTarget, type WorkspaceResult,
 } from '../utils/workspace'
 
@@ -15,6 +16,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ showJob: [id: string]; showConfig: [id: string]; showMessages: [] }>()
 const { t } = useI18n()
+const auth = useAuthStore()
+const finalGuide = 'https://github.com/modelsphere/llm-autotune/blob/main/docs/guide/workspaces.md#verify-a-specific-configuration'
 const rows = ref<WorkspaceResult[]>([])
 const handoffs = ref<Handoff[]>([])
 const loading = ref(false)
@@ -181,6 +184,9 @@ watch(() => props.workspace, load, { immediate: true })
         {{ t(verifying ? 'workspaces.waitForCheck' : 'workspaces.releaseAfterCheck') }}
         <el-button v-if="!verifying && !workspace.hands_off && workspace.agent?.capabilities?.includes('steer')"
           type="primary" link @click="emit('showMessages')">{{ t('workspaces.steerNext') }}</el-button>
+      </p>
+      <p v-if="!managed && rows.length && !verifying && showFinalChoiceGuide(workspace, auth.user)">
+        <a :href="finalGuide" target="_blank" rel="noopener noreferrer">{{ t('workspaces.finalChoiceGuide') }} ↗</a>
       </p>
     </template>
     <el-table v-if="rows.length" :data="rows" row-key="id" style="width: 100%">
