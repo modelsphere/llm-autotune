@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { nodeCapacityHint, preflightCapacityHint } from '../src/utils/capacityHints.ts'
+import { capacityProbeTarget, nodeCapacityHint, preflightCapacityHint } from '../src/utils/capacityHints.ts'
 import { workspaceFit } from '../src/utils/workspaceGrant.ts'
 
 test('missing Kubernetes data is distinct from a known busy node or an SSH node', () => {
@@ -31,4 +31,17 @@ test('an availability pass alone cannot imply a GPU capacity check', () => {
   result.nodes[0].checks.push({ key: 'capacity', status: 'fail' })
   assert.equal(preflightCapacityHint('k8s', 2, result), 'capacitySnapshot')
   assert.equal(preflightCapacityHint('ssh_docker', 2, result), 'capacityRegistered')
+})
+
+test('manual capacity refresh targets exactly one checked Kubernetes node in the current pool', () => {
+  const node = { driver: 'k8s', id: 7, name: 'node-a', pool_id: 1 }
+  const pool = { driver: 'k8s', pool_id: 1, nodes: [{ ...node, id: 3 }, node] }
+  const row = { node_id: 7, node: 'node-a', pool_id: 1, checks: [{ key: 'capacity', status: 'fail' }] }
+  assert.equal(capacityProbeTarget(pool, row), node)
+  assert.equal(capacityProbeTarget(undefined, row), undefined)
+  assert.equal(capacityProbeTarget({ ...pool, driver: 'ssh_docker' }, row), undefined)
+  assert.equal(capacityProbeTarget({ ...pool, nodes: [] }, row), undefined)
+  for (const mismatch of [{ node_id: 2 }, { node: 'node-b' }, { pool_id: 4 }, { checks: [{ key: 'availability' }] }]) {
+    assert.equal(capacityProbeTarget(pool, { ...row, ...mismatch }), undefined)
+  }
 })

@@ -8,6 +8,7 @@ starting. These pin that division of labour.
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select
 
 from app.control.launch.base import DeploymentState, MachineInfo
@@ -402,3 +403,122 @@ def test_failed_tls_read_invalidates_free_count_and_recovers():
     api.cluster_pods = [_pod("gpu-a", 2)]
     assert record_capacity(row, _driver(settings, api).probe_capacity(info))
     assert row.capacity_issue is None and row.gpu_free == 6
+
+
+def test_preflight_dates_the_capacity_reading_it_used_without_reprobing(monkeypatch):
+    from app.control import pools
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("capacity preflight must not call a cluster")
+
+    monkeypatch.setattr(pools, "get_driver", unexpected)
+    checked = datetime.now(UTC) - timedelta(minutes=1)
+    node = Node(
+        id=1, pool_id=1, pool=resource_pool(driver="k8s"), name="one",
+        state="available", lease_state="active", gpu_count=1, capacity_checked_at=checked,
+    )
+
+    def capacity(**kw):
+        result = pools.preflight_pool([node], min_cards=1, **kw)
+        return next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
+
+    node.gpu_free = 0
+    assert capacity()["status"] == "fail"
+    assert capacity()["capacity_checked_at"] == checked.isoformat()
+    assert capacity()["gpu_free"] == 0
+    assert "per_node_limit" not in capacity()
+    assert capacity(allow_busy=True)["status"] == "pass"
+    assert "capacity_checked_at" not in capacity(allow_busy=True)
+    node.gpu_free = 1
+    assert capacity()["status"] == "pass"
+    assert capacity()["capacity_checked_at"] == checked.isoformat()
+    node.gpu_free = None
+    assert capacity()["status"] == "fail"
+    assert capacity()["capacity_checked_at"] is None
+    assert capacity()["gpu_free"] is None
+    node.gpu_free = 1
+    node.capacity_issue = "unreachable"
+    assert capacity()["status"] == "fail"
+    assert capacity()["capacity_checked_at"] is None
+    assert capacity()["gpu_free"] is None
+    node.pool.cluster.driver = "ssh_docker"
+    assert "capacity_checked_at" not in capacity()
+
+
+@pytest.mark.parametrize("free", [7, 8])
+def test_preflight_reports_the_per_node_limit_when_the_snapshot_spans_hosts(free):
+    from app.control import pools
+
+    node = Node(
+        id=1, pool_id=1, pool=resource_pool(driver="k8s"), name="group",
+        node_selector=POOL, state="available", lease_state="active", gpu_count=8,
+        node_gpu_max=4, gpu_free=free, capacity_checked_at=datetime.now(UTC),
+    )
+    result = pools.preflight_pool([node], min_cards=8)
+    assert not result["ok"] and not result["choices"]
+    check = next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
+    assert check["gpu_free"] == free
+    assert check["per_node_limit"] == 4
+    assert "has 4 available cards, needs 8" in check["detail"]
+
+    assert pools.preflight_pool([node], min_cards=4)["ok"]
+    draft = pools.preflight_pool([node], min_cards=8, allow_busy=True)
+    assert not draft["ok"]
+    assert all("per_node_limit" not in c for c in draft["nodes"][0]["checks"])
+
+
+def test_pool_preflight_requires_a_recent_timestamp_only_for_free_cards(monkeypatch):
+    from app.control import pools
+    from app.hardware import CAPACITY_REFRESH_SECONDS
+
+    current = datetime.now(UTC)
+    monkeypatch.setattr(pools, "now", lambda: current)
+    node = Node(
+        id=1, pool_id=1, pool=resource_pool(driver="k8s"), name="one", state="available",
+        lease_state="active", gpu_count=8, gpu_free=8, node_gpu_max=4,
+    )
+    due = current - timedelta(seconds=CAPACITY_REFRESH_SECONDS)
+    for checked in (None, current - timedelta(days=1), due):
+        node.capacity_checked_at = checked
+        result = pools.preflight_pool([node], min_cards=4)
+        assert not result["ok"] and not result["choices"]
+        check = next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
+        assert check["status"] == "fail" and "refresh" in check["detail"]
+        assert check["refresh_required"] and check["gpu_free"] is None
+        assert "per_node_limit" not in check
+        assert check["capacity_checked_at"] == (checked.isoformat() if checked else None)
+        assert pools.preflight_pool([node], min_cards=4, allow_busy=True)["ok"]
+    # SQLite stores UTC timestamps without an offset.
+    node.capacity_checked_at = due.replace(tzinfo=None) + timedelta(seconds=1)
+    assert pools.preflight_pool([node], min_cards=4)["ok"]
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_failed_manual_probe_invalidates_a_recent_reading(
+    client, monkeypatch, timeout,  # noqa: F811
+):
+    from app.api.v1 import nodes
+
+    async with client.db() as db:
+        pool = await db.get(Pool, 1)
+        pool.cluster.driver = "k8s"
+        db.add(Node(
+            id=1, pool=pool, name="one", host="", state="available", lease_state="active",
+            gpu_count=8, gpu_free=8, capacity_checked_at=datetime.now(UTC),
+        ))
+        await db.commit()
+
+    class Driver:
+        def probe_capacity(self, machine):
+            if timeout:
+                raise TimeoutError("probe timed out")
+            return {"supported": False, "capacity_issue": "unreachable"}
+
+    monkeypatch.setattr(nodes, "get_driver", lambda *a, **kw: Driver())
+    response = await client.post("/api/v1/nodes/1/probe-capacity")
+    assert response.status_code == (502 if timeout else 200)
+    result = (await client.post("/api/v1/pools/1/preflight", json={"min_cards": 4})).json()
+    assert not result["ok"] and not result["choices"]
+    check = next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
+    assert check["status"] == "fail" and "unreachable" in check["detail"]
+    assert check["gpu_free"] is None and check["capacity_checked_at"] is None

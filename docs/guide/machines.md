@@ -15,8 +15,23 @@ to accept new work. Administrators manage registration and leases.
 2. Read the checks for each node. Changing the path, card count or pool
    membership clears the old result. Run the check again with your new
    requirements. A successful check does not reserve cards.
-3. Use **Refresh** to update the inventory. If a service fails, **Try again**
-   reloads the data. Previously loaded rows may be out of date.
+3. **Refresh inventory** reads the saved inventory and GPU capacity. If a
+   service fails, **Try again** reloads the data. Previously loaded rows may be
+   out of date.
+4. If a Kubernetes workload just finished, check the time beside the GPU
+   capacity result. Preflight cannot confirm free cards if the reading has no
+   timestamp or is at least five minutes old. Even a recent reading may still
+   show the node as busy. Wait for
+   the next update or ask an administrator to choose **Re-read GPUs** for that
+   node. This clears the previous result. Choose **Run preflight** again to
+   check the updated capacity and model path.
+
+A Kubernetes selector can cover several hosts. If a job needs eight GPUs
+on one host, two four-GPU hosts cannot run it, even when all eight GPUs
+are free. Preflight shows the per-node limit alongside the aggregate reading
+when the per-node limit blocks your request.
+
+![A request for eight GPUs with a four-GPU limit per node](images/pool-capacity-snapshot.png)
 
 ## Adding a GPU cluster
 

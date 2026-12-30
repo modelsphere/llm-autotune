@@ -102,6 +102,10 @@ def coerce_gpu_type(raw: str) -> str:
     return canonical
 
 
+# Refresh Kubernetes inventory once per interval. Pool preflight uses the
+# same interval to decide whether the saved free-card count is still useful.
+CAPACITY_REFRESH_SECONDS = 300
+
 _HOSTNAME_LABEL = "kubernetes.io/hostname"
 
 
