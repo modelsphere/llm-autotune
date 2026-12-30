@@ -18,6 +18,7 @@ file, exactly as the catalog serves it, becomes the campaign's recipe.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 import httpx
@@ -57,8 +58,31 @@ def find(index: dict[str, Any], name: str, hf: str) -> dict[str, Any] | None:
     return next((m for m in models if m.get("name") == name), None)
 
 
+async def _same_report(client: httpx.AsyncClient, url: str, html: str) -> bool:
+    """A best-effort byte comparison. Never follow a redirect or buffer the remote file."""
+    expected = html.encode("utf-8")
+    if len(expected) > 10_000_000:
+        return False
+    try:
+        async with asyncio.timeout(5), client.stream(
+            "GET", url, headers={"Accept-Encoding": "identity"}, follow_redirects=False
+        ) as response:
+            encoding = response.headers.get("content-encoding", "identity")
+            if response.status_code != 200 or encoding != "identity":
+                return False
+            offset = 0
+            async for chunk in response.aiter_bytes():
+                if chunk != expected[offset:offset + len(chunk)]:
+                    return False
+                offset += len(chunk)
+            return offset == len(expected)
+    except (httpx.HTTPError, TimeoutError):
+        return False
+
+
 async def lookup(
-    url: str, name: str, hf: str, transport: httpx.AsyncBaseTransport | None = None
+    url: str, name: str, hf: str, transport: httpx.AsyncBaseTransport | None = None,
+    *, report_html: str = "", gpu_type: str = "",
 ) -> tuple[CatalogModel | None, str]:
     """The model as the catalog publishes it, or None, and a note for the
     export's warnings when the index could not be read."""
@@ -85,14 +109,31 @@ async def lookup(
                 text(f"models/{name}/metadata.yaml"),
                 *(text(v.get("path") or f"models/{name}/{v.get('id')}.yaml") for v in variants),
             )
+            metadata = _load(meta_text)
+            # Restrict the read to the previous generated filename in the same pinned
+            # directory. Never fetch arbitrary paths or URLs from a tuning record.
+            legacy = f"{name}-{gpu_type.lower() or 'gpu'}-report.html"
+            matching_report = ""
+            location = f"{raw}/{commit}/models/{name}/{legacy}"
+            if (
+                report_html and metadata and isinstance(metadata.get("tuning"), list)
+                and re.fullmatch(r"https://[\w.:-]+(?:/[\w.-]+)*", raw)
+                and re.fullmatch(r"[0-9a-f]{40}", commit)
+                and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,254}", legacy)
+                and any(isinstance(t, dict) and t.get("report") == legacy
+                        for t in metadata["tuning"])
+                and await _same_report(client, location, report_html)
+            ):
+                matching_report = legacy
     except (httpx.HTTPError, ValueError) as exc:
         return None, f"could not read the catalog's index ({exc})"
 
-    metadata = _load(meta_text) or {
+    metadata = metadata or {
         k: v for k, v in model.items() if k not in ("variants", "reports")
     }
     metadata.setdefault("apiVersion", index.get("apiVersion") or "catalog.swiss/v2")
-    found = CatalogModel(name=name, metadata=metadata, metadata_text=meta_text)
+    found = CatalogModel(name=name, metadata=metadata, metadata_text=meta_text,
+                         matching_report=matching_report)
     for v, body in zip(variants, variant_texts, strict=True):
         found.variants[str(v.get("id"))] = {
             "version": str(v.get("version") or ""),
