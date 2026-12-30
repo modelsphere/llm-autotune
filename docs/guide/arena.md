@@ -173,6 +173,15 @@ reference is missing, confirm it in Hub first. Already running workspaces
 keep their tuning revision and can continue consuming resources. Pause and
 wait for them to finish before applying a switch if capacity is limited.
 
+When switching back, expand **Restore attempts from the selected revision**.
+These runs already belong to the selected revision through their original
+binding or judgement history. The completed runs count toward the rejudge
+total. Failed attempts stay failed, including a failed retry after a success.
+Review any missing evidence and the number of active agents to rerun.
+Withdrawing an entry keeps its verifiable results and prevents new launches.
+
+![Reviewing the runs restored by a tournament rollback](images/arena-restore.png)
+
 ### Finish a tournament
 
 **Pause** and **Close** both stop new entries and launches. Active runs

@@ -77,7 +77,27 @@ class FakeKube:
         return f"logs of {selector}"
 
 
-async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):  # noqa: F811
+def test_agent_image_snapshot_uses_only_declared_container_references():
+    digest = "sha256:" + "a" * 64
+    row = AgentKindRow(hosting="hosted", image="reg/agent:1", digest_map={"runtime": digest})
+    first = {"tag": row.image, "digest": ""}
+    assert hosting.agent_image_snapshot(row) == {"image": first}
+    helper = f"reg/helper@{digest}"
+    row.pod = {"containers": [
+        {"name": "runtime", "image": row.image, "env": {"KEY": "{llm.api_key}"}},
+        {"name": "helper", "image": helper, "command": ["private"]},
+    ]}
+    assert hosting.agent_image_snapshot(row) == {
+        "image": first,
+        "images": {"runtime": row.image, "helper": helper},
+        "digest_map": {"helper": digest},
+    }
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_a_hosted_agent_runs_while_its_workspace_runs(
+    stack, monkeypatch, legacy,  # noqa: F811
+):
     http, sup, factory, configs = stack
     kube = FakeKube()
     monkeypatch.setattr(hosting, "kube_for", lambda session, conf: kube)
@@ -117,6 +137,14 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
 
     ws = (await http.post("/workspaces", json=body)).json()
     wid = ws["id"]
+    assert ws["agent"]["image"] == {"tag": "reg/agent:1", "digest": ""}
+    assert ws["agent"]["images"] == {"runtime": "reg/agent:1", "sandbox": "reg/sandbox:1"}
+    assert ws["agent"]["digest_map"] == {}
+    # Older Workspaces still resolve the whole registered pod when started.
+    if legacy:
+        with factory.begin() as db:
+            old = db.get(Workspace, int(wid))
+            old.agent = {k: v for k, v in old.agent.items() if k not in {"images", "digest_map"}}
     await http.post(f"/workspaces/{wid}/confirm")
     _ticks(sup, 1)
     name = f"agent-ws{wid}"
@@ -143,7 +171,12 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(stack, monkeypatch):
                            headers={"Authorization": f"Bearer {token}"})
     assert beat.status_code == 200
     _ticks(sup, 1)
-    shown = (await http.get(f"/workspaces/{wid}")).json()["agent"]["pod"]
+    current = (await http.get(f"/workspaces/{wid}")).json()["agent"]
+    if legacy:
+        assert "images" not in current and "digest_map" not in current
+    else:
+        assert current["images"] == ws["agent"]["images"] and current["digest_map"] == {}
+    shown = current["pod"]
     assert shown["applied"] and shown["pod"]["phase"] == "Running" and shown["pod"]["ready"]
     assert (await http.post(f"/workspaces/{wid}/agent/restart")).status_code == 202
     assert ("pod", f"{name}-0") in kube.deleted
@@ -202,6 +235,7 @@ async def test_missing_agent_cluster_blocks_only_hosted_workspaces(stack):  # no
 
     external = await http.post("/workspaces", json={**body, "agent": {"kind": "external"}})
     assert external.status_code == 201, external.text
+    assert not external.json()["agent"].keys() & {"images", "digest_map"}
     assert (await http.put("/agents/hosting", json={**conf, "cluster": 1})).status_code == 200
     assert (await http.post("/workspaces", json=body)).status_code == 201
 
@@ -234,6 +268,10 @@ async def test_portable_agent_for_online_model_draft(stack):  # noqa: F811
     })
     assert draft.status_code == 201, draft.text
     assert draft.json()["status"] == "draft"
+    assert draft.json()["agent"]["images"] == {
+        c["name"]: c["image"] for c in manifest["pod"]["containers"]
+    }
+    assert draft.json()["agent"]["digest_map"] == agent.json()["digest_map"]
     for key, value in pinned.items():
         assert draft.json()["agent"][key] == value
 

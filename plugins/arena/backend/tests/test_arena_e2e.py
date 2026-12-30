@@ -467,6 +467,9 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
         r = await c.post("/api/v1/agents", headers=alice, json=spec)
     assert r.status_code == 201, r.text
 
+    registered = r.json()["registered"] if dual else r.json()
+    images = {c["name"]: c["image"] for c in registered["pod"]["containers"]}
+
     # Admin creates and opens a Tournament, adopting qwen-h100
     r = await c.post(
         "/api/v1/arena/tournaments",
@@ -528,6 +531,8 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
         assert chk.workspace_id, chk.error
         sm_ws = chk.workspace_id
         workspace = s.get(Workspace, sm_ws)
+        assert workspace.agent["images"] == images
+        assert workspace.agent["digest_map"] == registered["digest_map"]
         assert target_document(s, workspace)["benchmark"] == {
             "id": "autotune-quickstart-v1", "benchmark_hash": "checked_hash", "benchmark_id": 11,
         }
@@ -674,6 +679,8 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
     ws_info = (await c.get(f"/api/v1/workspaces/{ws_id}", headers=admin)).json()
     assert ws_info["isolated"] is True
     assert ws_info["hands_off"] is True
+    assert ws_info["agent"]["images"] == images
+    assert ws_info["agent"]["digest_map"] == registered["digest_map"]
 
     # Search finds 150. The independent final check measures 120 against a reference of 100.
     stack["eval"].next_val = 150.0

@@ -186,7 +186,7 @@ from app.staging import SCREEN, VERIFY
 from app.workspaces import core as _ws_core
 from app.workspaces import targets as _ws_targets
 from app.workspaces.agent_manifest import export_agent, registered_params
-from app.workspaces.hosting import arena_hosting_ready
+from app.workspaces.hosting import agent_image_snapshot, arena_hosting_ready
 from app.workspaces.metering import managed_llm_snapshot, settle_managed_usage
 from app.workspaces.targets import TARGET_DOCUMENT_KEYS
 
@@ -297,6 +297,7 @@ __all__ = [
     "Principal",
     "UserOut",
     "agent_hosting_settings",
+    "agent_image_snapshot",
     "settle_managed_usage",
     "managed_llm_snapshot",
     "arena_hosting_ready",
