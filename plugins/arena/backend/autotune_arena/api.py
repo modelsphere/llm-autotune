@@ -1056,6 +1056,8 @@ async def approve_hub_handoff(
         cfg = session.get(ConfigRecord, r.final_config_id)
         if not slot or not cfg:
             raise ApiError(404, "not_found", "track slot or config missing")
+        if t.scoring_version != 1 and scoring.reference_conflict(r, slot):
+            raise ApiError(409, "state_conflict", "the scoring reference differs from this slot")
         ws = session.get(Workspace, r.workspace_id) if r.workspace_id else None
         measured = workspace_final_measurement(session, ws) if ws is not None else None
         if (
@@ -1358,6 +1360,7 @@ async def get_convergence(
                 not e or not s or s.status != TrackSlotStatus.ACTIVE.value
                 or not r.final_job_id or not r.final_result_id
                 or not scoring.matches_revision(r, s, legacy=t.scoring_version == 1)
+                or (t.scoring_version != 1 and scoring.reference_conflict(r, s))
             ):
                 continue
             key = f"{e.agent_kind}@{e.agent_version}"

@@ -799,6 +799,15 @@ async def test_smoke_check_enrollment_hosted_scoring_and_handoff(
             assert record.final_result_id == run_data["final_result_id"]
 
     if dual:
+        # A stale denominator must not be approved even when the stored verdict passed.
+        with stack["factory"].begin() as s:
+            s.get(ArenaRun, run_id).reference_value = 1.0
+        refused = await c.post(attempts + "/approve-handoff", headers=admin)
+        assert refused.status_code == 409 and "reference" in refused.text
+        with stack["factory"].begin() as s:
+            assert s.get(ArenaRun, run_id).hub_handoff_status == "pending_approval"
+            s.get(ArenaRun, run_id).reference_value = run_data["reference_value"]
+
         # An incompatible destination must not consume the approval or enqueue
         # a recipe indefinitely. The same receipt works once routing is fixed.
         with stack["factory"].begin() as s:
@@ -1590,9 +1599,13 @@ def test_arena_compares_frozen_protocol_against_the_scoring_revision(stack):
 
         # A late result still uses its slot's reference, not the Hub's live reference.
         track.reference = {"measurement_id": grid.id}
+        run.reference_value = 1  # Stale scheduling value must not override the scoring pin.
         s.flush()
         run.feasible = sync.judge(run, slot, compare=sync.slot_comparison(s, slot))
         assert run.feasible and run.judgement["comparison"]["gain"] == .5
+        assert run.reference_value == slot.pinned_reference_value == 100
+        cell = scoring.rank_tournament(t, [slot], [e], [run])["rows"][0]["tracks"][track.slug]
+        assert cell["ratio"] == 1.5
         s.flush()
         hub = next(r for r in rank([grid, candidate], **rank_rules(track))
                    if r["measurement_id"] == candidate.id)["comparison"]
@@ -2236,7 +2249,7 @@ async def test_usd_budget_requires_rates_for_tournaments_slots_and_byo_bindings(
             h.validate_llm_budget(s, tournament, enrollment=entry)
 
 
-async def _enroll_metered_agent(stack):
+async def _enroll_metered_agent(stack, *, usd_limit=5):
     c, admin, alice = stack["client"], stack["admin"], stack["alice"]
     base = "/api/v1/arena/tournaments"
     ep = await c.post("/api/llm-endpoints", headers=admin, json={
@@ -2253,7 +2266,7 @@ async def _enroll_metered_agent(stack):
     assert entry.is_success, entry.text
     created = await c.post(base, headers=admin, json={
         "slug": "bill", "name": "Billing", "pool": "arena-h100",
-        "budget": {"max_gpus": 2, "llm_cost_usd": 5},
+        "budget": {"max_gpus": 2, "llm_cost_usd": usd_limit},
     })
     assert created.is_success, created.text
     tour = base + "/bill"
@@ -2355,6 +2368,49 @@ async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
         assert ws.agent["llm"]["endpoint"] == eid
         assert ws.agent["llm"]["rates_usd"]["input_price_per_1m"] == 3.5
         assert ws.grant["llm"]["cost_usd"] == 5
+
+
+@pytest.mark.asyncio
+async def test_single_stream_can_cross_the_limit_and_is_charged_once(stack, monkeypatch):
+    from app.api.v1 import llm_proxy
+
+    c, admin, sup = stack["client"], stack["admin"], stack["sup"]
+    await _enroll_metered_agent(stack, usd_limit=0.003)
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        wid = s.scalar(select(ArenaRun.workspace_id))
+    secret = stack["kube"].objects["secret", f"agent-ws{wid}"]["stringData"]
+    auth = {"Authorization": "Bearer " + secret["token"]}
+    calls = []
+
+    def stream(req):
+        calls.append(req.url.path)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+            b'data: {"usage":{"prompt_tokens":1000,"completion_tokens":200,'
+            b'"prompt_tokens_details":{"cached_tokens":300}}}\n\ndata: [DONE]\n\n'
+        ))
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: httpx.MockTransport(stream))
+    path = "/api/v1/llm-proxy/chat/completions"
+    body = {"model": "test-model", "messages": [], "stream": True}
+    assert (await c.post(path, headers=auth, json=body)).status_code == 200
+    assert (await c.post(path, headers=auth, json=body)).status_code == 401
+    assert len(calls) == 1
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        ws = s.get(Workspace, wid)
+        run = s.scalar(select(ArenaRun))
+        assert (ws.status, ws.stop_reason) == ("stopped", "budget")
+        assert ws.llm_cost_usd == run.usage["llm_cost_usd"] == 0.0039
+        assert run.usage["llm_input_tokens"] == 700
+        assert run.usage["llm_cached_input_tokens"] == 300
+    board = (await c.get("/api/v1/arena/tournaments/bill/leaderboard", headers=admin)).json()
+    row = board["rows"][0]
+    assert row["coverage"] == 1 and row["rank"] is None
+    assert row["usage"]["llm_tokens"] == 1200
+    assert row["usage"]["llm_cost_usd"] == 0.0039
 
 
 @pytest.mark.asyncio

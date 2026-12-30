@@ -250,6 +250,7 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None) -> bool:
         _remember_judgement(run)
     run.scoring_revision_id = slot.pinned_revision_id
     run.judged_objective = value
+    run.reference_value = getattr(slot, "pinned_reference_value", None)
     run.judgement = {
         k: result[k]
         for k in (
@@ -613,7 +614,6 @@ def _rejudge(run, slot, tournament, compare):
           and (tournament.rules or {}).get("hub_handoff") in ("auto", "approve")):
         run.hub_handoff_status = "pending_approval"
     run.feasible = passed
-    run.reference_value = slot.pinned_reference_value
     sc = scoring.default_scoring(tournament.scoring)
     run.normalized_score = scoring.normalize_single(
         run.judged_objective, run.reference_value, direction=scoring.slot_direction(slot),
