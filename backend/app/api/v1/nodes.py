@@ -181,10 +181,18 @@ def _check_host(host: str, pool: Pool) -> None:
 
 async def _probe(db: AsyncSession, node: Node) -> dict[str, Any]:
     info = MachineInfo.of(node)
-    driver = get_driver(info.driver or "ssh_docker", cluster_id=info.cluster_id)
+    checked_at = node.capacity_checked_at
     try:
+        driver = get_driver(info.driver or "ssh_docker", cluster_id=info.cluster_id)
         probe = await anyio.to_thread.run_sync(driver.probe_capacity, info)
     except Exception as exc:
+        if info.driver == "k8s":
+            # Invalidate the failed reading even on HTTP 502. A concurrent
+            # refresh may already have saved a newer one while we waited.
+            await db.refresh(node, with_for_update={"of": Node})
+            if node.capacity_checked_at == checked_at and MachineInfo.of(node) == info:
+                record_capacity(node, {"supported": False})
+                await db.commit()
         raise ApiError(502, "probe_failed", f"unable to read capacity: {exc}") from exc
     await db.refresh(node)
     if MachineInfo.of(node) != info:

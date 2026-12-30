@@ -132,7 +132,7 @@ from app.evaluation import (
     SubmissionUnconfirmed,
 )
 from app.evaluation.benchmark_pin import apply_pin, checked_outcome, evaluation_rules_missing
-from app.hardware import is_node_pool, record_capacity
+from app.hardware import CAPACITY_REFRESH_SECONDS, is_node_pool, record_capacity
 from app.ledger import configs as ledger_configs
 from app.staging import (
     VERIFY,
@@ -148,9 +148,6 @@ logger = logging.getLogger(__name__)
 # How often the supervisor looks for replay datasets due a new sample. Samples
 # are hours apart; looking every tick would only load LLMBench.
 DATASET_REFRESH_CHECK_SECONDS = 300
-# How often a leased k8s machine's nodes are read again: card count, the
-# widest node, the cards free right now.
-CAPACITY_REFRESH_SECONDS = 300
 # How long after launch a pod that is not running yet is first asked why: the
 # scheduler needs a moment to place even a pod that fits.
 PLACEMENT_CHECK_AFTER_SECONDS = 30

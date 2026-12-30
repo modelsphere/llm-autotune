@@ -836,6 +836,7 @@ function capacityWarning(m: Machine): string {
  *  probe's own warnings — a selector that matched nothing, an unknown card, a
  *  pool spanning two card types. */
 async function probeCapacity(machine: Machine) {
+  if (!isAdmin.value || busyMachine.value != null) return
   busyMachine.value = machine.id
   try {
     const { data } = await api.post(`/v1/nodes/${machine.id}/probe-capacity`)
@@ -846,10 +847,11 @@ async function probeCapacity(machine: Machine) {
     if (issue) ElMessage.warning(issue)
     else if (warnings.length) ElMessage.warning(`${summary} — ${warnings.join('; ')}`)
     else ElMessage.success(t('resources.msg.probed', { summary }))
-    await load()
   } catch (error: any) {
     ElMessage.error(apiErrorText(error, t('resources.err.probe')))
   } finally {
+    // A failed Kubernetes probe invalidates the saved free count too.
+    await load()
     busyMachine.value = null
   }
 }
@@ -915,7 +917,7 @@ onMounted(() => {
         </h1>
       </div>
       <div>
-        <el-button :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+        <el-button :loading="loading" @click="load">{{ t('resources.refreshInventory') }}</el-button>
         <el-button text @click="openDocs">API</el-button>
         <template v-if="isAdmin && loaded && !loadError && tab === 'nodes'">
           <el-dropdown v-if="clusters.length" trigger="click" @command="addToCluster">
@@ -1066,7 +1068,7 @@ onMounted(() => {
 
     <template v-else-if="tab === 'pools'">
       <ResourcePoolsTab :pools="pools" :clusters="clusters" :is-admin="isAdmin && !stale.clusters && !stale.pools"
-        :unavailable="stale.pools" @changed="load" />
+        :unavailable="stale.pools" :probing-id="busyMachine" @changed="load" @probe-capacity="probeCapacity" />
     </template>
 
     <template v-else>

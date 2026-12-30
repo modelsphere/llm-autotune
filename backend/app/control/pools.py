@@ -30,6 +30,7 @@ from app.control.launch import MachineInfo, get_driver
 from app.control.orchestrator import allocations as alloc_book
 from app.control.orchestrator.lifecycle import (
     accepts_new_work,
+    as_utc,
     lease_expired,
     node_has_live_session,
     now,
@@ -46,6 +47,7 @@ from app.db.models import (
     Run,
     RunNode,
 )
+from app.hardware import CAPACITY_REFRESH_SECONDS
 
 _DEFAULT_DRIVER = "ssh_docker"
 LEASE_WARNING_HORIZON = timedelta(hours=24)
@@ -882,6 +884,7 @@ def preflight_pool(
     homogeneous = len(pool_ids) <= 1
     homogeneity_error = "" if homogeneous else "each run must fit inside one pool"
 
+    checked_after = now() - timedelta(seconds=CAPACITY_REFRESH_SECONDS)
     image_probe = next((img.strip() for img in images if str(img).strip()), "")
     rows: list[dict[str, Any]] = []
     for n in nodes:
@@ -923,8 +926,23 @@ def preflight_pool(
             problem = capacity_problem(n, min_cards, live=not check_size_only)
             detail = (f"fits {min_cards} cards, availability checked at allocation"
                       if check_size_only else f"{min_cards} cards available")
-            checks.append({"key": "capacity", "status": "fail" if problem else "pass",
-                           "detail": problem or detail})
+            check: dict[str, Any] = {
+                "key": "capacity", "status": "fail" if problem else "pass",
+                "detail": problem or detail,
+            }
+            if n.driver == "k8s" and not check_size_only:
+                # A failed probe clears gpu_free but can leave the previous timestamp.
+                known = n.gpu_free is not None and n.gpu_free >= 0 and not n.capacity_issue
+                checked = as_utc(n.capacity_checked_at) if known else None
+                check["capacity_checked_at"] = checked.isoformat() if checked else None
+                if known and (checked is None or checked <= checked_after):
+                    check.update(
+                        status="fail", refresh_required=True, gpu_free=None,
+                        detail="No recent GPU reading. Please refresh capacity and retry.",
+                    )
+                else:
+                    check["gpu_free"] = n.gpu_free if known and n.gpu_count else None
+            checks.append(check)
 
         if model_path:
             try:
