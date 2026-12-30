@@ -498,6 +498,12 @@ class BaselineTrack(HubBase):
         return metric_choices(raw, self.benchmark_snapshot)
 
     @property
+    def grid_report_levels(self):
+        from autotune_hub.templates import grid_report_levels
+
+        return grid_report_levels(self.benchmark_snapshot)
+
+    @property
     def metric_displays(self):
         from app.plugin_api import metric_displays
 

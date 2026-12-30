@@ -85,6 +85,7 @@ async def test_the_draft_is_a_body_the_workspace_api_takes(stack):  # noqa: F811
         "grant": {"cards_per_node": 2, "nodes_count": 1},
     }
     # SSH can tune but cannot receive recipe handoffs. Warn before the owner spends GPU time.
+    assert body["recipe_destination_available"] is False
     assert len(body["warnings"]) == 1
     assert "starting recipe" in body["warnings"][0] and "Kubernetes" in body["warnings"][0]
     agent = {"kind": "test", "version": "1", "hosting": "external", "contract": "1"}
@@ -187,6 +188,7 @@ async def test_workspace_checks_a_handoff_against_the_start_config_and_files(
     assert response.status_code == 200, response.text
     draft = response.json()
     assert draft["workspace"]["search"]["start"]["config"] == str(config_id)
+    assert draft["recipe_destination_available"] is (not blocked)
     assert bool(draft["warnings"]) is blocked
     if blocked:
         assert "starting recipe" in draft["warnings"][0]
@@ -204,6 +206,7 @@ async def test_an_unrelated_kubernetes_pool_cannot_receive_the_handoff(stack):  
         await session.commit()
     draft = (await http.get(WORKSPACE, headers=user)).json()
     assert "search" not in draft["workspace"]
+    assert draft["recipe_destination_available"] is False
     assert any("receive recipes" in w and "Kubernetes" in w for w in draft["warnings"])
 
 
@@ -260,6 +263,7 @@ async def test_a_retired_track_is_a_warning_not_a_refusal(stack):  # noqa: F811
     assert retired.status_code == 200, retired.text
     body = (await http.get(WORKSPACE)).json()
     assert body["workspace"]["search"] == {"start": {"config": str(config_id)}}
+    assert body["recipe_destination_available"] is None
     assert any("the track is retired" in w for w in body["warnings"])
 
 

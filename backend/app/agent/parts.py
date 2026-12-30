@@ -5,7 +5,7 @@ object whether served alone or embedded in a document — that is the whole
 point of having parts.
 
 Sources, so nobody has to rediscover them:
-- launch: the campaign + candidate. The docker line is the one stored on the
+- launch: the job's recipe or the campaign + candidate. The docker line is the one stored on the
   run; the engine command comes from the same adapter that produced it.
 - environment: `Run.env_snapshot` (the in-container version probe) plus the
   machine row.
@@ -133,6 +133,8 @@ def launch_config_of(b: RunBundle) -> LaunchConfig:
         cfg = LaunchConfig.from_campaign(b.campaign, engine_args=args)
         if b.run.service_port:
             cfg = cfg.model_copy(update={"service_port": int(b.run.service_port)})
+    elif b.job_launch is not None:
+        cfg = b.job_launch
     else:
         cfg = LaunchConfig()
     if not cfg.model_path:
@@ -155,6 +157,8 @@ def cards_of(b: RunBundle, cfg: LaunchConfig | None = None) -> int:
     """Use the same measured deployment size as the board, including all machines."""
     if b.overlay is not None and b.overlay.cards:
         return int(b.overlay.cards)
+    if b.job_cards:
+        return b.job_cards
     cfg = cfg or launch_config_of(b)
     if cfg.engine_args:
         return cfg.cards
@@ -245,12 +249,22 @@ def serve_command(cfg: LaunchConfig) -> str:
 def launch_part(b: RunBundle) -> LaunchPart:
     cfg = launch_config_of(b)
     docker = b.run.launch_command or (b.overlay.launch_command if b.overlay else "") or ""
+    if b.run.job_id is not None:
+        docker = ""
+    source = (b.overlay.source if b.overlay else "") or "campaign"
+    extensions = dict(b.overlay.origin if b.overlay else {})
+    if b.job_launch is not None and b.overlay is None:
+        job = b.run.job
+        source = "workspace_job" if job.workspace_id is not None else "job"
+        extensions.update(
+            job_id=job.id, config_id=job.config_id, workspace_id=job.workspace_id, final=job.final,
+        )
     origin = LaunchOrigin(
-        source=(b.overlay.source if b.overlay else "") or "campaign",
+        source=source,
         campaign_id=b.campaign.id if b.campaign else None,
         campaign_name=b.campaign.name if b.campaign else "",
         candidate_id=b.candidate.id if b.candidate else None,
-        extensions=dict(b.overlay.origin if b.overlay else {}),
+        extensions=extensions,
     )
     return LaunchPart(
         run_id=b.run.id,
@@ -400,6 +414,17 @@ def benchmark_part(b: RunBundle) -> BenchmarkPart:
     recorded = str(told.get("config_hash_recorded") or "")
     web = _llmbench_web_base()
     llmbench_submission = b.run.llmbench_submission_id or str(told.get("submission_id") or "")
+    platform = b.overlay.platform if b.overlay is not None else None
+    if platform is None and b.job_launch is not None:
+        pin = b.run.job.benchmark_pin or {}
+        if b.workspace_decision and not slug:
+            slug = b.run.job.benchmark_slug
+        objective = ranking_objective_of(b)
+        platform = BenchmarkPlatformOut(
+            ranking_metric=objective.get("target_metric", ""), objective=objective,
+        )
+        told.setdefault("benchmark_id", pin.get("benchmark_id"))
+        recorded = recorded or str(pin.get("benchmark_hash") or "")
     return BenchmarkPart(
         run_id=b.run.id,
         llmbench=BenchmarkLLMBenchOut(
@@ -418,11 +443,7 @@ def benchmark_part(b: RunBundle) -> BenchmarkPart:
             or "",
         ),
         modules=modules_of(b),
-        platform=(
-            b.overlay.platform
-            if b.overlay is not None and b.overlay.platform is not None
-            else platform_overlay(b.campaign, stage=stage)
-        ),
+        platform=platform or platform_overlay(b.campaign, stage=stage),
     )
 
 
@@ -590,6 +611,11 @@ def ranking_objective_of(b: RunBundle) -> dict:
         return {**objective, "target_metric": b.overlay.ranking_metric}
     if b.campaign is not None:
         return staging.objective(b.campaign, staging.stage_of(b.candidate))
+    if b.job_launch is not None:
+        evaluation = (b.run.job.benchmark_pin or {}).get("evaluation") or {}
+        objective = (b.workspace_decision or evaluation).get("objective") or {}
+        if metric := objective.get("metric"):
+            return {"target_metric": ref_key(metric), "direction": objective.get("direction")}
     return {}
 
 
@@ -684,9 +710,11 @@ def results_part(b: RunBundle) -> ResultsPart:
     }
     # Existing report documents are served from their snapshots. Only a newly
     # generated comparison reads live evidence and the current evaluation.
-    current = bool(auto_modules) or any(r.get("measurement") is not None for r in reports)
+    current = bool(b.workspace_decision or auto_modules) or any(
+        r.get("measurement") is not None for r in reports
+    )
     cards = cards_of(b)
-    decision = (b.overlay.evaluation if b.overlay else None) or evaluate_track(
+    decision = (b.overlay.evaluation if b.overlay else b.workspace_decision) or evaluate_track(
         metrics, reports, cards, ranking_metric, floors, rules,
         redlines=(pin.get("redlines") or ()) if b.overlay is None else (),
     )
