@@ -209,6 +209,9 @@ async function preflight() {
         </p>
         <p v-for="c in node.checks" :key="c.key">
           <template v-if="c.key === 'availability' && c.status === 'pass'">{{ t('resources.pools.acceptingWork') }}</template>
+          <template v-else-if="c.key === 'capacity' && c.refresh_required">
+            {{ t('resources.pools.capacityExpired') }}
+          </template>
           <template v-else-if="c.key === 'capacity' && c.status === 'pass'">
             {{ t('resources.pools.capacityFits', { n: cards }) }}
           </template>

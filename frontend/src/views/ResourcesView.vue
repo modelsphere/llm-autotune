@@ -847,10 +847,11 @@ async function probeCapacity(machine: Machine) {
     if (issue) ElMessage.warning(issue)
     else if (warnings.length) ElMessage.warning(`${summary} — ${warnings.join('; ')}`)
     else ElMessage.success(t('resources.msg.probed', { summary }))
-    await load()
   } catch (error: any) {
     ElMessage.error(apiErrorText(error, t('resources.err.probe')))
   } finally {
+    // A failed Kubernetes probe invalidates the saved free count too.
+    await load()
     busyMachine.value = null
   }
 }

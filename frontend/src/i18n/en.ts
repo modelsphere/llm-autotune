@@ -1045,6 +1045,7 @@ export default {
       preflight: 'Preflight',
       runPreflight: 'Run preflight',
       reading: 'Re-reading GPU capacity on this node…',
+      capacityExpired: 'No recent GPU reading. Wait for the next update or ask an admin to re-read GPUs, then run preflight again.',
       capacityFits: 'Capacity check passed for the requested GPU count ({n})',
       capacityShort: 'Insufficient GPU capacity · {n} requested, {free} free in the snapshot',
       rerun: 'Previous result cleared. Run preflight again to check the current snapshot.',
