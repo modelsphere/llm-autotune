@@ -249,8 +249,11 @@ def serve_command(cfg: LaunchConfig) -> str:
 
 def launch_part(b: RunBundle) -> LaunchPart:
     cfg = launch_config_of(b)
-    docker = b.run.launch_command or (b.overlay.launch_command if b.overlay else "") or ""
-    if b.run.job_id is not None:
+    docker = (b.overlay.launch_command if b.overlay else "") or ""
+    if b.run.job_id is None:
+        docker = b.run.launch_command or docker
+    elif docker == b.run.launch_command:
+        # A Job manifest can contain secrets, even when mirrored by a plugin.
         docker = ""
     source = (b.overlay.source if b.overlay else "") or "campaign"
     extensions = dict(b.overlay.origin if b.overlay else {})

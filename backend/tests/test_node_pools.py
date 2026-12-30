@@ -486,6 +486,7 @@ def test_preflight_dates_the_capacity_reading_it_used_without_reprobing(monkeypa
     assert capacity()["status"] == "fail"
     assert capacity()["capacity_checked_at"] == checked.isoformat()
     assert capacity()["gpu_free"] == 0
+    assert "per_node_limit" not in capacity()
     assert capacity(allow_busy=True)["status"] == "pass"
     assert "capacity_checked_at" not in capacity(allow_busy=True)
     node.gpu_free = 1
@@ -504,6 +505,28 @@ def test_preflight_dates_the_capacity_reading_it_used_without_reprobing(monkeypa
     assert "capacity_checked_at" not in capacity()
 
 
+@pytest.mark.parametrize("free", [7, 8])
+def test_preflight_reports_the_per_node_limit_when_the_snapshot_spans_hosts(free):
+    from app.control import pools
+
+    node = Node(
+        id=1, pool_id=1, pool=resource_pool(driver="k8s"), name="group",
+        node_selector=POOL, state="available", lease_state="active", gpu_count=8,
+        node_gpu_max=4, gpu_free=free, capacity_checked_at=datetime.now(UTC),
+    )
+    result = pools.preflight_pool([node], min_cards=8)
+    assert not result["ok"] and not result["choices"]
+    check = next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
+    assert check["gpu_free"] == free
+    assert check["per_node_limit"] == 4
+    assert "has 4 available cards, needs 8" in check["detail"]
+
+    assert pools.preflight_pool([node], min_cards=4)["ok"]
+    draft = pools.preflight_pool([node], min_cards=8, allow_busy=True)
+    assert not draft["ok"]
+    assert all("per_node_limit" not in c for c in draft["nodes"][0]["checks"])
+
+
 def test_pool_preflight_requires_a_recent_timestamp_only_for_free_cards(monkeypatch):
     from app.control import pools
     from app.hardware import CAPACITY_REFRESH_SECONDS
@@ -512,7 +535,7 @@ def test_pool_preflight_requires_a_recent_timestamp_only_for_free_cards(monkeypa
     monkeypatch.setattr(pools, "now", lambda: current)
     node = Node(
         id=1, pool_id=1, pool=resource_pool(driver="k8s"), name="one", state="available",
-        lease_state="active", gpu_count=8, gpu_free=8,
+        lease_state="active", gpu_count=8, gpu_free=8, node_gpu_max=4,
     )
     due = current - timedelta(seconds=CAPACITY_REFRESH_SECONDS)
     for checked in (None, current - timedelta(days=1), due):
@@ -522,6 +545,7 @@ def test_pool_preflight_requires_a_recent_timestamp_only_for_free_cards(monkeypa
         check = next(c for c in result["nodes"][0]["checks"] if c["key"] == "capacity")
         assert check["status"] == "fail" and "refresh" in check["detail"]
         assert check["refresh_required"] and check["gpu_free"] is None
+        assert "per_node_limit" not in check
         assert check["capacity_checked_at"] == (checked.isoformat() if checked else None)
         assert pools.preflight_pool([node], min_cards=4, allow_busy=True)["ok"]
     # SQLite stores UTC timestamps without an offset.

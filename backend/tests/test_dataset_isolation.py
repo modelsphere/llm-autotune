@@ -187,7 +187,8 @@ async def test_repeated_maintenance_failures_allow_hosting_and_card_release(
 
     await http.post(f"{path}/stop")
     moment += timedelta(seconds=31)
-    sup._datasets_checked_at = 0
+    # Force another refresh even when the runner's monotonic clock is below 300 s.
+    sup._datasets_checked_at = float("-inf")
     for _ in range(3):
         sup.tick()
     done = (await http.get(path)).json()

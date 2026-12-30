@@ -1692,7 +1692,8 @@ async def test_workspace_report_has_no_winner_if_every_config_failed(stack):
     assert doc["best"] == {"overall": None, "per_scenario": []}
 
 
-async def test_workspace_reports_reject_distinct_evidence_behind_the_same_slug(stack):
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_workspace_reports_reject_distinct_evidence_behind_the_same_slug(stack, pinned):
     http, factory = stack
     pair = await _seed_workspace_pair(factory)
     async with factory() as s:
@@ -1709,12 +1710,35 @@ async def test_workspace_reports_reject_distinct_evidence_behind_the_same_slug(s
         result = await s.scalar(select(Result).where(Result.run_id == 102))
         result.benchmark_hash = job.benchmark_hash
         result.raw = {**result.raw, "benchmark_config_hash": job.benchmark_hash}
+        if pinned:
+            for job_id in (1, 2):
+                row = await s.get(Job, job_id)
+                row.benchmark_pin = {
+                    **row.benchmark_pin, "measurement_only": True,
+                    "evaluation": {"objective": first.document["objective"]},
+                }
         await s.commit()
     diagnostic = await http.get("/api/agent/v1/comparison", params={**pair, "force": True})
     assert diagnostic.status_code == 200
     doc = diagnostic.json()
     assert [r["code"] for r in doc["reasons"]] == ["benchmark_differs"]
     assert doc["best"]["overall"] is None
+
+
+def test_job_report_can_use_a_separate_plugin_launch_description():
+    from app.agent.loader import RunBundle
+    from app.agent.overlay import RunOverlay
+    from app.agent.parts import launch_part
+    from app.control.launch_config import LaunchConfig
+
+    run = Run(id=9, job_id=7, launch_command="raw job manifest")
+    extra = RunOverlay(launch=LaunchConfig(engine="vllm"), launch_command="safe description")
+    bundle = RunBundle(run, None, None, None, None, overlay=extra)
+    assert launch_part(bundle).rendered.docker_command == "safe description"
+    extra.launch_command = run.launch_command
+    assert not launch_part(bundle).rendered.docker_command
+    extra.launch_command = ""
+    assert not launch_part(bundle).rendered.docker_command
 
 
 @pytest.mark.parametrize("change,code", [
