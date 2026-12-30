@@ -10,9 +10,10 @@ from app.db.models import DatasetRecord, Event, ReplayDataset
 from app.evaluation.llmbench import LLMBenchClient
 from app.workspaces import datasets
 from tests.test_replay_datasets import _profile, _supervisor
+from tests.test_workspaces import stack  # noqa: F401
 
 
-def _stack(monkeypatch, handler, *, refresh_hours=0):
+def _mock_bench(monkeypatch, handler):
     calls = []
     waits = []
 
@@ -27,6 +28,11 @@ def _stack(monkeypatch, handler, *, refresh_hours=0):
              sleep=waits.append, transport=httpx.MockTransport(send))
 
     monkeypatch.setattr(LLMBenchClient, "__init__", mocked)
+    return calls, waits
+
+
+def _stack(monkeypatch, handler, *, refresh_hours=0):
+    calls, waits = _mock_bench(monkeypatch, handler)
     sup, factory = _supervisor([], refresh_hours=refresh_hours)
     sup._dataset_profiles = None
     return sup, factory, calls, waits
@@ -116,6 +122,86 @@ def test_one_bad_refresh_cannot_cancel_scheduling_or_another_build(monkeypatch, 
     with factory() as session:
         events = session.scalars(select(Event).where(Event.kind == "dataset_refresh_requested"))
         assert [event.payload["profile"] for event in events] == ["other"]
+
+
+async def test_repeated_maintenance_failures_allow_hosting_and_card_release(
+    stack, monkeypatch,  # noqa: F811
+):
+    from app.db.models import Allocation, Cluster, Node, NodeState
+    from app.workspaces import core, hosting
+    from tests.test_hosting import FakeKube
+
+    http, sup, factory, configs = stack
+    kube = FakeKube()
+    monkeypatch.setattr(hosting, "kube_for", lambda session, conf: kube)
+    with factory.begin() as db:
+        db.add(Cluster(id=7, name="agents", namespace="agents"))
+        db.add(ReplayDataset(name="qwen3-8b", refresh_hours=1, created_by_id=1))
+        busy = _expired("busy")
+        db.add(busy)
+
+    configured = await http.put("/agents/hosting", json={
+        "cluster": 7, "namespace": "agents", "api_url": "http://plat/api/v1",
+    })
+    assert configured.status_code == 200, configured.text
+    registered = await http.post("/agents", json={
+        "kind": "ta", "version": "1", "contract": "1", "hosting": "hosted",
+        "pod": {"containers": [{"name": "agent", "image": "reg/agent:1"}]},
+    })
+    assert registered.status_code == 201, registered.text
+    target = await http.post("/targets", json={
+        "model": {"hf_id": "Qwen/Qwen3.6"}, "card_type": "H100", "benchmark": "bench",
+        "objective": "x", "model_path": "/models/qwen",
+    })
+    ws = await http.post("/workspaces", json={
+        "target": {"id": target.json()["id"]}, "search": {"start": {"config": configs[0]}},
+        "grant": {"pool": "test", "hours": 2}, "agent": {"kind": "ta"},
+    })
+    assert ws.status_code == 201, ws.text
+    path, name = f"/workspaces/{ws.json()['id']}", f"agent-ws{ws.json()['id']}"
+    await http.post(f"{path}/confirm")
+
+    def fail_one(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[_profile()])
+        if request.url.path.endswith("/build"):
+            raise httpx.ReadTimeout("collector unavailable", request=request)
+        if request.url.path.endswith("/busy/release"):
+            return httpx.Response(409, json={"detail": "still referenced"})
+        return httpx.Response(204)
+
+    moment = core.now()
+    monkeypatch.setattr(datasets, "now", lambda: moment)
+    monkeypatch.setattr(core, "STOP_GRACE", timedelta(0))
+    calls, waits = _mock_bench(monkeypatch, fail_one)
+    sup.tick()
+    assert (await http.get(path)).json()["status"] == "running"
+    assert ("statefulset", name) in kube.objects
+    token = kube.objects["secret", name]["stringData"]["token"]
+    auth = {"Authorization": "Bearer " + token}
+    assert (await http.delete(f"/datasets/{busy.id}", headers=auth)).status_code == 403
+    with factory.begin() as db:
+        other = _expired("other")
+        other.profile_id = 11
+        db.add(other)
+
+    await http.post(f"{path}/stop")
+    moment += timedelta(seconds=31)
+    sup._datasets_checked_at = 0
+    for _ in range(3):
+        sup.tick()
+    done = (await http.get(path)).json()
+    assert done["status"] == "stopped"
+    assert ("statefulset", name) not in kube.objects and ("secret", name) not in kube.objects
+    assert (await http.get(path, headers=auth)).status_code == 401
+    with factory() as db:
+        failed = db.get(DatasetRecord, busy.id)
+        assert failed.cleanup_attempts == 2 and failed.cleanup_status == "in_use"
+        assert db.get(DatasetRecord, other.id).status == "content_deleted"
+        assert db.get(Allocation, int(done["allocation"]["id"])).status == "released"
+        assert db.get(Node, 1).state == NodeState.AVAILABLE
+    assert sum(url.endswith("/build") for _, url, _ in calls) == 2
+    assert not waits and all(timeout <= 5 for _, _, timeout in calls)
 
 
 def test_slow_build_and_release_do_not_use_submission_retry_policy(monkeypatch):

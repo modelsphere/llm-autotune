@@ -218,6 +218,9 @@ async def test_setup_builds_a_ready_workspace_from_a_replica(stack, _llmbench): 
     dataset = (await http.get(f"/datasets/{steps['workload']['dataset']}")).json()
     assert dataset["status"] == "frozen" and dataset["timing"] and dataset["requests"] == 1500
     assert dataset["frozen_name"] in FakeProfiles.frozen_names
+    with factory() as db:
+        created = db.get(DatasetRecord, int(dataset["id"]))
+        assert created.submitted_by_id == db.get(Workspace, int(wid)).owner_id
     profile = FakeProfiles.profiles[1]
     assert profile["forwarded_to"] == [ADDRESS] and profile["models"] == [SERVED]
     assert profile["layout"] == "timed"
@@ -382,6 +385,38 @@ async def test_dataset_retries_are_scoped_to_the_submitting_account(stack):  # n
     assert legacy.status_code == 409 and legacy.json()["error"]["code"] == "state_conflict"
     invalid = await http.post("/datasets", json=body, headers={"Idempotency-Key": "a" * 129})
     assert invalid.status_code == 422
+
+
+async def test_manual_cleanup_requires_the_account_or_admin(stack):  # noqa: F811
+    from app.core.auth import create_token
+    from app.db.models import User
+
+    http, sup, factory, _ = stack
+    with factory.begin() as s:
+        alice = User(id=2, username="alice", role="user", password_hash="x")
+        bob = User(id=3, username="bob", role="user", password_hash="x")
+        s.add_all([alice, bob])
+        owner = {"Authorization": "Bearer " + create_token(alice)}
+        other = {"Authorization": "Bearer " + create_token(bob)}
+        # An old display name cannot prove ownership of an unassigned dataset.
+        legacy = DatasetRecord(actor="bob", origin={"synthetic": {}}, status="frozen")
+        s.add(legacy)
+
+    endpoint = discovery.EndpointRef(SERVED, ADDRESS).id
+    created = await http.post("/datasets", json={"online": {"endpoint": endpoint}}, headers=owner)
+    assert created.status_code == 202
+    path = f"/datasets/{created.json()['id']}"
+    _ticks(sup, 2)
+    metadata = await http.get(path, headers=other)
+    assert metadata.json()["status"] == "frozen"
+    denied = await http.delete(path, headers=other)
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == "forbidden"
+    assert not FakeProfiles.deleted
+    assert (await http.get(path, headers=owner)).json()["status"] == "frozen"
+    assert (await http.delete(path, headers=owner)).status_code == 202
+    assert FakeProfiles.deleted == [metadata.json()["frozen_name"]]
+    assert (await http.delete(f"/datasets/{legacy.id}", headers=other)).status_code == 403
+    assert (await http.delete(f"/datasets/{legacy.id}")).json()["status"] == "content_deleted"
 
 
 async def test_a_dataset_keeps_its_row_when_its_content_goes(stack):  # noqa: F811

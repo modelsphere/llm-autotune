@@ -203,7 +203,7 @@ def _workload(session: Session, ws: Workspace, step: dict[str, Any]) -> None:
                 row = dataset_book.create(
                     session, {kind: settings, "retention_days": settings.get("retention_days")
                               if isinstance(settings, dict) else None},
-                    actor=f"setup:workspace {ws.id}")
+                    actor=f"setup:workspace {ws.id}", submitted_by_id=ws.owner_id)
             except dataset_book.DatasetRefused as exc:
                 _fail(step, str(exc), exc.problems)
                 return
