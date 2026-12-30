@@ -94,9 +94,12 @@ def test_agent_image_snapshot_uses_only_declared_container_references():
     }
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy, stop_at", [
+    pytest.param(False, "running", id="False"), pytest.param(True, "running", id="True"),
+    pytest.param(False, "paused", id="paused"), pytest.param(False, "waiting", id="waiting"),
+])
 async def test_a_hosted_agent_runs_while_its_workspace_runs(
-    stack, monkeypatch, legacy,  # noqa: F811
+    stack, monkeypatch, legacy, stop_at,  # noqa: F811
 ):
     http, sup, factory, configs = stack
     kube = FakeKube()
@@ -184,24 +187,132 @@ async def test_a_hosted_agent_runs_while_its_workspace_runs(
 
     # Paused: the pod goes, the Secret and the volume stay; resumed: back, a new token.
     await http.post(f"/workspaces/{wid}/pause")
+    assert (await http.post(f"/workspaces/{wid}/agent/restart")).status_code == 409
     _ticks(sup, 1)
     assert ("statefulset", name) in kube.deleted and ("secret", name) not in kube.deleted
     assert ("statefulset", name) not in kube.objects
-    await http.post(f"/workspaces/{wid}/resume")
-    _ticks(sup, 2)
-    assert kube.objects[("secret", name)]["stringData"]["token"] != token
-    assert ("statefulset", name) in kube.objects
+    if stop_at != "paused":
+        assert (await http.post(f"/workspaces/{wid}/resume")).status_code == 202
+    if stop_at == "running":
+        _ticks(sup, 2)
+        assert kube.objects[("secret", name)]["stringData"]["token"] != token
+        assert ("statefulset", name) in kube.objects
+    assert (await http.get(f"/workspaces/{wid}")).json()["status"] == stop_at
+    last_token = kube.objects[("secret", name)]["stringData"]["token"]
 
-    # Stopped: the pod and the Secret go; the old token is dead.
+    # Stopping cannot replace a pod, even before the worker sees the request.
     await http.post(f"/workspaces/{wid}/stop")
+    assert (await http.post(f"/workspaces/{wid}/agent/restart")).status_code == 409
     _ticks(sup, 3)
-    assert ("secret", name) in kube.deleted and ("statefulset", name) not in kube.objects
+    assert kube.deleted.count(("pod", f"{name}-0")) == 1
+    assert kube.deleted.count(("secret", name)) == 1
+    assert ("statefulset", name) not in kube.objects and ("secret", name) not in kube.objects
     with factory() as s:
         row = s.get(Workspace, int(wid))
         assert row.status == "stopped" and not row.pod_applied
-    dead = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={},
-                           headers={"Authorization": f"Bearer {token}"})
-    assert dead.status_code == 401
+    for expired in (token, last_token):
+        dead = await http.post(f"/workspaces/{wid}/agent/heartbeat", json={},
+                               headers={"Authorization": f"Bearer {expired}"})
+        assert dead.status_code == 401
+
+
+async def test_stopping_never_launches_a_fresh_agent(stack):  # noqa: F811
+    _, _, factory, _ = stack
+    kube = FakeKube()
+    with factory() as session:
+        agent = {"kind": "hosted", "version": "1", "hosting": "hosted"}
+        session.add(AgentKindRow(**agent, pod=hosting.check_pod(POD)))
+        ws = Workspace(status="stopping", owner_id=1, agent=agent)
+        session.add(ws)
+        session.flush()
+        hosting._one(session, kube, {"api_url": "https://product.test/api/v1"}, ws)
+        assert not ws.pod_applied and not kube.objects
+
+
+def _ordinary_workspace(session):
+    session.add(Cluster(id=7, name="agents", namespace="default-agents"))
+    agent = {"kind": "hosted", "version": "1", "hosting": "hosted"}
+    session.add(AgentKindRow(**agent, pod=hosting.check_pod(POD)))
+    ws = Workspace(status="running", owner_id=1, agent=agent)
+    session.add(ws)
+    session.flush()
+    hosting.put_settings(session, {"cluster": 7, "api_url": "https://agent.test/api/v1"}, 1)
+    return ws
+
+
+@pytest.mark.parametrize("move", [{"namespace": "other"}, {"cluster": 8}])
+async def test_running_agent_keeps_its_original_host(stack, monkeypatch, move):  # noqa: F811
+    from app.workspaces import core
+
+    http, _, factory, _ = stack
+    kube = FakeKube()
+    locations = []
+
+    def resolve(session, conf):
+        locations.append((conf["cluster"], conf["namespace"]))
+        return kube
+
+    monkeypatch.setattr(hosting, "kube_for", resolve)
+    with factory.begin() as session:
+        session.add(Cluster(id=8, name="other"))
+        ws = _ordinary_workspace(session)
+        hosting.reconcile(session)
+        wid = ws.id
+    locations.clear()
+    new = {"cluster": 7, "api_url": "https://agent.test/api/v1", **move}
+    assert (await http.put("/agents/hosting", json=new)).status_code == 200
+    with factory.begin() as session:
+        ws = session.get(Workspace, wid)
+        hosting.reconcile(session)
+        hosting.logs(session, ws)
+        hosting.restart(session, ws)
+        if "namespace" in move:
+            core.pause(session, ws, actor="admin")
+            hosting.reconcile(session)
+            assert set(kube.objects) == {("secret", f"agent-ws{wid}")}
+        core.request_stop(session, ws, by="admin", reason="user")
+        if ws.status == "stopping":
+            core._advance_one(session, ws)
+        hosting.reconcile(session)
+        assert ws.status == "stopped" and not ws.pod_applied
+    assert set(locations) == {(7, "default-agents")}
+    assert not kube.objects
+
+
+@pytest.mark.parametrize("failure", ["secret", "statefulset", "read"])
+async def test_stop_after_interrupted_agent_launch(stack, monkeypatch, failure):  # noqa: F811
+    from app.db.models import ApiKey
+    from app.workspaces import core
+
+    _, _, factory, _ = stack
+    kube = FakeKube()
+    monkeypatch.setattr(hosting, "kube_for", lambda session, conf: kube)
+    apply = kube.apply
+
+    def interrupted(objects):
+        apply(objects[:1] if failure == "secret" else objects)
+        if failure != "read":
+            raise TimeoutError("apply response lost")
+
+    def unavailable(resource, name):
+        raise TimeoutError("pod read failed")
+
+    with factory.begin() as session, monkeypatch.context() as fault:
+        ws = _ordinary_workspace(session)
+        wid = ws.id
+        fault.setattr(kube, "apply", interrupted)
+        fault.setattr(kube, "get", unavailable)
+        hosting.reconcile(session)
+        assert ("secret", f"agent-ws{wid}") in kube.objects
+    with factory.begin() as session:
+        ws = session.get(Workspace, wid)
+        # Only an acknowledged deployment owns a usable workspace token.
+        assert session.query(ApiKey).filter_by(workspace_id=wid).count() == int(failure == "read")
+        core.request_stop(session, ws, by="admin", reason="user")
+        core._advance_one(session, ws)
+        hosting.reconcile(session)
+        assert ws.status == "stopped" and not ws.pod_applied
+    assert not kube.objects
 
 
 async def test_missing_agent_cluster_blocks_only_hosted_workspaces(stack):  # noqa: F811

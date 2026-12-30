@@ -1676,7 +1676,7 @@ async def restart_agent(workspace_id: int, db: AsyncSession = Depends(get_async_
     _owner_only(principal)
 
     def _restart(session: Session) -> None:
-        ws = _visible(session, workspace_id, principal)
+        ws = _visible(session, workspace_id, principal, for_update=True)
         try:
             hosting.restart(session, ws)
         except hosting.HostingRefused as exc:
