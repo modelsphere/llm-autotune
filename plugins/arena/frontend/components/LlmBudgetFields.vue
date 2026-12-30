@@ -4,6 +4,7 @@ import { SettingsRow, useI18n, type LlmEndpoint } from '@/plugins/api'
 
 const props = defineProps<{
   endpoint?: LlmEndpoint
+  perEntry: boolean
   readonly: boolean
 }>()
 const tokens = defineModel<number | null>('tokens', { required: true })
@@ -12,9 +13,10 @@ const { t, locale } = useI18n()
 
 const warning = computed(() => {
   if (cost.value == null || cost.value === 0) return ''
+  if (props.readonly) return ''
+  if (props.perEntry) return t('arena.tournament.llmPerEntry')
   const ep = props.endpoint
-  if (!ep) return ''
-  if (ep.input_price_per_1m == null && ep.cached_input_price_per_1m == null && ep.output_price_per_1m == null) {
+  if (ep?.input_price_per_1m == null || ep.output_price_per_1m == null) {
     return t('arena.tournament.llmUnpriced')
   }
   if (ep.currency && ep.currency !== 'USD') {
@@ -36,6 +38,7 @@ const warning = computed(() => {
     <span v-else>{{ cost ?? t('arena.tournament.llmUnlimited') }}</span>
     <span v-if="warning" role="status" class="budget-warning">
       {{ warning }}
+      <el-button link type="primary" @click="cost = null">{{ t('arena.tournament.clearUsd') }}</el-button>
     </span>
   </SettingsRow>
 </template>

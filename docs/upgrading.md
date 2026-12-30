@@ -29,6 +29,20 @@ key mappings. Applying 011 again cannot recover them. Keep traffic paused
 if any prior request is unresolved. A shared-secret rotation can produce
 HTTP 409 on older keys. Check the existing measurement before any new run.
 
+## Workspace agent selection
+
+Core revision `061_agent_selection` adds `agent_kinds.exclude_from_auto`.
+Existing registrations keep their previous eligibility. During a rolling
+upgrade, wait for all API replicas and the UI to be updated before importing
+a new `tuning-agent` or setting a default. Older versions ignore this flag
+and the site default. Review existing active versions before enabling imports.
+
+Before rolling back, record the pinned version and parameters, clear the site
+default and archive any active `tuning-agent` versions that must stay out of
+automatic selection. Downgrading drops the exclusion flag. Reapplying the
+migration cannot recover the distinction between old and new imports.
+Verify the eligible versions before reopening workspace creation.
+
 ## Run and job controls
 
 Core revision 059 records the submitting account for new one-off API jobs.

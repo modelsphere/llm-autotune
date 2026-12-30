@@ -66,66 +66,17 @@ browser, because the platform's API is what calls these systems.
 - **LLM endpoints:** OpenAI-compatible endpoints (requests go to
   `<base URL>/chat/completions`), each registered once with its model and key.
   **Test** makes one short call from the platform. Report writing uses the
-  endpoint chosen under **What uses which**. An agent policy chooses its
-  endpoint in its own form on the **Policies** page: at launch the endpoint
-  sets `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY` in the policy's
-  container, over the same names in its env, and the key is redacted from the
-  launch command. An endpoint in use cannot be deleted.
+  endpoint chosen under **What uses which**. For hosted agents, check
+  **Agent Hosting → Default LLM endpoint**.
 
-## Search policies
+## Workspace agents
 
-Without a policy, a campaign tries every config in its search space. A policy
-is a container that chooses the next config to try. The install registers
-`random-search` from its published image on ghcr.io. Other policies, or this
-one when the GPU nodes cannot reach ghcr.io, are built from source: the script
-builds the image, pushes it to a registry the GPU nodes pull from, and
-registers it.
-
-```bash
-deploy/quickstart.sh policy policies/random-search --registry registry.example.com/team
-```
-
-Select it in **New campaign ▸ Search ▸ Strategy**. Running the command again
-after changing the policy builds a new image and updates the registration; the
-install never replaces a policy already registered under that name.
-
-- **Policies in this repository** are under `policies/` (the
-  [llm-autotune-policies](https://github.com/modelsphere/llm-autotune-policies)
-  submodule, fetched if missing). `random-search` samples the space. `chaos`
-  injects faults to test how the platform handles a misbehaving policy; each
-  registration picks one fault:
-  `deploy/quickstart.sh policy policies/chaos --name chaos-idle --env CHAOS_SCENARIO=idle`.
-- **A new policy:** copy `policies/random-search`, replace its strategy
-  ([policies/README.md](https://github.com/modelsphere/llm-autotune-policies#readme)),
-  and run `deploy/quickstart.sh policy path/to/it`. The API it implements is
-  [policy-contract.md](api/policy-contract.md). A policy that starts engines
-  inside its own container, instead of asking the platform, registers with
-  `--gpus --needs-model`.
-- **Registry:** policies run on the GPU clusters, so the image goes through a
-  registry. `--registry` is required the first time and remembered after.
-  Only `deploy/demo.sh`, whose runs share its own cluster, loads the image
-  directly into a local cluster (kind, minikube, k3d, Docker Desktop, OrbStack).
-- **Without the script,** register an image through the API with a key from
-  the **API keys** page:
-
-  ```bash
-  curl -X POST http://localhost:8080/api/policies -H "X-API-Key: $KEY" \
-    -H 'Content-Type: application/json' -d '{"name": "random-search",
-      "image": "<registry>/llm-autotune-policy-random-search:0.1.0",
-      "gpus_in_container": false, "needs_model": false}'
-  ```
-
-A policy runs as a Job on a GPU cluster and calls the platform at
-`publicApiUrl`, which the install sets to the UI address (on the platform's own
-cluster, at the API's Service name). A policy that asks
-for no cards may run on any node; when only some nodes reach what it calls
-(an agent policy's LLM endpoint, say), pin it with
-`{name: AUTOTUNE_K8S_POLICY_NODE_SELECTOR, value: "kubernetes.io/hostname=<node>"}`
-under `extraEnv`. That names a node of one cluster; a policy runs on its
-machine's cluster, so with several GPU clusters set **Policy node selector**
-on each cluster's settings (Resources), which takes precedence. If the GPU clusters
-reach the platform at a different address, set `publicApiUrl` in
-`llm-autotune.custom.yaml`.
+[Configure agent hosting](guide/workspaces.md#choose-a-hosted-tuningagent)
+and import a version with approved image digests, or
+[connect an external agent](guide/workspaces.md#connect-an-external-agent).
+The [Arena transfer guide](guide/workspaces.md#use-an-arena-entry-as-the-site-default)
+explains how to test a tournament entry before setting it as the default
+for new workspaces.
 
 ## GPUs
 
@@ -148,10 +99,9 @@ cluster with two namespaces. `deploy/gpu-cluster.sh remove` revokes the
 account.
 
 On **Resources ▸ Add GPU cluster**, upload the file, press **Connect**, and
-select the GPU nodes to register. Each node becomes a machine with the GPU
-count and type the node reports, leased to the platform unless you clear
-**Lease them to the platform now**. **Clusters ▸ Nodes** registers nodes added
-later and lists registered machines whose node has left the cluster.
+choose which pools or individual nodes to register.
+[Check the lease and run preflight](guide/machines.md#check-a-pool-before-tuning)
+before using them. **Clusters ▸ Nodes** shows later changes in the cluster.
 
 Runs are launched as **llmservice** by default: each run is an LLMService that
 [llm-operator](https://github.com/modelsphere/llm-operator) installs, the
@@ -166,8 +116,7 @@ AutoTune's own pod):
 
 - **AutoTune's cluster**: either option works.
 - **External cluster**: **Service name** is locked, and NodePort is picked
-  for you. Saving it with Service name is refused, and a campaign's checks and
-  the machine smoke test fail, because no run on it could be reached.
+  for you. A run on that cluster needs an address both platforms can reach.
 - **Location unknown**: the kubeconfig has no CA to compare.
 
 The tag appears as soon as a kubeconfig is pasted, before anything is saved.
@@ -191,7 +140,7 @@ same node port.
 Use `0` for automatic port allocation when running concurrently. A fixed
 NodePort is shared cluster-wide and can belong to only one Service, so on a
 cluster with a fixed port one run at a time is reachable. The port is handed
-out like GPUs, in the order campaigns queued: a run holds it from the moment
+out like GPUs. Each run holds it from the moment
 it is placed until its Service is confirmed gone, and the next waits in line.
 That holds across clusters registered here that are one cluster underneath
 (the same API server, or the same public host). A port held by something
@@ -211,18 +160,16 @@ Network paths:
 - AutoTune's pods reach the cluster's API server.
 - LLMBench reaches the engines: by the Service's in-cluster name (llmservice,
   endpoint dns), or as a NodePort Service on a node's address.
-- A search policy running on the GPU cluster reaches the platform at
-  `publicApiUrl`.
+- The agent must reach the configured AutoTune URL ending in `/api/v1`.
 
-A run mounts the model weights from its node as a hostPath at the campaign's
-model path, so a campaign uses the machines (nodes) that hold the weights.
+Check that the model weights are available at the configured path on each
+eligible node.
 Engine images that need credentials use the cluster's **Image pull secrets**;
 nodes with additional taints need **Extra tolerations** (both under
 **Advanced** when adding the cluster, or **Clusters ▸ More ▸ Edit**).
 
-The UI shows each run's engine log and each policy's log: live from the
-cluster while the container runs, and the end of the log, stored in the
-database, after it ends. The worker also saves it every two minutes while it
+Open a run to see the live engine log. AutoTune stores the tail in the
+database after it ends. The worker also saves it every two minutes while it
 runs, so a pod that disappears early still leaves its last lines. To
 keep complete logs as files, give the platform a ReadWriteMany volume, which
 the install script leaves off:
@@ -331,11 +278,9 @@ needs internet access.
 
 ## Deploying a winner
 
-Open the winning row on a campaign's leaderboard. The run details show the
-**Engine command** (with a copy button), the image and the weights path, and
-the results record the engine version and image digest. Apply these to the
-serving deployment, then update the baseline so the next campaign measures
-against it.
+In **Workspaces → Results**, [check the final measurement](guide/workspaces.md#read-the-outcome).
+Use the linked job to verify the exact configuration, image and weights path
+before applying the result to your serving deployment.
 
 ## The operator
 

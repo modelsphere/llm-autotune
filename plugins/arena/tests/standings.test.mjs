@@ -51,6 +51,15 @@ test('honor the cost order, keep zeroes and omit empty or legacy-only cost lists
   assert.equal(tieCosts(rows, { ...rules, tie_breakers: ['enrolled_at'] }).size, 0)
 })
 
+test('the server can skip USD for every tied entry while retaining GPU hours', () => {
+  const rows = [entry(1, 1, 1), entry(2, 2, 1)]
+  for (const row of rows) row.llm_cost_tie_skipped = true
+  rows[0].usage = { gpu_hours: 1, llm_cost_usd: 0.1 }
+  rows[1].usage = { gpu_hours: 2, llm_cost_usd: null }
+  assert.deepEqual([...tieCosts(rows, rules).values()], ['1 GPU·h', '2 GPU·h'])
+  assert.equal(tieCosts(rows, { ...rules, tie_breakers: ['llm_cost_usd'] }).size, 0)
+})
+
 test('show configuration matches only for completed, qualifying results with evidence', () => {
   const c = { status: 'completed', feasible: true, final_config_id: 8, measured_ratio: 1.032013 }
   assert.equal(configurationMatch(c), '')

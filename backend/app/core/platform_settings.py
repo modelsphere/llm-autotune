@@ -38,6 +38,8 @@ DEFAULT_CATALOG_REPO = "modelsphere/model-catalog"
 CATALOG_REPO_TOKEN = "catalog_repo_token"  # secret
 # Hosted agent execution cluster + global registration resource envelope (JSON).
 AGENT_HOSTING = "agent_hosting"
+# A site-local choice, independent of hosting configuration and portable manifests.
+DEFAULT_AGENT = "default_workspace_agent"
 # Arena plugin site-wide settings (Option B smoke-check machine/benchmark, caps; JSON).
 ARENA_SETTINGS = "arena_settings"
 
@@ -50,6 +52,7 @@ KEYS = (
     CATALOG_REPO,
     CATALOG_REPO_TOKEN,
     AGENT_HOSTING,
+    DEFAULT_AGENT,
     ARENA_SETTINGS,
 )
 SECRET_KEYS = (CATALOG_TOKEN, CATALOG_REPO_TOKEN)

@@ -7,17 +7,15 @@ LLM AutoTune uses two kinds of cluster:
 
 - **The platform cluster** runs LLM AutoTune and LLMBench: the APIs, the
   worker, the UIs and their databases. It needs no GPUs.
-- **GPU clusters** run the engines: each candidate config is an engine pod on
-  a GPU node, and a search policy runs there too. GPU clusters are added from
-  the UI after the install.
+- **GPU clusters** run the engines. Add them from **Resources** after
+  installation. Configure hosted agents separately under **Agent Hosting**.
 
 One cluster can be both; the steps are the same. Bare-metal GPU machines
 reached over ssh are also supported ([below](#bare-metal-machines-over-ssh)).
 
 ## Requirements
 
-- **Workstation:** `kubectl`, `helm` 3, `git`, `openssl`, and `docker` to
-  build search policies.
+- **Workstation** with `kubectl`, Helm 3, `git` and `openssl`.
 - **Platform cluster:** a default StorageClass (both platforms keep a Postgres
   volume), nodes that can pull from Docker Hub or a mirror of it
   ([below](#clusters-without-docker-hub-access)), and a kubectl context that
@@ -29,10 +27,9 @@ reached over ssh are also supported ([below](#bare-metal-machines-over-ssh)).
     them from the node);
   - an engine image (sglang or vLLM) the nodes can pull.
 - **Network:**
-  - the platform's pods reach each GPU cluster's API server and its nodes'
-    NodePorts (engines are exposed on NodePorts);
-  - the GPU nodes reach the platform's UI address, which a search policy uses
-    to call the API.
+  - AutoTune must reach the GPU cluster API and LLMBench must reach each
+    engine endpoint.
+  - Agents must reach the AutoTune workspace API at `/api/v1`.
 
 ## 1. Install the platforms
 
@@ -91,53 +88,39 @@ In LLM AutoTune, open **Resources ▸ Add GPU cluster**:
 
 1. Upload the kubeconfig and press **Connect**. The platform lists the
    cluster's GPU nodes and their cards.
-2. Select the nodes and press **Register**. Each node becomes a machine pinned
-   to it. **Lease them to the platform now** (selected by default) also leases
-   them, so campaigns can use them immediately.
+2. Choose a GPU pool or select individual nodes. Press **Register** and
+   check that the intended nodes were registered and leased. Clear **Lease
+   them to the platform now** to delay the lease.
+3. In **Pools**, [run preflight](guide/machines.md#check-a-pool-before-tuning)
+   with the intended model path and card count.
 
 Image pull secrets and extra tolerations are under **Advanced**; the standard
 GPU taint is tolerated automatically. **Clusters ▸ Nodes** registers nodes
 added to the cluster later.
 
-## 4. Search policies
+## 4. Choose an agent
 
-Without a policy, a campaign tries every config in its search space. A policy
-chooses which config to try next. The install registers `random-search` from
-its published image (`ghcr.io/modelsphere/llm-autotune-policy-random-search`);
-select it on a campaign's **Search** step. The policy pod runs on the GPU
-cluster, so the GPU nodes must be able to pull from ghcr.io. If they cannot,
-mirror the image and update it on the **Policies** page, or build it from
-source:
+Follow the [hosted TuningAgent guide](guide/workspaces.md#choose-a-hosted-tuningagent)
+to configure hosting and import a version, or choose an
+[external agent](guide/workspaces.md#connect-an-external-agent) that you run yourself.
 
-```bash
-deploy/quickstart.sh policy policies/random-search --registry registry.example.com/team
-```
+## 5. Start a workspace
 
-This builds `policies/random-search` (the
-[llm-autotune-policies](https://github.com/modelsphere/llm-autotune-policies)
-submodule, fetched if missing), pushes the image, and points the
-`random-search` registration at it. The registry is remembered for later
-builds. Writing a policy: [After installing](after-installing.md#search-policies).
+Open **Workspaces → New workspace** and load a published Hub track or choose
+a target revision and starting configuration. On an empty standalone site,
+prepare these records using the API under `/api/docs`.
 
-## 5. First campaign
+1. Import the serving command and image with `POST /api/v1/configs/import`.
+   Save the returned `config.id`.
+2. Create and lock a benchmark with `POST /api/v1/benchmarks`. Save its `id`.
+3. Call `POST /api/v1/targets` with `model.hf_id`, `model_path`, `card_type`,
+   the locked ID in `benchmark` and an `objective` the benchmark measures.
+   In the workspace form, use the returned target ID and the starting
+   config ID from step 1.
 
-[First campaign](guide/first-campaign.md) walks through every step with
-screenshots; the [user guide](guide/README.md) covers each page. In short:
-
-1. **Search spaces ▸ New search space:** the engine settings to try. Start
-   with a few values of one or two settings.
-2. **Campaigns ▸ New campaign:**
-   - **Model:** container image and model path on the nodes.
-   - **Machines:** the leased machines to use.
-   - **Search:** the search space, and optionally a policy.
-   - **Benchmark:** a synthetic sweep (input and output tokens, concurrency
-     levels, requests per slot) or a replay, and the objective.
-   - **Schedule:** a nightly window, or no window.
-   - **Check:** on a GPU cluster, probe pods on each node pull the engine and
-     policy images and mount the model path, so a wrong tag or path is
-     reported before the first run.
-3. **Create campaign**, then **Start** on its page (or **Run now** for a
-   scheduled campaign). **Pause** lets current runs finish; **Stop** ends them.
+[Review the grant and agent settings](guide/workspaces.md#start-a-workspace).
+Choose **Confirm & Start** when ready. Track the measurement jobs and
+[check the final result](guide/workspaces.md#read-the-outcome).
 
 ## Local setup with kind
 
@@ -158,11 +141,9 @@ Then follow steps 3 to 5 at <http://localhost:8080>:
 - **Add GPU cluster:** upload `llm-autotune-runs.kubeconfig`. `gpu-cluster.sh`
   writes the cluster's address on the Docker network, which the platform's
   pods can reach, instead of its localhost port.
-- **Campaign:** engine `sglang`, the image and model path that
-  `mock-gpu-cluster.sh` prints, and a search space over the mock engine's own
-  parameters, such as `mock_token_ms: [2, 20]`. Keep the benchmark small (128
-  input and 32 output tokens, concurrency `1, 4`, 5 requests per slot), since
-  the benchmark client runs on the same machine.
+- Use the mock engine image and model path printed by the script. For a
+  simpler smoke test, `deploy/demo.sh --kind` installs a separate demo with
+  two measurement jobs and no agent setup.
 - **Datasets** (optional): `deploy/dev/demo-traffic.sh --context kind-autotune`
   loads a day of made-up gateway traffic into a VictoriaLogs store on the
   platform cluster. Run the install again with
@@ -219,8 +200,9 @@ redis:
 ```
 
 Mirrored images keep their tags (`4pdosc/llm-autotune-backend:<version>` and
-so on), so mirror the versions the charts reference. The search policy image
-is on ghcr.io; mirror it as well and update it on the **Policies** page. If
+so on). Mirror the versions referenced by the charts. Ensure each agent
+image is reachable from its hosting cluster. Preserve its manifest digest if
+you change registries. If
 GitHub is also unreachable, check out llm-bench at the matching tag and pass
 `LLMBENCH_CHART=<clone>/deploy/helm/llm-bench`.
 
@@ -239,9 +221,9 @@ The worker connects over ssh and starts the engine with `docker run`; see
   API server's name did not resolve or the server did not respond from the
   platform's pods. Run `gpu-cluster.sh` again with `--api-server`.
 - **A run never becomes ready:** the run's details and log give the reason
-  (image pull, missing model path, no free GPUs). The **Check** step of New
-  campaign detects most of these before a campaign starts.
-- **A policy campaign stays in *starting*:** the policy panel on the campaign
-  page shows what the policy pod is waiting for.
+  (image pull, missing model path, no free GPUs). Check the selected node and
+  [run pool preflight](guide/machines.md#check-a-pool-before-tuning).
+- **A workspace is waiting**. Read the latest event and
+  [check the job status](guide/workspaces.md#check-progress).
 
 More symptoms and causes: [Troubleshooting](guide/troubleshooting.md).

@@ -4,10 +4,15 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, type Machine, type ResourcePool } from '../api/client'
 import { nodeCapacityHint } from '../utils/capacityHints'
+import AgentParamFields from '../components/AgentParamFields.vue'
+import { useAuthStore } from '../stores/auth'
 import WorkspaceIdPicker from '../components/WorkspaceIdPicker.vue'
 import { useI18n } from '../i18n'
 import { apiErrorText } from '../utils/apiError'
-import { activeAgents, agentKey, invalidParam, paramDefaults, validWorkspaceId, type AgentKind, type Scalar, type WorkspaceChoice } from '../utils/workspace'
+import {
+  activeAgents, agentKey, agentParams, invalidParam, validWorkspaceId, workspaceAgent,
+  type AgentKind, type AgentList, type AgentPreset, type Scalar, type WorkspaceChoice,
+} from '../utils/workspace'
 import {
   candidateLimitInput, validCandidateLimit, workspaceFit, workspacePools, type PlacementPin,
 } from '../utils/workspaceGrant'
@@ -38,7 +43,11 @@ const maxDeployments = ref(2)
 const llmTokensM = ref<number | ''>(50)
 const agentSelection = ref('')
 const params = ref<Record<string, Scalar>>({})
-const canManageAgents = router.getRoutes().some(r => r.path === '/arena/agents')
+const auth = useAuthStore()
+const hasArena = router.getRoutes().some(r => r.path === '/arena/agents')
+const manageAgents = computed(() => auth.user?.role === 'admin'
+  ? '/settings?tab=agent_hosting' : hasArena ? '/arena/agents' : '')
+const preset = ref<AgentPreset | null>()
 
 // Reference lists & track prefill
 const agents = ref<AgentKind[]>([])
@@ -220,22 +229,24 @@ function explain(err: unknown) {
 
 function selectAgent(key: string) {
   agentSelection.value = key
-  params.value = paramDefaults(selectedAgent.value)
+  params.value = agentParams(selectedAgent.value, preset.value)
 }
 
 async function loadOptions() {
   loadingOptions.value = true
   agentError.value = nodeError.value = ''
   await Promise.all([
-    api.get('/v1/agents', { params: { status: 'active' } })
+    api.get<AgentList>('/v1/agents', { params: { status: 'active' } })
       .then(({ data }) => {
         agents.value = activeAgents(data.items)
+        preset.value = data.default_agent
         if (agentSelection.value && !selectedAgent.value) {
           selectAgent('')
           agentError.value = t('workspaces.agentArchived')
         } else if (!agentSelection.value) {
-          const standard = agents.value.find(a => a.kind === 'tuning-agent')
+          const standard = workspaceAgent(agents.value, preset.value)
           if (standard) selectAgent(agentKey(standard))
+          else if (preset.value) agentError.value = t('workspaces.agentArchived')
         }
       })
       .catch(err => { agents.value = []; agentError.value = explain(err) }),
@@ -428,7 +439,7 @@ onMounted(loadOptions)
           <template #header>
             <div class="json-bar">
               <strong>{{ t('workspaces.sectionAgent') }}</strong>
-              <router-link v-if="canManageAgents" to="/arena/agents" target="_blank">
+              <router-link v-if="manageAgents" :to="manageAgents" target="_blank">
                 {{ t('workspaces.manageAgents') }} ↗
               </router-link>
             </div>
@@ -439,28 +450,12 @@ onMounted(loadOptions)
             <el-form-item :label="t('workspaces.agentVersion')">
               <el-select :model-value="agentSelection" filterable @change="selectAgent">
                 <el-option v-for="a in agents" :key="agentKey(a)" :value="agentKey(a)"
-                  :label="[agentKey(a), a.hosting, a.owner].filter(Boolean).join(' · ')" />
+                  :label="[agentKey(a), a.hosting, a.owner, preset && agentKey(a) === agentKey(preset) && t('workspaces.siteDefault')].filter(Boolean).join(' · ')" />
               </el-select>
               <span v-if="selectedAgent?.description" class="hint">{{ selectedAgent.description }}</span>
               <span v-if="selectedAgent?.hosting === 'external'" class="hint">{{ t('workspaces.externalHint') }}</span>
             </el-form-item>
-            <el-form-item v-for="(spec, key) in selectedAgent?.params_schema?.properties" :key="key"
-              :label="key" :required="selectedAgent?.params_schema?.required?.includes(key)">
-              <el-select v-if="spec.enum || spec.type === 'boolean'" v-model="params[key]"
-                :clearable="spec.default === undefined">
-                <el-option v-for="v in (spec.enum ?? [true, false])" :key="JSON.stringify(v)"
-                  :label="String(v)" :value="v" />
-              </el-select>
-              <el-input v-else-if="spec.type === 'integer' || spec.type === 'number'" type="number"
-                :model-value="params[key]" :min="spec.minimum" :max="spec.maximum"
-                :step="spec.type === 'integer' ? 1 : 'any'"
-                @update:model-value="(v: string) => v === '' ? delete params[key] : params[key] = Number(v)" />
-              <el-input v-else v-model="params[key]" :maxlength="spec.maxLength" />
-              <span v-if="spec.description" class="hint">{{ spec.description }}</span>
-              <span v-if="spec.minimum != null || spec.maximum != null" class="hint">
-                {{ spec.minimum ?? '−∞' }} … {{ spec.maximum ?? '+∞' }}
-              </span>
-            </el-form-item>
+            <AgentParamFields v-model="params" :agent="selectedAgent" />
             <el-form-item :label="t('workspaces.notes')">
               <el-input v-model="notes" type="textarea" :rows="2" />
             </el-form-item>

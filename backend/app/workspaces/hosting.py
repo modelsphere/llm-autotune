@@ -1,15 +1,11 @@
 """Agent hosting: the platform runs a hosted agent kind's pod for a workspace.
 
-One StatefulSet per workspace, with its own volume, on the cluster the admin
-names for agents (setting `agent_hosting`):
-
-- made when the workspace runs, with a fresh workspace token and the LLM
-  endpoint the settings name, both in the pod's own Secret;
-- deleted when the workspace pauses (the volume stays, so it picks up where
-  it was on resume) and when it stops (its Secret too; the volume stays for
-  whoever wants to read it);
-- restarted on request (the pod is deleted; the StatefulSet makes a new one
-  on the same volume).
+One StatefulSet per workspace on the cluster named in `agent_hosting`.
+The platform creates a Secret with a fresh workspace token and the configured
+LLM endpoint credentials. A pause removes the StatefulSet, a stop also removes
+the Secret, and a restart replaces only the pod. Agents that declare mounts
+get a persistent volume shared across restarts and resumes. Ordinary workspaces
+retain the volume on stop. Managed evaluations delete it with the StatefulSet.
 
 A hosted kind declares its pod (`AgentKindRow.pod`): containers, each with
 an image, a command, env and mounts of the volume. An env value may name
@@ -42,6 +38,7 @@ from app.core import platform_settings as ps
 from app.core.auth import managed_evaluation
 from app.db.models import AgentKindRow, Cluster, LlmEndpoint, PlatformSetting, Workspace
 from app.db.models import WorkspaceStatus as St
+from app.workspaces import metering
 
 logger = logging.getLogger(__name__)
 
@@ -370,13 +367,27 @@ def extract_digests(pod: dict[str, Any]) -> dict[str, str]:
     return digests
 
 
+def agent_image_snapshot(row: AgentKindRow) -> dict[str, Any]:
+    """Record declared container references. A tag alone gives no runtime digest."""
+    snapshot: dict[str, Any] = {
+        "image": {"tag": row.image, "digest": ""} if row.image else None,
+    }
+    pod = row.pod or {}
+    if row.hosting == "hosted" and pod.get("containers"):
+        snapshot["images"] = {c["name"]: c["image"] for c in pod["containers"]}
+        snapshot["digest_map"] = extract_digests(pod)
+    return snapshot
+
+
 def name_of(ws: Workspace) -> str:
     return f"agent-ws{ws.id}"
 
 
 def _llm(session: Session, conf: dict[str, Any], ws: Workspace) -> LlmEndpoint | None:
-    chosen = (ws.agent.get("llm") or {}).get("endpoint") or conf.get("llm_endpoint")
-    return session.get(LlmEndpoint, int(chosen)) if chosen is not None else None
+    row = metering.endpoint_for(session, ws, conf)
+    if row is None and (metering.snapshot(ws) or {}).get("endpoint") is not None:
+        raise HostingRefused("managed LLM endpoint or model changed after dispatch")
+    return row
 
 
 def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[str, Any],
@@ -428,7 +439,6 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
             "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
                           "limits": limits_spec},
         })
-    dirs = [f"/data/{d}" for d in sorted(mounts_needed)] or ["/data"]
     labels = _labels(ws)
     statefulset = {
         "apiVersion": "apps/v1", "kind": "StatefulSet",
@@ -441,22 +451,31 @@ def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[st
                      "securityContext": {"runAsNonRoot": True, "runAsUser": 1000,
                                          "runAsGroup": 1000, "fsGroup": 1000,
                                          "seccompProfile": {"type": "RuntimeDefault"}},
-                     "initContainers": [{"name": "volume", "image": containers[0]["image"],
-                                         "command": ["mkdir", "-p", *dirs],
-                                         "securityContext": containers[0]["securityContext"],
-                                         "resources": containers[0]["resources"],
-                                         "volumeMounts": [{"name": "data",
-                                                           "mountPath": "/data"}]}],
-                     "containers": containers}},
-                 "volumeClaimTemplates": [{"metadata": {"name": "data", "labels": labels}, "spec": {
-                     "accessModes": ["ReadWriteOnce"],
-                     **({"storageClassName": conf["storage_class"]}
-                        if conf.get("storage_class") else {}),
-                     "resources": {"requests": {"storage": f"{conf.get('volume_gi', 10)}Gi"}}}}]},
+                     "containers": containers}}},
     }
+    pod = statefulset["spec"]["template"]["spec"]
+    if mounts_needed:
+        # Stateless agents can use minimal images without mkdir or a storage class.
+        dirs = [f"/data/{d}" for d in sorted(mounts_needed)]
+        pod["initContainers"] = [{
+            "name": "volume", "image": containers[0]["image"],
+            "command": ["mkdir", "-p", *dirs],
+            "securityContext": containers[0]["securityContext"],
+            "resources": containers[0]["resources"],
+            "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+        }]
+        statefulset["spec"]["volumeClaimTemplates"] = [{
+            "metadata": {"name": "data", "labels": labels},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                **({"storageClassName": conf["storage_class"]}
+                   if conf.get("storage_class") else {}),
+                "resources": {"requests": {"storage": f"{conf.get('volume_gi', 10)}Gi"}},
+            },
+        }]
+        if managed:
+            statefulset["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenDeleted": "Delete"}
     if managed:
-        statefulset["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenDeleted": "Delete"}
-        pod = statefulset["spec"]["template"]["spec"]
         pod.update(dnsPolicy="None", dnsConfig={"nameservers": ["127.0.0.1"]},
                    hostAliases=[{"ip": conf["gateway_ip"],
                                  "hostnames": [urlsplit(conf["api_url"]).hostname]}])
@@ -512,6 +531,47 @@ def wanted(ws: Workspace) -> bool:
     return ws.status == St.WAITING.value and (ws.brief or {}).get("status") == brief.CONFIRMED
 
 
+class _UncertainApply(Exception):
+    """A failed apply may have created either or both objects."""
+
+    def __init__(self, location: dict):
+        self.location = location
+
+
+def _location(session: Session, conf: dict) -> dict:
+    cluster = conf["cluster"]
+    namespace = conf.get("namespace")
+    if not namespace:
+        row = session.get(Cluster, cluster)
+        if row is None:
+            raise HostingRefused(f"no cluster {cluster}")
+        namespace = row.namespace
+    return {"cluster": cluster, "namespace": namespace}
+
+
+def _owned(ws: Workspace, item: dict | None) -> bool:
+    labels = ((item or {}).get("metadata") or {}).get("labels") or {}
+    return all(labels.get(k) == v for k, v in _labels(ws).items())
+
+
+def _discard_interrupted(kube, ws: Workspace) -> bool:
+    # The write may never have reached Kubernetes. Do not infer ownership from a name.
+    name = name_of(ws)
+    removed = True
+    for resource in ("statefulset", "secret"):
+        item = kube.get(resource, name)
+        if item is None:
+            continue
+        if not _owned(ws, item):
+            raise HostingRefused(f"cannot clean up {resource}/{name}: agent labels do not match")
+        if not item["metadata"].get("deletionTimestamp"):
+            kube.delete(resource, name)
+        if kube.get(resource, name) is not None:
+            removed = False
+    # StatefulSet deletion uses background propagation.
+    return removed and kube.get("pod", f"{name}-0") is None
+
+
 def reconcile(session: Session) -> None:
     """Every hosted agent's pod as its workspace wants it."""
     # A pod is wanted while the workspace runs, and removed once after.
@@ -523,15 +583,55 @@ def reconcile(session: Session) -> None:
     if not live:
         return
     conf = settings(session)
+    if conf and any(wanted(w) and w.status != St.STOPPING.value and not _state(w).get("applied")
+                    for w in live):
+        # The destination lives in JSON. Hold the equivalent of a foreign key
+        # lock through commit, even if a partial apply rolls back its savepoint.
+        # A concurrent cluster deletion must see the pending cleanup record.
+        target = cluster_id(conf.get("cluster"))
+        if target is None or session.scalar(
+            select(Cluster.id).where(Cluster.id == target)
+            .with_for_update(read=True, key_share=True)
+        ) is None:
+            conf = {}
     for ws in live:
         try:
             with session.begin_nested():
                 if managed_evaluation(ws):
                     _managed_tick(session, conf, ws)
-                elif conf:
-                    _one(session, kube_for(session, conf), conf, ws)
+                    continue
+                state = _state(ws)
+                pinned = state.get("location")
+                if pinned and not state.get("applied"):
+                    # The failed attempt's token was rolled back. Remove any pod
+                    # using it before a later tick can retry with a fresh token.
+                    if _discard_interrupted(kube_for(session, pinned), ws):
+                        _set(ws, location=None, error="")
+                        ws.pod_applied = False
+                    continue
+                retained = state.get("retained_secret")
+                if retained:
+                    stopped = ws.status == St.STOPPED.value
+                    if not stopped and (not wanted(ws) or ws.status == St.STOPPING.value):
+                        continue
+                    # A resume in the same namespace replaces this Secret in place.
+                    if stopped or (conf and _location(session, conf) != retained):
+                        kube_for(session, retained).delete("secret", name_of(ws))
+                        _set(ws, retained_secret=None, error="")
+                        ws.pod_applied = False
+                    if stopped:
+                        continue
+                dest = pinned or conf
+                if dest:
+                    _one(session, kube_for(session, dest), dest, ws)
                 else:
                     _set(ws, error="agent hosting is not set up (PUT /api/v1/agents/hosting)")
+        except _UncertainApply as exc:
+            # The savepoint rolled back the new token, not any Kubernetes writes.
+            ws.pod_applied = True
+            _set(ws, location=exc.location, retained_secret=None, applied=False, pod=None,
+                 error="agent deployment interrupted; cleanup pending")
+            logger.warning("incomplete agent deployment for workspace %d", ws.id)
         except Exception as exc:
             logger.exception("hosting workspace %d failed", ws.id)
             _set(ws, error=str(exc)[:500])
@@ -588,13 +688,16 @@ def _one(session: Session, kube, conf: dict[str, Any], ws: Workspace) -> None:
 
     name = name_of(ws)
     state = _state(ws)
+    managed = managed_evaluation(ws)
     if wanted(ws):
         if not state.get("applied"):
+            if ws.status == St.STOPPING.value:
+                return  # Only an existing agent needs the shutdown grace period.
             kind = _kind(session, ws)
             if kind is None or not (kind.pod or {}).get("containers"):
                 _set(ws, error="the agent kind declares no pod")
                 return
-            if managed_evaluation(ws):
+            if managed:
                 from app.workspaces.agent_manifest import export_agent
 
                 export_agent(kind, ws.agent.get("params", {}))
@@ -602,26 +705,49 @@ def _one(session: Session, kube, conf: dict[str, Any], ws: Workspace) -> None:
                 check_pod(kind.pod, limits=limits)
             token = core.issue_token(session, ws)
             secret, statefulset = manifests(session, ws, kind, conf, token)
-            kube.apply([secret, statefulset])
+            location = None if managed else _location(session, conf)
+            try:
+                kube.apply([secret, statefulset])
+            except Exception as exc:
+                if location is None:
+                    raise
+                raise _UncertainApply(location) from exc
+            if location:
+                _set(ws, location=location, retained_secret=None)
             _set(ws, applied=True, name=name, applied_at=now().isoformat(), error="")
             ws.pod_applied = True
             core._event(session, ws, "agent_started", pod=f"{name}-0")
-        _observe(kube, ws)
+        try:
+            pod = _observe(kube, ws)
+        except Exception:
+            if managed:
+                raise
+            # A failed read must not roll back a successful launch or its token.
+            _set(ws, pod=None, error="could not read the agent pod")
+        else:
+            _set(ws, error="")
+            if (not managed and state.get("applied") and not state.get("location")
+                    and _owned(ws, pod)):
+                # Adopt a pre-upgrade pod only after confirming its labels.
+                _set(ws, location=_location(session, conf))
         return
     # paused: the pod goes, the volume and the Secret stay; stopped: the Secret too
     kube.delete("statefulset", name)
     if ws.status == St.STOPPED.value:
         kube.delete("secret", name)
-    _set(ws, applied=False, pod=None, removed_at=now().isoformat())
-    ws.pod_applied = False
+        ws.pod_applied = False
+    else:
+        # Keep the worker's cleanup index set until the last Secret goes.
+        _set(ws, retained_secret=_location(session, conf))
+    _set(ws, location=None, applied=False, pod=None, removed_at=now().isoformat())
     core._event(session, ws, "agent_removed", status=ws.status)
 
 
-def _observe(kube, ws: Workspace) -> None:
+def _observe(kube, ws: Workspace) -> dict | None:
     pod = kube.get("pod", f"{name_of(ws)}-0")
     if pod is None:
         _set(ws, pod={"phase": "Pending", "ready": False, "restarts": 0})
-        return
+        return None
     statuses = (pod.get("status") or {}).get("containerStatuses") or []
     waiting = next((s["state"]["waiting"].get("reason") for s in statuses
                     if (s.get("state") or {}).get("waiting")), None)
@@ -631,12 +757,13 @@ def _observe(kube, ws: Workspace) -> None:
         "restarts": sum(int(s.get("restartCount") or 0) for s in statuses),
         "waiting": waiting, "node": (pod.get("spec") or {}).get("nodeName"),
     })
+    return pod
 
 
 def restart(session: Session, ws: Workspace) -> None:
-    """The pod is deleted; its StatefulSet makes a new one on the same volume."""
-    if not _state(ws).get("applied"):
-        raise HostingRefused("the agent has no pod running")
+    """Replace the pod and keep any existing workspace volume."""
+    if not wanted(ws) or ws.status == St.STOPPING.value or not _state(ws).get("applied"):
+        raise HostingRefused("the agent has no pod running or is stopping")
     if managed_evaluation(ws):
         from app.workspaces import core
 
@@ -648,11 +775,15 @@ def restart(session: Session, ws: Workspace) -> None:
         kube.apply([secret])
         kube.delete("pod", f"{name_of(ws)}-0")
         return
-    kube_for(session, settings(session)).delete("pod", f"{name_of(ws)}-0")
+    conf = _state(ws).get("location") or settings(session)
+    kube_for(session, conf).delete("pod", f"{name_of(ws)}-0")
 
 
 def logs(session: Session, ws: Workspace, tail: int = 200) -> str:
-    conf = _state(ws).get("location") if managed_evaluation(ws) else settings(session)
+    state = _state(ws)
+    conf = state.get("location")
+    if not conf and not managed_evaluation(ws):
+        conf = state.get("retained_secret") or settings(session)
     if not conf:
         raise HostingRefused("no hosted pod location")
     return kube_for(session, conf).logs(

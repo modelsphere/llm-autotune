@@ -53,11 +53,14 @@ baseline is compared only with results on the same GPU type.
 **A machine stays *handing back*.** Its runs are finishing, as **End lease**
 requested. **More ▸ End lease now** stops them immediately.
 
-**A machine cannot be edited or removed.** An unfinished campaign uses it. On
-that campaign's page, use **⋯ ▸ Mark as done** (or **⋯ ▸ Delete** if it never
-ran). A machine in a node group must be taken out of the group first.
+**A node cannot be edited or removed.** Check the reported blocker and
+[review active work, teardown, allocations and node groups](machines.md).
+For a new workspace, [run pool preflight](machines.md#check-a-pool-before-tuning)
+and [check the job](workspaces.md#check-progress) if setup or scheduling stalls.
 
 ## The Check step
+
+The Check step and Campaigns section below apply to older Campaign installations.
 
 | check | fails because | fix |
 |---|---|---|

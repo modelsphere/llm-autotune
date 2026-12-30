@@ -113,17 +113,20 @@ async def test_a_blank_name_is_refused(env):
     assert r.status_code == 422
 
 
-async def test_a_key_answers_who_am_i_and_stops_once_revoked(env):
-    """The API keys page tells people to check a key with GET /api/auth/me."""
+async def test_key_dialog_examples_work_for_a_product_user_until_revoked(env):
+    """Both examples on the API keys page must work without an admin role or a lease."""
     http, _ = env
     await _register(http, "admin")
     alice = await _register(http, "alice")
     key = await _mint(http, alice, "ci")
-    r = await http.get("/auth/me", headers={"X-API-Key": key["secret"]})
-    assert r.status_code == 200 and r.json()["username"] == "alice"
+    headers = {"X-API-Key": key["secret"]}
+    who = await http.get("/auth/me", headers=headers)
+    assert who.status_code == 200 and who.json()["username"] == "alice"
+    pools = await http.get("/v1/pools", headers=headers)
+    assert pools.status_code == 200 and pools.json()["items"] == []
     await http.delete(f"/api-keys/{key['id']}", headers=alice)
-    r = await http.get("/auth/me", headers={"X-API-Key": key["secret"]})
-    assert r.status_code == 401
+    for path in ("/auth/me", "/v1/pools"):
+        assert (await http.get(path, headers=headers)).status_code == 401
 
 
 async def test_api_key_authenticates_user_and_admin_endpoints(env):
