@@ -1366,3 +1366,33 @@ def test_bfcl_scan_selected_labels_do_not_overlap():
     pairs = zip(positions, positions[1:], strict=False)
     assert all(second - first >= 13 for first, second in pairs)
     assert len(svg.findall("circle/title")) == 3
+
+
+@pytest.mark.parametrize("missing", ["snapshot_digest", "extensions", "attempt", "invalid_map"])
+async def test_refuse_incomplete_comparison_snapshots(monkeypatch, missing):
+    from autotune_autoreport.platform import Platform, PlatformError
+
+    kind = "sweep" if missing == "snapshot_digest" else "bfcl"
+    results = {"scenarios": [{"kind": kind}]}
+    docs = {
+        "baseline": {"run_id": 1, "results": results},
+        "attempts": [{"run_id": 2, "results": results}],
+        "comparable": True, "snapshot_digest": "frozen",
+        "extensions": {"autoreport": {"bfcl_benchmarks": {"1": {"modules": []}}}},
+    }
+    if missing == "invalid_map":
+        docs["extensions"]["autoreport"]["bfcl_benchmarks"] = ["missing snapshots"]
+    elif missing != "attempt":
+        docs.pop(missing)
+
+    async def comparison(*args):
+        return docs
+
+    platform = Platform(None, {})
+    monkeypatch.setattr(platform, "_call", comparison)
+    try:
+        with pytest.raises(PlatformError) as exc:
+            await platform.comparison(1, [2], force=True)
+        assert exc.value.status == 409
+    finally:
+        await platform.close()

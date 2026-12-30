@@ -686,7 +686,10 @@ def _harvest_finished_run(
             **(run.evidence or {}), "reports": evidence.get("reports", []),
             "cards": evidence.get("cards"),
         }
-        run.feasible = sync.judge(run, slot, compare=sync.slot_comparison(session, slot))
+        run.feasible = sync.judge(
+            run, slot, compare=sync.slot_comparison(session, slot),
+            keep_reference=tournament.scoring_version == 1,
+        )
         sc = scoring.default_scoring(tournament.scoring)
         run.normalized_score = scoring.normalize_single(
             run.judged_objective,

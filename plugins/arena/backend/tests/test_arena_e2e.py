@@ -1626,7 +1626,8 @@ def test_arena_compares_frozen_protocol_against_the_scoring_revision(stack):
         assert scoring.rank_tournament(t, [slot], [e], [run])["rows"][0]["rank"] is None
 
 
-async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
+@pytest.mark.parametrize("version", [1, 2])
+async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack, version):
     from autotune_arena import scoring, sync
     from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
 
@@ -1658,7 +1659,7 @@ async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
         s.flush()
         snap, rev, ref = sync.live_track_snapshot(s, track)
         assert ref["objective_value"] == 2000
-        t = ArenaTournament(slug="mixed", name="Mixed", status="open")
+        t = ArenaTournament(slug="mixed", name="Mixed", status="open", scoring_version=version)
         s.add(t)
         s.flush()
         slot = ArenaTrackSlot(
@@ -1683,6 +1684,7 @@ async def test_rejudge_reselects_both_bfcl_points_preserving_execution(stack):
             assert run.scoring_revision_id == slot.pinned_revision_id
             assert run.raw_objective == 4000 and run.metrics == points(1000, 4000)
             assert run.judged_objective == expected and run.reference_value == reference
+            assert run.judgement["reference_measurement_id"] == base.id
             assert slot.pinned_start_config_id == run.evidence["start_config_id"] == 777
             assert sync.schedule_backfill_for_slot(s, t, slot) == []
             assert sync.schedule_backfill_for_enrollment(s, t, e) == []
@@ -2528,3 +2530,69 @@ async def test_final_inference_settlement_before_ranking(stack, monkeypatch, rep
     board = (await c.get("/api/v1/arena/tournaments/bill/leaderboard", headers=admin)).json()
     assert board["rows"][0]["rank"] == 1
     assert board["rows"][0]["usage"]["llm_cost_usd"] == expected_usd
+
+
+@pytest.mark.parametrize("version,recorded,dispatch,expected,source", [
+    (1, 75, 75, 75, "dispatch"),
+    (1, 75, None, 75, "unknown"),
+    (1, 75, 90, 75, "unknown"),
+    (1, 100, 100, 100, "dispatch"),  # Same value is not proof of the same measurement.
+    (1, None, 75, 100, "slot"),
+    (2, 75, 75, 100, "slot"),
+])
+def test_harvest_respects_legacy_denominator_until_rejudge(
+    stack, monkeypatch, version, recorded, dispatch, expected, source,
+):
+    from types import SimpleNamespace
+
+    from autotune_arena import controller, scoring, sync
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament, ArenaTrackSlot
+
+    with stack["factory"]() as s:
+        track = s.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        if dispatch is not None:
+            _fresh_reference(s, track, dispatch)
+            original_id = track.reference["measurement_id"]
+            _fresh_reference(s, track, 100)
+        else:
+            original_id = None
+        snap, rev, ref = sync.live_track_snapshot(s, track)
+        assert original_id != ref["measurement_id"]
+        t = ArenaTournament(slug="old", name="Old", status="open", scoring_version=version)
+        s.add(t)
+        s.flush()
+        slot = ArenaTrackSlot(
+            tournament_id=t.id, track_id=track.id, track_slug=track.slug, pinned_snapshot=snap,
+            pinned_revision_id=rev, pinned_start_config_id=ref["config_id"],
+            pinned_reference_measurement_id=ref["measurement_id"], pinned_reference_value=100,
+        )
+        e = ArenaEnrollment(tournament_id=t.id, agent_kind="demo", agent_version="1")
+        s.add_all([slot, e])
+        s.flush()
+        run = sync.schedule_backfill_for_slot(s, t, slot)[0]
+        run.reference_value = recorded
+        if original_id:
+            run.evidence = {"reference_value": dispatch, "reference_measurement_id": original_id}
+        run.status = "running"
+        metrics = {METRIC: 150, "gpqa.accuracy": .96, **_sweep_level(200)}
+        ws = SimpleNamespace(id=1, gpu_hours=0, llm_cost_usd=0, llm_input_tokens=0,
+                             llm_cached_input_tokens=0, llm_output_tokens=0)
+        monkeypatch.setattr(controller, "workspace_summary", lambda *a: {})
+        monkeypatch.setattr(controller, "workspace_final_measurement", lambda *a: {
+            "config_id": ref["config_id"], "value": 150, "metrics": metrics, "job_id": 3,
+            "result_id": 4, "benchmark_hash": track.benchmark_config_hash, "cards": 2,
+        })
+        controller._harvest_finished_run(s, t, slot, run, ws)
+        assert run.feasible
+        assert run.reference_value == expected
+        assert run.normalized_score == run.judgement["comparison"]["ratio"] == 150 / expected
+        board = scoring.rank_tournament(t, [slot], [e], [run])
+        assert board["rows"][0]["tracks"][track.slug]["ratio"] == 150 / expected
+        assert run.judgement["reference_measurement_id"] == {
+            "dispatch": original_id, "unknown": None, "slot": ref["measurement_id"],
+        }[source]
+
+        sync._rejudge(run, slot, t, sync.slot_comparison(s, slot))
+        assert run.reference_value == 100 and run.normalized_score == 1.5
+        assert run.judgement["reference_measurement_id"] == ref["measurement_id"]
+        assert run.evidence.get("reference_measurement_id") == original_id

@@ -185,7 +185,7 @@ def slot_comparison(session: Session, slot: ArenaTrackSlot):
         except ValueError:
             return None
 
-    def compare(run, value):
+    def compare(run, value, denominator):
         # A rejudge changes the scoring rules, never the execution conditions.
         source = execution(run.pinned_revision_id)
         if base is None or source is None:
@@ -202,14 +202,14 @@ def slot_comparison(session: Session, slot: ArenaTrackSlot):
             calibrated_hashes=base.calibrated_hashes,
         )
         return compare_measurements(
-            base, candidate, reference=reference, value=value,
+            base, candidate, reference=denominator, value=value,
             direction=scoring.slot_direction(slot),
         )
 
     return compare
 
 
-def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None) -> bool:
+def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None, keep_reference=False) -> bool:
     """Re-select from original measurements, never from the previous judgement."""
     snap = slot.pinned_snapshot or {}
     ev = run.evidence or {}
@@ -239,9 +239,25 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None) -> bool:
     if value is None and not result["failures"]:
         result["failures"][key] = "ranking metric missing"
         result["missing"].append(key)
+    reference = getattr(slot, "pinned_reference_value", None)
+    measurement = getattr(slot, "pinned_reference_measurement_id", None)
+    # Only first collection in v1 keeps a recorded denominator. A revision
+    # rejudge intentionally selects a new one, without rewriting execution evidence.
+    if keep_reference and run.reference_value is not None:
+        if run.reference_value != reference:
+            measurement = None  # The slot's ID cannot justify a different denominator.
+        reference = run.reference_value
+        if (
+            _revision(run) == run.pinned_revision_id
+            and ev.get("reference_value") == reference
+            and ev.get("reference_measurement_id") is not None
+        ):
+            measurement = ev["reference_measurement_id"]
     pair = {"gain": None, "ratio": None}
-    if not result["failures"] and getattr(slot, "pinned_reference_value", None) is not None:
-        pair = compare(run, value) if compare else {**pair, "reason": "Reference evidence missing"}
+    if not result["failures"] and reference is not None:
+        pair = compare(run, value, reference) if compare else {
+            **pair, "reason": "Reference evidence missing",
+        }
         if pair["reason"]:
             result["status"] = "incomparable"
             result["failures"]["comparison"] = pair["reason"]
@@ -250,7 +266,7 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None) -> bool:
         _remember_judgement(run)
     run.scoring_revision_id = slot.pinned_revision_id
     run.judged_objective = value
-    run.reference_value = getattr(slot, "pinned_reference_value", None)
+    run.reference_value = reference
     run.judgement = {
         k: result[k]
         for k in (
@@ -265,9 +281,7 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot, *, compare=None) -> bool:
         )
     }
     run.judgement["points"] = result["selected"]
-    run.judgement["reference_measurement_id"] = getattr(
-        slot, "pinned_reference_measurement_id", None
-    )
+    run.judgement["reference_measurement_id"] = measurement
     run.judgement["comparison"] = pair
     run.judgement["selected"] = {
         k: v for k, v in result["metrics"].items() if k.endswith(".reported_concurrency")
