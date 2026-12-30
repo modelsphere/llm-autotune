@@ -351,21 +351,10 @@ class KubectlApi(K8sApi):
 
 
 def _bound_calls(api_client, seconds: int) -> None:
-    """Give every call an ApiClient makes a connect and a read timeout, and ask
-    the kernel for keep-alives on its connections.
+    """Limit connect time and read inactivity on this client's REST requests.
 
-    The kubectl transport bounds each call with `k8s_call_timeout`; the client
-    transport, written later, had no bound at all, and urllib3 waits forever by
-    default. So a cluster that accepts the connection and then goes silent — a
-    remote apiserver reached over the internet, a connection a NAT dropped —
-    parks the caller for good. The worker is single-threaded: one such call in
-    `_refresh_k8s_capacity` stopped every tick (no scheduling, no Hub
-    admission, no workspace) until the pod was restarted, and because a hang is
-    not an exception the `try/except` around the probe never saw it.
-
-    Set on the connection pool rather than passed per call, so it covers the
-    reads taken with `_preload_content=False` (pod logs) too: those bypass the
-    generated methods, where a `_request_timeout` argument would live.
+    A silent apiserver during capacity discovery can block the whole worker.
+    Apply the default at the transport so it also covers streamed pod logs.
     """
     import socket
 
@@ -380,6 +369,24 @@ def _bound_calls(api_client, seconds: int) -> None:
         return
     kw = pool.connection_pool_kw
     kw["timeout"] = urllib3.Timeout(connect=min(10, seconds), read=seconds)
+    # The generated client passes timeout=None for an omitted _request_timeout.
+    # In urllib3 this overrides the pool default and disables both timeouts.
+    request = pool.request
+
+    def bounded_request(*args, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = kw["timeout"]
+        return request(*args, **kwargs)
+
+    pool.request = bounded_request
+    # Let the next worker tick retry a failed probe. Keep normal redirects
+    # and pass HTTP errors (including Retry-After) back to the API client.
+    kw.setdefault(
+        "retries",
+        urllib3.Retry(
+            total=3, connect=0, read=0, other=0, status=0, respect_retry_after_header=False
+        ),
+    )
     # The pool reuses connections, so without keep-alives one connection whose
     # peer went away quietly stays "established" and is handed out again.
     # TCP_NODELAY is urllib3's own default, repeated because naming
@@ -409,9 +416,8 @@ class ClientApi(K8sApi):
     `sanitize_for_serialization`, so every method returns the same camelCase JSON
     dicts `kubectl -o json` produces and the driver already reads.
 
-    Every call is bounded by `k8s_call_timeout`, as the kubectl transport's are
-    (`_bound_calls`): a wedged cluster call must be a classified failure, never
-    a hang.
+    REST calls use `k8s_call_timeout` for connect and read inactivity
+    (`_bound_calls`).
     """
 
     def __init__(self, cluster: K8sClusterSettings | Any | None = None):
