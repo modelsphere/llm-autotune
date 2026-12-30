@@ -29,6 +29,7 @@ from app.plugin_api import (
     LLMBenchClient,
     checked_metric_catalog,
     checked_preview,
+    metric_choices,
 )
 
 from autotune_hub import board
@@ -65,6 +66,23 @@ class BindingError(RuntimeError):
 
 class BindingRefused(BindingError):
     """The slug belongs to a benchmark this platform did not create."""
+
+
+class UnavailableMetric(BindingRefused):
+    """The proposed benchmark cannot supply a required reading."""
+
+
+def _check_contract(receipt, document, contract):
+    try:
+        choices = metric_choices(receipt["metric_catalog"], document)
+    except (KeyError, ValueError) as exc:
+        raise BindingRefused("No consistent measurement catalog") from exc
+    rank = {k for c in choices if "ranking" in c["uses"] for k in (c["key"], *c["aliases"])}
+    available = {k for c in choices for k in (c["key"], *c["aliases"])}
+    if contract["objective"] not in rank:
+        raise UnavailableMetric(f"/ranking_metric: unavailable {contract['objective']}")
+    if missing := set(contract["rules"]) - available:
+        raise UnavailableMetric(f"/metric_rules: unavailable {sorted(missing)}")
 
 
 @dataclass
@@ -322,21 +340,11 @@ class BenchmarkBinder:
         if response.status_code != 200 or response.json().get("measurement_only") is not True:
             raise BindingRefused("LLMBench did not confirm measurement-only support")
         if contract:
-            from app.plugin_api import metric_choices
-
             try:
                 preview = checked_preview(response.json(), modules)
-                choices = metric_choices(preview["metric_catalog"], wanted)
             except (KeyError, ValueError) as exc:
                 raise BindingRefused("No consistent measurement catalog in preview") from exc
-            rank = {
-                k for c in choices if "ranking" in c["uses"] for k in (c["key"], *c["aliases"])
-            }
-            available = {k for c in choices for k in (c["key"], *c["aliases"])}
-            if contract["objective"] not in rank:
-                raise BindingRefused(f"/ranking_metric: unavailable {contract['objective']}")
-            if missing := set(contract["rules"]) - available:
-                raise BindingRefused(f"/metric_rules: unavailable {sorted(missing)}")
+            _check_contract(preview, wanted, contract)
         preview_digest = response.json().get("preview_digest")
         if not preview_digest:
             raise BindingRefused("LLMBench did not provide a measurement preview digest")
@@ -407,6 +415,9 @@ class BenchmarkBinder:
             # A retry may cross a deployment. Retain the actual sealed metadata.
             document = current
         sealed = self._seal(bench, preview_digest=preview_digest)
+        receipt = _catalog(sealed)
+        if only and contract:
+            _check_contract(receipt, document, contract)
         locked = True
         notes = ["adopted the benchmark created earlier for this track"] if adopted else []
         return Binding(
@@ -419,7 +430,7 @@ class BenchmarkBinder:
             adopted=adopted,
             document=document,
             digest=sealed["sealed_digest"],
-            metric_catalog=_catalog(sealed),
+            metric_catalog=receipt,
             notes=notes,
         )
 
@@ -431,10 +442,11 @@ class BenchmarkBinder:
         track_id: int,
         expected_config_hash: str = "",
         rules: dict | None = None,
+        contract: dict | None = None,
     ) -> tuple[str, list[str]]:
         return self._rewrite(
             slug=slug, track_id=track_id, mutate=lambda doc: prepare_gate(doc, gate, rules),
-            what="the new gate", expected_config_hash=expected_config_hash,
+            what="the new gate", expected_config_hash=expected_config_hash, contract=contract,
         )
 
     def set_floors(
@@ -448,6 +460,7 @@ class BenchmarkBinder:
 
     def set_params(
         self, *, slug: str, params: dict[str, Any], track_id: int, expected_config_hash: str = "",
+        contract: dict | None = None,
     ) -> tuple[str, list[str]]:
         def mutate(doc: dict[str, Any]) -> list[str]:
             self._check_param_names(doc, params)
@@ -455,7 +468,7 @@ class BenchmarkBinder:
 
         return self._rewrite(
             slug=slug, track_id=track_id, mutate=mutate, what="the new params",
-            expected_config_hash=expected_config_hash,
+            expected_config_hash=expected_config_hash, contract=contract,
         )
 
     def module_param_names(self, module_name: str) -> set[str] | None:
@@ -538,6 +551,7 @@ class BenchmarkBinder:
 
     def _rewrite(
         self, *, slug: str, track_id: int, mutate, what: str, expected_config_hash: str = "",
+        contract: dict | None = None,
     ) -> tuple[str, list[str]]:
         """Publish a sibling from the exact export. Never open the old lock."""
         bench, doc = self._open(slug=slug, track_id=track_id)
@@ -569,7 +583,10 @@ class BenchmarkBinder:
         if (not current or current["id"] != bench["id"]
                 or current["config_hash"] != bench["config_hash"] or not current["is_locked"]):
             raise BindingRefused("Benchmark changed during export")
-        binding = self.create(slug=doc["slug"], yaml_text=yaml.safe_dump(doc), track_id=track_id)
+        binding = self.create(
+            slug=doc["slug"], yaml_text=yaml.safe_dump(doc), track_id=track_id,
+            **({"contract": contract} if contract else {}),
+        )
         binding.generated_rules = generated
         self.written_binding = binding
         return binding.config_hash, notes
