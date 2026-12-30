@@ -38,6 +38,7 @@ from app.core import platform_settings as ps
 from app.core.auth import managed_evaluation
 from app.db.models import AgentKindRow, Cluster, LlmEndpoint, PlatformSetting, Workspace
 from app.db.models import WorkspaceStatus as St
+from app.workspaces import metering
 
 logger = logging.getLogger(__name__)
 
@@ -371,8 +372,10 @@ def name_of(ws: Workspace) -> str:
 
 
 def _llm(session: Session, conf: dict[str, Any], ws: Workspace) -> LlmEndpoint | None:
-    chosen = (ws.agent.get("llm") or {}).get("endpoint") or conf.get("llm_endpoint")
-    return session.get(LlmEndpoint, int(chosen)) if chosen is not None else None
+    row = metering.endpoint_for(session, ws, conf)
+    if row is None and (metering.snapshot(ws) or {}).get("endpoint") is not None:
+        raise HostingRefused("managed LLM endpoint or model changed after dispatch")
+    return row
 
 
 def manifests(session: Session, ws: Workspace, kind: AgentKindRow, conf: dict[str, Any],

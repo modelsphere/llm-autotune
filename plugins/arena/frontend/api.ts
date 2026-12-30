@@ -1,7 +1,7 @@
 /** Typed API wrapper for Arena (/api/v1/arena/*), Agents (/api/v1/agents),
  *  Pools (/api/v1/pools), and Hub Tracks (/api/v1/hub/tracks).
  *  Imports ONLY from `@/plugins/api`. */
-import { api, downloadText, toYaml, type LlmEndpoint } from '@/plugins/api'
+import { api, downloadText, toYaml, type AgentPreset, type LlmEndpoint } from '@/plugins/api'
 import type { ArenaPool, ArenaPoolPreflight } from './types'
 
 import type {
@@ -32,9 +32,10 @@ export function arenaErrorCode(error: unknown) {
 export const arenaApi = {
   async importAgent(file: File) {
     const { data } = await api.post<{
-      agent: { kind: string; version: string; params?: Record<string, unknown> }
+      registered: RegisteredAgent
+      agent: AgentPreset
     }>('/v1/agents/import', file, { headers: { 'Content-Type': 'application/yaml' } })
-    return data.agent
+    return data
   },
   async exportAgent(
     name: string, version: string, enrollment?: { slug: string; id: number },
@@ -238,10 +239,6 @@ export const arenaApi = {
       '/v1/agents', { params: { mine } },
     )
     return data
-  },
-  async listAgents(): Promise<RegisteredAgent[]> {
-    const { data } = await api.get<{ items?: RegisteredAgent[] } | RegisteredAgent[]>('/v1/agents')
-    return Array.isArray(data) ? data : (data.items ?? [])
   },
   async registerAgent(body: Record<string, unknown>): Promise<RegisteredAgent> {
     const { data } = await api.post<RegisteredAgent>('/v1/agents', body)

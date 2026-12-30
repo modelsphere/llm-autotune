@@ -286,6 +286,15 @@ def _weighted_mean(pairs: list[tuple[float, float]]) -> float | None:
     return round(sum(v * w for v, w in pairs) / total_w, 6)
 
 
+def reported_usd(usage: dict[str, Any], *, legacy: bool) -> float | None:
+    # Legacy boards and attempts predating metering keep their stored interpretation.
+    # New attempts explicitly record null when no dollar value could be determined.
+    value = usage.get("llm_cost_usd", 0.0)
+    if value is None and not legacy:
+        return None
+    return float(value or 0.0)
+
+
 def rank_tournament(
     tournament: ArenaTournament,
     slots: list[ArenaTrackSlot],
@@ -390,7 +399,8 @@ def rank_tournament(
         w_ratios: list[tuple[float, float]] = []
         pts = 0.0
         feas = 0
-        gpu_h = wall_h = llm_cost = 0.0
+        gpu_h = wall_h = 0.0
+        llm_cost: float | None = 0.0
         llm_toks = 0
 
         for slot in active_slots:
@@ -423,7 +433,8 @@ def rank_tournament(
                 + (u.get("llm_cached_input_tokens") or 0)
                 + (u.get("llm_output_tokens") or 0)
             )
-            llm_cost += float(u.get("llm_cost_usd") or 0.0)
+            usd = reported_usd(u, legacy=legacy)
+            llm_cost = None if usd is None or llm_cost is None else llm_cost + usd
 
             if run.status not in (ArenaRunStatus.COMPLETED.value, ArenaRunStatus.FAILED.value):
                 cells[getattr(slot, "canonical_slug", slot.track_slug)] = {
@@ -498,7 +509,7 @@ def rank_tournament(
                 "normalized_score": norm,
                 "track_rank": trank,
                 "gpu_hours": round(float(u.get("gpu_hours") or 0.0), 4),
-                "llm_cost_usd": round(float(u.get("llm_cost_usd") or 0.0), 6),
+                "llm_cost_usd": round(usd, 6) if usd is not None else None,
                 "hub_handoff_status": run.hub_handoff_status,
                 "hub_entry_id": run.hub_entry_id,
                 "error": run.error or "",
@@ -538,7 +549,7 @@ def rank_tournament(
                     "gpu_hours": round(gpu_h, 4),
                     "wall_clock_hours": round(wall_h, 4),
                     "llm_tokens": llm_toks,
-                    "llm_cost_usd": round(llm_cost, 6),
+                    "llm_cost_usd": round(llm_cost, 6) if llm_cost is not None else None,
                 },
                 "efficiency": {
                     "gain_pct": round(gain_pct, 4) if gain_pct is not None else None,
@@ -547,7 +558,7 @@ def rank_tournament(
                     ),
                     "gain_per_usd": (
                         round(gain_pct / llm_cost, 4)
-                        if gain_pct is not None and llm_cost > 0
+                        if gain_pct is not None and llm_cost is not None and llm_cost > 0
                         else None
                     ),
                 },
@@ -578,7 +589,7 @@ def rank_tournament(
                     wins += w if ra > rb else (0.5 * w if ra == rb else 0.0)
             row["score"] = round(wins / matches, 6) if matches > 0 else None
 
-    def _sort_key(row: dict[str, Any]) -> tuple:
+    def _sort_key(row: dict[str, Any], *, before_usd=False) -> tuple:
         historical = 1 if row["status"] not in ranked_statuses else 0
         parts: list[Any] = [
             historical,
@@ -590,13 +601,26 @@ def rank_tournament(
             if tb == "gpu_hours":
                 parts.append(row["usage"]["gpu_hours"])
             elif tb == "llm_cost_usd":
-                parts.append(row["usage"]["llm_cost_usd"])
+                if before_usd:
+                    break
+                if not row.get("llm_cost_tie_skipped"):
+                    parts.append(row["usage"]["llm_cost_usd"])
             elif legacy and tb == "enrolled_at":
                 parts.append(row["enrolled_at"])
         if legacy:
             parts.append(row["enrollment_id"])
         return tuple(parts)
 
+    if not legacy and "llm_cost_usd" in tie_breakers:
+        # Skip a missing comparison for the whole group tied up to this point.
+        # Pairwise skipping can make the ordering non-transitive.
+        groups: dict[tuple, list[dict[str, Any]]] = {}
+        for row in rows:
+            groups.setdefault(_sort_key(row, before_usd=True), []).append(row)
+        for group in groups.values():
+            if len(group) > 1 and any(r["usage"]["llm_cost_usd"] is None for r in group):
+                for row in group:
+                    row["llm_cost_tie_skipped"] = True
     rows.sort(key=_sort_key)
     rank_num, last_key, place = 0, None, None
     for row in rows:

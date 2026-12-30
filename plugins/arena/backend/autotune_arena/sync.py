@@ -142,6 +142,24 @@ def _used_images_on_slot(session: Session, slot: ArenaTrackSlot) -> set[str]:
     }
 
 
+def _accepted_hashes(snapshot):
+    return {
+        h for h in (
+            snapshot.get("benchmark_config_hash"),
+            *(snapshot.get("accepted_benchmark_hashes") or []),
+        ) if h
+    }
+
+
+def _remember_judgement(run):
+    run.judgement_history = [*(run.judgement_history or []), {
+        "revision_id": run.scoring_revision_id or run.pinned_revision_id,
+        "judgement": run.judgement, "reference": run.reference_value,
+        "feasible": run.feasible, "objective": run.judged_objective,
+        "score": run.normalized_score,
+    }]
+
+
 def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
     """Re-select from original measurements, never from the previous judgement."""
     snap = slot.pinned_snapshot or {}
@@ -164,8 +182,7 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
     if (
         (recorded or snap.get("required_instances"))
         and snap.get("benchmark_config_hash")
-        and recorded
-        not in {snap["benchmark_config_hash"], *(snap.get("accepted_benchmark_hashes") or [])}
+        and recorded not in _accepted_hashes(snap)
     ):
         result["status"] = "incomparable"
         result["failures"]["benchmark"] = "incompatible measurement conditions"
@@ -174,12 +191,7 @@ def judge(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
         result["failures"][key] = "ranking metric missing"
         result["missing"].append(key)
     if getattr(run, "judgement", None) and run.scoring_revision_id != slot.pinned_revision_id:
-        run.judgement_history = [*(run.judgement_history or []), {
-            "revision_id": run.scoring_revision_id or run.pinned_revision_id,
-            "judgement": run.judgement, "reference": run.reference_value,
-            "feasible": run.feasible, "objective": run.judged_objective,
-            "score": run.normalized_score,
-        }]
+        _remember_judgement(run)
     run.scoring_revision_id = slot.pinned_revision_id
     run.judged_objective = value
     run.judgement = {
@@ -376,8 +388,26 @@ def _fingerprint(data):
     ).encode()).hexdigest()
 
 
+def _rollback_candidates(runs, slot, revision, existing):
+    # Compatible edits move a run's scoring revision. Restore only attempts
+    # tied to the exact destination, including a failed retry after a success.
+    by_enrollment = {}
+    for run in runs:
+        if (
+            run.enrollment_id in existing
+            or _revision(run) == slot.pinned_revision_id
+            or run.status not in (ArenaRunStatus.COMPLETED.value, ArenaRunStatus.FAILED.value)
+        ):
+            continue
+        if run.pinned_revision_id == revision or any(
+            item.get("revision_id") == revision for item in run.judgement_history or []
+        ):
+            by_enrollment.setdefault(run.enrollment_id, []).append(run)
+    return by_enrollment.values()
+
+
 def preview_sync(session, tournament, slot, track, proposed=None, *, revision_id=None):
-    """Plan against the slot's own current board, never all its previous seasons."""
+    """Plan against the slot's current board and the exact destination of a rollback."""
     if proposed is not None:
         snap = proposed
         new_rev = track_revision_id(proposed)
@@ -399,23 +429,49 @@ def preview_sync(session, tournament, slot, track, proposed=None, *, revision_id
         ).order_by(ArenaEnrollment.id)
     ))
     existing = {r.enrollment_id for r in all_runs if _revision(r) == new_rev}
+    completed = [r for r in current if r.status == "completed"]
+    destination = SimpleNamespace(
+        pinned_snapshot=snap, pinned_revision_id=new_rev,
+        pinned_reference_value=(ref or {}).get("objective_value"),
+    )
+
+    def missing_evidence(run):
+        probe = SimpleNamespace(
+            metrics=run.metrics, evidence=run.evidence,
+            pinned_benchmark_hash=run.pinned_benchmark_hash,
+        )
+        judge(probe, destination)
+        return bool(probe.judgement["missing"]) or probe.judgement["status"] == "incomparable"
+
+    missing, rejudge, restore = [], [], []
+    if diff.impact == "rejudge":
+        rejudge = [r.id for r in completed]
+        missing = [r.id for r in completed if missing_evidence(r)]
+    elif diff.impact == "breaking":
+        accepted = _accepted_hashes(snap)
+        for attempts in _rollback_candidates(all_runs, slot, new_rev, existing):
+            supported = []
+            for r in attempts:
+                if r.pinned_benchmark_hash not in accepted or (
+                    r.status == ArenaRunStatus.COMPLETED.value
+                    and (not r.final_job_id or not r.final_result_id or missing_evidence(r))
+                ):
+                    missing.append(r.id)
+                else:
+                    supported.append(r)
+            # Runs are ordered by id. Never mask an unverifiable last retry
+            # with an earlier success from the same enrollment.
+            if supported and supported[-1].id == attempts[-1].id:
+                restore.extend(supported)
+        rejudge = [r.id for r in restore if r.status == ArenaRunStatus.COMPLETED.value]
+        existing.update(r.enrollment_id for r in restore)
+
     scheduled = [r for r in current if r.status == "scheduled" and not r.workspace_id]
     moving = [r for r in scheduled if r.enrollment_id not in existing]
     rerun = []
-    completed = [r for r in current if r.status == "completed"]
-    missing, rejudge = [], []
     if diff.impact == "breaking" and slot.status == "active":
         reassigned = {r.enrollment_id for r in moving}
         rerun = [i for i in active if i not in existing | reassigned]
-    if diff.impact == "rejudge":
-        for r in completed:
-            probe = SimpleNamespace(metrics=r.metrics, evidence=r.evidence,
-                                    pinned_benchmark_hash=r.pinned_benchmark_hash)
-            judge(probe, SimpleNamespace(pinned_snapshot=snap, pinned_revision_id=new_rev,
-                                         pinned_reference_value=(ref or {}).get("objective_value")))
-            rejudge.append(r.id)
-            if probe.judgement["missing"] or probe.judgement["status"] == "incomparable":
-                missing.append(r.id)
     public = os.environ.get("AUTOTUNE_ARENA_PUBLIC_URL", "").rstrip("/")
     plan = {
         "url": f"{public}/tournaments/{tournament.slug}"
@@ -435,7 +491,8 @@ def preview_sync(session, tournament, slot, track, proposed=None, *, revision_id
         "impact": diff.impact,
         "changed_fields": diff.changed_fields,
         "reasons": diff.reasons,
-        "affected_runs": len(current) if diff.impact != "metadata" else 0,
+        "affected_runs": len(current) + len(restore) if diff.impact != "metadata" else 0,
+        "restore_ids": [r.id for r in restore],
         "rejudge_ids": rejudge,
         "missing_evidence_ids": missing,
         "retain_ids": [r.id for r in current if r not in scheduled]
@@ -454,7 +511,8 @@ def preview_sync(session, tournament, slot, track, proposed=None, *, revision_id
     plan["preview_id"] = _fingerprint([
         plan, snap, tournament.scoring, tournament.budget, slot.budget_override, active,
         [(r.id, _revision(r), r.status, r.workspace_id, r.final_result_id, r.feasible,
-          r.judgement, r.reference_value, r.final_config_id) for r in all_runs],
+          r.judgement, r.reference_value, r.final_config_id, r.final_job_id,
+          r.pinned_revision_id, r.pinned_benchmark_hash) for r in all_runs],
     ])
     return plan
 
@@ -519,7 +577,11 @@ def apply_sync(session, tournament, slot, track, *, actor="system", revision_id=
         raise ApiError(409, "reference_required", "confirm a compatible Hub reference before sync")
     if preview["in_sync"]:
         return {**preview, "applied": False, "rejudged_runs": 0, "invalidated_runs": 0}
-    runs = [r for r in _runs(session, slot) if _revision(r) == slot.pinned_revision_id]
+    restore = set(preview["restore_ids"])
+    runs = [
+        r for r in _runs(session, slot)
+        if _revision(r) == slot.pinned_revision_id or r.id in restore
+    ]
     slot.binding_history = [*(slot.binding_history or []), _saved_binding(slot)]
     slot.track_id = track.id
     slot.pinned_snapshot = new_snap
@@ -538,12 +600,14 @@ def apply_sync(session, tournament, slot, track, *, actor="system", revision_id=
                 continue
             r.pinned_revision_id = new_rev
             r.pinned_benchmark_hash = str(new_snap.get("benchmark_config_hash") or "")
-        elif preview["impact"] == "breaking":
+        elif preview["impact"] == "breaking" and r.id not in restore:
             continue
         if r.id in preview["rejudge_ids"]:
             _rejudge(r, slot, tournament)
             rejudged += 1
         else:
+            if r.status in (ArenaRunStatus.FAILED.value, ArenaRunStatus.COMPLETED.value):
+                _remember_judgement(r)
             r.scoring_revision_id = new_rev
             r.reference_value = slot.pinned_reference_value
     session.flush()

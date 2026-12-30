@@ -2,13 +2,14 @@
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { apiErrorText, useAuthStore, useI18n } from '@/plugins/api'
+import { apiErrorText, invalidParam, useAuthStore, useI18n } from '@/plugins/api'
 
 import { arenaApi } from '../api'
 import RegisterAgentDialog from '../components/RegisterAgentDialog.vue'
+import AgentImportButton from '../components/AgentImportButton.vue'
 import AgentExportButton from '../components/AgentExportButton.vue'
 import CancelCheckButton from '../components/CancelCheckButton.vue'
-import { agentKey, checking, images, pinned, useChecks } from '../checks'
+import { agentKey, checking, pinned, useChecks } from '../checks'
 import type { ArenaTournament, RegisteredAgent, RegistrationQuota, CheckStatus } from '../types'
 
 const { t } = useI18n()
@@ -28,27 +29,12 @@ const exhausted = computed(() => {
 const canRegister = computed(() => auth.user?.role === 'admin' ||
   (quota.value?.enabled === true && !exhausted.value))
 const showRegister = ref(false)
-const picker = ref<HTMLInputElement>()
-const importing = ref(false)
 const importedParams = ref('')
 
-async function importFile() {
-  const file = picker.value?.files?.[0]
-  if (!file || !picker.value) return
-  picker.value.value = ''
-  importedParams.value = ''
-  if (file.size > 65536) return ElMessage.error(t('arena.agents.fileLimit'))
-  importing.value = true
-  try {
-    const agent = await arenaApi.importAgent(file)
-    if (agent.params) importedParams.value = JSON.stringify(agent.params, null, 2)
-    ElMessage.success(t('arena.agents.imported', { agent: `${agent.kind}@${agent.version}` }))
-    await load()
-  } catch (error) {
-    ElMessage.error(apiErrorText(error, t('arena.agents.importFailed')))
-  } finally {
-    importing.value = false
-  }
+function onImported({ agent }: Awaited<ReturnType<typeof arenaApi.importAgent>>) {
+  importedParams.value = agent.params ? JSON.stringify(agent.params, null, 2) : ''
+  ElMessage.success(t('arena.agents.imported', { agent: agentKey(agent) }))
+  void load()
 }
 
 const checksOpen = ref(false)
@@ -71,7 +57,7 @@ function checkLabel(a: RegisteredAgent) {
 }
 
 function canCheck(a: RegisteredAgent) {
-  return a.status === 'active' && pinned(a) && !agents.value.some(other =>
+  return a.status === 'active' && pinned(a) && !invalidParam(a, {}) && !agents.value.some(other =>
     other.owner_id === a.owner_id && checking(statuses.value?.[agentKey(other)]?.status))
 }
 
@@ -151,10 +137,8 @@ function openChecks(a: RegisteredAgent) {
       </div>
       <div class="actions">
         <el-button :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
-        <input ref="picker" hidden type="file" accept=".yaml,.yml,.json" @change="importFile" />
-        <el-button :loading="importing" :disabled="!canRegister" @click="picker?.click()">
-          {{ t('arena.agents.importFile') }}
-        </el-button>
+        <AgentImportButton :disabled="loading || (auth.user?.role !== 'admin' && !quota?.enabled)"
+          @imported="onImported" />
         <el-button type="primary" :disabled="!canRegister" @click="showRegister = true">
           {{ t('arena.agents.register') }}
         </el-button>
@@ -193,7 +177,7 @@ function openChecks(a: RegisteredAgent) {
 
       <el-table-column :label="t('arena.agents.image')" min-width="220" show-overflow-tooltip>
         <template #default="{ row }">
-          <div v-for="(image, index) in images(row)" :key="index" class="mono small">{{ image }}</div>
+          <div v-for="c in row.pod?.containers" :key="c.name" class="mono small">{{ c.name }} · {{ c.image }}</div>
         </template>
       </el-table-column>
 
@@ -213,6 +197,9 @@ function openChecks(a: RegisteredAgent) {
         <template #default="{ row }">
           <div v-if="!pinned(row)" class="bad small">{{ t('arena.agents.exportNeedsDigests') }}</div>
           <AgentExportButton v-else :kind="row.kind" :version="row.version" />
+          <div v-if="invalidParam(row, {})" class="bad small">
+            {{ t('arena.agents.checkDefaults', { key: invalidParam(row, {}) }) }}
+          </div>
           <el-button size="small" @click="openChecks(row)">
             {{ t('arena.agents.checks') }}
           </el-button>

@@ -48,6 +48,17 @@ const tournament = ref<ArenaTournament | null>(null)
 const hubTracks = ref<HubTrackSummary[]>([])
 const pools = ref<ArenaPool[]>([])
 const agents = ref<RegisteredAgent[]>([])
+const canImport = ref(false)
+
+function updateRegistry(result: Awaited<ReturnType<typeof arenaApi.registry>> | null) {
+  agents.value = result?.items ?? []
+  canImport.value = isAdmin.value || result?.registration?.enabled === true
+}
+
+function addAgent(agent: RegisteredAgent) {
+  agents.value = [agent, ...agents.value.filter(a => a.kind !== agent.kind || a.version !== agent.version)]
+}
+
 const endpoints = ref<LlmEndpoint[]>([])
 
 const boardRef = ref<InstanceType<typeof LeaderboardTab> | null>(null)
@@ -70,14 +81,14 @@ async function load(liveOnly = false) {
       // agent versions and the registration window without resetting a draft
       // in Settings.
       const [row, roster] = await Promise.all([
-        arenaApi.getTournament(current), arenaApi.listAgents(),
+        arenaApi.getTournament(current), arenaApi.registry(!isAdmin.value),
       ])
       if (id !== requestId || !tournament.value) return
       tournament.value.status = row.status
       tournament.value.enrollment_count = row.enrollment_count
       tournament.value.track_count = row.track_count
       tournament.value.tracks = row.tracks
-      agents.value = roster
+      updateRegistry(roster)
       loadError.value = ''
       return
     }
@@ -85,7 +96,7 @@ async function load(liveOnly = false) {
       arenaApi.getTournament(current),
       isAdmin.value ? arenaApi.listHubTracks().catch(() => null) : [],
       isAdmin.value ? arenaApi.listPools().catch(() => null) : [],
-      arenaApi.listAgents().catch(() => null),
+      arenaApi.registry(!isAdmin.value).catch(() => null),
       isAdmin.value ? arenaApi.listLlmEndpoints().catch(() => null) : [],
     ])
     if (id !== requestId) return
@@ -98,7 +109,7 @@ async function load(liveOnly = false) {
     ].filter((key): key is string => !!key)
     hubTracks.value = hTracks ?? []
     pools.value = pList ?? []
-    agents.value = aList ?? []
+    updateRegistry(aList)
     endpoints.value = epList ?? []
   } catch (error) {
     if (id === requestId) loadError.value = apiErrorText(error, t('arena.tournament.loadFailed'))
@@ -289,7 +300,9 @@ async function lifecycle(action: 'open' | 'pause' | 'close' | 'archive') {
             :tournament="tournament"
             :agents="agents"
             :endpoints="endpoints"
+            :can-import="canImport"
             :is-admin="isAdmin"
+            @registered="addAgent"
             :context-busy="loading || !!loadError"
             @refresh="load(true)"
             @changed="refreshAll(true)"

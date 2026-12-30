@@ -315,6 +315,7 @@ async def stack(monkeypatch, tmp_path):
             "client": client,
             "factory": factory,
             "sup": sup,
+            "kube": host,
             "eval": ev,
             "admin": {"Authorization": f"Bearer {admin_tok}"},
             "alice": {"Authorization": f"Bearer {alice_tok}"},
@@ -2087,3 +2088,261 @@ async def test_cancel_cpu_check_owns_only_its_attempt_and_preserves_prior_accept
     assert (await c.post(f"{root}/checks/{waiting.id}/cancel", headers=alice)).is_success
     with stack["factory"]() as s:
         assert s.get(Workspace, waiting.workspace_id).status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_usd_budget_requires_rates_for_tournaments_slots_and_byo_bindings(stack):
+    from autotune_arena import api_helpers as h
+    from autotune_arena.models import ArenaEnrollment, ArenaTournament
+
+    c, admin = stack["client"], stack["admin"]
+    tours = "/api/v1/arena/tournaments"
+    url = tours + "/rates"
+    cap = {"llm_cost_usd": 3.0}
+    doc = {"slug": "rates", "name": "LLM pricing"}
+    for fields in ({}, {"input_price_per_1m": 1.0},
+                   {"input_price_per_1m": 1.0, "output_price_per_1m": 1.0, "currency": "EUR"},
+                   {"input_price_per_1m": 0.0, "output_price_per_1m": 0.0}):
+        name = "ep" + str(len(fields))
+        created = await c.post("/api/llm-endpoints", headers=admin, json={
+            "name": name, "model": name, "base_url": "https://example.invalid", **fields,
+        })
+        assert created.is_success, created.text
+        eid = created.json()["id"]
+        budget = {**cap, "llm_endpoint_id": eid}
+        if fields.get("output_price_per_1m") == 0:
+            free = eid
+            break
+        bad = eid
+        result = await c.post(tours, headers=admin, json={**doc, "budget": budget})
+        assert result.status_code == 422 and "USD" in result.text
+    no_endpoint = await c.post(tours, headers=admin, json={**doc, "budget": cap})
+    assert no_endpoint.status_code == 422
+    token_only = {"llm_tokens": 1000, "llm_endpoint_id": bad}
+    result = await c.post(tours, headers=admin, json={**doc, "budget": token_only})
+    assert result.status_code == 201, result.text
+    track = {"track_slug": "qwen-h100", "budget_override": cap}
+    result = await c.post(url + "/tracks", headers=admin, json=track)
+    assert result.status_code == 422 and "USD" in result.text
+    result = await c.patch(url, headers=admin, json={"budget": {"llm_endpoint_id": free}})
+    assert result.status_code == 200
+    result = await c.post(url + "/tracks", headers=admin, json=track)
+    assert result.status_code == 201, result.text
+    result = await c.patch(url, headers=admin, json={"budget": {"llm_endpoint_id": bad}})
+    assert result.status_code == 422 and "USD" in result.text
+    result = await c.patch(url, headers=admin, json={"budget": {**cap, "llm_mode": "byo"}})
+    assert result.status_code == 200
+    with stack["factory"]() as s:
+        tournament = s.scalar(select(ArenaTournament).filter_by(slug="rates"))
+        h.validate_llm_budget(s, tournament, enrollment=ArenaEnrollment(byo_llm_endpoint_id=free))
+        with pytest.raises(h.ApiError, match="USD"):
+            entry = ArenaEnrollment(byo_llm_endpoint_id=bad)
+            h.validate_llm_budget(s, tournament, enrollment=entry)
+
+
+async def _enroll_metered_agent(stack):
+    c, admin, alice = stack["client"], stack["admin"], stack["alice"]
+    base = "/api/v1/arena/tournaments"
+    ep = await c.post("/api/llm-endpoints", headers=admin, json={
+        "name": "metered", "model": "test-model", "base_url": "https://example.invalid",
+        "input_price_per_1m": 3.5, "output_price_per_1m": 2,
+    })
+    assert ep.is_success
+    eid = ep.json()["id"]
+    configured = await c.put("/api/v1/agents/hosting", headers=admin, json={
+        "cluster": 2, "api_url": "http://test/api/v1", "arena": ARENA_HOST, "llm_endpoint": eid,
+    })
+    assert configured.is_success
+    entry = await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "1"))
+    assert entry.is_success, entry.text
+    created = await c.post(base, headers=admin, json={
+        "slug": "bill", "name": "Billing", "pool": "arena-h100",
+        "budget": {"max_gpus": 2, "llm_cost_usd": 5},
+    })
+    assert created.is_success, created.text
+    tour = base + "/bill"
+    slot = await c.post(tour + "/tracks", headers=admin, json={"track_slug": "qwen-h100"})
+    assert slot.is_success, slot.text
+    assert (await c.post(tour + "/open", headers=admin)).is_success
+    with stack["factory"].begin() as s:
+        s.add(ArenaAgentCheck(agent_kind="demo", agent_version="1", status="passed"))
+    response = await c.post(tour + "/enrollments", headers=alice, json={
+        "agent_kind": "demo", "agent_version": "1",
+    })
+    assert response.is_success, response.text
+    return eid
+
+
+async def test_replacement_requires_an_explicit_flag_and_current_target(stack):
+    c, alice = stack["client"], stack["alice"]
+    url = "/api/v1/arena/tournaments/bill/enrollments"
+    await _enroll_metered_agent(stack)
+    assert (await c.post("/api/v1/agents", headers=alice, json=hosted("demo", "2"))).is_success
+    with stack["factory"].begin() as s:
+        s.add(ArenaAgentCheck(agent_kind="demo", agent_version="2", status="passed"))
+    first = (await c.get(url, headers=alice)).json()["items"][0]
+    target = first["id"]
+    body = {"agent_kind": "demo", "agent_version": "2", "supersedes_id": target}
+    assert (await c.post(url, headers=alice, json=body)).status_code == 422
+    body["supersede_previous"] = True
+    invalid = await c.post(url, headers=alice, json={**body, "supersedes_id": True})
+    assert invalid.status_code == 422
+    assert (await c.post(f"{url}/{target}/withdraw", headers=alice)).is_success
+    assert (await c.post(url, headers=alice, json=body)).status_code == 409
+    assert len((await c.get(url, headers=alice)).json()["items"]) == 1
+
+
+async def test_new_versions_keep_running_and_queued_entries_by_default(stack):
+    c, alice = stack["client"], stack["alice"]
+    url = "/api/v1/arena/tournaments/bill/enrollments"
+    await _enroll_metered_agent(stack)
+    stack["sup"].tick()
+    with stack["factory"]() as s:
+        first = s.scalar(select(ArenaRun))
+        assert first.status == "running" and first.workspace_id
+        initial_state = s.get(Workspace, first.workspace_id).status
+
+    async def enroll(version, **options):
+        return await c.post(url, headers=alice, json={
+            "agent_kind": "demo", "agent_version": version, **options,
+        })
+
+    for version in ("2", "3", "4"):
+        agent = await c.post("/api/v1/agents", headers=alice, json=hosted("demo", version))
+        assert agent.is_success, agent.text
+        with stack["factory"].begin() as s:
+            s.add(ArenaAgentCheck(agent_kind="demo", agent_version=version, status="passed"))
+
+    second, third = await enroll("2"), await enroll("3")
+    assert second.status_code == third.status_code == 201
+    assert second.json()["supersedes_id"] is None and third.json()["supersedes_id"] is None
+    assert (await enroll("3")).status_code == 409
+    assert (await enroll("4")).status_code == 429
+    stale = await enroll("4", supersede_previous=True, supersedes_id=second.json()["id"])
+    assert stale.status_code == 409
+    rows = (await c.get(url, headers=alice)).json()["items"]
+    assert [e["status"] for e in rows] == ["active", "active", "active"]
+    with stack["factory"]() as s:
+        assert s.get(Workspace, first.workspace_id).status == initial_state
+        runs = s.scalars(select(ArenaRun).order_by(ArenaRun.id))
+        assert [r.status for r in runs] == ["running", "scheduled", "scheduled"]
+
+    replaced = await enroll("4", supersede_previous=True, supersedes_id=third.json()["id"])
+    assert replaced.status_code == 201, replaced.text
+    assert replaced.json()["supersedes_id"] == third.json()["id"]
+    rows = (await c.get(url, headers=alice)).json()["items"]
+    assert [e["status"] for e in rows] == ["active", "active", "superseded", "active"]
+    with stack["factory"]() as s:
+        runs = s.scalars(select(ArenaRun).order_by(ArenaRun.id))
+        assert [r.status for r in runs] == ["running", "scheduled", "cancelled", "scheduled"]
+
+
+@pytest.mark.asyncio
+async def test_missing_rate_at_dispatch_waits_without_scoring_a_failure(stack):
+    from app.db.models import LlmEndpoint
+
+    sup = stack["sup"]
+    eid = await _enroll_metered_agent(stack)
+    with stack["factory"].begin() as s:
+        s.get(LlmEndpoint, eid).input_price_per_1m = None
+    sup.tick()
+    with stack["factory"].begin() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.status == "scheduled" and run.workspace_id is None
+        assert "Waiting for LLM configuration" in run.error
+        s.get(LlmEndpoint, eid).input_price_per_1m = 3.5
+    sup.tick()
+    with stack["factory"]() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.status == "running" and run.workspace_id
+        ws = s.get(Workspace, run.workspace_id)
+        assert ws.agent["llm"]["endpoint"] == eid
+        assert ws.agent["llm"]["rates_usd"]["input_price_per_1m"] == 3.5
+        assert ws.grant["llm"]["cost_usd"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,expected_usd", [
+    ("json", 0.0039), ("stream", 0.0039), ("missing", None), ("expired", None),
+    ("rejected", 0.0), ("unreachable", 0.0),
+])
+async def test_final_inference_settlement_before_ranking(stack, monkeypatch, reply, expected_usd):
+    from datetime import UTC, datetime, timedelta
+
+    from app.api.v1 import llm_proxy
+    from app.db.models import Allocation
+
+    c, admin, sup = stack["client"], stack["admin"], stack["sup"]
+    eid = await _enroll_metered_agent(stack)
+    for _ in range(3):
+        sup.tick()
+    with stack["factory"]() as s:
+        wid = s.scalar(select(ArenaRun.workspace_id))
+    secret = stack["kube"].objects["secret", f"agent-ws{wid}"]["stringData"]
+    auth = {"Authorization": "Bearer " + secret["token"]}
+    path = f"/api/v1/workspaces/{wid}"
+    job = await c.post(path + "/jobs", headers=auth, json={
+        "config": {"from": stack["cfg_base"], "changes": {"mem-fraction-static": 0.92}},
+    })
+    assert job.status_code == 202, job.text
+    for _ in range(6):
+        sup.tick()
+    results = (await c.get(path + "/results", headers=auth)).json()["items"]
+    tuned = next(r for r in results if r["config"]["id"] == stack["cfg_tuned"])
+    final = await c.post(f"{path}/results/{tuned['id']}/declare", headers=auth,
+                         json={"as": "final"})
+    assert final.is_success, final.text
+    for _ in range(6):
+        sup.tick()
+    # Even a change of currency must not change this dispatch's bill.
+    updated = await c.put(f"/api/llm-endpoints/{eid}", headers=admin, json={
+        "name": "metered", "model": "test-model", "base_url": "https://example.invalid",
+        "input_price_per_1m": 65, "output_price_per_1m": 50, "currency": "EUR",
+    })
+    assert updated.is_success, updated.text
+
+    async def handler(req):
+        assert (await c.post(path + "/stop", headers=auth)).status_code == 202
+        for _ in range(3):
+            sup.tick()
+        with stack["factory"].begin() as s:
+            ws = s.get(Workspace, wid)
+            assert ws.status == "stopped" and ws.stop_reason == "agent"
+            assert s.get(Allocation, ws.allocation_id).status == "released"
+            assert s.scalar(select(ArenaRun)).status == "running"
+            if reply == "expired":
+                ws.llm_proxy_until = datetime.now(UTC) - timedelta(seconds=1)
+        if reply == "expired":
+            sup.tick()
+            with stack["factory"]() as s:
+                run = s.scalar(select(ArenaRun))
+                assert run.status == "completed" and run.usage["llm_cost_usd"] is None
+        if reply == "rejected":
+            return httpx.Response(503)
+        if reply == "unreachable":
+            raise httpx.ConnectError("offline")
+        if reply == "stream":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(
+                b'data: {"usage":{"prompt_tokens":1000,"completion_tokens":200}}\n\n'
+                b'data: [DONE]\n\n'
+            ))
+        usage = {"prompt_tokens": 1000, "completion_tokens": 200}
+        return httpx.Response(200, json={} if reply == "missing" else {"usage": usage})
+
+    monkeypatch.setattr(llm_proxy, "_transport", lambda: httpx.MockTransport(handler))
+    res = await c.post("/api/v1/llm-proxy/chat/completions", headers=auth, json={
+        "model": "test-model", "messages": [], "stream": reply == "stream",
+    })
+    assert res.status_code == (502 if reply in {"missing", "rejected", "unreachable"} else 200)
+    sup.tick()
+    with stack["factory"]() as s:
+        run = s.scalar(select(ArenaRun))
+        assert run.status == "completed" and run.feasible
+        assert run.usage["llm_cost_usd"] == expected_usd
+        assert run.usage["llm_input_tokens"] == (1000 if expected_usd else 0)
+    detail = (await c.get(path, headers=admin)).json()
+    assert detail["grant"]["used"]["llm_cost_usd"] == expected_usd
+    assert "_managed_llm_usage" not in detail.get("annotations", {})
+    board = (await c.get("/api/v1/arena/tournaments/bill/leaderboard", headers=admin)).json()
+    assert board["rows"][0]["rank"] == 1
+    assert board["rows"][0]["usage"]["llm_cost_usd"] == expected_usd
