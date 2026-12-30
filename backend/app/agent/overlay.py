@@ -25,7 +25,8 @@ class RunOverlay:
     # -- launch
     launch: LaunchConfig | None = None  # in place of campaign + candidate
     cards: int | None = None
-    launch_command: str = ""  # when the run row has none
+    # Public description only. Never copy a Job manifest, which can contain credentials.
+    launch_command: str = ""
     label: str = ""  # how the run is named in a comparison
     source: str = ""  # LaunchOrigin.source, e.g. the plugin's request kind
     origin: dict[str, Any] = field(default_factory=dict)  # LaunchOrigin.extensions

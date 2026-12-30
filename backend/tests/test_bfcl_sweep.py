@@ -123,6 +123,7 @@ def test_scan_level_redlines_are_evaluated_at_scan_level():
 def test_results_part_keeps_best_level_under_scan_level_redlines():
     from types import SimpleNamespace
 
+    from app.agent.loader import RunBundle
     from app.agent.parts import results_part
 
     raw, metrics, report = sample()
@@ -134,7 +135,7 @@ def test_results_part_keeps_best_level_under_scan_level_redlines():
             {"key": "sweep_complete", "role": "redline", "min_val": 1},
         ],
     }
-    bundle = SimpleNamespace(
+    bundle = RunBundle(
         run=SimpleNamespace(id=1, status="done", failure_class="", error="", env_snapshot={}),
         result=SimpleNamespace(
             metrics=metrics,
