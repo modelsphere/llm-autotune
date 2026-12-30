@@ -119,6 +119,14 @@ export function canIssueWorkspaceToken(workspace: {
     ['draft', 'ready', 'waiting', 'running', 'paused'].includes(workspace.status ?? '')
 }
 
+export function showFinalChoiceGuide(workspace: {
+  owner?: string; status?: string; isolated?: boolean; hands_off?: boolean
+}, user?: { username: string; role: string } | null) {
+  if (workspace.status !== 'running' || workspace.isolated || workspace.hands_off) return false
+  return user?.role === 'admin' ||
+    (user?.role === 'user' && !!user.username && user.username === workspace.owner)
+}
+
 // Hosting reports Pending even when it cannot see a pod yet. The controller
 // applying its workload or a ready container alone cannot establish a heartbeat.
 export function hostedAgentNotice(ws: {
