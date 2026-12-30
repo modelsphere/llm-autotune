@@ -1,6 +1,8 @@
 """Capacity failures block only their own node and only during the current tick."""
 
+import time
 from datetime import UTC, datetime, timedelta
+from threading import Event
 
 import pytest
 
@@ -127,3 +129,76 @@ def test_live_inventory_and_busy_admission_are_both_rechecked_for_later_requests
     with factory() as session:
         assert session.get(Allocation, aid).status == "waiting"
         assert session.get(Allocation, later.id).status == "held"
+
+
+def test_blocked_inventory_resumes_at_tail_and_never_admits_a_late_result():
+    sup, factory, aid = _queued(second=True)
+    sup._capacity_deadline = lambda: time.monotonic() + 0.2
+    release = Event()
+    calls = []
+    available = sup.driver.probe_capacity
+
+    def probe(info):
+        calls.append(info.name)
+        if info.name == "node-1":
+            release.wait(10)
+            return available(info)
+        return {**available(info), "gpu_free": 0}
+
+    sup.driver.probe_capacity = probe
+    try:
+        sup.tick()
+        assert calls == ["node-1", "online"]  # admission still probes the healthy node
+        sup.tick()
+        # Inventory resumes with online. The pending read is neither repeated nor trusted.
+        assert calls == ["node-1", "online", "online", "online"]
+        with factory() as session:
+            assert session.get(Allocation, aid).status == "waiting"
+            assert session.get(Node, 1).gpu_free is None
+    finally:
+        release.set()
+    assert sup._capacity_reads[1].result(timeout=2)["gpu_free"] == 8
+    sup.driver.probe_capacity = lambda info: {**available(info), "gpu_free": 0}
+    sup.tick()
+    with factory() as session:
+        assert session.get(Allocation, aid).status == "waiting"
+        assert session.get(Node, 1).gpu_free == 0
+
+
+def test_admission_skips_slow_prefix_and_never_reuses_free_cards_on_deferred_nodes():
+    sup, factory, aid = _queued(second=True)
+    # Inventory is not due, so these calls are all from admission.
+    sup._capacity_checked_at = time.monotonic()
+    sup._capacity_deadline = lambda: time.monotonic() + 0.2
+    with factory.begin() as session:
+        node = session.get(Node, 2)
+        node.gpu_free = 8
+        session.add(Node(
+            pool=node.pool, id=3, name="slow", host="10.0.0.3", gpu_count=8, gpu_free=8,
+            node_selector="kubernetes.io/hostname=slow", state=NodeState.AVAILABLE.value,
+        ))
+        session.get(Allocation, aid).node_ids = [1, 3, 2]
+
+    release = Event()
+    calls = []
+    available = sup.driver.probe_capacity
+
+    def probe(info):
+        calls.append(info.name)
+        if info.name != "online":
+            release.wait(10)
+        return available(info)
+
+    sup.driver.probe_capacity = probe
+    try:
+        for expected in (["node-1"], ["node-1", "slow"]):
+            sup.tick()
+            assert calls == expected
+            with factory() as session:
+                assert session.get(Allocation, aid).status == "waiting"
+        sup.tick()
+        assert calls == ["node-1", "slow", "online"]
+        with factory() as session:
+            assert session.get(Allocation, aid).held_cards == {"online": [0, 1, 2, 3]}
+    finally:
+        release.set()
