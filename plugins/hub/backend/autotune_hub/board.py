@@ -557,6 +557,18 @@ def ranking_for(
     return Ranking(m, scenarios, verdict, value, failure)
 
 
+def measurement_evidence(m, calibrated_hashes: tuple[str, ...]) -> MeasurementEvidence:
+    return MeasurementEvidence(
+        reports=m.module_reports or [],
+        slug=m.benchmark_slug or "",
+        config_hash=getattr(m, "benchmark_config_hash", "") or "",
+        dataset_build_id=getattr(m, "dataset_build_id", "") or "",
+        track_id=getattr(m, "track_id", None),
+        batch=(getattr(m, "source", None) or {}).get("measurement_batch", 0),
+        calibrated_hashes=calibrated_hashes,
+    )
+
+
 def rank(
     measurements: list[Any],
     *,
@@ -703,18 +715,7 @@ def rank(
             invalid = "Reference configuration could not be verified"
         if invalid:
             baseline = None
-    def evidence(m):
-        return MeasurementEvidence(
-            reports=m.module_reports or [],
-            slug=m.benchmark_slug or "",
-            config_hash=getattr(m, "benchmark_config_hash", "") or "",
-            dataset_build_id=getattr(m, "dataset_build_id", "") or "",
-            track_id=getattr(m, "track_id", None),
-            batch=(getattr(m, "source", None) or {}).get("measurement_batch", 0),
-            calibrated_hashes=calibrated_hashes,
-        )
-
-    base = evidence(reference) if baseline else None
+    base = measurement_evidence(reference, calibrated_hashes) if baseline else None
     for row, original in zip(rows, measurements, strict=True):
         result = {"gain": None, "ratio": None, "reason": invalid}
         if base:
@@ -722,7 +723,8 @@ def rank(
                 result["reason"] = row["unranked_reason"]
             else:
                 result = compare_measurements(
-                    base, evidence(original), reference=baseline["value"], value=row["value"],
+                    base, measurement_evidence(original, calibrated_hashes),
+                    reference=baseline["value"], value=row["value"],
                     direction=direction or "maximize",
                 )
         row["comparison"] = {

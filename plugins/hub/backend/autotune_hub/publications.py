@@ -8,6 +8,7 @@ from sqlalchemy import func, insert, inspect, select, update
 from sqlalchemy.orm import attributes
 
 from autotune_hub.models import (
+    BaselineMeasurement,
     BaselineTrack,
     BaselineTrackStatus,
     TrackAddress,
@@ -94,10 +95,8 @@ def published_contract(session, track_id: int, revision_id: str):
     return row.document
 
 
-def revision_reference(session, track_id: int, revision_id: str) -> dict | None:
-    """Recheck immutable evidence against its published rules when switching back."""
-    snap = published_contract(session, track_id, revision_id)
-    candidate = BaselineTrack(
+def _revision_track(track_id: int, revision_id: str, snap: dict) -> BaselineTrack:
+    return BaselineTrack(
         id=track_id, current_revision_id=revision_id,
         benchmark_slug=snap.get("benchmark_slug") or "",
         benchmark_config_hash=snap["benchmark_config_hash"],
@@ -105,7 +104,24 @@ def revision_reference(session, track_id: int, revision_id: str) -> dict | None:
         measurement_batch=snap.get("measurement_batch", 0),
         evaluation_spec=snap["evaluation"],
     )
-    ref = track_reference_summary(session, candidate)
+
+
+def reference_evidence(session, track_id: int, revision_id: str, snap: dict):
+    """Project the pinned reference for Core, using only this revision's calibration proof."""
+    from autotune_hub import board
+
+    mid = snap.get("reference_measurement_id")
+    m = session.get(BaselineMeasurement, mid) if mid else None
+    if not m or m.track_id != track_id or m.config_id != snap.get("reference_config_id"):
+        return None
+    track = _revision_track(track_id, revision_id, snap)
+    return board.measurement_evidence(m, tuple(board.bfcl_accuracy_calibration_hashes(track)))
+
+
+def revision_reference(session, track_id: int, revision_id: str) -> dict | None:
+    """Recheck immutable evidence against its published rules when switching back."""
+    snap = published_contract(session, track_id, revision_id)
+    ref = track_reference_summary(session, _revision_track(track_id, revision_id, snap))
     if ref and ref.get("config_id") and ref["config_id"] == snap.get("reference_config_id") and (
         ref["objective_value"] == snap.get("reference_objective_value")
     ):

@@ -686,7 +686,7 @@ def _harvest_finished_run(
             **(run.evidence or {}), "reports": evidence.get("reports", []),
             "cards": evidence.get("cards"),
         }
-        run.feasible = sync.judge(run, slot)
+        run.feasible = sync.judge(run, slot, compare=sync.slot_comparison(session, slot))
         run.reference_value = (
             run.reference_value if run.reference_value is not None else slot.pinned_reference_value
         )
