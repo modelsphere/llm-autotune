@@ -115,13 +115,32 @@ def weight(value):
     return float(value)
 
 
+def reference_conflict(run: ArenaRun, slot: ArenaTrackSlot) -> bool:
+    # Rejudging can change the scoring reference. The original dispatch
+    # reference in run.evidence continues to describe the tuning environment.
+    measured = (run.judgement or {}).get("reference_measurement_id")
+    return (
+        run.reference_value is not None and run.reference_value != slot.pinned_reference_value
+    ) or (
+        measured is not None and measured != slot.pinned_reference_measurement_id
+    )
+
+
+def _reference(run: ArenaRun, slot: ArenaTrackSlot, *, legacy: bool) -> float | None:
+    if legacy and run.reference_value is not None:
+        return run.reference_value
+    return slot.pinned_reference_value
+
+
 def _qualified(run, slot, legacy):
     if run.status != "completed" or not run.feasible:
         return False
     if legacy:
         return True
+    if reference_conflict(run, slot):
+        return False
     value = _score_value(run)
-    ref = run.reference_value if run.reference_value is not None else slot.pinned_reference_value
+    ref = slot.pinned_reference_value
     return (value is not None and math.isfinite(value) and value >= 0
             and (slot_direction(slot) == "maximize" or value > 0)
             and ref is not None and math.isfinite(ref) and ref > 0
@@ -218,7 +237,7 @@ def _config_matches(run: ArenaRun, slot: ArenaTrackSlot) -> dict[str, bool | Non
     reference = None
     if (revision and revision == slot.pinned_revision_id
             and slot.pinned_reference_value is not None
-            and run.reference_value in (None, slot.pinned_reference_value)):
+            and not reference_conflict(run, slot)):
         reference = (slot.pinned_snapshot or {}).get("reference_config_id")
     return {
         "matches_start_config": same((run.evidence or {}).get("start_config_id")),
@@ -364,11 +383,7 @@ def rank_tournament(
             ):
                 continue
             ok = _qualified(run, slot, legacy)
-            ref = (
-                run.reference_value
-                if run.reference_value is not None
-                else slot.pinned_reference_value
-            )
+            ref = _reference(run, slot, legacy=legacy)
             r = raw_ratio(_score_value(run), ref, direction=d, feasible=ok, failure_policy=fail_pol)
             entries.append(_TrackEntry(enr.id, _score_value(run), r, ok))
         feas_raws = [e.raw for e in entries if e.feasible and e.raw is not None]
@@ -460,11 +475,13 @@ def rank_tournament(
             if ok:
                 feas += 1
             d = slot_direction(slot)
-            ref = (
-                run.reference_value
-                if run.reference_value is not None
-                else slot.pinned_reference_value
-            )
+            ref = _reference(run, slot, legacy=legacy)
+            failures = (run.judgement or {}).get("failures") or {}
+            handoff = run.hub_handoff_status
+            if not legacy and reference_conflict(run, slot):
+                failures = {**failures, "comparison": "Conflicting pinned reference"}
+                if handoff == "pending_approval":
+                    handoff = "skipped"
             trank = track_ranks[slot.id].get(enr.id)
             norm = normalize_single(
                 _score_value(run),
@@ -484,7 +501,8 @@ def rank_tournament(
             if norm is not None:
                 w_scores.append((norm, w))
             if ratio is not None:
-                w_ratios.append((ratio, w))
+                # Efficiency and the default score use the same six-place track ratios.
+                w_ratios.append((ratio if legacy else round(ratio, 6), w))
             if trank is not None and trank <= len(_POINTS_TABLE) and ok:
                 pts += _POINTS_TABLE[trank - 1] * w
             cells[getattr(slot, "canonical_slug", slot.track_slug)] = {
@@ -497,7 +515,7 @@ def rank_tournament(
                 "pinned_revision_id": run.pinned_revision_id or None,
                 "scoring_revision_id": run.scoring_revision_id or run.pinned_revision_id or None,
                 "measured_ratio": comparison(_score_value(run), ref, d)["ratio"] if ok else None,
-                "failures": (run.judgement or {}).get("failures") or {},
+                "failures": failures,
                 "judgement_history": list(run.judgement_history or []),
                 "floor_applied": fail_pol == "clamp_1x" and (
                     not ok or (comparison(_score_value(run), ref, d)["ratio"] or 0) < 1
@@ -510,7 +528,7 @@ def rank_tournament(
                 "track_rank": trank,
                 "gpu_hours": round(float(u.get("gpu_hours") or 0.0), 4),
                 "llm_cost_usd": round(usd, 6) if usd is not None else None,
-                "hub_handoff_status": run.hub_handoff_status,
+                "hub_handoff_status": handoff,
                 "hub_entry_id": run.hub_entry_id,
                 "error": run.error or "",
             }

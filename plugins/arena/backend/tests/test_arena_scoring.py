@@ -341,6 +341,53 @@ def test_failure_missing_zero_reference_and_floor_are_distinct():
     assert row["score"] == -87.5
 
 
+def test_two_track_efficiency_uses_the_same_rounded_ratios_as_the_score():
+    t, slots, enrs, runs = _fixture()
+    # Two completed tracks, one below reference and one just above it.
+    runs[0].raw_objective = 100.89872
+    runs[1].raw_objective = 210
+    enrs[0].status = "withdrawn"
+    row = rank_tournament(t, slots, enrs[:1], runs)["rows"][0]
+    assert row["rank"] == 1 and row["coverage"] == 1
+    assert [c["ratio"] for c in row["tracks"].values()] == [1.008987, 1.0]
+    assert row["geo_mean_ratio"] == row["score"] == 1.004483
+    assert row["efficiency"]["gain_pct"] == 0.4483
+    t.scoring_version = 1
+    old = rank_tournament(t, slots, enrs[:1], runs)["rows"][0]
+    assert old["geo_mean_ratio"] == 1.004484
+
+
+@pytest.mark.parametrize("stale", ["value", "measurement"])
+def test_conflicting_reference_cannot_improve_a_rank(stale):
+    t, slots, enrs, runs = _fixture()
+    run, slot = runs[2], slots[0]
+    slot.pinned_reference_measurement_id = 41
+    run.judged_objective = run.raw_objective
+    run.judgement = {"reference_measurement_id": 40 if stale == "measurement" else 41}
+    run.hub_handoff_status = "pending_approval"
+    if stale == "value":
+        run.reference_value = 1
+    # The original tuning reference can legitimately differ after a rejudge.
+    runs[0].evidence = {"reference_measurement_id": 40, "reference_value": 1}
+    before = dict(run.judgement)
+    for policy, floor in (("clamp_1x", 1), ("zero", 0)):
+        a, b = rank_tournament(
+            t, slots, enrs[:2], runs, scoring_override={"failure_policy": policy},
+        )["rows"]
+        assert a["rank"] == 1 and a["feasible_tracks"] == 2
+        assert b["rank"] is None and b["coverage"] == 1 and b["feasible_tracks"] == 0
+        cell = b["tracks"]["track-a"]
+        assert cell["measured_ratio"] is None and cell["normalized_score"] == floor
+        assert cell["reference_value"] == slot.pinned_reference_value
+        assert "reference" in cell["failures"]["comparison"]
+        assert cell["hub_handoff_status"] == "skipped"
+    assert run.judgement == before
+    assert run.hub_handoff_status == "pending_approval"
+    t.scoring_version = 1
+    old = rank_tournament(t, slots, enrs[:2], runs)["rows"]
+    assert all(row["rank"] for row in old)
+
+
 def test_single_track_improvement_is_monotone_for_every_accepted_formula():
     from app.plugin_api import ApiError
 
