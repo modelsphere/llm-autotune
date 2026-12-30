@@ -218,6 +218,8 @@ async def test_enrollment_to_product_default(stack, tmp_path, monkeypatch, sidec
             assert ws["owner"] == "engineer"
             assert all(ws["agent"][key] == value for key, value in agent.items())
             assert ws["agent"]["llm"]["metered"] is True
+            assert ws["agent"]["images"] == images
+            assert ws["agent"]["digest_map"] == item["digest_map"]
             workspace_ids.append(ws["id"])
         # Changing only the final container must conflict even if the runtime is unchanged.
         changed = yaml.safe_load(first)

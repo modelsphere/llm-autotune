@@ -471,7 +471,7 @@ def _agent_of(session: Session, raw: Any) -> dict[str, Any]:
         "kind": row.kind, "version": row.version, "params": values,
         "contract": row.contract, "hosting": row.hosting,
         "capabilities": list(row.capabilities or []),
-        "image": {"tag": row.image, "digest": ""} if row.image else None,
+        **hosting.agent_image_snapshot(row),
     }
     if isinstance(raw.get("llm"), dict):
         out["llm"] = dict(raw["llm"])

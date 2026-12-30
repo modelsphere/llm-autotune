@@ -367,6 +367,18 @@ def extract_digests(pod: dict[str, Any]) -> dict[str, str]:
     return digests
 
 
+def agent_image_snapshot(row: AgentKindRow) -> dict[str, Any]:
+    """Record declared container references. A tag alone gives no runtime digest."""
+    snapshot: dict[str, Any] = {
+        "image": {"tag": row.image, "digest": ""} if row.image else None,
+    }
+    pod = row.pod or {}
+    if row.hosting == "hosted" and pod.get("containers"):
+        snapshot["images"] = {c["name"]: c["image"] for c in pod["containers"]}
+        snapshot["digest_map"] = extract_digests(pod)
+    return snapshot
+
+
 def name_of(ws: Workspace) -> str:
     return f"agent-ws{ws.id}"
 
