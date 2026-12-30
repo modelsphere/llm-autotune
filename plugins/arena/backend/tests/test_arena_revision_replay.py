@@ -1,7 +1,7 @@
 """Replay breaking switches with a running workspace and a shared Track."""
 
 import pytest
-from app.db.models import Workspace
+from app.db.models import Job, Workspace
 from autotune_hub.public import BaselineTrack
 from sqlalchemy import select
 
@@ -18,7 +18,7 @@ SYNC = SPRING + f"/tracks/{TRACK}/sync"
 ENTRY = {"agent_kind": "replay", "agent_version": "1"}
 
 
-async def _upgrade_with_running_workspace(stack):
+async def _start_shared_track(stack, *, split_references=False):
     c, admin, alice = stack["client"], stack["admin"], stack["alice"]
     setup = await c.put(
         "/api/v1/agents/hosting",
@@ -45,30 +45,62 @@ async def _upgrade_with_running_workspace(stack):
             },
         )
         assert result.status_code == 201, result.text
+        if split_references and tour == AUTUMN:
+            # A reference-only publication shares the original execution Target.
+            with stack["factory"].begin() as s:
+                _fresh_reference(s, s.get(BaselineTrack, pins[0]["track_id"]), 112.0)
         added = await c.post(tour + "/tracks", headers=admin, json={"track_slug": TRACK})
         assert added.status_code == 201, added.text
         pins.append(added.json())
         assert (await c.post(tour + "/open", headers=admin)).is_success
     assert pins[0]["track_id"] == pins[1]["track_id"]
     assert pins[0]["id"] != pins[1]["id"]
-    assert pins[0]["pinned_revision_id"] == pins[1]["pinned_revision_id"]
+    assert pins[0]["target_id"] == pins[1]["target_id"]
+    assert pins[0]["target_revision"] == pins[1]["target_revision"]
+    if split_references:
+        assert pins[0]["pinned_revision_id"] != pins[1]["pinned_revision_id"]
+    else:
+        assert pins[0]["pinned_revision_id"] == pins[1]["pinned_revision_id"]
     enrolled = await c.post(SPRING + "/enrollments", headers=alice, json=ENTRY)
     assert enrolled.status_code == 201, enrolled.text
     for _ in range(3):
         stack["sup"].tick()
-    with stack["factory"].begin() as s:
+    with stack["factory"]() as s:
         run = s.scalar(select(ArenaRun))
         assert run.workspace_id and run.status == "running", run.error
+    return pins, run
+
+
+async def _upgrade_with_running_workspace(stack, *, split_references=False):
+    c, admin = stack["client"], stack["admin"]
+    pins, run = await _start_shared_track(stack, split_references=split_references)
+    with stack["factory"].begin() as s:
         tr = s.get(BaselineTrack, pins[0]["track_id"])
         tr.benchmark_slug = "bh-qwen-h100-v2"
         tr.benchmark_config_hash = "hash_v2"
         tr.benchmark_id = 42
         tr.slo = {**tr.slo, "ttft_ms": 300}
-        s.flush()
-        _fresh_reference(s, tr, 120.0)
+    if split_references:
+        # The SLO publication needs fresh evidence. Neither tournament can
+        # borrow the previous reference while that measurement is pending.
+        blocked = (await c.post(SYNC, headers=admin)).json()
+        assert blocked["reference_required"] and blocked["impact"] == "breaking"
+        refused = await c.post(SYNC, headers=admin, params={
+            "dry_run": False, "preview_id": blocked["preview_id"],
+        })
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["error"]["code"] == "reference_required"
+        for tour, pin in zip((SPRING, AUTUMN), pins, strict=True):
+            (slot,) = (await c.get(tour, headers=admin)).json()["tracks"]
+            assert slot["pinned_revision_id"] == pin["pinned_revision_id"]
+            assert slot["live_revision_id"] == blocked["to_revision"]
+    with stack["factory"].begin() as s:
+        _fresh_reference(s, s.get(BaselineTrack, pins[0]["track_id"]), 120.0)
     changed = await _switch(c, admin, SYNC)
     assert changed["impact"] == "breaking" and changed["scheduled_reruns"] == 1
     assert changed["retain_ids"] == [run.id]
+    assert changed["retune_enrollment_ids"] == [run.enrollment_id]
+    assert not changed["rejudge_ids"] and not changed["remeasure_config_ids"]
     return pins[0], run, changed["to_revision"]
 
 
@@ -136,21 +168,24 @@ async def _finish(stack, run, score, ttft):
         assert ws.track_revision_id == final.pinned_revision_id
         assert ws.search["start_source"]["revision"] == final.pinned_revision_id
         assert ws.search["start_source"]["slot_id"] == final.track_slot_id
+        pin = s.get(Job, final.final_job_id).benchmark_pin
+        assert pin["track_revision"] == ws.track_revision_id
+        assert pin["target_id"] == ws.target_id and pin["target_revision"] == ws.target_revision
         return final
 
 
-async def _board(stack, tour, run, ratio=None):
+async def _board(stack, tour, run, ratio=None, *, slug=TRACK):
     c, alice = stack["client"], stack["alice"]
     board = (await c.get(tour + "/leaderboard", headers=alice)).json()
     matrix = (await c.get(tour + "/matrix", headers=alice)).json()
     progression = (await c.get(tour + "/convergence", headers=alice)).json()["series"]
     (slot,) = board["active_tracks"]
-    assert matrix["tracks"] == [slot] and slot["slug"] == TRACK
+    assert matrix["tracks"] == [slot] and slot["slug"] == slug
     assert slot["pinned_revision_id"] == run.pinned_revision_id
     assert slot["reference_value"] == run.reference_value
     (row,) = board["rows"]
-    cell = row["tracks"][TRACK]
-    assert cell == matrix["rows"][0]["cells"][TRACK]
+    cell = row["tracks"][slug]
+    assert cell == matrix["rows"][0]["cells"][slug]
     assert cell["run_id"] == run.id and cell["pinned_revision_id"] == run.pinned_revision_id
     if ratio is None:
         assert row["rank"] is None and row["completed_tracks"] == 0
@@ -171,14 +206,30 @@ async def _board(stack, tour, run, ratio=None):
 @pytest.mark.parametrize("rollback_early", [False, True], ids=["after-final", "before-final"])
 async def test_late_result_stays_on_original_revision_across_two_tournaments(stack, rollback_early):
     c, admin, alice = stack["client"], stack["admin"], stack["alice"]
-    old, spring, new_rev = await _upgrade_with_running_workspace(stack)
+    old, spring, new_rev = await _upgrade_with_running_workspace(stack, split_references=True)
     # Pause scheduling but keep the original workspace and its final measurement alive.
     assert (await c.post(SPRING + "/pause", headers=admin)).is_success
+    (autumn_pin,) = (await c.get(AUTUMN, headers=admin)).json()["tracks"]
+    assert autumn_pin["pinned_reference_value"] == 112
+    assert len({old["pinned_revision_id"], autumn_pin["pinned_revision_id"], new_rev}) == 3
+    # Both old addresses must still route to the same slots after two renames.
+    slug = TRACK
+    for name in ("via", "latest"):
+        hub = f"/api/v1/hub/tracks/{slug}/changes"
+        change = {"update": {"slug": name}}
+        plan = (await c.post(hub + "/preview", headers=admin, json=change)).json()
+        assert plan["impact"] == "metadata"
+        edited = await c.post(hub + "/apply", headers=admin, json={
+            **change, "preview_id": plan["preview_id"],
+        })
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["to_revision"] == new_rev
+        slug = name
     with stack["factory"]() as s:
         replacement = s.scalar(select(ArenaRun).where(ArenaRun.id != spring.id))
         assert replacement.pinned_revision_id == new_rev
     stack["sup"].tick()  # Publish the pause reason before comparing board snapshots.
-    pending = await _board(stack, SPRING, replacement)
+    pending = await _board(stack, SPRING, replacement, slug=slug)
     options = {"revision_id": old["pinned_revision_id"]}
     preview = await c.post(SYNC, headers=admin, params=options)
     assert preview.status_code == 200
@@ -188,7 +239,7 @@ async def test_late_result_stays_on_original_revision_across_two_tournaments(sta
     assert previous.hub_handoff_status == "skipped"
     reference = old["pinned_reference_measurement_id"]
     assert previous.judgement["reference_measurement_id"] == reference
-    assert await _board(stack, SPRING, replacement) == pending
+    assert await _board(stack, SPRING, replacement, slug=slug) == pending
     expired = await c.post(
         SYNC,
         headers=admin,
@@ -210,10 +261,12 @@ async def test_late_result_stays_on_original_revision_across_two_tournaments(sta
         stack["sup"].tick()
     with stack["factory"]() as s:
         autumn = s.scalar(select(ArenaRun).where(ArenaRun.tournament_id != spring.tournament_id))
-        assert autumn.pinned_revision_id == old["pinned_revision_id"] and autumn.workspace_id
-    independent = await _finish(stack, autumn, 130.0, 410.0)
-    assert independent.judgement["reference_measurement_id"] == reference
-    other = await _board(stack, AUTUMN, independent, 1.3)
+        assert autumn.pinned_revision_id == autumn_pin["pinned_revision_id"] and autumn.workspace_id
+    independent = await _finish(stack, autumn, 140.0, 410.0)
+    assert independent.judgement["reference_measurement_id"] == (
+        autumn_pin["pinned_reference_measurement_id"]
+    )
+    other = await _board(stack, AUTUMN, independent, 1.25, slug=slug)
     assert (await c.post(SPRING + "/open", headers=admin)).is_success
     for _ in range(3):
         stack["sup"].tick()
@@ -223,31 +276,55 @@ async def test_late_result_stays_on_original_revision_across_two_tournaments(sta
     assert active.pinned_benchmark_hash == "hash_v2"
     if rollback_early:
         assert not (await _switch(c, admin, SYNC, **options))["scheduled_reruns"]
-        restored = await _board(stack, SPRING, previous, 1.5)
+        restored = await _board(stack, SPRING, previous, 1.5, slug=slug)
+    else:
+        _stop_attempt(stack, active.id)
+        path = SPRING + f"/runs/{active.id}/retry"
+        retried = await c.post(path, headers=admin)
+        assert retried.status_code == 201, retried.text
+        assert retried.json()["track_slug"] == slug and retried.json()["reference_value"] == 120
+        assert (await c.post(path, headers=admin)).status_code == 409
+        for _ in range(3):
+            stack["sup"].tick()
+        with stack["factory"]() as s:
+            active = s.get(ArenaRun, retried.json()["id"])
+            assert active.workspace_id and active.pinned_revision_id == new_rev
     current = await _finish(stack, active, 210.0, 200.0)
     assert current.reference_value == 120 and current.normalized_score == 1.75
     assert current.judgement["reference_measurement_id"] not in (None, reference)
     if rollback_early:
         assert current.hub_handoff_status == "skipped"
-        assert await _board(stack, SPRING, previous, 1.5) == restored
+        assert await _board(stack, SPRING, previous, 1.5, slug=slug) == restored
     else:
         assert current.hub_handoff_status == "pending_approval"
-        await _board(stack, SPRING, current, 1.75)
-        assert not (await _switch(c, admin, SYNC, **options))["scheduled_reruns"]
-        await _board(stack, SPRING, previous, 1.5)
+        await _board(stack, SPRING, current, 1.75, slug=slug)
+        rollback = await _switch(c, admin, SYNC, **options)
+        assert rollback["retain_ids"] == [replacement.id, current.id]
+        assert rollback["remeasure_config_ids"] == [current.final_config_id]
+        assert not rollback["scheduled_reruns"]
+        await _board(stack, SPRING, previous, 1.5, slug=slug)
     handoff = SPRING + f"/runs/{current.id}/approve-handoff"
     assert (await c.post(handoff, headers=admin)).status_code == 409
-    assert await _board(stack, AUTUMN, independent, 1.3) == other
-    forward = await _switch(c, admin, SYNC, revision_id=new_rev)
+    assert await _board(stack, AUTUMN, independent, 1.25, slug=slug) == other
+    forward = await _switch(c, admin, SPRING + "/tracks/via/sync", revision_id=new_rev)
     assert not forward["scheduled_reruns"]
-    await _board(stack, SPRING, current, 1.75)
-    assert await _board(stack, AUTUMN, independent, 1.3) == other
+    await _board(stack, SPRING, current, 1.75, slug=slug)
+    assert await _board(stack, AUTUMN, independent, 1.25, slug=slug) == other
     history = (await c.get(SPRING + "/runs", headers=alice)).json()["items"]
-    assert [r["id"] for r in history] == [current.id, previous.id]
-    assert [r["final_result_id"] for r in history] == [
-        current.final_result_id,
-        previous.final_result_id,
-    ]
+    by_id = {current.id: current.final_result_id, previous.id: previous.final_result_id}
+    if not rollback_early:
+        by_id[replacement.id] = None
+    assert {r["id"]: r["final_result_id"] for r in history} == by_id
+    for run in (previous, independent, current):
+        ws = (await c.get(f"/api/v1/workspaces/{run.workspace_id}", headers=admin)).json()
+        assert ws["target"]["track_id"] == old["track_id"]
+        assert ws["target"]["track_revision"] == run.pinned_revision_id
+        assert ws["target"]["id"] == str(run.evidence["target_id"])
+        assert ws["target"]["revision"] == run.evidence["target_revision"]
+        assert ws["target"]["benchmark_hash"] == run.pinned_benchmark_hash
+        assert ws["search"]["start_source"]["revision"] == run.pinned_revision_id
+        assert ws["search"]["start"] == str(run.evidence["start_config_id"])
+        assert ws["agent"]["version"] == ENTRY["agent_version"]
 
 
 async def _finish_both_revisions(stack):
@@ -268,14 +345,19 @@ async def _finish_both_revisions(stack):
 
 
 async def _failed_retry(stack, measured):
-    from app.plugin_api import stop_workspace
-
     c, admin = stack["client"], stack["admin"]
     retry = await c.post(SPRING + f"/runs/{measured.id}/retry", headers=admin)
     assert retry.is_success, retry.text
     retry_id = retry.json()["id"]
     for _ in range(3):
         stack["sup"].tick()
+    _stop_attempt(stack, retry_id)
+    return retry_id
+
+
+def _stop_attempt(stack, retry_id):
+    from app.plugin_api import stop_workspace
+
     with stack["factory"].begin() as s:
         failed = s.get(ArenaRun, retry_id)
         assert failed.status == "running" and failed.workspace_id
@@ -285,7 +367,6 @@ async def _failed_retry(stack, measured):
     with stack["factory"]() as s:
         failed = s.get(ArenaRun, retry_id)
         assert failed.status == "failed" and not failed.feasible
-    return retry_id
 
 
 @pytest.mark.parametrize("scenario", ["active", "withdrawn", "failed_retry"])
