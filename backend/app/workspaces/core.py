@@ -29,7 +29,7 @@ import statistics
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.control.orchestrator import allocations as alloc_book
@@ -216,6 +216,8 @@ def _lock_final_choice(session: Session, ws: Workspace) -> list[WorkspaceResult]
     """Serialize the deadline worker and the API before choosing a result."""
     session.flush()
     if session.get_bind().dialect.name == "sqlite":
+        from sqlalchemy import update
+
         # SQLite ignores FOR UPDATE. Acquire its write lock before reading.
         session.execute(update(Workspace).where(Workspace.id == ws.id)
                         .values(status=Workspace.status).execution_options(synchronize_session=False))
