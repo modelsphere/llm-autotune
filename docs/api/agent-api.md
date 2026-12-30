@@ -118,8 +118,15 @@ Errors are JSON, always, with `error` and `reasons[]`:
 What was started. The structured form is the existing `LaunchConfig`
 (`backend/app/control/launch_config.py`) with `engine_args` in the canonical
 vocabulary (the flag catalog's names, e.g. `tp`, `mem_fraction_static`, not
-`--tensor-parallel-size`). The rendered command is the same one the platform
-ran, produced by the same renderer, so it is copy-pasteable.
+`--tensor-parallel-size`). A campaign can include the original Docker command.
+
+For a Workspace or standalone Job, the source is `workspace_job` or `job`.
+The origin extensions identify the Job, config, optional Workspace and final-check
+flag. The server reads the recorded recipe and resolves the served name using
+the same rules as the launcher. The card count includes all recipe roles.
+Rendered commands illustrate the recognized flags. Use the approved config to
+redeploy. Reports omit raw Job manifests, unrecognized flags, and environment
+values from the Job recipe. A plugin can supply its own launch description.
 
 ```json
 {
@@ -427,12 +434,24 @@ Notes on the comparison:
 The comparison route refuses (422) unless, for the baseline and every
 attempt:
 
-- same model, served name and GPU type;
+- same model, served name and GPU type
+- matching ranking metric and direction for comparisons involving a plain Job
+  or Workspace run. Missing model identity or a conflicting objective makes
+  the comparison diagnostic only, with no overall winner
 - same LLMBench benchmark slug and same **frozen** module params for every
   scenario module (input/output tokens, concurrency grid, requests per level,
   SLO thresholds);
 - same dataset build id when the benchmark pins one;
 - results status is `measured` or `failed` (not running or queued).
+
+Some older Workspace jobs stored the exact target revision without copying
+its evaluation rules. For these jobs, a new comparison verifies the archived
+benchmark identity and applies that revision's Workspace judgement, including
+final-only quality checks. A later target revision cannot change the result.
+Only qualified runs can win. A missing or contradictory execution record leaves
+the Run readable with an empty ranking metric and a null ranking value. The
+comparison returns `422` with `ranking_objective_unknown`. A forced comparison
+lists the reasons and has no winners. Saved reports retain their snapshots.
 
 Card count is **not** a comparability condition: comparing tp=2 against tp=4
 is a legitimate report. Card-normalized metrics are the headline for that

@@ -45,6 +45,8 @@ from app.plugin_api import (
     get_async_session,
     get_driver,
     get_principal,
+    metric_choices,
+    metric_displays,
     parse_launch_command,
     placement_groups,
     preflight,
@@ -119,6 +121,7 @@ from autotune_hub.schemas import (
     TrackEntryPreflight,
     TrackGateSet,
     TrackLeader,
+    TrackMetricPreview,
     TrackParamsSet,
     TrackRedlinesSet,
     TrackReferenceDrop,
@@ -137,6 +140,7 @@ from autotune_hub.templates import (
     apply_params,
     classify_params,
     fill,
+    grid_report_levels,
     load_template,
     params_diff,
     summarize,
@@ -277,6 +281,44 @@ def _render_template(binder, snapshot):
         else:
             doc["slug"] = _free_slug(binder, base)
     return doc, rules, applied
+
+
+def preview_track_metrics(body: TrackMetricPreview, custom: dict[str, str]) -> dict:
+    """Use the same template renderer and catalog as create, without importing or locking."""
+    binder = BenchmarkBinder()
+    ranking = ""
+    try:
+        if body.bind_benchmark_slug:
+            bound = binder.bind_existing(body.bind_benchmark_slug)
+            doc, receipt = bound.document, bound.metric_catalog
+            if not doc.get("measurement_only"):
+                return {"measurement_only": False, "metric_choices": [],
+                        "metric_displays": {}, "ranking_metric": ""}
+        else:
+            template = body.template.strip()
+            info = summarize(template, custom)
+            ranking = info["ranking_metric"]
+            # Identity fields fill the document header only. LLMBench receives modules.
+            doc, _, _ = _render_template(binder, {
+                "id": 0, "slug": "preview", "model_name": "", "gpu_type": "",
+                "template": template, "custom": custom,
+                "slo": body.gate.model_dump() if info["takes_gate"] else Gate().to_dict(),
+            })
+            receipt = binder.preview_measurement(doc, None)
+        choices = metric_choices(receipt["metric_catalog"], doc)
+    except TemplateError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (BindingError, KeyError, ValueError) as exc:
+        raise HTTPException(
+            422, "Could not verify the LLMBench metric catalog. Check the source and retry."
+        ) from exc
+    return {
+        "measurement_only": True,
+        "metric_choices": choices,
+        "grid_report_levels": grid_report_levels(doc),
+        "metric_displays": metric_displays(choices, [ranking]),
+        "ranking_metric": ranking,
+    }
 
 
 def _bind(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -1107,6 +1149,7 @@ def _regate(snapshot: dict[str, Any]) -> dict[str, Any]:
             gate=Gate.from_dict(snapshot["slo"]),
             track_id=snapshot["id"],
             **({"rules":snapshot["rules"]} if snapshot.get("rules") else {}),
+            **({"contract": snapshot["contract"]} if snapshot.get("contract") else {}),
             expected_config_hash=snapshot["expected_config_hash"],
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
@@ -1482,6 +1525,7 @@ def _set_params(snapshot: dict[str, Any]) -> dict[str, Any]:
             params=snapshot["params"],
             track_id=snapshot["id"],
             expected_config_hash=snapshot["expected_config_hash"],
+            **({"contract": snapshot["contract"]} if snapshot.get("contract") else {}),
         )
         return {"ok": True, "config_hash": config_hash, "notes": notes,
                 "binding": binder.written_binding}

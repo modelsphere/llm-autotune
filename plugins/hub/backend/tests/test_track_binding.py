@@ -609,3 +609,42 @@ def test_reused_slug_and_short_hash_do_not_keep_evidence_across_identities():
     assert not needs_fresh_evidence(before, dict(before))
     assert needs_fresh_evidence(before, {**before, "benchmark_id": 12})
     assert needs_fresh_evidence(before, {**before, "evaluation": {"benchmark_digest": "b" * 64}})
+
+
+def test_new_track_preview_keeps_bfcl_instances_and_rejects_an_inconsistent_catalog(monkeypatch):
+    from llm_metric_schema import MetricCatalog, registry
+
+    from autotune_hub.api import tracks
+    from autotune_hub.schemas import DEFAULT_GATE, TrackMetricPreview
+    from autotune_hub.templates import seed_template
+
+    doc = seed_template("bfcl-v4-tool-use-v1")
+    doc["modules"].append(dict(doc["modules"][0], order_index=1))
+    raw = MetricCatalog(
+        definitions=[registry()["accuracy"], registry()["total_token_rate"]],
+        instances=[{
+            "instance": name, "module_name": "bfcl_v4", "benchmark_module_id": None,
+            "axes": {"case_concurrency": "integer"},
+            "capabilities": [{"id": "accuracy"}, {"id": "total_token_rate"}],
+        } for name in ("bfcl_v4", "bfcl_v4#2")],
+    ).model_dump(mode="json")
+    response = {"measurement_only": True, "metric_catalog": raw, "preview_digest": "a" * 64}
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path.endswith("/metric-preview")
+        body = json.loads(request.content)
+        assert body["measurement_only"] and len(body["modules"]) == 2
+        assert "slug" not in body
+        return httpx.Response(200, json=response)
+
+    binder = binder_over(handler)
+    monkeypatch.setattr(tracks, "BenchmarkBinder", lambda: binder)
+    preview = tracks.preview_track_metrics(
+        TrackMetricPreview(template="mixed", gate=DEFAULT_GATE), {"mixed": yaml.safe_dump(doc)}
+    )
+    choices = preview["metric_choices"]
+    assert len(choices) == 4 and len({item["key"] for item in choices}) == 4
+    assert {item["ref"]["instance"] for item in choices} == {"bfcl_v4", "bfcl_v4#2"}
+    raw["instances"].pop()
+    with pytest.raises(BindingRefused, match="consistent"):
+        binder.preview_measurement(doc)
