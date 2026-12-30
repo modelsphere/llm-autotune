@@ -216,14 +216,33 @@ def final_check_reserve(session: Session, ws: Workspace) -> timedelta:
     return timedelta(minutes=min(minutes, _grant_minutes(ws) / 2))
 
 
+def _lock_final_choice(session: Session, ws: Workspace) -> list[WorkspaceResult]:
+    """Serialize the deadline worker and the API before choosing a result."""
+    session.flush()
+    if session.get_bind().dialect.name == "sqlite":
+        from sqlalchemy import update
+
+        # SQLite ignores FOR UPDATE. Acquire its write lock before reading.
+        session.execute(update(Workspace).where(Workspace.id == ws.id)
+                        .values(status=Workspace.status).execution_options(synchronize_session=False))
+    session.refresh(ws, with_for_update=True)
+    # The worker may have cached results before a concurrent request committed.
+    return list(session.scalars(select(WorkspaceResult).where(
+        WorkspaceResult.workspace_id == ws.id).execution_options(populate_existing=True)))
+
+
+def _has_final_check(rows: list[WorkspaceResult]) -> bool:
+    return any(r.declared == "final" or r.final_check_status in ("running", "passed")
+               for r in rows)
+
+
 def _final_check_due(session: Session, ws: Workspace, moment) -> None:
     deadline = as_utc(ws.deadline)
     if deadline is None:
         return
     rows = list(session.scalars(select(WorkspaceResult).where(
         WorkspaceResult.workspace_id == ws.id)))
-    if any(r.declared == "final" or r.final_check_status in ("running", "passed")
-           for r in rows):
+    if _has_final_check(rows):
         return
     starts = deadline - final_check_reserve(session, ws)
     if moment < starts:
@@ -234,6 +253,10 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
                         "declare the result you want checked (or declare one final) before"}})
         return
     if moment >= deadline:
+        return
+    rows = _lock_final_choice(session, ws)
+    if (ws.status != WorkspaceStatus.RUNNING.value or as_utc(ws.deadline) != deadline
+            or _has_final_check(rows)):
         return
     best = next((r for r in rows if r.declared == "best"), None)
     told = _told(session, ws, "final_check_due")
@@ -252,7 +275,7 @@ def _final_check_due(session: Session, ws: Workspace, moment) -> None:
     notice(session, ws, {"final_check_due": {
         "result": str(best.id), "config": str(best.config_id),
         "text": "the deadline is near: the platform runs the final check on the declared best"}})
-    declare(session, ws, best, "final", actor="platform")
+    _start_final_check(session, ws, best, actor="platform")
 
 
 # -- making one -----------------------------------------------------------------
@@ -1761,12 +1784,21 @@ def declare(session: Session, ws: Workspace, row: WorkspaceResult, as_: str, *,
         row.declared_at = now()
         _event(session, ws, "declared", result=row.id, declared="best", actor=actor)
         return
+    rows = _lock_final_choice(session, ws)
     # The client may have lost its response even after the check finished.
     # A failed check, or a new choice after a different final, can be retried.
     if row.final_check_status == "running" or (
         row.declared == "final" and row.final_check_status == "passed"
     ):
         return
+    if any(r.final_check_status == "running" for r in rows):
+        raise WorkspaceRefused("Another final check is running. Wait for it to finish.",
+                               code="state_conflict", status=409)
+    _start_final_check(session, ws, row, actor=actor)
+
+
+def _start_final_check(session: Session, ws: Workspace, row: WorkspaceResult, *,
+                       actor: str) -> None:
     job = add_job(session, ws, session.get(ConfigRecord, row.config_id), actor=actor, final=True,
                   annotations={"final_check": f"result {row.id}"})
     row.final_check_job_id = job.id

@@ -841,7 +841,7 @@ async def workspace_result(workspace_id: int, result_id: str,
 
 
 @router.post("/workspaces/{workspace_id}/results/{result_id}/declare",
-             summary="Agent: declare a result best, or final")
+             summary="Declare a workspace result best or request final verification")
 async def declare_result(workspace_id: int, result_id: str, body: dict[str, Any] = Body(...),
                          db: AsyncSession = Depends(get_async_session),
                          principal: Principal = Depends(get_principal)):

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import {
   activeAgents, agentKey, agentParams, workspaceAgent, configOptions, findHandoff, handoffKey, invalidParam, isFinal, jobStatusKey, paramDefaults,
   canIssueWorkspaceToken, checkProgress, hostedAgentNotice, messageDraft, messageKinds, messageThread, messageTooLong, validWorkspaceId, workspaceEvents,
-  workspacePlacement, workspaceRecipe, workspaceUsage, workspaceWaitReason,
+  showFinalChoiceGuide, workspacePlacement, workspaceRecipe, workspaceUsage, workspaceWaitReason,
 } from '../src/utils/workspace.ts'
 
 test('active versions stay distinct and each version gets only its own defaults', () => {
@@ -102,6 +102,23 @@ test('only an external workspace owner can manually issue a token before stoppin
   for (const patch of [{ agent: { hosting: 'hosted' } }, { status: 'stopped' },
     { status: 'stopping' }, { isolated: true, hands_off: true }]) {
     assert.equal(canIssueWorkspaceToken({ ...ws, ...patch }, 'alice'), false)
+  }
+})
+
+test('the final choice guide is for ordinary running workspace owners and admins', () => {
+  const ws = { owner: 'alice', status: 'running' }
+  const owner = { username: 'alice', role: 'user' }
+  const admin = { username: 'admin', role: 'admin' }
+  assert.equal(showFinalChoiceGuide(ws, owner), true)
+  assert.equal(showFinalChoiceGuide(ws, admin), true)
+  assert.equal(showFinalChoiceGuide(ws, { ...owner, username: 'bob' }), false)
+  assert.equal(showFinalChoiceGuide(ws, { ...owner, role: 'contestant' }), false)
+  assert.equal(showFinalChoiceGuide(ws, null), false)
+  for (const patch of [{ isolated: true }, { hands_off: true }, { isolated: true, hands_off: true },
+    { status: 'waiting' }, { status: 'paused' }, { status: 'stopping' }, { status: 'stopped' }]) {
+    for (const viewer of [owner, admin]) {
+      assert.equal(showFinalChoiceGuide({ ...ws, ...patch }, viewer), false)
+    }
   }
 })
 
