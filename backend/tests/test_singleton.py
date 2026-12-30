@@ -81,3 +81,17 @@ def test_lock_holds_a_session_without_an_idle_transaction():
             assert row.xact_start is None
     finally:
         engine.dispose()
+
+
+def test_check_held_detects_unlock_without_reacquiring():
+    # Exercise both halves of the bigint key on a real PostgreSQL session.
+    key = (17 << 32) | 0xFE57_0005
+    with WorkerLock(key=key) as lock:
+        lock.check_held()
+        lock.check_held()
+        assert lock._connection.execute(
+            text("SELECT pg_advisory_unlock(:key)"), {"key": key}
+        ).scalar()
+        with WorkerLock(key=key):
+            with pytest.raises(WorkerLockError, match="lost"):
+                lock.check_held()
