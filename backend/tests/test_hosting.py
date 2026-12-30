@@ -438,3 +438,73 @@ async def test_live_isolation_cleanup(stack, monkeypatch):  # noqa: F811
     assert fake.deleted == [("statefulset", f"agent-ws{wid}"), ("secret", f"agent-ws{wid}")]
     old = await http.get(f"/workspaces/{wid}", headers={"Authorization": f"Bearer {token}"})
     assert old.status_code == 401
+
+
+async def test_first_launch_serializes_with_cluster_deletion(monkeypatch):
+    """Exercise the PostgreSQL row lock in a private schema. Fake only Kubernetes."""
+    import asyncio
+    from uuid import uuid4
+
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine, select, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.api.clusters import delete_cluster
+    from app.core.config import get_settings
+    from app.db.base import Base
+    from app.db.models import PlatformSetting, User
+
+    url = make_url(get_settings().sync_database_url)
+    if url.get_backend_name() != "postgresql":
+        pytest.skip("cluster deletion serialization requires Postgres")
+    schema = "hosting_" + uuid4().hex
+    sync = create_engine(url, connect_args={
+        "options": f"-c search_path={schema}", "connect_timeout": 3,
+    })
+    try:
+        with sync.begin() as conn:
+            conn.execute(text(f"CREATE SCHEMA {schema}"))
+    except OperationalError:
+        sync.dispose()
+        pytest.skip("no Postgres reachable for the cluster deletion test")
+
+    engine = create_async_engine(
+        url.set(drivername="postgresql+asyncpg"),
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    factory = sessionmaker(sync)
+    kube = FakeKube()
+    monkeypatch.setattr(hosting, "kube_for", lambda *_: kube)
+    try:
+        Base.metadata.create_all(sync)
+        with factory.begin() as db:
+            db.add(User(id=1, username="admin", password_hash="x"))
+            db.flush()
+            _ordinary_workspace(db)
+        async with AsyncSession(engine) as deleting:
+            pid = await deleting.scalar(text("SELECT pg_backend_pid()"))
+            admin = await deleting.get(User, 1)
+            with factory.begin() as launching:
+                hosting.reconcile(launching)
+                assert launching.scalar(select(Workspace)).pod_applied
+                # Clear the default before the first launch commits its cleanup location.
+                with factory.begin() as changed:
+                    changed.delete(changed.get(PlatformSetting, hosting.SETTING))
+                task = asyncio.create_task(delete_cluster(7, admin, deleting))
+                # Observe the actual lock dependency instead of relying on a fixed delay.
+                blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
+                async with asyncio.timeout(5):
+                    while not launching.scalar(blocked, {"pid": pid}):
+                        assert not task.done(), "delete did not wait for launch"
+                        await asyncio.sleep(0.01)
+            with pytest.raises(HTTPException) as error:
+                await asyncio.wait_for(task, timeout=5)
+            assert error.value.status_code == 409 and "agent resources" in error.value.detail
+    finally:
+        await engine.dispose()
+        with sync.begin() as conn:
+            conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        sync.dispose()
