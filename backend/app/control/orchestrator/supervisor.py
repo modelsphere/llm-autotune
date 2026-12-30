@@ -15,6 +15,7 @@ import os
 import time
 import traceback
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -151,6 +152,10 @@ DATASET_REFRESH_CHECK_SECONDS = 300
 # widest node, the cards free right now.
 CAPACITY_REFRESH_SECONDS = 300
 _FAILED_CAPACITY = "supervisor.failed_capacity"
+_CAPACITY_MAX_READS = 8
+_ADMISSION_DEADLINE = "supervisor.admission_deadline"
+_ADMISSION_RESUME = "supervisor.admission_resume"
+_DEFERRED = "capacity check deferred to the next tick"
 # How long after launch a pod that is not running yet is first asked why: the
 # scheduler needs a moment to place even a pod that fits.
 PLACEMENT_CHECK_AFTER_SECONDS = 30
@@ -275,6 +280,11 @@ class Supervisor:
         self._dataset_profiles = dataset_profiles
         self._datasets_checked_at = float("-inf")
         self._capacity_checked_at = float("-inf")
+        self._capacity_pool = ThreadPoolExecutor(max_workers=_CAPACITY_MAX_READS,
+                                                 thread_name_prefix="capacity")
+        self._capacity_reads: dict[int, Future] = {}
+        self._inventory_after = 0
+        self._resume_admission: int | None = None
         self.settings = get_settings()
         self._policy_engine = None
         # Live containers' logs, saved again every few minutes (container_logs.py).
@@ -299,6 +309,8 @@ class Supervisor:
             # Only a failed capacity read survives until the end of this tick.
             # A new transaction must retry even if inventory refresh is not due.
             session.info[_FAILED_CAPACITY] = {}
+            session.info[_ADMISSION_RESUME] = self._resume_admission
+            self._resume_admission = None
             # Plugins' steps before everything else: whatever a step queues is
             # placed and advanced by the rest of this same tick.
             self._run_plugin_steps(session)
@@ -428,28 +440,64 @@ class Supervisor:
             # only this node's refusal, never a positive admission decision.
             failures[node.id] = pool_book.capacity_problem(node, 1)
 
+    def _capacity_deadline(self) -> float:
+        # Reserve half a tick interval each for inventory and fresh admission.
+        # This bounds waiting on capacity reads, not other work in the transaction.
+        return time.monotonic() + (self.settings.worker_tick_seconds or 1) / 2
+
+    def _read_capacity(
+        self, node_id: int, driver: DeploymentDriver, info: MachineInfo, deadline: float,
+    ) -> dict | None:
+        """None defers an unstarted read. Late results never update a row or admit a job."""
+        reads = self._capacity_reads
+        for key, read in list(reads.items()):
+            if read.done():
+                del reads[key]
+        if node_id in reads:
+            return {"supported": False}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or len(reads) >= _CAPACITY_MAX_READS:
+            return None
+        # No ORM objects cross the thread boundary. Never queue behind a full
+        # pool or start a second probe while the first is still timing out.
+        read = reads[node_id] = self._capacity_pool.submit(driver.probe_capacity, info)
+        try:
+            probe = read.result(timeout=remaining)
+            return probe if time.monotonic() <= deadline else {"supported": False}
+        except TimeoutError:
+            read.cancel()
+            return {"supported": False}
+
     def _refresh_k8s_capacity(self, session: Session) -> None:
         """Read each leased k8s machine's nodes again (hardware.record_capacity),
         so the cards it shows and the widest launch it accepts follow nodes
         being added, cordoned and filled by other workloads. For people and for
         refusing what no node could hold; placement is the cluster's."""
-        if time.monotonic() - self._capacity_checked_at < CAPACITY_REFRESH_SECONDS:
+        if (not self._inventory_after
+                and time.monotonic() - self._capacity_checked_at < CAPACITY_REFRESH_SECONDS):
             return
-        self._capacity_checked_at = time.monotonic()
         nodes = session.scalars(
             select(Node)
             .join(Pool, Pool.id == Node.pool_id)
             .join(Cluster, Cluster.id == Pool.cluster_id)
-            .where(Cluster.driver == "k8s", Node.state != NodeState.AWAY.value)
+            .where(Cluster.driver == "k8s", Node.state != NodeState.AWAY.value,
+                   Node.id > self._inventory_after)
+            .order_by(Node.id)
         ).all()
+        deadline = self._capacity_deadline()
         for node in nodes:
             try:
                 info = self._machine_info(node)
-                probe = self._driver_for(info).probe_capacity(info)
+                probe = self._read_capacity(node.id, self._driver_for(info), info, deadline)
+                if probe is None:
+                    return  # resume here next tick, not after the full refresh interval
                 self._record_k8s_capacity(session, node, probe)
             except Exception:
                 self._record_k8s_capacity(session, node, {"supported": False})
                 logger.exception("reading the nodes of %s failed", node.name)
+            self._inventory_after = node.id
+        self._inventory_after = 0
+        self._capacity_checked_at = time.monotonic()
 
     # ------------------------------------------------------- dataset pinning
 
@@ -1295,13 +1343,23 @@ class Supervisor:
             return "unavailable, quarantined or draining"
         if not cards:
             return "" if context.get("cpu_only") else "no GPU requested"
+        if node.driver == "k8s" and session.info.get(_ADMISSION_RESUME):
+            # Give last tick's first deferred node a turn. If it left the queue,
+            # this preference expires with this tick's session.
+            if node.id != session.info[_ADMISSION_RESUME]:
+                return _DEFERRED
+            session.info.pop(_ADMISSION_RESUME)
         if reason := session.info.get(_FAILED_CAPACITY, {}).get(node.id):
             return reason
         info = self._machine_info(node)
         if node.driver == "k8s":
             try:
                 driver = self._driver_for(info)
-                probe = driver.probe_capacity(info)
+                deadline = session.info.setdefault(_ADMISSION_DEADLINE, self._capacity_deadline())
+                probe = self._read_capacity(node.id, driver, info, deadline)
+                if probe is None:
+                    self._resume_admission = self._resume_admission or node.id
+                    return _DEFERRED
                 types = probe.get("gpu_types") or []
                 if len(set(types)) > 1 or (probe.get("gpu_type") and node.gpu_type
                                             and probe["gpu_type"] != node.gpu_type):
