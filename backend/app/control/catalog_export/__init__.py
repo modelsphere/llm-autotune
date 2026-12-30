@@ -195,6 +195,8 @@ class CatalogModel:
     metadata_text: str = ""
     # id → {"version": "1.0.2", "document": the variant file, when it could be read}
     variants: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Only set if the exact HTML was found alongside metadata at the index commit.
+    matching_report: str = ""
 
 
 @dataclass
