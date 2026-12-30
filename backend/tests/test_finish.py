@@ -6,9 +6,11 @@ catalog's repository as a pull request (a dry run, then publish)."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app.api import catalog_export as catalog_route
@@ -38,6 +40,76 @@ async def _measured_best(http, sup, factory, configs):
     rows = (await http.get(f"/workspaces/{wid}/results", headers=agent)).json()["items"]
     best = next(r for r in rows if r["config"]["id"] == configs[1])
     return wid, agent, best
+
+
+@pytest.mark.parametrize("same", [False, True])
+async def test_concurrent_final_declarations_share_one_check(stack, same):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, _, best = await _measured_best(http, sup, factory, configs)
+    path = f"/workspaces/{wid}/results"
+    rows = (await http.get(path)).json()["items"]
+    other = next(r for r in rows if r["id"] != best["id"])
+
+    async def declare(row):
+        return await http.post(f"{path}/{row['id']}/declare", json={"as": "final"})
+
+    replies = await asyncio.gather(declare(best), declare(best if same else other))
+    assert sorted(r.status_code for r in replies) == ([200, 200] if same else [200, 409])
+    with factory() as s:
+        job = s.scalars(select(Job).where(Job.final.is_(True))).one()
+        for reply in replies:
+            if reply.is_success:
+                assert reply.json()["final_check"]["job"] == str(job.id)
+            else:
+                assert reply.json()["error"]["code"] == "state_conflict"
+
+
+async def test_owner_can_change_final_only_after_verification(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent, best = await _measured_best(http, sup, factory, configs)
+    path = f"/workspaces/{wid}/results"
+    rows = (await http.get(path)).json()["items"]
+    slower = next(r for r in rows if r["config"]["id"] == configs[0])
+    assert slower["objective"]["mean"] < best["objective"]["mean"]
+    picked = f"{path}/{slower['id']}/declare"
+    alternative = f"{path}/{best['id']}/declare"
+    final = {"as": "final"}
+    first = await http.post(picked, json=final)
+    assert first.json()["final_check"]["status"] == "running"
+    assert (await http.post(alternative, headers=agent, json=final)).status_code == 409
+    _ticks(sup, 8)
+    verified = (await http.post(picked, headers=agent, json=final)).json()
+    assert verified["declared"] == "final"
+    assert verified["final_check"]["job"] == first.json()["final_check"]["job"]
+
+    second = await http.post(alternative, json=final)
+    assert second.json()["final_check"]["status"] == "running"
+    # A replay of the official result must still return its original check.
+    original = (await http.post(picked, json=final)).json()
+    assert original["declared"] == "final" and original["final_check"] == verified["final_check"]
+    _ticks(sup, 8)
+    rows = (await http.get(path)).json()["items"]
+    assert [r["id"] for r in rows if r["declared"] == "final"] == [best["id"]]
+
+
+async def test_reserve_rechecks_after_owner_starts_a_final(stack):  # noqa: F811
+    http, sup, factory, configs = stack
+    wid, agent, best = await _measured_best(http, sup, factory, configs)
+    path = f"/workspaces/{wid}/results"
+    await http.post(f"{path}/{best['id']}/declare", headers=agent, json={"as": "best"})
+    with factory.begin() as s:
+        s.get(Workspace, int(wid)).deadline = core.now() + timedelta(minutes=15)
+    with factory.begin() as s:
+        ws = s.get(Workspace, int(wid))
+        rows = s.scalars(select(WorkspaceResult).where(WorkspaceResult.workspace_id == ws.id)).all()
+        # The worker cached both results before a separate API session committed.
+        other = next(r for r in rows if r.id != int(best["id"]))
+        reply = await http.post(f"{path}/{other.id}/declare", json={"as": "final"})
+        assert reply.status_code == 200 and other.final_check_status != "running"
+        core._final_check_due(s, ws, core.now())
+        job = s.scalars(select(Job).where(Job.final.is_(True))).one()
+        assert str(job.id) == reply.json()["final_check"]["job"]
+        assert not core._told(s, ws, "final_check_due")
 
 
 async def test_the_platform_runs_the_final_check_before_the_deadline(stack):  # noqa: F811
