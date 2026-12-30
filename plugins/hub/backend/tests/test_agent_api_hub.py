@@ -1293,7 +1293,9 @@ async def test_bfcl_agent_report_exposes_board_ranking_for_historical_measuremen
     }
 
 
-@pytest.mark.parametrize("variant", ["calibrated", "protocol_changed", "unproven_lineage"])
+@pytest.mark.parametrize("variant", [
+    "calibrated", "copied", "unproven_copy", "protocol_changed", "unproven_lineage",
+])
 async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
     stack, monkeypatch, variant,
 ):
@@ -1345,6 +1347,18 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
             BaselineMeasurement.run_id == attempt
         ))).scalar_one()
         row.benchmark_config_hash = "unproven" if variant == "unproven_lineage" else "calibrated"
+        if variant in ("copied", "unproven_copy"):
+            track = await session.get(BaselineTrack, 1)
+            track.benchmark_origins = {"abc12345": SLUG, "calibrated": SLUG}
+            track.benchmark_config_hashes = ["abc12345", "calibrated"]
+            track.benchmark_slug = "new-benchmark"
+            track.benchmark_config_hash = "current"
+            if variant == "unproven_copy":
+                ref = dict(track.reference)
+                ref["bfcl_accuracy_calibration"] = {
+                    **ref["bfcl_accuracy_calibration"], "benchmark_slug": "unrelated",
+                }
+                track.reference = ref
         if variant == "protocol_changed":
             row.module_reports = [{
                 **row.module_reports[0],
@@ -1355,7 +1369,7 @@ async def test_bfcl_report_compares_accuracy_calibrated_benchmark_versions(
     response = await http.get("/api/agent/v1/comparison", params={
         "baseline": baseline, "attempts": str(attempt),
     })
-    if variant == "calibrated":
+    if variant in ("calibrated", "copied"):
         assert response.status_code == 200, response.text
         doc = response.json()
         assert doc["best"]["overall"]["run_id"] == attempt

@@ -1422,7 +1422,7 @@ async def confirm_reference(
     )
     prior_hash = track.benchmark_config_hash
     prior_slug = track.benchmark_slug
-    compatible = board.bfcl_accuracy_calibration_hashes(track)
+    compatible = board.bfcl_accuracy_calibration_hashes(track, for_update=True)
     outcome = await anyio.to_thread.run_sync(
         _set_floors, {
             **_replacement(track), "floors": wanted,

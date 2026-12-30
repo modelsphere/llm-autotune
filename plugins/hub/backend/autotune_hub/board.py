@@ -105,17 +105,21 @@ def measurement_rules(track: Any) -> dict[str, Any]:
     }
 
 
-def bfcl_accuracy_calibration_hashes(track: Any) -> set[str]:
-    """The current revision and its verified accuracy-only predecessors."""
+def bfcl_accuracy_calibration_hashes(track: Any, *, for_update: bool = False) -> set[str]:
+    """An accuracy-only proof belongs to its original definition, even after a copy."""
     proof = (track.reference or {}).get("bfcl_accuracy_calibration") or {}
-    current = track.benchmark_config_hash
-    if not current or proof.get("current_hash") != current:
+    slug, anchor = proof.get("benchmark_slug"), proof.get("current_hash")
+    if not slug or not anchor:
         return set()
-    if proof.get("benchmark_slug") != track.benchmark_slug:
+    lineage = set(track.benchmark_config_hashes or [])
+    previous = set(proof.get("previous_hashes") or []) & lineage
+    if slug == track.benchmark_slug:
+        return previous | {anchor} if anchor == track.benchmark_config_hash else set()
+    # Read old pairs only. Never carry an old proof forward into a different slug.
+    origins = track.benchmark_origins or {}
+    if for_update or anchor not in lineage or origins.get(anchor) != slug:
         return set()
-    return {current} | (
-        set(proof.get("previous_hashes") or []) & set(track.benchmark_config_hashes or [])
-    )
+    return {anchor} | {h for h in previous if origins.get(h) == slug}
 
 
 def below_floor(m: Any, quality_floors: dict[str, float] | None) -> str:
