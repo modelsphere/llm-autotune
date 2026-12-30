@@ -1583,7 +1583,7 @@ export default {
     messageSaved: 'Message saved to the thread',
     messageHelp: {
       query: 'Ask a read-only question. Look here for an answer with your question number, e.g. answer ↪ #12. This may use model tokens.',
-      steer: 'Direct the next steps. This can restart tuning after a final check and spend GPU time and model tokens.',
+      steer: 'Suggest what to try next. The agent may choose another config for the final check. Steering can restart tuning after a check and use GPU time and model tokens.',
       review: 'Request feedback for the agent. This can use model tokens. Look for agent.review in Events.',
     },
     messageTooLong: 'Shorten the message to 4,000 characters so the agent receives the full text.',
@@ -1688,6 +1688,7 @@ export default {
     waitForCheck: 'Wait for verification to finish. Pausing or stopping can interrupt this check.',
     releaseAfterCheck: 'The workspace is still running. Open the job for details. Choose Stop when done to release resources.',
     steerNext: 'Open Messages to choose steer',
+    finalChoiceGuide: 'How to choose a config for the final check via the API',
     configUnavailable: 'Could not load the recipe for this configuration.',
     configFiles: 'This recipe requires mounted files. The YAML omits their contents. Reuse the config ID on this installation to keep the files.',
     jobs: 'Measurement jobs',

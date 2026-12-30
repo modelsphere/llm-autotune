@@ -242,13 +242,41 @@ edit uses no candidate slot. An ID and an inline edit that resolve to the same
 saved configuration count as the same launch. Each kept deployment has its
 own benchmark keys. A retry never updates annotations on the original job.
 
+## Verify a specific configuration
+
+Open **Results** to inspect the search results. The guide link appears for
+the owner or an administrator when a regular workspace is running, results
+are available and no final check is underway.
+
+![Two qualified search results and the link to the verification guide](images/workspace-final-guide.png)
+
+In an ordinary running workspace, the owner or an administrator can request
+verification through the API using their own credentials. The agent can use
+its workspace token. A `steer` message leaves the choice to the agent. If you
+need an exact choice, coordinate with the agent first. A direct API request
+does not pause the agent or prevent later choices. In a managed Arena
+evaluation, only the assigned agent can make a declaration.
+
+1. Read `GET /api/v1/workspaces/{id}/results`. Find the row with the search
+   job in `jobs`, then confirm its `config.id`, `dataset` and `decisions`.
+   Several jobs can share one row. For example, if jobs 1 and 2 both belong
+   to row 1, use row 1 for either job. Row 2 could be a different config.
+2. Send `{"as":"final"}` to
+   `POST /api/v1/workspaces/{id}/results/{row_id}/declare`. Use the row's
+   top-level `id` from step 1. The job ID and `decisions[].result_id` identify
+   different records. A `best` declaration only marks a preference.
+3. Read `GET /api/v1/workspaces/{id}/results/{row_id}`. Check `final_check.job`
+   and `final_check.status`. While one check runs, a new request for another
+   configuration returns HTTP 409 (`state_conflict`). Wait for it to finish
+   before choosing again. Only a passing check can replace the current final.
+
 If the response to a final declaration was lost, read the result first. A repeat
 for the same running check or the current verified final returns that check.
 Declaring a failed result as `final` again starts a fresh check and consumes
 budget. When the platform reserves time to verify your `best`, it can retry
 infrastructure interruptions within the same job. A terminal failure remains
-visible until you explicitly request another check. During the reserve, a
-different, unchecked `best` gets its own verification.
+visible until you explicitly request another check. If there is no running or
+verified final, the platform can check a new `best` during the reserve.
 
 ## Read the outcome
 
@@ -262,10 +290,11 @@ held-out data, a second job can measure the start configuration for comparison.
 If a new check fails, inspect its reason and job. An earlier verified result
 can remain the official final.
 
-After an explicit final check passes or fails, interactive TuningAgent waits
-for instructions. Check **Artifacts & Transcript** for `report.md`. The
-workspace can still hold its GPUs. Use `query` to ask about the result or
-`steer` to request another trial within the remaining limits.
+When interactive TuningAgent calls `finish(final=true)`, it waits for
+instructions after the check passes or fails. Check **Artifacts & Transcript**
+for `report.md`. The workspace can still hold its GPUs.
+Use `query` to ask about the result or `steer` to request another trial
+within the remaining limits.
 
 Wait for any check you want to keep to finish. **Stop** permanently ends the
 workspace and can interrupt unfinished checks. Wait for `stopped` and check
