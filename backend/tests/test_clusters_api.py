@@ -204,6 +204,29 @@ async def test_delete_refused_while_a_machine_names_the_cluster(client):
     assert (await client.delete(f"/api/v1/clusters/{created['id']}")).status_code == 200
 
 
+async def test_previous_host_protected_until_workspace_cleanup(client):
+    from app.db.models import Workspace
+
+    first, second = await _add(client, "old"), await _add(client, "new")
+    path = f"/api/v1/clusters/{first['id']}"
+    host = {"cluster": second["id"], "api_url": "https://platform.test/api/v1"}
+    assert (await client.put("/api/v1/agents/hosting", json=host)).is_success
+    location = {"cluster": first["id"], "namespace": "agents"}
+    async with client.factory.begin() as session:
+        ws = Workspace(owner_id=1, status="stopped", pod_applied=True,
+                       agent={"hosting": "hosted"}, hosting={"location": location})
+        session.add(ws)
+    assert (await client.delete(path)).status_code == 409
+    async with client.factory.begin() as session:
+        row = await session.get(Workspace, ws.id)
+        row.hosting = {"retained_secret": location}
+    assert (await client.delete(path)).status_code == 409
+    async with client.factory.begin() as session:
+        row = await session.get(Workspace, ws.id)
+        row.pod_applied = False
+    assert (await client.delete(path)).status_code == 200
+
+
 async def test_hosting_protects_a_cluster_without_pools_until_reassigned(client):
     first = await _add(client, "agents")
     second = await _add(client, "other-agents")
