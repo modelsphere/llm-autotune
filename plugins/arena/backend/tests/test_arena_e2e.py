@@ -1825,6 +1825,7 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
         return added.json()
 
     v2 = await tournament("spring")
+    assert v2["measurement_batch"] == 0  # The initial contract omits the zero field.
     with stack["factory"]() as s:
         tr = find_track(s, "qwen-h100")
         _fresh_reference(s, tr, 112.0)
@@ -1890,6 +1891,10 @@ async def test_shared_track_identity_two_tournaments_publish_and_rollback(stack)
     switched = await _switch(c, admin, spring + "/tracks/new-qwen/sync")
     assert switched["to_revision"] == v4
     assert switched["from_revision"] == v2["pinned_revision_id"]
+    # Both tournaments reference one Track, but only spring followed the breaking change.
+    for tour, batch in ((spring, 1), (autumn, 0)):
+        (slot,) = (await c.get(tour, headers=admin)).json()["tracks"]
+        assert slot["measurement_batch"] == batch
     with stack["factory"]() as s:
         autumn_slot = s.get(ArenaTrackSlot, v3["id"])
         assert autumn_slot.pinned_revision_id == v3["pinned_revision_id"]
@@ -2596,3 +2601,18 @@ def test_harvest_respects_legacy_denominator_until_rejudge(
         assert run.reference_value == 100 and run.normalized_score == 1.5
         assert run.judgement["reference_measurement_id"] == ref["measurement_id"]
         assert run.evidence.get("reference_measurement_id") == original_id
+
+
+def test_unpublished_slot_does_not_invent_a_batch(stack):
+    from autotune_arena.api_helpers import slot_out
+    from autotune_arena.models import ArenaTrackSlot
+
+    with stack["factory"]() as session:
+        track = session.scalar(select(BaselineTrack).filter_by(slug="qwen-h100"))
+        slot = ArenaTrackSlot(
+            track_id=track.id, track_slug=track.slug, pinned_revision_id="unpublished",
+        )
+        assert track.measurement_batch == 0
+        assert slot_out(session, slot)["measurement_batch"] is None
+        slot.pinned_snapshot = {"measurement_batch": 2}
+        assert slot_out(session, slot)["measurement_batch"] == 2

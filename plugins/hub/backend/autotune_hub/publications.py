@@ -1,7 +1,7 @@
 """Publish one Track contract and its actual Core target in a single transaction."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.plugin_api import Target, TargetRevision, WorkspaceRefused, bind_track_target, direction
 from sqlalchemy import func, insert, inspect, select, update
@@ -71,20 +71,33 @@ def publication(session, track_id: int, revision_id: str):
     ).order_by(TrackPublication.sequence.desc()).limit(1))
 
 
-def revision_numbers(session, track_ids: set[int]) -> dict[int, dict[str, int]]:
-    """Label a revision by its first publication within this Track, even after a rollback."""
+class RevisionLabel(NamedTuple):
+    number: int
+    measurement_batch: int
+
+
+def revision_labels(session, track_ids: set[int]) -> dict[int, dict[str, RevisionLabel]]:
+    """Get each revision's first publication number and recorded batch in one read."""
     if not track_ids:
         return {}
     p = TrackPublication
     rows = session.execute(
-        select(p.track_id, p.revision_id, func.min(p.sequence))
+        select(p.track_id, p.revision_id, func.min(p.sequence), p.measurement_batch)
         .where(p.track_id.in_(track_ids))
-        .group_by(p.track_id, p.revision_id)
+        .group_by(p.track_id, p.revision_id, p.measurement_batch)
     )
-    result: dict[int, dict[str, int]] = {}
-    for track_id, revision, sequence in rows:
-        result.setdefault(track_id, {})[revision] = sequence
+    result: dict[int, dict[str, RevisionLabel]] = {}
+    for track_id, revision, sequence, batch in rows:
+        result.setdefault(track_id, {})[revision] = RevisionLabel(sequence, batch)
     return result
+
+
+def revision_numbers(session, track_ids: set[int]) -> dict[int, dict[str, int]]:
+    """Label a revision by its first publication within this Track, even after a rollback."""
+    return {
+        track_id: {rev: label.number for rev, label in labels.items()}
+        for track_id, labels in revision_labels(session, track_ids).items()
+    }
 
 
 def published_contract(session, track_id: int, revision_id: str):

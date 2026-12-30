@@ -76,7 +76,9 @@ async def test_report_exports_the_independent_verification_of_an_approved_config
     assert doc["comparable"] and doc["baseline"]["run_id"] == int(base["run"])
     (attempt,) = doc["attempts"]
     origin = attempt["launch"]["origin"]["extensions"]["track_evaluation"]
-    assert origin["config_id"] == final.final_config_id and origin["measurement_batch"] == 1
+    assert origin["config_id"] == final.final_config_id
+    assert row["measurement_batch"] == origin["measurement_batch"] == 1
+    assert reference["measurement_batch"] == 1
     assert origin["measurement_id"] == int(row["measurement"])
     assert origin["tuning_revision"] == final.pinned_revision_id
     assert origin["scoring_revision"] == row["scoring_revision"] == final.scoring_revision_id
