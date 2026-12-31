@@ -60,6 +60,8 @@ SITE_KEYS = frozenset(
 # layer replaces it, as swiss's does.)
 SITE_PATHS: tuple[tuple[str, ...], ...] = (
     ("service", "type"),
+    ("model", "existingClaim"),
+    ("model", "subPath"),
     ("lws", "replicas"),
     ("pd", "prefill", "affinityReplace"),
     ("pd", "prefill", "schedulerName"),

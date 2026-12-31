@@ -83,6 +83,7 @@ def driver(namespace, monkeypatch):
     settings = get_settings().model_copy(update={
         "k8s_api_mode": "kubectl",
         "k8s_workload_kind": "deployment",
+        "k8s_allow_legacy_deployment": True,
         "k8s_namespace": namespace,
     })
     # Swap only the engine command; everything else in render_workload is real.

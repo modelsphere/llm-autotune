@@ -213,6 +213,8 @@ gpuCluster:
   # "deployment" (deprecated) = a Deployment + NodePort Service, no operator.
   # "custom" (deprecated) = a TuningRun for the autotune operator.
   workloadKind: llmservice
+  # Temporary opt-in while migrating legacy Deployment clusters.
+  allowLegacyDeployment: false
   # llmservice mode: where the operator pulls the engine charts from. The
   # stack install passes its own `chartRepo`; credentialsSecret names a Secret
   # in the run namespace with `username`/`password` for a private repository.

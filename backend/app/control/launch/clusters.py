@@ -41,6 +41,7 @@ _OVERRIDABLE: tuple[str, ...] = (
     "k8s_kubeconfig",
     "k8s_in_cluster",
     "k8s_workload_kind",
+    "k8s_allow_legacy_deployment",
     "k8s_chart_repo",
     "k8s_chart_credentials_secret",
     "k8s_endpoint",
@@ -146,6 +147,8 @@ class K8sClusterSettings:
     k8s_kubeconfig: str = ""
     k8s_in_cluster: bool = False
     k8s_workload_kind: str = "llmservice"
+    # Site-wide opt-in for legacy GPU launches. Never controlled by a cluster row.
+    k8s_allow_legacy_deployment: bool = False
     k8s_chart_repo: str = "https://modelsphere.github.io/helm-charts"
     k8s_chart_credentials_secret: str = ""
     k8s_endpoint: str = "dns"

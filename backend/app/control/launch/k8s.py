@@ -1301,6 +1301,11 @@ class K8sDriver(DeploymentDriver):
             )
 
     def launch(self, spec: LaunchSpec) -> tuple[DeploymentHandle, str]:
+        if (self._mode == "deployment" and not spec.machine.cpu_only
+                and not self.settings.k8s_allow_legacy_deployment):
+            raise RuntimeError(
+                "cluster setup: legacy Deployment engine launches are disabled. Use LLMService."
+            )
         manifests = render_workload(spec, self.settings)
         cards = _gpu_count(spec)
         self._check_pool_capacity(

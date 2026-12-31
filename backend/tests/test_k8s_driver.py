@@ -63,7 +63,7 @@ class FakeK8sApi(K8sApi):
 def _clone(**over) -> Settings:
     # Settings is a pydantic model; model_copy keeps it a real Settings so the
     # driver reads k8s_* fields off it.
-    return get_settings().model_copy(update=over)
+    return get_settings().model_copy(update={"k8s_allow_legacy_deployment": True, **over})
 
 
 def _spec(**over):
@@ -89,10 +89,10 @@ def _driver(settings, api=None):
     return K8sDriver(api=api, settings=settings)
 
 
-# -- render: deployment mode (the default, generic single-node path) ----------
+# -- render: deprecated deployment mode ----------
 
 
-def test_default_mode_renders_a_deployment_and_a_nodeport_service():
+def test_legacy_mode_renders_a_deployment_and_a_nodeport_service():
     settings = _clone(k8s_workload_kind="deployment")
     objs = render_workload(_spec(), settings)
     kinds = [o["kind"] for o in objs]
@@ -830,3 +830,13 @@ def test_cpu_deployment_keeps_internal_dns_unless_the_cluster_requests_a_nodepor
                      {"k8s_node_host": "worker.example.org"}):
         _, service = render_workload(spec, settings.model_copy(update=override))
         assert service["spec"]["type"] == "NodePort"
+
+
+def test_legacy_engine_launch_is_refused_before_apply():
+    import pytest
+
+    settings = _clone(k8s_workload_kind="deployment", k8s_allow_legacy_deployment=False)
+    driver = _driver(settings)
+    with pytest.raises(RuntimeError, match="Deployment engine launches are disabled"):
+        driver.launch(_spec())
+    assert not driver.api.applied

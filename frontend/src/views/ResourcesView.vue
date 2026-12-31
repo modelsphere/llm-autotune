@@ -1248,7 +1248,6 @@ onMounted(() => {
               <el-form-item :label="t('resources.workloadKind')">
                 <el-select v-model="newCluster.workload_kind" style="width: 100%">
                   <el-option :label="t('resources.wkLlmservice')" value="llmservice" />
-                  <el-option :label="`${t('resources.wkDeployment')} ${t('resources.wkDeprecated')}`" value="deployment" />
                   <el-option :label="`custom (TuningRun CRD) ${t('resources.wkDeprecated')}`" value="custom" />
                 </el-select>
               </el-form-item>
@@ -1573,7 +1572,7 @@ onMounted(() => {
               <el-form-item :label="t('resources.workloadKind')">
                 <el-select v-model="clusterForm.workload_kind" style="width: 100%">
                   <el-option :label="t('resources.wkLlmservice')" value="llmservice" />
-                  <el-option :label="`${t('resources.wkDeployment')} ${t('resources.wkDeprecated')}`" value="deployment" />
+                  <el-option v-if="clusters.find(c => c.id === editingClusterId)?.workload_kind === 'deployment'" disabled :label="`${t('resources.wkDeployment')} ${t('resources.wkDeprecated')}`" value="deployment" />
                   <el-option :label="`custom (TuningRun CRD) ${t('resources.wkDeprecated')}`" value="custom" />
                 </el-select>
               </el-form-item>

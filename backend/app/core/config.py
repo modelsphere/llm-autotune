@@ -262,6 +262,8 @@ class Settings(BaseSettings):
     #                  cluster without llm-operator.
     #   "custom"     — (deprecated) a TuningRun the autotune-operator reconciles.
     k8s_workload_kind: str = "llmservice"
+    # Site-wide opt-in for legacy GPU launches. Never controlled by a cluster row.
+    k8s_allow_legacy_deployment: bool = False
     # "llmservice" mode: the engine chart an LLMService installs, and where it
     # is pulled from. The default is the chart repository the stack install
     # publishes to; a site with its own (an oci:// mirror) sets it.

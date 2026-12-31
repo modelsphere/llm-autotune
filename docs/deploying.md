@@ -266,18 +266,26 @@ log says which address. Fix that, then `helm upgrade --install` again — the
 same release, no uninstall needed. Uninstall and delete the namespace only to
 start the data over as well.
 
-## The operator
+## Engine launches
 
-```yaml
-operator:
-  enabled: true
-```
+Register a Kubernetes GPU cluster with the default `llmservice` workload kind.
+The LLM operator must reconcile `llmservices.serving.modelsphere.dev` in the
+run namespace. Grant the AutoTune identity access there to get, list, create,
+patch, update and delete those objects. Check a run's LLMService and its status.
+The chart may create a Deployment underneath it.
 
-Optional. Without it, a run is a Deployment plus a NodePort Service that the
-platform manages itself, which works on any cluster. With it, a run is a
-`TuningRun` that the [operator](../operator/) reconciles. Install the operator
-separately ([operator/INSTALL.md](../operator/INSTALL.md)); the flag only
-selects which object the platform creates.
+For shared weights set `model_pvc` and `model_pvc_root` on the cluster.
+Use engine charts supporting `model.existingClaim` and `model.subPath`.
+For example, a model at `/models/org/qwen` under root `/models` mounts
+`org/qwen` read-only for the model check and the engine. Disaggregated
+prefill/decode still requires node-local weights.
+
+Direct Deployment launches on GPU clusters and selecting that mode in the
+API are disabled by default. To migrate an existing installation in stages,
+set `gpuCluster.allowLegacyDeployment=true` or configure
+`AUTOTUNE_K8S_ALLOW_LEGACY_DEPLOYMENT=true` on the API and worker.
+Existing runs can still be inspected and cleaned up. Zero-card CPU probes
+remain independent of GPU engine charts.
 
 ## Storage
 

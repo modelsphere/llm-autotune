@@ -138,6 +138,15 @@ async def list_clusters(
     return [_out(row, p_counts.get(row.id, 0), n_counts.get(row.id, 0)) for row in rows]
 
 
+def _check_workload(row: Cluster, previous_kind: str | None = None) -> None:
+    if (row.driver == "k8s" and row.workload_kind == "deployment"
+            and previous_kind != "deployment" and not get_settings().k8s_allow_legacy_deployment):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Deployment is disabled. Register an LLMService cluster instead.",
+        )
+
+
 @router.post("", response_model=ClusterOut, status_code=status.HTTP_201_CREATED)
 async def create_cluster(
     body: ClusterIn,
@@ -163,6 +172,7 @@ async def create_cluster(
                 "pods should run in",
             )
     row = Cluster(**data, kubeconfig_enc=encrypt_secret(body.kubeconfig) if body.kubeconfig else "")
+    _check_workload(row)
     _refuse_unreachable(row)
     session.add(row)
     await session.flush()
@@ -223,6 +233,7 @@ async def update_cluster(
                             "it has live work: finish or stop it first",
                  "fields": moved, **live},
             )
+    previous_kind = row.workload_kind if row.driver == "k8s" else None
     for field, value in data.items():
         setattr(row, field, value)
     # Empty = keep the stored credential (the form cannot re-send what it never
@@ -230,6 +241,7 @@ async def update_cluster(
     if body.kubeconfig.strip():
         row.kubeconfig_enc = encrypt_secret(body.kubeconfig)
     try:
+        _check_workload(row, previous_kind)
         _refuse_unreachable(row)
     except HTTPException:
         await session.rollback()

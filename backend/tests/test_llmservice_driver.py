@@ -223,11 +223,21 @@ def test_a_config_the_chart_would_refuse_never_launches():
     assert api.applied == []
 
 
-def test_weights_on_a_pvc_cannot_launch_here():
-    driver, _ = _driver(k8s_model_pvc="models")
-    with pytest.raises(RuntimeError) as exc:
-        driver.launch_nodes(_spec())
-    assert classify_failure(str(exc.value)) == "cluster_setup"
+def test_weights_on_a_pvc_keep_the_catalog_command_and_path():
+    driver, _ = _driver(k8s_model_pvc="models", k8s_model_pvc_root="/mnt/disk0/models")
+    recipe, obj = driver.manifest(_spec())
+    site = next(layer["values"] for layer in obj["spec"]["layers"] if layer["name"] == "site")
+    assert site["model"] == {"localPath": "", "existingClaim": "models", "subPath": "qwen"}
+    assert "existingClaim" not in recipe.values["model"]
+    assert "commandOverride" not in site
+
+
+@pytest.mark.parametrize("path", ["/models2/x", "/models/../x", "relative", "/models/./x"])
+def test_pvc_outside_root_is_not_mounted(path):
+    driver, api = _driver(k8s_model_pvc="models", k8s_model_pvc_root="/models")
+    with pytest.raises(RuntimeError, match="cluster setup"):
+        driver.launch_nodes(_spec(model_path=path))
+    assert not api.applied
 
 
 def test_site_values_land_in_the_site_layer():

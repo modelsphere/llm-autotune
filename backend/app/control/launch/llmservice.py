@@ -40,6 +40,7 @@ from app.control.launch.k8s import (
     RUN_LABEL,
     K8sDriver,
     _hami_pool,
+    _model_subpath,
     _node_selector,
     _tolerations,
 )
@@ -172,6 +173,21 @@ class LLMServiceDriver(K8sDriver):
                 raise RuntimeError(f"cluster setup: the cluster's {key}: {exc}") from exc
             if keys:
                 extra = merge(extra, {key: keys})
+        claim = s.k8s_model_pvc.strip()
+        if claim:
+            if recipe.topology == "pd":
+                raise RuntimeError("cluster setup: PD model volumes require node-local weights")
+            root = s.k8s_model_pvc_root.rstrip("/")
+            path = spec.model_path.rstrip("/")
+            outside = root and path != root and not path.startswith(root + "/")
+            if not path.startswith("/") or outside:
+                raise RuntimeError("cluster setup: model path is outside the configured PVC root")
+            sub = _model_subpath(path, s)
+            if any(part in {"", ".", ".."} for part in path.split("/")[1:]):
+                raise RuntimeError("cluster setup: invalid model directory on the weights PVC")
+            extra = merge(extra, {
+                "model": {"existingClaim": claim, "subPath": sub, "localPath": ""},
+            })
         gpus = max(1, recipe.gpus)
         return Site(
             namespace=s.k8s_namespace,
@@ -188,13 +204,12 @@ class LLMServiceDriver(K8sDriver):
         )
 
     def manifest(self, spec: LaunchSpec) -> tuple[Recipe, dict[str, Any]]:
-        if self.settings.k8s_model_pvc:
-            raise RuntimeError(
-                "cluster setup: this cluster keeps weights on a PVC, and the engine charts "
-                "mount them from the node (model.localPath); use the deployment workload kind "
-                "here until the charts can mount a PVC"
-            )
         recipe = recipe_of(spec)
+        model = recipe.values.get("model") or {}
+        if "existingClaim" in model or "subPath" in model:
+            raise RuntimeError(
+                "the chart refuses this config: only the site selects the weights PVC"
+            )
         blocking = recipe_problems(recipe)
         if blocking:
             raise RuntimeError(

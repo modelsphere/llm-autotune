@@ -18,7 +18,10 @@ _counter = count()
 
 
 @pytest_asyncio.fixture
-async def client():
+async def client(monkeypatch):
+    from app.core.config import get_settings
+    # These fixtures exercise updates of pre-existing Deployment rows.
+    monkeypatch.setattr(get_settings(), "k8s_allow_legacy_deployment", True)
     name = f"cl_{next(_counter)}"
     db = f"sqlite+aiosqlite:///file:{name}?mode=memory&cache=shared&uri=true"
     engine = create_async_engine(db)
@@ -72,6 +75,23 @@ async def _add(client, name="gpu-cluster-a", **over) -> dict:
         **over,
     }
     return (await client.post("/api/v1/clusters", json=body)).json()
+
+
+async def test_deployment_requires_site_opt_in(client, monkeypatch):
+    from app.core.config import get_settings
+    old = await _add(client)
+    monkeypatch.setattr(get_settings(), "k8s_allow_legacy_deployment", False)
+    body = {"name": "new", "namespace": "gpu", "workload_kind": "deployment"}
+    assert (await client.post("/api/v1/clusters", json=body)).status_code == 422
+    created = await client.post("/api/v1/clusters", json={"name": "new", "namespace": "gpu"})
+    assert created.json()["workload_kind"] == "llmservice"
+    path = "/api/v1/clusters/" + str(created.json()["id"])
+    assert (await client.put(path, json=body)).status_code == 422
+    path = "/api/v1/clusters/" + str(old["id"])
+    resp = await client.put(path, json={"name": old["name"], "notes": "legacy"})
+    assert resp.status_code == 200
+    resp = await client.put(path, json={"name": old["name"], "workload_kind": "llmservice"})
+    assert resp.status_code == 200
 
 
 async def test_create_stores_encrypted_and_never_returns_the_kubeconfig(client):
